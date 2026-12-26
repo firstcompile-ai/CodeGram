@@ -419,7 +419,7 @@ class CodeGramUnitTest {
 
         // Filter pills & Effort levels
         assertEquals(listOf("All", "Active", "Archived"), ConversationFilter.entries.map { it.label })
-        assertEquals(listOf("Low", "Medium", "High", "Extra"), EffortLevel.entries.map { it.label })
+        assertEquals(listOf("Low", "Medium", "High", "XHigh"), EffortLevel.entries.map { it.label })
         val defaultModel = ModelOption("default", "CLI Default", "Uses CLI default")
         assertEquals("default", defaultModel.id)
 
