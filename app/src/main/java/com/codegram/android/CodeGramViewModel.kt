@@ -2,7 +2,6 @@ package com.codegram.android
 
 import android.app.Application
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import androidx.browser.customtabs.CustomTabsIntent
@@ -812,11 +811,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     runCatching {
                         CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
                     }.onFailure {
-                        runCatching {
-                            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(fallback)
+                        _uiState.update { state ->
+                            state.copy(
+                                authStatusMessage = "Open this URL in your browser to sign in, then paste the authorization code below."
+                            )
                         }
                     }
                 }
