@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.AppScreen
+import java.util.concurrent.atomic.AtomicBoolean
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import com.codegram.android.ui.chat.ApprovalDialog
@@ -52,11 +53,16 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: CodeGramViewModel by viewModels()
+    private val pendingMinimizeAfterPermission = AtomicBoolean(false)
+    private var notificationPermissionRequestedOnce = false
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        moveTaskToBack(true)
+        // Call moveTaskToBack(true) strictly ONCE when returning from the single permission prompt.
+        if (pendingMinimizeAfterPermission.compareAndSet(true, false)) {
+            runCatching { moveTaskToBack(true) }
+        }
     }
 
     private fun minimizeWithBackgroundNotification() {
@@ -66,12 +72,20 @@ class MainActivity : ComponentActivity() {
                 this,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (!granted && !notificationPermissionRequestedOnce) {
+                notificationPermissionRequestedOnce = true
+                pendingMinimizeAfterPermission.set(true)
+                runCatching {
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }.onFailure {
+                    pendingMinimizeAfterPermission.set(false)
+                    runCatching { moveTaskToBack(true) }
+                }
+                // Wait for permission callback; do NOT call moveTaskToBack(true) concurrently.
                 return
             }
         }
-        moveTaskToBack(true)
+        runCatching { moveTaskToBack(true) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

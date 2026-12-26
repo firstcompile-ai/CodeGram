@@ -1,5 +1,6 @@
 package com.codegram.android.pty
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,8 +18,10 @@ import com.codegram.android.R
 
 /**
  * Android 14+ FOREGROUND_SERVICE_TYPE_DATA_SYNC service keeping PRoot PTY,
- * Base Linux setup, and agent downloads alive in the background with a partial
- * WakeLock and live progress/completion notifications.
+ * Base Linux setup, and agent downloads alive silently in the background with
+ * a partial WakeLock and non-intrusive IMPORTANCE_LOW progress notifications.
+ *
+ * Strictly NEVER uses fullScreenIntent and NEVER launches activities.
  */
 class ForegroundRuntimeService : Service() {
 
@@ -35,8 +38,8 @@ class ForegroundRuntimeService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { stopSelf() }
                 return START_NOT_STICKY
             }
             ACTION_RELEASE_WAKELOCK -> {
@@ -53,37 +56,52 @@ class ForegroundRuntimeService : Service() {
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
         val notification = buildRuntimeNotification(this, title, body, progress)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (t: Throwable) {
+            // Safely absorb Android 14+ ForegroundServiceStartNotAllowedException / SecurityException
+            // so the service never crashes and forces ActivityManager to relaunch MainActivity.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
+                releaseWakeLock()
+                return START_NOT_STICKY
+            }
+            releaseWakeLock()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
 
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
-        runCatching {
+        try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "codegram:runtime_setup_lock").apply {
                 setReferenceCounted(false)
-                // Safety timeout: 30 minutes max
                 acquire(30L * 60L * 1000L)
             }
+        } catch (_: Throwable) {
+            wakeLock = null
         }
     }
 
     private fun releaseWakeLock() {
-        runCatching {
+        try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
             }
+        } catch (_: Throwable) {
+            // Ignore WakeLock already released or under-locked errors.
+        } finally {
+            wakeLock = null
         }
-        wakeLock = null
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -92,8 +110,8 @@ class ForegroundRuntimeService : Service() {
         if (!keepAlive) {
             app?.cancelActiveDownloadsAndCleanup()
             releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf() }
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -108,6 +126,7 @@ class ForegroundRuntimeService : Service() {
         const val ALERTS_CHANNEL_ID = "codegram_setup_alerts_channel"
         const val NOTIFICATION_ID = 1001
         const val COMPLETION_NOTIFICATION_ID = 1002
+        const val PROGRESS_CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_LOW
 
         const val ACTION_START = "com.codegram.android.action.START_RUNTIME"
         const val ACTION_STOP = "com.codegram.android.action.STOP_RUNTIME"
@@ -120,24 +139,30 @@ class ForegroundRuntimeService : Service() {
 
         fun ensureChannels(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                val runtimeChannel = NotificationChannel(
-                    CHANNEL_ID,
-                    context.getString(R.string.notif_channel_name),
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = context.getString(R.string.notif_channel_desc)
-                    setShowBadge(false)
+                runCatching {
+                    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val runtimeChannel = NotificationChannel(
+                        CHANNEL_ID,
+                        context.getString(R.string.notif_channel_name),
+                        PROGRESS_CHANNEL_IMPORTANCE
+                    ).apply {
+                        description = context.getString(R.string.notif_channel_desc)
+                        setShowBadge(false)
+                        setSound(null, null)
+                        enableVibration(false)
+                        enableLights(false)
+                    }
+                    val alertsChannel = NotificationChannel(
+                        ALERTS_CHANNEL_ID,
+                        "CodeGram Setup Alerts",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                    ).apply {
+                        description = "Notifies when Base Linux or agent downloads finish."
+                        setShowBadge(true)
+                    }
+                    manager.createNotificationChannel(runtimeChannel)
+                    manager.createNotificationChannel(alertsChannel)
                 }
-                val alertsChannel = NotificationChannel(
-                    ALERTS_CHANNEL_ID,
-                    "CodeGram Setup Alerts",
-                    NotificationManager.IMPORTANCE_DEFAULT
-                ).apply {
-                    description = "Notifies when Base Linux or agent downloads finish."
-                }
-                manager.createNotificationChannel(runtimeChannel)
-                manager.createNotificationChannel(alertsChannel)
             }
         }
 
@@ -153,63 +178,87 @@ class ForegroundRuntimeService : Service() {
             )
         }
 
+        internal fun buildRuntimeNotificationBuilder(
+            context: Context,
+            title: String,
+            body: String,
+            progressPercent: Int,
+            contentIntent: PendingIntent? = null
+        ): NotificationCompat.Builder {
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_terminal)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOngoing(true)
+                .setSilent(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(contentIntent)
+            if (progressPercent in 0..100) {
+                builder.setProgress(100, progressPercent, progressPercent == 0)
+            }
+            return builder
+        }
+
         private fun buildRuntimeNotification(
             context: Context,
             title: String,
             body: String,
             progressPercent: Int
         ): Notification {
-            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_terminal)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setOngoing(true)
-                .setSilent(true)
-                .setOnlyAlertOnce(true)
-                .setContentIntent(openAppPendingIntent(context))
-            if (progressPercent in 0..100) {
-                builder.setProgress(100, progressPercent, progressPercent == 0)
-            }
-            return builder.build()
+            return buildRuntimeNotificationBuilder(
+                context = context,
+                title = title,
+                body = body,
+                progressPercent = progressPercent,
+                contentIntent = openAppPendingIntent(context)
+            ).build()
         }
 
         fun start(context: Context, acquireWakeLock: Boolean = false) {
             val intent = Intent(context, ForegroundRuntimeService::class.java).apply {
                 action = if (acquireWakeLock) ACTION_ACQUIRE_WAKELOCK else ACTION_START
             }
-            runCatching {
+            try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
+            } catch (_: Throwable) {
+                // Safe no-op if OS blocks foreground service start during background transition.
             }
         }
 
         fun updateProgress(context: Context, title: String, body: String, percent: Int) {
             ensureChannels(context)
-            runCatching {
+            try {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 manager.notify(
                     NOTIFICATION_ID,
                     buildRuntimeNotification(context, title, body, percent.coerceIn(0, 100))
                 )
+            } catch (_: Throwable) {
+                // Never throw from progress notification updates.
             }
         }
 
         fun postCompletion(context: Context, title: String, body: String) {
             ensureChannels(context)
-            runCatching {
+            try {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 val notif = NotificationCompat.Builder(context, ALERTS_CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_check_circle)
                     .setContentTitle(title)
                     .setContentText(body)
+                    .setCategory(NotificationCompat.CATEGORY_STATUS)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                     .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
                     .setContentIntent(openAppPendingIntent(context))
                     .build()
                 manager.notify(COMPLETION_NOTIFICATION_ID, notif)
-                // Restore quiet ongoing runtime notification
                 manager.notify(
                     NOTIFICATION_ID,
                     buildRuntimeNotification(
@@ -219,36 +268,51 @@ class ForegroundRuntimeService : Service() {
                         -1
                     )
                 )
+            } catch (_: Throwable) {
+                // Never throw from completion notifications.
             }
         }
 
         fun postError(context: Context, title: String, body: String) {
             ensureChannels(context)
-            runCatching {
+            try {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 val notif = NotificationCompat.Builder(context, ALERTS_CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_error_circle)
                     .setContentTitle(title)
                     .setContentText(body)
+                    .setCategory(NotificationCompat.CATEGORY_ERROR)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                     .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
                     .setContentIntent(openAppPendingIntent(context))
                     .build()
                 manager.notify(COMPLETION_NOTIFICATION_ID, notif)
+            } catch (_: Throwable) {
+                // Never throw from error notifications.
             }
         }
 
         fun releaseWakeLock(context: Context) {
-            val intent = Intent(context, ForegroundRuntimeService::class.java).apply {
-                action = ACTION_RELEASE_WAKELOCK
+            try {
+                val intent = Intent(context, ForegroundRuntimeService::class.java).apply {
+                    action = ACTION_RELEASE_WAKELOCK
+                }
+                context.startService(intent)
+            } catch (_: Throwable) {
+                // Android 12+ may disallow startService() when backgrounded; safe to ignore.
             }
-            runCatching { context.startService(intent) }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, ForegroundRuntimeService::class.java).apply {
-                action = ACTION_STOP
+            try {
+                val intent = Intent(context, ForegroundRuntimeService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                context.stopService(intent)
+            } catch (_: Throwable) {
+                // Safe no-op.
             }
-            runCatching { context.stopService(intent) }
         }
     }
 }

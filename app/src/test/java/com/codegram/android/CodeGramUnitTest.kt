@@ -4,6 +4,8 @@ import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
 import com.codegram.android.pty.AnsiParser
+import com.codegram.android.runtime.BaseLinuxInstaller
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -58,5 +60,64 @@ class CodeGramUnitTest {
     fun ansiParser_stripsEscapeSequences() {
         val input = "\u001B[32mOn branch main\u001B[0m\n\u001B]0;title\u0007hello"
         assertEquals("On branch main\nhello", AnsiParser.stripAnsi(input))
+    }
+
+    @Test
+    fun baseLinuxInstaller_skipsDocsManInfoAndNonEnglishLocales() {
+        assertTrue(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/doc/git/README.md"))
+        assertTrue(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/man/man1/git.1.gz"))
+        assertTrue(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/info/bash.info.gz"))
+        assertTrue(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/locale/fr/LC_MESSAGES/coreutils.mo"))
+        assertTrue(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/locale/de/LC_MESSAGES/tar.mo"))
+
+        assertFalse(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/locale/en/LC_MESSAGES/app.mo"))
+        assertFalse(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/locale/en_US/LC_MESSAGES/app.mo"))
+        assertFalse(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/share/locale/locale.alias"))
+        assertFalse(BaseLinuxInstaller.shouldSkipExtractionEntry("usr/bin/python3"))
+        assertFalse(BaseLinuxInstaller.shouldSkipExtractionEntry("lib/aarch64-linux-gnu/libc.so.6"))
+    }
+
+    @Test
+    fun backgroundNotifications_neverUseFullScreenIntentOrStartActivity() {
+        val serviceFile = resolveSource("com/codegram/android/pty/ForegroundRuntimeService.kt")
+        val serviceCode = serviceFile.readText()
+        assertFalse(
+            "ForegroundRuntimeService must never call setFullScreenIntent",
+            serviceCode.contains("setFullScreenIntent(")
+        )
+        assertTrue(
+            "Progress notification channel must use IMPORTANCE_LOW",
+            serviceCode.contains("NotificationManager.IMPORTANCE_LOW")
+        )
+        assertTrue(
+            "Progress notification must set onlyAlertOnce(true)",
+            serviceCode.contains("setOnlyAlertOnce(true)")
+        )
+
+        val noStartActivityFiles = listOf(
+            "com/codegram/android/pty/ForegroundRuntimeService.kt",
+            "com/codegram/android/CodeGramApp.kt",
+            "com/codegram/android/CodeGramViewModel.kt",
+            "com/codegram/android/runtime/BaseLinuxInstaller.kt"
+        )
+        noStartActivityFiles.forEach { rel ->
+            val src = resolveSource(rel).readText()
+            assertFalse(
+                "$rel must never call startActivity() during background progress or stage transitions",
+                src.contains("startActivity(")
+            )
+            assertFalse(
+                "$rel must never call setFullScreenIntent()",
+                src.contains("setFullScreenIntent(")
+            )
+        }
+    }
+
+    private fun resolveSource(relJavaPath: String): File {
+        val fromApp = File("src/main/java/$relJavaPath")
+        if (fromApp.exists()) return fromApp
+        val fromRoot = File("app/src/main/java/$relJavaPath")
+        assertTrue("Expected source file not found: $relJavaPath", fromRoot.exists())
+        return fromRoot
     }
 }
