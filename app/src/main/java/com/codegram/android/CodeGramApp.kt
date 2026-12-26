@@ -28,20 +28,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 class CodeGramApp : Application() {
-    lateinit var database: CodeGramDatabase
-        private set
-    lateinit var settings: SettingsStore
-        private set
-    lateinit var prootLauncher: PRootLauncher
-        private set
-    lateinit var baseLinuxInstaller: BaseLinuxInstaller
-        private set
-    lateinit var agentInstaller: AgentInstaller
-        private set
-    lateinit var softRepairManager: SoftRepairManager
-        private set
-    lateinit var stdioAgentBridge: StdioAgentBridge
-        private set
+    // Strictly lazy so Application.onCreate() performs ZERO disk, SQLite, or process work.
+    val database: CodeGramDatabase by lazy { CodeGramDatabase(this) }
+    val settings: SettingsStore by lazy { SettingsStore(this) }
+    val prootLauncher: PRootLauncher by lazy { PRootLauncher(this) }
+    val baseLinuxInstaller: BaseLinuxInstaller by lazy { BaseLinuxInstaller(prootLauncher) }
+    val agentInstaller: AgentInstaller by lazy { AgentInstaller(prootLauncher) }
+    val softRepairManager: SoftRepairManager by lazy { SoftRepairManager(prootLauncher) }
+    val stdioAgentBridge: StdioAgentBridge by lazy { StdioAgentBridge(prootLauncher) }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var baseSetupJob: Job? = null
@@ -56,30 +50,43 @@ class CodeGramApp : Application() {
     private val _agentInstalls = MutableStateFlow<Map<AgentId, AgentInstallProgress>>(emptyMap())
     val agentInstalls: StateFlow<Map<AgentId, AgentInstallProgress>> = _agentInstalls.asStateFlow()
 
-    override fun onCreate() {
-        super.onCreate()
-        database = CodeGramDatabase(this)
-        settings = SettingsStore(this)
-        prootLauncher = PRootLauncher(this)
-        baseLinuxInstaller = BaseLinuxInstaller(prootLauncher)
-        agentInstaller = AgentInstaller(prootLauncher)
-        softRepairManager = SoftRepairManager(prootLauncher)
-        stdioAgentBridge = StdioAgentBridge(prootLauncher)
+    @Volatile
+    var backgroundDownloadExplicitlyRequested: Boolean = false
+
+    fun isAnyDownloadRunning(): Boolean =
+        _isBaseSetupRunning.value || _agentInstalls.value.values.any { it.running }
+
+    /**
+     * Called from ForegroundRuntimeService.onTaskRemoved() when the user swipes the app away
+     * without tapping "Download in background". Cancels active jobs and cleans orphan PRoot locks.
+     */
+    fun cancelActiveDownloadsAndCleanup() {
+        backgroundDownloadExplicitlyRequested = false
+        baseSetupJob?.cancel()
+        baseSetupJob = null
+        agentInstallJobs.values.forEach { it.cancel() }
+        agentInstallJobs.clear()
+        _isBaseSetupRunning.value = false
+        appScope.launch {
+            prootLauncher.killOrphanPRootProcesses()
+            prootLauncher.removeStaleAptLocks()
+        }
     }
 
     /**
      * Runs Base Linux setup in an application-scoped coroutine backed by
-     * ForegroundRuntimeService + partial WakeLock so downloads never stop when minimized.
+     * ForegroundRuntimeService + partial WakeLock so downloads survive backgrounding.
      */
-    fun startBaseLinuxSetup() {
+    fun startBaseLinuxSetup(resetFirst: Boolean = false) {
         if (_isBaseSetupRunning.value) return
+        backgroundDownloadExplicitlyRequested = false
         ForegroundRuntimeService.start(this, acquireWakeLock = true)
         _isBaseSetupRunning.value = true
         _baseSetupProgress.value = SetupProgress()
 
         baseSetupJob = appScope.launch {
             try {
-                baseLinuxInstaller.install().collect { progress ->
+                baseLinuxInstaller.install(resetFirst = resetFirst).collect { progress ->
                     _baseSetupProgress.value = progress
                     val notifBody = when (progress.telemetryMode) {
                         TelemetryMode.HTTP_DOWNLOAD ->
@@ -99,6 +106,7 @@ class CodeGramApp : Application() {
                     if (progress.completed) {
                         settings.baseRuntimeReady = true
                         _isBaseSetupRunning.value = false
+                        backgroundDownloadExplicitlyRequested = false
                         ForegroundRuntimeService.postCompletion(
                             context = this@CodeGramApp,
                             title = "CodeGram setup complete",
@@ -107,6 +115,7 @@ class CodeGramApp : Application() {
                         ForegroundRuntimeService.releaseWakeLock(this@CodeGramApp)
                     } else if (progress.error != null) {
                         _isBaseSetupRunning.value = false
+                        backgroundDownloadExplicitlyRequested = false
                         ForegroundRuntimeService.postError(
                             context = this@CodeGramApp,
                             title = "CodeGram setup paused",
@@ -117,7 +126,10 @@ class CodeGramApp : Application() {
                 }
             } finally {
                 _isBaseSetupRunning.value = false
-                ForegroundRuntimeService.releaseWakeLock(this@CodeGramApp)
+                if (!isAnyDownloadRunning()) {
+                    backgroundDownloadExplicitlyRequested = false
+                    ForegroundRuntimeService.releaseWakeLock(this@CodeGramApp)
+                }
             }
         }
     }
@@ -128,6 +140,7 @@ class CodeGramApp : Application() {
      */
     fun startAgentInstall(agentId: AgentId, onInstalled: () -> Unit = {}) {
         if (_agentInstalls.value[agentId]?.running == true) return
+        backgroundDownloadExplicitlyRequested = false
         ForegroundRuntimeService.start(this, acquireWakeLock = true)
 
         val job = appScope.launch {
@@ -172,7 +185,8 @@ class CodeGramApp : Application() {
                 }
             } finally {
                 agentInstallJobs.remove(agentId)
-                if (!_isBaseSetupRunning.value && _agentInstalls.value.values.none { it.running }) {
+                if (!isAnyDownloadRunning()) {
+                    backgroundDownloadExplicitlyRequested = false
                     ForegroundRuntimeService.releaseWakeLock(this@CodeGramApp)
                 }
             }

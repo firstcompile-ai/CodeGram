@@ -86,6 +86,18 @@ class ForegroundRuntimeService : Service() {
         wakeLock = null
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as? com.codegram.android.CodeGramApp
+        val keepAlive = app != null && app.backgroundDownloadExplicitlyRequested && app.isAnyDownloadRunning()
+        if (!keepAlive) {
+            app?.cancelActiveDownloadsAndCleanup()
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         releaseWakeLock()
         super.onDestroy()

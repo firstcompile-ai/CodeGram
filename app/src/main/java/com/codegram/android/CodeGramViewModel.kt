@@ -34,9 +34,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 data class MainUiState(
+    val isBootstrapping: Boolean = true,
+    val needsSetupRecovery: Boolean = false,
     val currentScreen: AppScreen = AppScreen.ONBOARDING_WELCOME,
     val isDarkTheme: Boolean = true,
     val baseRuntimeReady: Boolean = false,
@@ -70,10 +74,12 @@ data class MainUiState(
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as CodeGramApp
-    private val db = app.database
-    private val settings = app.settings
-    private val launcher = app.prootLauncher
-    private val bridge = app.stdioAgentBridge
+
+    // Accessed lazily off the Main Thread during startup.
+    private val db get() = app.database
+    private val settings get() = app.settings
+    private val launcher get() = app.prootLauncher
+    private val bridge get() = app.stdioAgentBridge
 
     private var authPtySession: DirectPtySession? = null
     private var terminalPtySession: DirectPtySession? = null
@@ -84,8 +90,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     init {
-        loadInitialState()
-        observeAgentBridge()
+        // Render first Compose frame immediately (<100ms); run all I/O on Dispatchers.IO.
+        runSafeStartup()
         observeBackgroundInstalls()
     }
 
@@ -96,6 +102,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     val advance = progress.completed && state.currentScreen == AppScreen.ONBOARDING_BASE_SETUP
                     state.copy(
                         setupProgress = progress,
+                        needsSetupRecovery = if (progress.completed) false else state.needsSetupRecovery,
                         baseRuntimeReady = if (progress.completed) true else state.baseRuntimeReady,
                         baseRuntimeSizeBytes = if (progress.diskSizeBytes > 0L) progress.diskSizeBytes else state.baseRuntimeSizeBytes,
                         currentScreen = if (advance) AppScreen.ONBOARDING_AGENT_PICKER else state.currentScreen
@@ -105,13 +112,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             app.isBaseSetupRunning.collect { running ->
-                _uiState.update { it.copy(isBaseSetupRunning = running) }
+                _uiState.update { state ->
+                    state.copy(
+                        isBaseSetupRunning = running,
+                        needsSetupRecovery = if (running) false else state.needsSetupRecovery
+                    )
+                }
             }
         }
         viewModelScope.launch {
             app.agentInstalls.collect { installs ->
+                val refreshed = withContext(Dispatchers.IO) {
+                    runCatching { db.listInstalledAgents() }.getOrDefault(emptyList())
+                }
                 _uiState.update { state ->
-                    val refreshed = db.listInstalledAgents()
                     state.copy(
                         agentInstalls = installs,
                         installedAgents = refreshed,
@@ -122,34 +136,72 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun loadInitialState() {
-        val agents = db.listInstalledAgents()
-        val hasInstalled = agents.isNotEmpty()
-        val baseReady = settings.baseRuntimeReady || launcher.isRootfsReady()
-        val activeAgent = agents.firstOrNull { it.isActive }?.agentId ?: settings.activeAgentId
-        val convs = db.listConversations()
-        val firstScreen = when {
-            app.isBaseSetupRunning.value -> AppScreen.ONBOARDING_BASE_SETUP
-            settings.onboardingComplete && baseReady && hasInstalled -> AppScreen.MAIN_CHAT
-            baseReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
-            baseReady -> AppScreen.ONBOARDING_AGENT_PICKER
-            else -> AppScreen.ONBOARDING_WELCOME
-        }
-        val sizeBytes = launcher.computeRuntimeSizeBytes()
+    private fun runSafeStartup() {
+        viewModelScope.launch {
+            val loaded = withTimeoutOrNull(3_000L) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val interrupted = launcher.isSetupInterrupted()
+                        val markedReady = launcher.isBaseMarkedReady()
+                        val runningNow = app.isBaseSetupRunning.value
+                        val agents = db.listInstalledAgents()
+                        val convs = db.listConversations()
+                        val rules = db.listApprovalRules()
+                        val isDark = settings.isDarkTheme
+                        val onboardingDone = settings.onboardingComplete
+                        val activeAgent = agents.firstOrNull { it.isActive }?.agentId ?: settings.activeAgentId
+                        val policy = settings.approvalPolicy
+                        val workspace = settings.activeWorkspacePath
+                        val repoSlug = settings.githubRepoSlug
 
-        _uiState.value = MainUiState(
-            currentScreen = firstScreen,
-            isDarkTheme = settings.isDarkTheme,
-            baseRuntimeReady = baseReady,
-            baseRuntimeSizeBytes = sizeBytes,
-            installedAgents = agents,
-            activeAgentId = activeAgent,
-            approvalPolicy = settings.approvalPolicy,
-            approvalRules = db.listApprovalRules(),
-            workspacePath = settings.activeWorkspacePath,
-            conversations = convs,
-            githubRepoSlug = settings.githubRepoSlug
-        )
+                        // Atomic marker check: never hang verifying or walking a half-installed rootfs
+                        val baseReady = markedReady && !interrupted
+                        val hasInstalled = agents.isNotEmpty()
+                        val firstScreen = when {
+                            runningNow -> AppScreen.ONBOARDING_BASE_SETUP
+                            interrupted -> AppScreen.ONBOARDING_BASE_SETUP
+                            onboardingDone && baseReady && hasInstalled -> AppScreen.MAIN_CHAT
+                            baseReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
+                            baseReady -> AppScreen.ONBOARDING_AGENT_PICKER
+                            !markedReady && launcher.hasExtractedRootfsWithDpkg() -> AppScreen.ONBOARDING_BASE_SETUP
+                            else -> AppScreen.ONBOARDING_WELCOME
+                        }
+
+                        MainUiState(
+                            isBootstrapping = false,
+                            needsSetupRecovery = interrupted && !runningNow,
+                            currentScreen = firstScreen,
+                            isDarkTheme = isDark,
+                            baseRuntimeReady = baseReady,
+                            baseRuntimeSizeBytes = 0L, // Computed lazily off Main Thread only in Settings
+                            setupProgress = app.baseSetupProgress.value,
+                            isBaseSetupRunning = runningNow,
+                            installedAgents = agents,
+                            activeAgentId = activeAgent,
+                            agentInstalls = app.agentInstalls.value,
+                            approvalPolicy = policy,
+                            approvalRules = rules,
+                            workspacePath = workspace,
+                            conversations = convs,
+                            githubRepoSlug = repoSlug
+                        )
+                    }.getOrNull()
+                }
+            }
+
+            if (loaded != null) {
+                _uiState.value = loaded
+                observeAgentBridge()
+            } else {
+                // Hard timeout or unexpected I/O failure fallback: NEVER leave a black screen.
+                _uiState.value = MainUiState(
+                    isBootstrapping = false,
+                    needsSetupRecovery = true,
+                    currentScreen = AppScreen.ONBOARDING_BASE_SETUP
+                )
+                observeAgentBridge()
+            }
+        }
     }
 
     private fun observeAgentBridge() {
@@ -207,8 +259,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     // --- Onboarding Step 2: Base Linux Runtime Setup ---
 
-    fun startBaseLinuxSetup() {
-        app.startBaseLinuxSetup()
+    fun startBaseLinuxSetup(resetFirst: Boolean = false) {
+        _uiState.update { it.copy(needsSetupRecovery = false) }
+        app.startBaseLinuxSetup(resetFirst = resetFirst)
+    }
+
+    fun markExplicitBackgroundDownload() {
+        app.backgroundDownloadExplicitlyRequested = true
     }
 
     // --- Onboarding Step 3 / Agents Manager: Real On-Demand Agent Installer ---

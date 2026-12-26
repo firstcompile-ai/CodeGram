@@ -19,7 +19,122 @@ class PRootLauncher(private val context: Context) {
     val tmpDir: File = File(runtimeRoot, "tmp")
     val prootLibsDir: File = File(runtimeRoot, "proot_libs")
     val workspaceDir: File = File(appContext.filesDir, "workspace")
+    val setupInProgressMarker: File = File(runtimeRoot, ".setup_in_progress")
+    val baseReadyMarker: File = File(runtimeRoot, ".base_ready_v1")
     val authVault = AuthVaultManager(appContext)
+
+    @Volatile
+    private var activeCommandProcess: Process? = null
+
+    fun markSetupInProgress() {
+        runCatching {
+            runtimeRoot.mkdirs()
+            val tmp = File(runtimeRoot, ".setup_in_progress.tmp")
+            tmp.writeText(System.currentTimeMillis().toString())
+            if (!tmp.renameTo(setupInProgressMarker)) {
+                setupInProgressMarker.writeText(System.currentTimeMillis().toString())
+                tmp.delete()
+            }
+            if (baseReadyMarker.exists()) {
+                baseReadyMarker.delete()
+            }
+        }
+    }
+
+    fun markBaseReady() {
+        runCatching {
+            runtimeRoot.mkdirs()
+            val tmp = File(runtimeRoot, ".base_ready_v1.tmp")
+            tmp.writeText("v1:${System.currentTimeMillis()}")
+            if (!tmp.renameTo(baseReadyMarker)) {
+                baseReadyMarker.writeText("v1:${System.currentTimeMillis()}")
+                tmp.delete()
+            }
+            if (setupInProgressMarker.exists()) {
+                setupInProgressMarker.delete()
+            }
+        }
+    }
+
+    fun isBaseMarkedReady(): Boolean =
+        baseReadyMarker.exists() && !setupInProgressMarker.exists()
+
+    fun isSetupInterrupted(): Boolean =
+        setupInProgressMarker.exists()
+
+    /**
+     * Kills any active child process we spawned plus any orphaned PRoot processes
+     * belonging to this app UID left behind after a force-close.
+     */
+    fun killOrphanPRootProcesses() {
+        runCatching {
+            activeCommandProcess?.let { proc ->
+                proc.destroy()
+                if (proc.isAlive) proc.destroyForcibly()
+            }
+            activeCommandProcess = null
+        }
+
+        val myPid = android.os.Process.myPid()
+        val myUid = android.os.Process.myUid()
+        runCatching {
+            val procDir = File("/proc")
+            val entries = procDir.listFiles() ?: return@runCatching
+            for (entry in entries) {
+                val pid = entry.name.toIntOrNull() ?: continue
+                if (pid == myPid) continue
+                val statusFile = File(entry, "status")
+                if (!statusFile.canRead()) continue
+                val uidLine = runCatching {
+                    statusFile.useLines { lines -> lines.firstOrNull { it.startsWith("Uid:") } }
+                }.getOrNull() ?: continue
+                val procUid = uidLine.removePrefix("Uid:").trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
+                if (procUid != myUid) continue
+                val cmdline = runCatching {
+                    File(entry, "cmdline").readBytes().toString(Charsets.UTF_8)
+                }.getOrDefault("")
+                if (cmdline.contains("libproot.so")) {
+                    runCatching { Os.kill(pid, android.system.OsConstants.SIGKILL) }
+                }
+            }
+        }
+    }
+
+    /** Removes stale apt/dpkg lock files inside rootfs after an unexpected kill. */
+    fun removeStaleAptLocks() {
+        val lockPaths = listOf(
+            "var/lib/dpkg/lock",
+            "var/lib/dpkg/lock-frontend",
+            "var/cache/apt/archives/lock",
+            "var/lib/apt/lists/lock"
+        )
+        for (rel in lockPaths) {
+            runCatching {
+                val f = File(rootfsDir, rel)
+                if (f.exists()) f.delete()
+            }
+        }
+    }
+
+    fun hasExtractedRootfsWithDpkg(): Boolean {
+        val hasShell = File(rootfsDir, "bin/sh").exists() || File(rootfsDir, "bin/bash").exists()
+        val hasDpkg = File(rootfsDir, "usr/bin/dpkg").exists()
+        return rootfsDir.isDirectory && hasShell && hasDpkg
+    }
+
+    /** Wipes only the broken rootfs and setup markers; preserves Auth Vault and workspace. */
+    fun resetBaseRuntime() {
+        killOrphanPRootProcesses()
+        removeStaleAptLocks()
+        runCatching {
+            File(runtimeRoot, "rootfs_download.tar.gz").delete()
+            File(runtimeRoot, "node_arm64.tar.xz").delete()
+            rootfsDir.deleteRecursively()
+            baseReadyMarker.delete()
+            setupInProgressMarker.delete()
+        }
+        runtimeRoot.mkdirs()
+    }
 
     fun areNativeBinariesReady(): Boolean {
         return prootBinary.exists() && prootBinary.canExecute() &&
@@ -190,6 +305,7 @@ class PRootLauncher(private val context: Context) {
             mergeStderr = true
         )
         val proc = pb.start()
+        activeCommandProcess = proc
         val sb = StringBuilder()
         val lastActivityMs = AtomicLong(System.currentTimeMillis())
         val timedOut = AtomicBoolean(false)
@@ -243,6 +359,9 @@ class PRootLauncher(private val context: Context) {
         } finally {
             finished.set(true)
             watchdog.interrupt()
+            if (activeCommandProcess === proc) {
+                activeCommandProcess = null
+            }
         }
     }
 }

@@ -52,16 +52,19 @@ import com.codegram.android.ui.theme.CodeGramThemeTokens
 fun BaseSetupScreen(
     progress: SetupProgress,
     isRunning: Boolean,
+    needsRecovery: Boolean = false,
     isRepairRunning: Boolean = false,
     onStartOrRetry: () -> Unit,
+    onResetAndRetry: () -> Unit = {},
     onSoftRepair: () -> Unit = {},
     onDownloadInBackground: () -> Unit,
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
 
-    LaunchedEffect(Unit) {
-        if (!isRunning && !progress.completed && progress.error == null && progress.percent == 0) {
+    LaunchedEffect(needsRecovery) {
+        // Auto-start only on a clean fresh install; after an interrupted kill show explicit Resume / Reset controls.
+        if (!needsRecovery && !isRunning && !progress.completed && progress.error == null && progress.percent == 0) {
             onStartOrRetry()
         }
     }
@@ -247,6 +250,46 @@ fun BaseSetupScreen(
                         }
                     }
 
+                    if (needsRecovery && !isRunning && progress.error == null && !progress.completed) {
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Text(
+                            text = "Previous setup was interrupted. Tap Resume Setup to safely unlock packages and continue without wiping valid files.",
+                            color = c.textMuted,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                SapphirePillButton(
+                                    text = "Resume Setup",
+                                    onClick = onStartOrRetry,
+                                    height = 46.dp
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(46.dp)
+                                    .clip(RoundedCornerShape(28.dp))
+                                    .background(c.userBubble)
+                                    .border(1.dp, c.borderStrong, RoundedCornerShape(28.dp))
+                                    .clickable(onClick = onResetAndRetry),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Reset & Retry",
+                                    color = c.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+
                     if (progress.error != null) {
                         Spacer(modifier = Modifier.height(18.dp))
                         Text(
@@ -262,7 +305,7 @@ fun BaseSetupScreen(
                         ) {
                             Box(modifier = Modifier.weight(1f)) {
                                 SapphirePillButton(
-                                    text = "Retry Setup",
+                                    text = "Resume Setup",
                                     onClick = onStartOrRetry,
                                     height = 46.dp
                                 )
@@ -274,16 +317,33 @@ fun BaseSetupScreen(
                                     .clip(RoundedCornerShape(28.dp))
                                     .background(c.userBubble)
                                     .border(1.dp, c.borderStrong, RoundedCornerShape(28.dp))
-                                    .clickable(enabled = !isRepairRunning, onClick = onSoftRepair),
+                                    .clickable(onClick = onResetAndRetry),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = if (isRepairRunning) "Repairing..." else "Soft-Repair",
+                                    text = "Reset & Retry",
                                     color = c.textPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium
                                 )
                             }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .border(1.dp, c.borderStrong, RoundedCornerShape(24.dp))
+                                .clickable(enabled = !isRepairRunning, onClick = onSoftRepair),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (isRepairRunning) "Repairing..." else "Soft-Repair Environment",
+                                color = c.accent,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
                         }
                     }
                 }

@@ -9,14 +9,31 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.core.content.ContextCompat
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.codegram.android.data.AppScreen
+import com.codegram.android.ui.theme.AmbientGlowBackground
+import com.codegram.android.ui.theme.CodeGramThemeTokens
 import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.ChatScreen
 import com.codegram.android.ui.drawer.NavigationDrawerContent
@@ -43,6 +60,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun minimizeWithBackgroundNotification() {
+        viewModel.markExplicitBackgroundDownload()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
@@ -66,6 +84,37 @@ class MainActivity : ComponentActivity() {
             val scope = rememberCoroutineScope()
 
             CodeGramTheme(darkTheme = state.isDarkTheme) {
+                if (state.isBootstrapping) {
+                    val c = CodeGramThemeTokens.colors
+                    AmbientGlowBackground {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_codegram_mark),
+                                contentDescription = "CodeGram",
+                                modifier = Modifier.size(92.dp)
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = "CodeGram",
+                                color = c.textPrimary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(20.dp))
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                color = c.accent,
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    }
+                    return@CodeGramTheme
+                }
+
                 when (state.currentScreen) {
                     AppScreen.ONBOARDING_WELCOME -> {
                         WelcomeScreen(
@@ -77,8 +126,10 @@ class MainActivity : ComponentActivity() {
                         BaseSetupScreen(
                             progress = state.setupProgress,
                             isRunning = state.isBaseSetupRunning,
+                            needsRecovery = state.needsSetupRecovery,
                             isRepairRunning = state.isRepairRunning,
-                            onStartOrRetry = { viewModel.startBaseLinuxSetup() },
+                            onStartOrRetry = { viewModel.startBaseLinuxSetup(resetFirst = false) },
+                            onResetAndRetry = { viewModel.startBaseLinuxSetup(resetFirst = true) },
                             onSoftRepair = { viewModel.runSoftRepair() },
                             onDownloadInBackground = { minimizeWithBackgroundNotification() },
                             onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_WELCOME) }

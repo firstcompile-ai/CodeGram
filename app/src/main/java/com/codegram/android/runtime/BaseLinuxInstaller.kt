@@ -54,7 +54,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             "-o Dpkg::Options::=\"--force-confold\" " +
             "-o Dpkg::Options::=\"--force-unsafe-io\""
 
-    fun install(): Flow<SetupProgress> = callbackFlow {
+    fun install(resetFirst: Boolean = false): Flow<SetupProgress> = callbackFlow {
         val stages = SetupProgress.defaultBaseStages().toMutableList()
 
         fun markStage(idx: Int, status: StageStatus) {
@@ -67,6 +67,15 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         fun publish(progress: SetupProgress) {
             trySend(progress)
         }
+
+        // Safe crash recovery: clean up orphaned PRoot processes & stale apt/dpkg locks first
+        if (resetFirst) {
+            launcher.resetBaseRuntime()
+        } else {
+            launcher.killOrphanPRootProcesses()
+            launcher.removeStaleAptLocks()
+        }
+        launcher.markSetupInProgress()
 
         // Stage 1: Verify native PRoot engine
         markStage(1, StageStatus.RUNNING)
@@ -99,113 +108,135 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         launcher.ensureVersionedLibSymlinks()
         markStage(1, StageStatus.DONE)
 
-        // Stage 2: Download minimal glibc ARM64 RootFS (~30 MB) + SHA-256 + extract
+        // Stage 2: Reuse existing valid RootFS on crash-resume (run dpkg --configure -a), else download (~30 MB) + extract
         markStage(2, StageStatus.RUNNING)
         val archiveFile = File(launcher.runtimeRoot, "rootfs_download.tar.gz")
         launcher.runtimeRoot.mkdirs()
 
-        var downloadSucceeded = false
-        var lastError = "All Ubuntu ARM64 mirrors failed."
-
-        for (mirror in mirrors) {
-            try {
-                publish(
-                    SetupProgress(
-                        stageIndex = 2,
-                        stageTitle = "Stage 2 of 4 — Downloading RootFS",
-                        activeFile = mirror.name,
-                        percent = 6,
-                        telemetryMode = TelemetryMode.VERIFYING,
-                        stages = stages.toList()
-                    )
+        val reusingExistingRootfs = !resetFirst && launcher.hasExtractedRootfsWithDpkg()
+        if (reusingExistingRootfs) {
+            publish(
+                SetupProgress(
+                    stageIndex = 2,
+                    stageTitle = "Stage 2 of 4 — Resuming RootFS",
+                    activeFile = "Running dpkg --configure -a",
+                    percent = 40,
+                    telemetryMode = TelemetryMode.DISK_INSTALL,
+                    stages = stages.toList()
                 )
+            )
+            launcher.ensureRuntimeLayout()
+            launcher.removeStaleAptLocks()
+            val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
+            launcher.runGuestCommand(
+                shellCommand = "$envPrefix dpkg --configure -a --force-confdef --force-confold",
+                inactivityTimeoutMs = 60_000L
+            )
+            markStage(2, StageStatus.DONE)
+        } else {
+            var downloadSucceeded = false
+            var lastError = "All Ubuntu ARM64 mirrors failed."
 
-                val expectedSha = fetchSha256ForFile(mirror.sha256Url, mirror.name)
-                downloadFileWithProgress(
-                    url = mirror.url,
-                    destination = archiveFile,
-                    expectedSha256 = expectedSha
-                ) { readBytes, totalBytes, rollingSpeed ->
-                    val clampedRead = readBytes.coerceAtMost(totalBytes)
-                    val pct = (6 + (clampedRead.toDouble() / totalBytes * 24.0)).toInt().coerceIn(6, 30)
+            for (mirror in mirrors) {
+                try {
                     publish(
                         SetupProgress(
                             stageIndex = 2,
                             stageTitle = "Stage 2 of 4 — Downloading RootFS",
                             activeFile = mirror.name,
-                            downloadedBytes = clampedRead,
-                            totalBytes = totalBytes,
-                            bytesPerSec = rollingSpeed,
+                            percent = 6,
+                            telemetryMode = TelemetryMode.VERIFYING,
+                            stages = stages.toList()
+                        )
+                    )
+
+                    val expectedSha = fetchSha256ForFile(mirror.sha256Url, mirror.name)
+                    downloadFileWithProgress(
+                        url = mirror.url,
+                        destination = archiveFile,
+                        expectedSha256 = expectedSha
+                    ) { readBytes, totalBytes, rollingSpeed ->
+                        val clampedRead = readBytes.coerceAtMost(totalBytes)
+                        val pct = (6 + (clampedRead.toDouble() / totalBytes * 24.0)).toInt().coerceIn(6, 30)
+                        publish(
+                            SetupProgress(
+                                stageIndex = 2,
+                                stageTitle = "Stage 2 of 4 — Downloading RootFS",
+                                activeFile = mirror.name,
+                                downloadedBytes = clampedRead,
+                                totalBytes = totalBytes,
+                                bytesPerSec = rollingSpeed,
+                                percent = pct,
+                                telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
+                                stages = stages.toList()
+                            )
+                        )
+                    }
+                    downloadSucceeded = true
+                    break
+                } catch (e: Exception) {
+                    lastError = e.message ?: e.javaClass.simpleName
+                    archiveFile.delete()
+                }
+            }
+
+            if (!downloadSucceeded) {
+                markStage(2, StageStatus.ERROR)
+                publish(
+                    SetupProgress(
+                        stageIndex = 2,
+                        stageTitle = "Stage 2 of 4 — Download failed",
+                        activeFile = "rootfs_download.tar.gz",
+                        telemetryMode = TelemetryMode.VERIFYING,
+                        stages = stages.toList(),
+                        error = lastError
+                    )
+                )
+                close()
+                return@callbackFlow
+            }
+
+            // Extract RootFS tarball preserving symlinks & executable modes
+            try {
+                launcher.rootfsDir.mkdirs()
+                extractTarArchive(
+                    archiveFile = archiveFile,
+                    destinationDir = launcher.rootfsDir,
+                    isXz = false,
+                    stripTopComponents = 0
+                ) { extractedCount, cleanName ->
+                    val diskBytes = launcher.computeRuntimeSizeBytes()
+                    val pct = (30 + (extractedCount / 220.0).coerceAtMost(14.0)).toInt().coerceIn(30, 44)
+                    publish(
+                        SetupProgress(
+                            stageIndex = 2,
+                            stageTitle = "Stage 2 of 4 — Extracting RootFS",
+                            activeFile = "rootfs/$cleanName",
+                            diskSizeBytes = diskBytes,
                             percent = pct,
-                            telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
+                            telemetryMode = TelemetryMode.DISK_INSTALL,
                             stages = stages.toList()
                         )
                     )
                 }
-                downloadSucceeded = true
-                break
-            } catch (e: Exception) {
-                lastError = e.message ?: e.javaClass.simpleName
                 archiveFile.delete()
-            }
-        }
-
-        if (!downloadSucceeded) {
-            markStage(2, StageStatus.ERROR)
-            publish(
-                SetupProgress(
-                    stageIndex = 2,
-                    stageTitle = "Stage 2 of 4 — Download failed",
-                    activeFile = "rootfs_download.tar.gz",
-                    telemetryMode = TelemetryMode.VERIFYING,
-                    stages = stages.toList(),
-                    error = lastError
-                )
-            )
-            close()
-            return@callbackFlow
-        }
-
-        // Extract RootFS tarball preserving symlinks & executable modes
-        try {
-            launcher.rootfsDir.mkdirs()
-            extractTarArchive(
-                archiveFile = archiveFile,
-                destinationDir = launcher.rootfsDir,
-                isXz = false,
-                stripTopComponents = 0
-            ) { extractedCount, cleanName ->
-                val diskBytes = launcher.computeRuntimeSizeBytes()
-                val pct = (30 + (extractedCount / 220.0).coerceAtMost(14.0)).toInt().coerceIn(30, 44)
+                launcher.ensureRuntimeLayout()
+                markStage(2, StageStatus.DONE)
+            } catch (e: Exception) {
+                markStage(2, StageStatus.ERROR)
                 publish(
                     SetupProgress(
                         stageIndex = 2,
-                        stageTitle = "Stage 2 of 4 — Extracting RootFS",
-                        activeFile = "rootfs/$cleanName",
-                        diskSizeBytes = diskBytes,
-                        percent = pct,
+                        stageTitle = "Stage 2 of 4 — Extraction failed",
+                        activeFile = "rootfs_download.tar.gz",
                         telemetryMode = TelemetryMode.DISK_INSTALL,
-                        stages = stages.toList()
+                        stages = stages.toList(),
+                        error = e.message ?: "RootFS extraction error."
                     )
                 )
+                close()
+                return@callbackFlow
             }
-            archiveFile.delete()
-            launcher.ensureRuntimeLayout()
-            markStage(2, StageStatus.DONE)
-        } catch (e: Exception) {
-            markStage(2, StageStatus.ERROR)
-            publish(
-                SetupProgress(
-                    stageIndex = 2,
-                    stageTitle = "Stage 2 of 4 — Extraction failed",
-                    activeFile = "rootfs_download.tar.gz",
-                    telemetryMode = TelemetryMode.DISK_INSTALL,
-                    stages = stages.toList(),
-                    error = e.message ?: "RootFS extraction error."
-                )
-            )
-            close()
-            return@callbackFlow
         }
 
         // Stage 3a: Install ONLY minimal apt packages with hang-proof PRoot flags
@@ -399,6 +430,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         }
 
         val finalDiskBytes = launcher.computeRuntimeSizeBytes()
+        launcher.markBaseReady()
         markStage(4, StageStatus.DONE)
         publish(
             SetupProgress(
