@@ -990,7 +990,7 @@ class CodeGramUnitTest {
         assertTrue(acpSrc.contains("if kind == \"plan\":"))
         assertTrue(acpSrc.contains("def _extract_tool_output_text("))
         assertTrue(acpSrc.contains("def _extract_diff_text("))
-        assertTrue(acpSrc.contains("target_mode = \"default\""))
+        assertTrue(acpSrc.contains("target_mode = \"auto\" if (is_full and \"auto\" in valid_vals) else \"default\""))
 
         // 2. Database encodes and decodes extended ToolStep fields (detail/kind/command/cwd/output/diff_text)
         val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
@@ -2087,8 +2087,8 @@ class CodeGramUnitTest {
         )
         assertTrue(prompt.contains("/usr/local/bin/codegram-install-android-sdk"))
         assertTrue(prompt.contains("android.aapt2FromMavenOverride"))
-        assertTrue(prompt.contains("Auto Error-Fix Loop"))
-        assertTrue(prompt.contains("4 attempts"))
+        assertTrue(prompt.contains("Self-Healing Error-Fix Loop"))
+        assertTrue(prompt.contains("6 attempts"))
     }
 
     @Test
