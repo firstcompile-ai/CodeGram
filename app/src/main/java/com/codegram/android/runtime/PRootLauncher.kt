@@ -211,6 +211,53 @@ class PRootLauncher(private val context: Context) {
                 outFile.setExecutable(true, false)
             }
         }
+        // Provision idempotent on-demand ARM64 Android SDK installer (never run during onboarding).
+        val usrLocalBin = File(rootfsDir, "usr/local/bin").apply { mkdirs() }
+        val sdkInstaller = File(usrLocalBin, "codegram-install-android-sdk")
+        runCatching {
+            appContext.assets.open("runtime/codegram-install-android-sdk").use { input ->
+                sdkInstaller.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            sdkInstaller.setExecutable(true, false)
+        }
+        // Write lightweight environment guide for agent discovery without wrapping prompts.
+        val profileDir = File(rootfsDir, "etc/profile.d").apply { mkdirs() }
+        val envHint = File(profileDir, "codegram-workspace.sh")
+        if (!envHint.exists()) {
+            runCatching {
+                envHint.writeText(
+                    "export PATH=\"/usr/local/bin:/root/.local/bin:/root/.opencode/bin:\$PATH\"\n"
+                )
+            }
+        }
+    }
+
+    private fun resolveDetectedToolchainEnv(): Map<String, String> {
+        val detected = linkedMapOf<String, String>()
+        val javaCandidates = listOf(
+            "usr/lib/jvm/java-17-openjdk-arm64",
+            "usr/lib/jvm/default-java"
+        )
+        val javaHome = javaCandidates.firstOrNull { File(rootfsDir, "$it/bin/java").exists() }
+            ?.let { "/$it" }
+            ?: run {
+                val jvmDir = File(rootfsDir, "usr/lib/jvm")
+                jvmDir.listFiles()
+                    ?.sortedBy { it.name }
+                    ?.firstOrNull { File(it, "bin/java").exists() }
+                    ?.let { "/usr/lib/jvm/${it.name}" }
+            }
+        if (javaHome != null) detected["JAVA_HOME"] = javaHome
+
+        val sdkCandidates = listOf("opt/android-sdk", "root/android-sdk", "root/Android/Sdk")
+        val androidHome = sdkCandidates.firstOrNull { File(rootfsDir, it).isDirectory }?.let { "/$it" }
+        if (androidHome != null) {
+            detected["ANDROID_HOME"] = androidHome
+            detected["ANDROID_SDK_ROOT"] = androidHome
+        }
+        return detected
     }
 
     private fun ensureGuestMountStubs() {
@@ -288,6 +335,23 @@ class PRootLauncher(private val context: Context) {
             "NEEDRESTART_MODE=a",
             "PATH=/root/.local/bin:/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         )
+        val toolchainEnv = resolveDetectedToolchainEnv()
+        val mergedPathParts = mutableListOf<String>()
+        toolchainEnv["JAVA_HOME"]?.let { mergedPathParts += "$it/bin" }
+        toolchainEnv["ANDROID_HOME"]?.let {
+            mergedPathParts += "$it/cmdline-tools/latest/bin"
+            mergedPathParts += "$it/platform-tools"
+        }
+        if (mergedPathParts.isNotEmpty()) {
+            val idx = cmd.indexOfFirst { it.startsWith("PATH=") }
+            if (idx >= 0) {
+                val basePath = cmd[idx].removePrefix("PATH=")
+                cmd[idx] = "PATH=${mergedPathParts.joinToString(":")}:$basePath"
+            }
+        }
+        for ((k, v) in toolchainEnv) {
+            if (k !in extraEnv) cmd += "$k=$v"
+        }
         for ((k, v) in extraEnv) {
             cmd += "$k=$v"
         }

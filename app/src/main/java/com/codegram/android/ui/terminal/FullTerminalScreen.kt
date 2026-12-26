@@ -93,6 +93,10 @@ fun FullTerminalScreen(
     onToggleKeepAwake: (Boolean) -> Unit,
     onBack: () -> Unit,
     onSwitchToChat: () -> Unit,
+    onSelectWorkspaceTab: (WorkspaceTab) -> Unit = { tab ->
+        if (tab == WorkspaceTab.CHAT) onSwitchToChat()
+    },
+    agentToolSteps: List<com.codegram.android.data.ToolStep> = emptyList(),
     onNewTab: () -> Unit,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
@@ -233,14 +237,74 @@ fun FullTerminalScreen(
                 }
             }
 
-            // Compact Workspace Switcher (shows ONLY implemented tabs: Chat & Terminal)
+            // Compact Workspace Switcher (Chat | Files | Terminal | Git | Preview)
             WorkspaceTabBar(
                 activeTab = WorkspaceTab.TERMINAL,
                 terminalTabCount = tabs.size,
-                onSelectTab = { tab ->
-                    if (tab == WorkspaceTab.CHAT) onSwitchToChat()
-                }
+                onSelectTab = onSelectWorkspaceTab
             )
+
+            // Optional collapsible live Agent Activity strip showing real agent-run shell commands
+            val agentShellSteps = remember(agentToolSteps) {
+                agentToolSteps.filter { it.command.isNotBlank() || it.output.isNotBlank() }.takeLast(6)
+            }
+            var showAgentLog by remember { mutableStateOf(false) }
+            if (agentShellSteps.isNotEmpty()) {
+                val latest = agentShellSteps.last()
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (c.isDark) Color(0xFF0E1320) else c.chip,
+                    border = BorderStroke(1.dp, c.accent.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 3.dp)
+                        .clickable { showAgentLog = !showAgentLog }
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CodeGramSvgIcon(R.drawable.ic_bot_agents, null, size = 13.dp, tint = c.accent)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Agent shell (${agentShellSteps.size}): ${latest.command.ifBlank { latest.label }}",
+                                color = c.textPrimary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (showAgentLog) "Hide" else "View",
+                                color = c.accent,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (showAgentLog) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            agentShellSteps.forEach { st ->
+                                if (st.command.isNotBlank()) {
+                                    Text(
+                                        text = "$ ${st.command}",
+                                        color = c.accent,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 2
+                                    )
+                                }
+                                if (st.output.isNotBlank()) {
+                                    Text(
+                                        text = st.output.take(280),
+                                        color = c.textMuted,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 4
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Multi-tab bar (+ new tab, switch, close)
             Row(

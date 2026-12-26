@@ -36,11 +36,11 @@ enum class WorkspaceTab(val label: String, val iconRes: Int) {
     PREVIEW("Preview", R.drawable.ic_globe);
 
     companion object {
-        /** Returns ONLY tabs that are real and fully implemented in the current build. */
+        /** Returns all real, implemented workspace tabs. */
         fun implementedTabs(
-            filesEnabled: Boolean = false,
-            gitEnabled: Boolean = false,
-            previewEnabled: Boolean = false
+            filesEnabled: Boolean = true,
+            gitEnabled: Boolean = true,
+            previewEnabled: Boolean = true
         ): List<WorkspaceTab> = buildList {
             add(CHAT)
             if (filesEnabled) add(FILES)
@@ -52,8 +52,8 @@ enum class WorkspaceTab(val label: String, val iconRes: Int) {
 }
 
 /**
- * Compact OLED workspace switcher bar showing ONLY implemented tabs (Phase 1: Chat & Terminal).
- * Switching tabs preserves all chat state, drafts, and live PTY terminal sessions.
+ * Compact OLED workspace switcher bar: Chat | Files | Terminal | Git | Preview.
+ * Switching tabs preserves all chat state, drafts, open files, and live PTY terminal sessions.
  */
 @Composable
 fun WorkspaceTabBar(

@@ -181,6 +181,28 @@ data class MainUiState(
     val isLoadingUsage: Boolean = false,
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
     val isLoadingPlugins: Boolean = false,
+    // Unified Workspace: Files/Editor + rg Search + Git Control + Web Preview + Built APKs
+    val filesBrowseDir: String = "/root/workspace",
+    val fileEntries: List<com.codegram.android.workspace.WorkspaceFileEntry> = emptyList(),
+    val isLoadingFilesDir: Boolean = false,
+    val rgSearchQuery: String = "",
+    val rgSearchMatches: List<com.codegram.android.workspace.RgSearchMatch> = emptyList(),
+    val isSearchingRg: Boolean = false,
+    val editorOpenFilePath: String? = null,
+    val editorText: String = "",
+    val editorSavedText: String = "",
+    val editorHighlightLine: Int? = null,
+    val editorCanUndo: Boolean = false,
+    val editorCanRedo: Boolean = false,
+    val isSavingEditorFile: Boolean = false,
+    val gitWorkspaceSnapshot: com.codegram.android.workspace.GitWorkspaceSnapshot = com.codegram.android.workspace.GitWorkspaceSnapshot(),
+    val isGitWorkspaceBusy: Boolean = false,
+    val gitDiffTitle: String = "",
+    val gitDiffText: String = "",
+    val gitStatusMessage: String = "",
+    val previewCandidates: List<String> = emptyList(),
+    val previewSelectedGuestPath: String? = null,
+    val detectedBuiltApks: List<com.codegram.android.runtime.BuiltApkInfo> = emptyList(),
     // Notification deep-link state
     val openedFromNotificationToDownload: Boolean = false
 )
@@ -213,6 +235,7 @@ object NotificationDeepLinkRouter {
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as CodeGramApp
+    private val editorHistory = com.codegram.android.workspace.EditorUndoRedoStack()
 
     private val db get() = app.database
     private val settings get() = app.settings
@@ -384,6 +407,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.activeWorkspacePath.collect { path ->
                 _uiState.update { it.copy(workspacePath = path) }
+            }
+        }
+        viewModelScope.launch {
+            app.detectedBuiltApks.collect { apks ->
+                _uiState.update { it.copy(detectedBuiltApks = apks) }
             }
         }
     }
@@ -568,6 +596,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (screen == AppScreen.TERMINAL) {
             app.ensureTerminalTabExists()
         }
+        if (screen == AppScreen.FILES) {
+            val targetDir = _uiState.value.filesBrowseDir.ifBlank { _uiState.value.workspacePath }
+            browseFilesDir(targetDir)
+        }
+        if (screen == AppScreen.GIT) {
+            refreshGitWorkspace()
+        }
+        if (screen == AppScreen.PREVIEW) {
+            refreshHtmlPreviewCandidates()
+        }
         if (screen == AppScreen.SETTINGS || screen == AppScreen.AGENTS_MANAGER) {
             refreshRuntimeSize()
             refreshBatteryOptAndCrashState()
@@ -578,6 +616,347 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (screen == AppScreen.SETTINGS_PLUGINS) {
             refreshPluginTools()
         }
+    }
+
+    fun selectWorkspaceTab(tab: com.codegram.android.ui.components.WorkspaceTab) {
+        val target = when (tab) {
+            com.codegram.android.ui.components.WorkspaceTab.CHAT -> AppScreen.MAIN_CHAT
+            com.codegram.android.ui.components.WorkspaceTab.FILES -> AppScreen.FILES
+            com.codegram.android.ui.components.WorkspaceTab.TERMINAL -> AppScreen.TERMINAL
+            com.codegram.android.ui.components.WorkspaceTab.GIT -> AppScreen.GIT
+            com.codegram.android.ui.components.WorkspaceTab.PREVIEW -> AppScreen.PREVIEW
+        }
+        navigateTo(target)
+    }
+
+    // --- Files Explorer, Built-in Code Editor & ripgrep Search ---
+
+    fun browseFilesDir(guestDir: String) {
+        val clean = guestDir.trim().ifBlank { _uiState.value.workspacePath.ifBlank { "/root/workspace" } }
+        _uiState.update { it.copy(filesBrowseDir = clean, isLoadingFilesDir = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = com.codegram.android.workspace.WorkspaceFileManager.listDirectory(launcher, clean)
+            res.onSuccess { list ->
+                _uiState.update { it.copy(fileEntries = list, isLoadingFilesDir = false) }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingFilesDir = false,
+                        statusToast = err.message ?: "Failed to list directory"
+                    )
+                }
+            }
+        }
+    }
+
+    fun createWorkspaceFile(name: String) {
+        val dir = _uiState.value.filesBrowseDir
+        viewModelScope.launch(Dispatchers.IO) {
+            com.codegram.android.workspace.WorkspaceFileManager.createFile(launcher, dir, name)
+                .onSuccess { path ->
+                    browseFilesDir(dir)
+                    openEditorFile(path, null)
+                }
+                .onFailure { err -> showToast(err.message ?: "Create file failed") }
+        }
+    }
+
+    fun createWorkspaceFolder(name: String) {
+        val dir = _uiState.value.filesBrowseDir
+        viewModelScope.launch(Dispatchers.IO) {
+            com.codegram.android.workspace.WorkspaceFileManager.createFolder(launcher, dir, name)
+                .onSuccess { browseFilesDir(dir) }
+                .onFailure { err -> showToast(err.message ?: "Create folder failed") }
+        }
+    }
+
+    fun renameWorkspaceEntry(entry: com.codegram.android.workspace.WorkspaceFileEntry, newName: String) {
+        val dir = _uiState.value.filesBrowseDir
+        viewModelScope.launch(Dispatchers.IO) {
+            com.codegram.android.workspace.WorkspaceFileManager.renameEntry(launcher, entry.guestPath, newName)
+                .onSuccess { newPath ->
+                    if (_uiState.value.editorOpenFilePath == entry.guestPath) {
+                        _uiState.update { it.copy(editorOpenFilePath = newPath) }
+                    }
+                    browseFilesDir(dir)
+                }
+                .onFailure { err -> showToast(err.message ?: "Rename failed") }
+        }
+    }
+
+    fun deleteWorkspaceEntry(entry: com.codegram.android.workspace.WorkspaceFileEntry) {
+        val dir = _uiState.value.filesBrowseDir
+        viewModelScope.launch(Dispatchers.IO) {
+            com.codegram.android.workspace.WorkspaceFileManager.deleteEntry(launcher, entry.guestPath)
+                .onSuccess {
+                    if (_uiState.value.editorOpenFilePath == entry.guestPath) {
+                        closeEditorFile()
+                    }
+                    browseFilesDir(dir)
+                }
+                .onFailure { err -> showToast(err.message ?: "Delete failed") }
+        }
+    }
+
+    fun updateRgSearchQuery(query: String) {
+        _uiState.update { it.copy(rgSearchQuery = query) }
+    }
+
+    fun runRgSearch(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            _uiState.update { it.copy(rgSearchMatches = emptyList(), isSearchingRg = false) }
+            return
+        }
+        val root = _uiState.value.filesBrowseDir.ifBlank { _uiState.value.workspacePath }
+        _uiState.update { it.copy(isSearchingRg = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val matches = com.codegram.android.workspace.WorkspaceFileManager.searchWithRg(launcher, root, clean)
+            _uiState.update { it.copy(rgSearchMatches = matches, isSearchingRg = false) }
+        }
+    }
+
+    fun openEditorFile(guestPath: String, lineNumber: Int?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            com.codegram.android.workspace.WorkspaceFileManager.readFileContent(launcher, guestPath)
+                .onSuccess { text ->
+                    editorHistory.reset(text)
+                    _uiState.update {
+                        it.copy(
+                            editorOpenFilePath = guestPath,
+                            editorText = text,
+                            editorSavedText = text,
+                            editorHighlightLine = lineNumber,
+                            editorCanUndo = false,
+                            editorCanRedo = false
+                        )
+                    }
+                }
+                .onFailure { err -> showToast(err.message ?: "Could not open file") }
+        }
+    }
+
+    fun closeEditorFile() {
+        editorHistory.reset("")
+        _uiState.update {
+            it.copy(
+                editorOpenFilePath = null,
+                editorText = "",
+                editorSavedText = "",
+                editorHighlightLine = null,
+                editorCanUndo = false,
+                editorCanRedo = false
+            )
+        }
+    }
+
+    fun updateEditorText(next: String) {
+        editorHistory.record(next)
+        _uiState.update {
+            it.copy(
+                editorText = next,
+                editorCanUndo = editorHistory.canUndo,
+                editorCanRedo = editorHistory.canRedo
+            )
+        }
+    }
+
+    fun undoEditor() {
+        val prev = editorHistory.undo() ?: return
+        _uiState.update {
+            it.copy(
+                editorText = prev,
+                editorCanUndo = editorHistory.canUndo,
+                editorCanRedo = editorHistory.canRedo
+            )
+        }
+    }
+
+    fun redoEditor() {
+        val next = editorHistory.redo() ?: return
+        _uiState.update {
+            it.copy(
+                editorText = next,
+                editorCanUndo = editorHistory.canUndo,
+                editorCanRedo = editorHistory.canRedo
+            )
+        }
+    }
+
+    fun saveEditorFile() {
+        val path = _uiState.value.editorOpenFilePath ?: return
+        val content = _uiState.value.editorText
+        _uiState.update { it.copy(isSavingEditorFile = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            com.codegram.android.workspace.WorkspaceFileManager.writeFileContent(launcher, path, content)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            editorSavedText = content,
+                            isSavingEditorFile = false,
+                            statusToast = "Saved ${path.substringAfterLast('/')}"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSavingEditorFile = false,
+                            statusToast = err.message ?: "Save failed"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun askAgentAboutFile(guestPath: String, lineNumber: Int?) {
+        val ref = if (lineNumber != null) "$guestPath:$lineNumber" else guestPath
+        val prompt = "Inspect $ref and help me with it: "
+        _uiState.update { it.copy(currentScreen = AppScreen.MAIN_CHAT, draftText = prompt) }
+    }
+
+    fun openHtmlInPreview(guestPath: String) {
+        _uiState.update {
+            val list = (listOf(guestPath) + it.previewCandidates).distinct()
+            it.copy(
+                currentScreen = AppScreen.PREVIEW,
+                previewCandidates = list,
+                previewSelectedGuestPath = guestPath
+            )
+        }
+    }
+
+    // --- Real PRoot Git Control ---
+
+    fun refreshGitWorkspace() {
+        val cwd = _uiState.value.workspacePath.ifBlank { "/root/workspace" }
+        _uiState.update { it.copy(isGitWorkspaceBusy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(launcher, cwd)
+            _uiState.update {
+                it.copy(
+                    gitWorkspaceSnapshot = snap,
+                    isGitWorkspaceBusy = false,
+                    activeBranch = snap.branch.ifBlank { it.activeBranch }
+                )
+            }
+        }
+    }
+
+    private fun runGitWorkspaceAction(successLabel: String, action: (String) -> Pair<Int, String>) {
+        val cwd = _uiState.value.workspacePath.ifBlank { "/root/workspace" }
+        _uiState.update { it.copy(isGitWorkspaceBusy = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val (code, out) = action(cwd)
+            val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(launcher, cwd)
+            _uiState.update {
+                it.copy(
+                    gitWorkspaceSnapshot = snap,
+                    isGitWorkspaceBusy = false,
+                    activeBranch = snap.branch.ifBlank { it.activeBranch },
+                    gitStatusMessage = if (code == 0) out.ifBlank { successLabel } else out.ifBlank { "Git command failed ($code)" }
+                )
+            }
+        }
+    }
+
+    fun gitInitRepo() = runGitWorkspaceAction("Initialized Git repository") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.initRepo(launcher, cwd)
+    }
+
+    fun gitStageFile(path: String) = runGitWorkspaceAction("Staged $path") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.stageFile(launcher, cwd, path)
+    }
+
+    fun gitUnstageFile(path: String) = runGitWorkspaceAction("Unstaged $path") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.unstageFile(launcher, cwd, path)
+    }
+
+    fun gitStageAll() = runGitWorkspaceAction("Staged all changes") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.stageAll(launcher, cwd)
+    }
+
+    fun gitUnstageAll() = runGitWorkspaceAction("Unstaged all changes") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.unstageAll(launcher, cwd)
+    }
+
+    fun gitCommit(message: String) = runGitWorkspaceAction("Committed changes") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.commit(launcher, cwd, message)
+    }
+
+    fun gitPush() = runGitWorkspaceAction("Pushed to remote") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.push(launcher, cwd)
+    }
+
+    fun gitPull() = runGitWorkspaceAction("Pulled latest changes") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.pull(launcher, cwd)
+    }
+
+    fun gitCheckoutBranch(branch: String) = runGitWorkspaceAction("Switched to $branch") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.checkoutBranch(launcher, cwd, branch)
+    }
+
+    fun gitCreateBranch(branch: String) = runGitWorkspaceAction("Created branch $branch") { cwd ->
+        com.codegram.android.workspace.GitWorkspaceManager.createBranch(launcher, cwd, branch)
+    }
+
+    fun gitInspectDiff(path: String?, staged: Boolean) {
+        val cwd = _uiState.value.workspacePath.ifBlank { "/root/workspace" }
+        val title = (path ?: "All changes") + if (staged) " (staged)" else ""
+        viewModelScope.launch(Dispatchers.IO) {
+            val diff = com.codegram.android.workspace.GitWorkspaceManager.getDiff(launcher, cwd, path, staged)
+            _uiState.update { it.copy(gitDiffTitle = title, gitDiffText = diff) }
+        }
+    }
+
+    // --- Live Web/HTML Preview ---
+
+    fun refreshHtmlPreviewCandidates() {
+        val cwd = _uiState.value.workspacePath.ifBlank { "/root/workspace" }
+        viewModelScope.launch(Dispatchers.IO) {
+            val hostDir = launcher.resolveHostFile(cwd) ?: launcher.workspaceDir
+            val list = com.codegram.android.workspace.WorkspaceFileManager.findHtmlPreviewCandidates(hostDir, cwd)
+            _uiState.update { st ->
+                val selected = st.previewSelectedGuestPath?.takeIf { it in list } ?: list.firstOrNull()
+                st.copy(previewCandidates = list, previewSelectedGuestPath = selected)
+            }
+        }
+    }
+
+    fun selectPreviewFile(guestPath: String) {
+        _uiState.update { it.copy(previewSelectedGuestPath = guestPath) }
+    }
+
+    fun resolveHostFile(guestPath: String): File? = launcher.resolveHostFile(guestPath)
+
+    fun readPreviewHtmlFallback(guestPath: String): String {
+        return com.codegram.android.workspace.WorkspaceFileManager
+            .readFileContent(launcher, guestPath)
+            .getOrDefault("<html><body><pre>Unable to load $guestPath</pre></body></html>")
+    }
+
+    fun askAgentToFixPreviewErrors(guestPath: String, errorLog: String) {
+        val prompt = "Fix these console errors in $guestPath:\n```\n$errorLog\n```"
+        _uiState.update { it.copy(currentScreen = AppScreen.MAIN_CHAT, draftText = prompt) }
+    }
+
+    // --- On-Device Built APK Installer ---
+
+    fun installBuiltApk(apk: com.codegram.android.runtime.BuiltApkInfo) {
+        val file = File(apk.hostPath)
+        com.codegram.android.runtime.AndroidBuildHelper.installApkWithFileProvider(app, file)
+            .onSuccess { launched ->
+                if (!launched) {
+                    showToast("Enable 'Install unknown apps' for CodeGram, then tap Install APK again.")
+                }
+            }
+            .onFailure { err ->
+                showToast(err.message ?: "Could not launch APK installer")
+            }
+    }
+
+    fun dismissBuiltApkCard() {
+        app.dismissDetectedApks()
     }
 
     fun setThemeMode(mode: ThemeMode) {

@@ -801,16 +801,19 @@ class CodeGramUnitTest {
 
     @Test
     fun phase1_workspaceSwitcherAndTermuxVt100EmulatorBehavior() {
-        // 1. WorkspaceTab shows ONLY implemented tabs (Chat & Terminal in Phase 1)
+        // 1. WorkspaceTab exposes all 5 real implemented tabs by default
         val defaultTabs = com.codegram.android.ui.components.WorkspaceTab.implementedTabs()
         assertEquals(
             listOf(
                 com.codegram.android.ui.components.WorkspaceTab.CHAT,
-                com.codegram.android.ui.components.WorkspaceTab.TERMINAL
+                com.codegram.android.ui.components.WorkspaceTab.FILES,
+                com.codegram.android.ui.components.WorkspaceTab.TERMINAL,
+                com.codegram.android.ui.components.WorkspaceTab.GIT,
+                com.codegram.android.ui.components.WorkspaceTab.PREVIEW
             ),
             defaultTabs
         )
-        assertEquals(5, com.codegram.android.ui.components.WorkspaceTab.implementedTabs(true, true, true).size)
+        assertEquals(2, com.codegram.android.ui.components.WorkspaceTab.implementedTabs(false, false, false).size)
 
         // 2. Real Termux TerminalEmulator behavioral test (VT100 cursor move, 256-color, truecolor,
         //    alt screen buffer, clear screen, resize, capped scrollback, bracketed paste)
@@ -1939,6 +1942,186 @@ class CodeGramUnitTest {
         // LOCKED_WORKING_FEATURES.md documents Multi-Turn Chat History Persistence
         val lockDoc = File("../LOCKED_WORKING_FEATURES.md").takeIf { it.exists() } ?: File("LOCKED_WORKING_FEATURES.md")
         assertTrue(lockDoc.readText().contains("Multi-Turn Chat History Persistence"))
+    }
+
+    @Test
+    fun unifiedWorkspace_fileExplorerEditorCrudAndRgParser() {
+        val tempRoot = kotlin.io.path.createTempDirectory("cg_ws_test").toFile()
+        try {
+            // Create folder & file
+            val srcDir = com.codegram.android.workspace.WorkspaceFileManager.createFolderHost(tempRoot, "src").getOrThrow()
+            assertTrue(srcDir.isDirectory)
+            val created = com.codegram.android.workspace.WorkspaceFileManager.createFileHost(srcDir, "Main.kt").getOrThrow()
+            assertTrue(created.isFile)
+            created.writeText("fun main() { println(\"hello\") }\n")
+
+            // Unsafe name rejected
+            assertFalse(com.codegram.android.workspace.WorkspaceFileManager.isSafeEntryName("../escape"))
+            assertFalse(com.codegram.android.workspace.WorkspaceFileManager.isSafeEntryName("a/b.kt"))
+            assertTrue(com.codegram.android.workspace.WorkspaceFileManager.isSafeEntryName("App.kt"))
+
+            // List directory sorts dirs before files
+            val entries = com.codegram.android.workspace.WorkspaceFileManager.listHostDirectory(tempRoot, "/root/workspace")
+            assertEquals(1, entries.size)
+            assertTrue(entries[0].isDirectory)
+            assertEquals("/root/workspace/src", entries[0].guestPath)
+
+            // Rename & delete
+            val renamed = com.codegram.android.workspace.WorkspaceFileManager.renameHostEntry(created, "App.kt").getOrThrow()
+            assertEquals("App.kt", renamed.name)
+            assertTrue(renamed.exists())
+            com.codegram.android.workspace.WorkspaceFileManager.deleteHostEntry(renamed).getOrThrow()
+            assertFalse(renamed.exists())
+
+            // HTML preview candidate ordering puts index.html first
+            File(tempRoot, "about.html").writeText("<h1>About</h1>")
+            File(tempRoot, "index.html").writeText("<h1>Home</h1>")
+            val candidates = com.codegram.android.workspace.WorkspaceFileManager.findHtmlPreviewCandidates(tempRoot, "/root/workspace")
+            assertEquals("/root/workspace/index.html", candidates.first())
+
+            // ripgrep parser
+            val rgOut = """
+                ./src/Main.kt:12:fun buildApp() {
+                src/Util.kt:45:val name = "codegram"
+                malformed-line-without-colon
+            """.trimIndent()
+            val matches = com.codegram.android.workspace.WorkspaceFileManager.parseRgOutput(rgOut, "/root/workspace")
+            assertEquals(2, matches.size)
+            assertEquals("/root/workspace/src/Main.kt", matches[0].guestPath)
+            assertEquals(12, matches[0].lineNumber)
+            assertEquals("fun buildApp() {", matches[0].snippet)
+
+            // Undo / Redo stack
+            val stack = com.codegram.android.workspace.EditorUndoRedoStack(maxDepth = 10)
+            stack.reset("v1")
+            stack.record("v2")
+            stack.record("v3")
+            assertTrue(stack.canUndo)
+            assertFalse(stack.canRedo)
+            assertEquals("v2", stack.undo())
+            assertEquals("v1", stack.undo())
+            assertEquals("v2", stack.redo())
+            stack.record("v4")
+            assertFalse(stack.canRedo)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unifiedWorkspace_gitPorcelainAndBranchParsing() {
+        val statusOut = """
+            ## main...origin/main [ahead 2, behind 1]
+            M  app/src/Main.kt
+             M README.md
+            MM app/build.gradle.kts
+            ?? notes.txt
+            R  old.kt -> new.kt
+        """.trimIndent()
+        val (branch, ab, entries) = com.codegram.android.workspace.GitWorkspaceManager.parseStatusPorcelain(statusOut)
+        assertEquals("main", branch)
+        assertEquals(2, ab.first)
+        assertEquals(1, ab.second)
+        assertEquals(5, entries.size)
+        assertTrue(entries[0].isStaged && !entries[0].isUnstaged)
+        assertTrue(!entries[1].isStaged && entries[1].isUnstaged)
+        assertTrue(entries[2].isStaged && entries[2].isUnstaged)
+        assertTrue(entries[3].isUntracked)
+        assertEquals("new.kt", entries[4].path)
+
+        val branches = com.codegram.android.workspace.GitWorkspaceManager.parseBranchList("* main\n  feature/ui\nmain\n(HEAD detached)")
+        assertEquals(listOf("main", "feature/ui"), branches)
+        assertEquals("'it'\"'\"'s.kt'", com.codegram.android.workspace.GitWorkspaceManager.shellQuote("it's.kt"))
+    }
+
+    @Test
+    fun arm64AndroidBuilder_sdkScriptGradlePropsApkDetectorAndPromptRules() {
+        // 1. On-demand installer script invariants
+        val scriptFile = File("src/main/assets/runtime/codegram-install-android-sdk")
+            .takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/codegram-install-android-sdk")
+        assertTrue("codegram-install-android-sdk asset must exist", scriptFile.exists())
+        val script = scriptFile.readText()
+        assertTrue(script.contains("openjdk-17-jdk-headless"))
+        assertTrue(script.contains("unzip"))
+        assertTrue(script.contains("wget"))
+        assertTrue(script.contains("curl"))
+        assertTrue(script.contains("aapt2"))
+        assertTrue(script.contains("platforms;android-34") || script.contains("PLATFORM_VER=\"android-34\""))
+        assertTrue(script.contains("build-tools;34.0.0") || script.contains("BUILD_TOOLS_VER=\"34.0.0\""))
+        assertTrue(script.contains("android.aapt2FromMavenOverride="))
+        assertTrue(script.contains("org.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m"))
+        assertTrue(script.contains("org.gradle.daemon=false"))
+        assertFalse("Must never use stdbuf in SDK installer", script.contains("stdbuf"))
+
+        // 2. Gradle properties idempotent merge
+        val existingProps = "org.gradle.parallel=true\norg.gradle.daemon=true\norg.gradle.jvmargs=-Xmx4g\n"
+        val updated = com.codegram.android.runtime.AndroidBuildHelper.configureGradleProperties(existingProps, "/usr/bin/aapt2")
+        assertTrue(updated.contains("org.gradle.parallel=true"))
+        assertTrue(updated.contains("org.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m"))
+        assertTrue(updated.contains("org.gradle.daemon=false"))
+        assertTrue(updated.contains("android.aapt2FromMavenOverride=/usr/bin/aapt2"))
+        assertEquals(1, Regex("org\\.gradle\\.daemon=").findAll(updated).count())
+
+        // 3. Built APK detector prioritizes non-test newest APKs
+        val projDir = kotlin.io.path.createTempDirectory("cg_apk_test").toFile()
+        try {
+            File(projDir, "settings.gradle.kts").writeText("rootProject.name=\"Demo\"")
+            assertTrue(com.codegram.android.runtime.AndroidBuildHelper.isAndroidProject(projDir))
+            val outDir = File(projDir, "app/build/outputs/apk/debug").apply { mkdirs() }
+            val testApk = File(outDir, "app-debug-androidTest.apk").apply { writeBytes(ByteArray(128)) }
+            val appApk = File(outDir, "app-debug.apk").apply { writeBytes(ByteArray(2048)) }
+            testApk.setLastModified(2_000L)
+            appApk.setLastModified(1_000L)
+            val detected = com.codegram.android.runtime.AndroidBuildHelper.detectBuiltApks(projDir, "/root/workspace/Demo")
+            assertEquals(1, detected.size)
+            assertEquals("app-debug.apk", detected[0].fileName)
+            assertEquals("/root/workspace/Demo/app/build/outputs/apk/debug/app-debug.apk", detected[0].guestPath)
+        } finally {
+            projDir.deleteRecursively()
+        }
+
+        // 4. Auto Error-Fix Loop & on-demand SDK rules present in CodingAgentSystemPromptEngine
+        val prompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = com.codegram.android.data.AgentId.AGY,
+            workspacePath = "/root/workspace/Demo",
+            activeBranch = "main",
+            hasAllFilesAccess = true
+        )
+        assertTrue(prompt.contains("/usr/local/bin/codegram-install-android-sdk"))
+        assertTrue(prompt.contains("android.aapt2FromMavenOverride"))
+        assertTrue(prompt.contains("Auto Error-Fix Loop"))
+        assertTrue(prompt.contains("4 attempts"))
+    }
+
+    @Test
+    fun codeGramWorkspaceService_safetyAndManifestInvariants() {
+        val svcSrc = resolveSource("com/codegram/android/pty/CodeGramWorkspaceService.kt").readText()
+        assertFalse("Must never use setFullScreenIntent", svcSrc.contains("setFullScreenIntent"))
+        assertFalse("Must never launch Activity from service", svcSrc.contains("startActivity("))
+        assertTrue("Must use IMPORTANCE_LOW", svcSrc.contains("IMPORTANCE_LOW"))
+        assertTrue("Must be silent", svcSrc.contains("setSilent(true)"))
+        assertTrue("Must alert once", svcSrc.contains("setOnlyAlertOnce(true)"))
+        assertTrue("Must expose Stop action", svcSrc.contains("ACTION_STOP"))
+        assertTrue("Must use dataSync foregroundServiceType", svcSrc.contains("FOREGROUND_SERVICE_TYPE_DATA_SYNC"))
+
+        val manifestFile = File("src/main/AndroidManifest.xml")
+            .takeIf { it.exists() }
+            ?: File("app/src/main/AndroidManifest.xml")
+        val manifest = manifestFile.readText()
+        assertTrue(manifest.contains(".pty.CodeGramWorkspaceService"))
+
+        val filePathsFile = File("src/main/res/xml/file_paths.xml")
+            .takeIf { it.exists() }
+            ?: File("app/src/main/res/xml/file_paths.xml")
+        assertTrue(filePathsFile.readText().contains("external-path"))
+
+        // Multi-tab Terminal state invariants
+        val t1 = com.codegram.android.data.TerminalTabState(id = "t1", title = "bash 1", cwd = "/root/workspace/app")
+        val t2 = com.codegram.android.data.TerminalTabState(id = "t2", title = "bash 2", cwd = "/sdcard/proj", ctrlActive = true)
+        assertEquals(2, listOf(t1, t2).map { it.id }.toSet().size)
+        assertTrue(t2.ctrlActive)
+        assertFalse(t1.ctrlActive)
     }
 
     private fun resolveSource(relJavaPath: String): File {

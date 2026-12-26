@@ -26,12 +26,15 @@ import com.codegram.android.data.TelemetryMode
 import com.codegram.android.data.TerminalTabState
 import com.codegram.android.data.ToolStep
 import com.codegram.android.pty.AgentEvent
+import com.codegram.android.pty.CodeGramWorkspaceService
 import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.pty.PtyEvent
 import com.codegram.android.pty.StdioAgentBridge
 import com.codegram.android.runtime.AgentInstaller
+import com.codegram.android.runtime.AndroidBuildHelper
 import com.codegram.android.runtime.BaseLinuxInstaller
+import com.codegram.android.runtime.BuiltApkInfo
 import com.codegram.android.runtime.PRootLauncher
 import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.SoftRepairManager
@@ -125,6 +128,43 @@ class CodeGramApp : Application() {
     private val _activePlanItems = MutableStateFlow<List<TaskChecklistItem>>(emptyList())
     val activePlanItems: StateFlow<List<TaskChecklistItem>> = _activePlanItems.asStateFlow()
 
+    private val _detectedBuiltApks = MutableStateFlow<List<BuiltApkInfo>>(emptyList())
+    val detectedBuiltApks: StateFlow<List<BuiltApkInfo>> = _detectedBuiltApks.asStateFlow()
+
+    @Volatile
+    private var isWorkspaceBuildRunning: Boolean = false
+
+    fun hasActiveWorkspaceWork(): Boolean {
+        return _isGenerating.value ||
+            isAnyDownloadRunning() ||
+            isWorkspaceBuildRunning ||
+            terminalSessions.values.any { it.isRunning }
+    }
+
+    fun stopActiveWorkspaceWork() {
+        stopActiveTurn()
+        if (isAnyDownloadRunning()) {
+            cancelActiveDownloadsAndCleanup(userInitiated = true)
+        }
+        isWorkspaceBuildRunning = false
+        terminalSessions.values.forEach { runCatching { it.sendInput("\u0003") } }
+        CodeGramWorkspaceService.stop(this)
+    }
+
+    fun refreshDetectedApks(guestWorkspace: String = _activeWorkspacePath.value) {
+        appScope.launch {
+            val hostDir = prootLauncher.resolveHostFile(guestWorkspace)
+            val apks = if (hostDir != null) {
+                AndroidBuildHelper.detectBuiltApks(hostDir, guestWorkspace)
+            } else emptyList()
+            _detectedBuiltApks.value = apks
+        }
+    }
+
+    fun dismissDetectedApks() {
+        _detectedBuiltApks.value = emptyList()
+    }
+
     @Volatile
     private var pendingPersistJob: Job? = null
 
@@ -154,6 +194,7 @@ class CodeGramApp : Application() {
         if (repoSlug != null) settings.githubRepoSlug = repoSlug.trim()
         if (branch != null) settings.activeBranch = branch.trim().ifBlank { "Default" }
         _activeWorkspacePath.value = clean
+        refreshDetectedApks(clean)
     }
 
     fun openTerminalInWorkspace(guestPath: String) {
@@ -558,6 +599,13 @@ class CodeGramApp : Application() {
                 body = convTitle,
                 percent = 0
             )
+            CodeGramWorkspaceService.startOrUpdate(
+                context = this@CodeGramApp,
+                title = "${agentId.displayName} running",
+                detail = convTitle,
+                progressPercent = 0,
+                holdWakeLock = true
+            )
             // Stop adding the [Internal System Engine] wrapper every turn for agy ACP.
             val systemPrompt = if (agentId == AgentId.AGY) {
                 ""
@@ -802,6 +850,8 @@ class CodeGramApp : Application() {
         if (!isAnyDownloadRunning()) {
             ForegroundRuntimeService.releaseWakeLock(this)
         }
+        refreshDetectedApks(_activeWorkspacePath.value)
+        CodeGramWorkspaceService.stopIfIdle(this)
     }
 
     // --- Persistent Multimodal Uploads (<rootfs>/root/.codegram_uploads/) ---
@@ -1038,6 +1088,13 @@ class CodeGramApp : Application() {
         }
 
         ForegroundRuntimeService.start(this, acquireWakeLock = false)
+        CodeGramWorkspaceService.startOrUpdate(
+            context = this,
+            title = "CodeGram terminal active",
+            detail = overrideCwd ?: _terminalTabs.value.firstOrNull { it.id == tabId }?.cwd.orEmpty().ifBlank { "/root/workspace" },
+            progressPercent = -1,
+            holdWakeLock = false
+        )
         val tabCwd = _terminalTabs.value.firstOrNull { it.id == tabId }?.cwd.orEmpty()
         val targetCwd = overrideCwd ?: tabCwd.ifBlank { resolveTerminalStartDir() }
         val session = DirectPtySession(

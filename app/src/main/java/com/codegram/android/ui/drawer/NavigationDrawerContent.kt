@@ -266,11 +266,26 @@ fun NavigationDrawerContent(
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     DrawerToolItem(
+                        iconRes = R.drawable.ic_folder,
+                        label = "Files",
+                        onClick = { onNavigate(AppScreen.FILES) }
+                    )
+                    DrawerToolItem(
                         iconRes = R.drawable.ic_terminal,
                         label = "Terminal",
                         trailing = if (activeTerminalCount > 0) "$activeTerminalCount" else null,
                         showActiveDot = activeTerminalCount > 0,
                         onClick = { onNavigate(AppScreen.TERMINAL) }
+                    )
+                    DrawerToolItem(
+                        iconRes = R.drawable.ic_git_branch,
+                        label = "Git Control",
+                        onClick = { onNavigate(AppScreen.GIT) }
+                    )
+                    DrawerToolItem(
+                        iconRes = R.drawable.ic_globe,
+                        label = "Preview",
+                        onClick = { onNavigate(AppScreen.PREVIEW) }
                     )
                     DrawerToolItem(
                         iconRes = R.drawable.ic_cloud_build,

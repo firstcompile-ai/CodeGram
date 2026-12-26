@@ -82,8 +82,16 @@ def _detect_java_and_android_env(env: dict[str, str]) -> None:
                 break
     android_home = env.get("ANDROID_HOME", "")
     if android_home:
+        env.setdefault("ANDROID_SDK_ROOT", android_home)
         _prepend_path(os.path.join(android_home, "platform-tools"))
         _prepend_path(os.path.join(android_home, "cmdline-tools", "latest", "bin"))
+        bt_dir = os.path.join(android_home, "build-tools")
+        if os.path.isdir(bt_dir):
+            try:
+                for ver in sorted(os.listdir(bt_dir)):
+                    _prepend_path(os.path.join(bt_dir, ver))
+            except OSError:
+                pass
 
     for extra in ("/usr/local/bin", "/root/.opencode/bin", "/root/.local/bin"):
         _prepend_path(extra)

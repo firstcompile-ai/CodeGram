@@ -243,28 +243,150 @@ object MarkdownParser {
 
 object SyntaxHighlighter {
     private val keywords = setOf(
+        // Kotlin / Java / Gradle / Groovy
         "fun", "val", "var", "class", "object", "interface", "enum", "data", "sealed",
         "if", "else", "when", "for", "while", "return", "import", "package", "try", "catch",
         "finally", "throw", "true", "false", "null", "override", "private", "public", "internal",
-        "suspend", "def", "from", "async", "await", "const", "let", "function", "export",
-        "type", "struct", "fn", "pub", "mut", "impl", "SELECT", "FROM", "WHERE", "CREATE",
-        "TABLE", "INSERT", "UPDATE", "DELETE", "echo", "fi", "then", "done", "do", "set"
+        "protected", "suspend", "companion", "lateinit", "by", "this", "super", "in", "is", "as",
+        "void", "static", "final", "new", "extends", "implements", "plugins", "android",
+        "dependencies", "implementation", "testImplementation", "buildTypes", "defaultConfig", "def",
+        // Python
+        "from", "elif", "pass", "lambda", "with", "yield", "and", "or", "not", "None", "True", "False",
+        // JS / TS
+        "async", "await", "const", "let", "function", "export", "default", "switch", "case", "break",
+        "type", "struct", "fn", "pub", "mut", "impl", "typeof", "undefined",
+        // SQL
+        "SELECT", "FROM", "WHERE", "CREATE", "TABLE", "INSERT", "UPDATE", "DELETE",
+        // Bash
+        "echo", "fi", "then", "done", "do", "set", "elif", "esac", "local", "exit", "if"
     )
-    private val tokenRegex = Regex(
-        """(//[^\n]*|#[^\n]*)|("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')|\b([0-9]+(?:\.[0-9]+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b"""
+    private val codeTokenRegex = Regex(
+        """(//[^\n]*|/\*[\s\S]*?\*/|#[^\n]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b([0-9]+(?:\.[0-9]+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b"""
+    )
+    private val markupTokenRegex = Regex(
+        """(<!--[\s\S]*?-->)|(</?[A-Za-z0-9:_-]+|/?>)|(\b[A-Za-z0-9:_-]+(?=\s*=))|("[^"]*"|'[^']*')"""
+    )
+    private val jsonTokenRegex = Regex(
+        """("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false|null)\b|\b(-?[0-9]+(?:\.[0-9]+)?)\b"""
+    )
+    private val cssTokenRegex = Regex(
+        """(/\*[\s\S]*?\*/)|([.#][A-Za-z_-][A-Za-z0-9_-]*)|([a-z-]+(?=\s*:))|(#[0-9a-fA-F]{3,8}\b)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\b([0-9]+(?:\.[0-9]+)?(?:px|em|rem|%|vh|vw|s|ms)?)\b"""
     )
 
     fun highlight(code: String, language: String, isDark: Boolean): AnnotatedString {
+        val lang = language.lowercase().trim()
         val defaultColor = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1F2937)
         val kwColor = if (isDark) Color(0xFF7AA2F7) else Color(0xFF1D4ED8)
         val strColor = if (isDark) Color(0xFF9ECE6A) else Color(0xFF15803D)
         val commentColor = if (isDark) Color(0xFF6B7280) else Color(0xFF6B7280)
         val numColor = if (isDark) Color(0xFFE0AF68) else Color(0xFFB45309)
         val typeColor = if (isDark) Color(0xFF7DCFFF) else Color(0xFF0369A1)
+        val attrColor = if (isDark) Color(0xFFBB9AF7) else Color(0xFF6D28D9)
 
+        if (lang in setOf("xml", "html", "htm", "svg")) {
+            return buildAnnotatedString {
+                var cursor = 0
+                for (m in markupTokenRegex.findAll(code)) {
+                    if (m.range.first > cursor) {
+                        val s = length; append(code.substring(cursor, m.range.first))
+                        addStyle(SpanStyle(color = defaultColor), s, length)
+                    }
+                    val s = length; append(m.value)
+                    val col = when {
+                        m.groups[1] != null -> commentColor
+                        m.groups[2] != null -> kwColor
+                        m.groups[3] != null -> attrColor
+                        else -> strColor
+                    }
+                    addStyle(SpanStyle(color = col), s, length)
+                    cursor = m.range.last + 1
+                }
+                if (cursor < code.length) {
+                    val s = length; append(code.substring(cursor))
+                    addStyle(SpanStyle(color = defaultColor), s, length)
+                }
+            }
+        }
+
+        if (lang == "json") {
+            return buildAnnotatedString {
+                var cursor = 0
+                for (m in jsonTokenRegex.findAll(code)) {
+                    if (m.range.first > cursor) {
+                        val s = length; append(code.substring(cursor, m.range.first))
+                        addStyle(SpanStyle(color = defaultColor), s, length)
+                    }
+                    val keyOrStr = m.groups[1]?.value
+                    val colon = m.groups[2]?.value
+                    if (keyOrStr != null) {
+                        val s = length; append(keyOrStr)
+                        addStyle(SpanStyle(color = if (colon != null) typeColor else strColor), s, length)
+                        if (colon != null) {
+                            val cs = length; append(colon)
+                            addStyle(SpanStyle(color = defaultColor), cs, length)
+                        }
+                    } else {
+                        val s = length; append(m.value)
+                        addStyle(SpanStyle(color = if (m.groups[3] != null) kwColor else numColor), s, length)
+                    }
+                    cursor = m.range.last + 1
+                }
+                if (cursor < code.length) {
+                    val s = length; append(code.substring(cursor))
+                    addStyle(SpanStyle(color = defaultColor), s, length)
+                }
+            }
+        }
+
+        if (lang in setOf("css", "scss")) {
+            return buildAnnotatedString {
+                var cursor = 0
+                for (m in cssTokenRegex.findAll(code)) {
+                    if (m.range.first > cursor) {
+                        val s = length; append(code.substring(cursor, m.range.first))
+                        addStyle(SpanStyle(color = defaultColor), s, length)
+                    }
+                    val s = length; append(m.value)
+                    val col = when {
+                        m.groups[1] != null -> commentColor
+                        m.groups[2] != null -> attrColor
+                        m.groups[3] != null -> typeColor
+                        m.groups[4] != null -> numColor
+                        m.groups[5] != null -> strColor
+                        else -> numColor
+                    }
+                    addStyle(SpanStyle(color = col), s, length)
+                    cursor = m.range.last + 1
+                }
+                if (cursor < code.length) {
+                    val s = length; append(code.substring(cursor))
+                    addStyle(SpanStyle(color = defaultColor), s, length)
+                }
+            }
+        }
+
+        if (lang in setOf("md", "markdown")) {
+            return buildAnnotatedString {
+                code.split('\n').forEachIndexed { idx, line ->
+                    if (idx > 0) append('\n')
+                    val s = length; append(line)
+                    val t = line.trimStart()
+                    val style = when {
+                        t.startsWith("#") -> SpanStyle(color = kwColor, fontWeight = FontWeight.SemiBold)
+                        t.startsWith("```") -> SpanStyle(color = attrColor)
+                        t.startsWith(">") -> SpanStyle(color = commentColor)
+                        t.startsWith("- ") || t.startsWith("* ") -> SpanStyle(color = typeColor)
+                        else -> SpanStyle(color = defaultColor)
+                    }
+                    addStyle(style, s, length)
+                }
+            }
+        }
+
+        val hashIsComment = lang in setOf("py", "python", "sh", "bash", "zsh", "yml", "yaml", "toml", "properties", "env", "conf")
         return buildAnnotatedString {
             var cursor = 0
-            for (match in tokenRegex.findAll(code)) {
+            for (match in codeTokenRegex.findAll(code)) {
                 val start = match.range.first
                 if (start > cursor) {
                     val seg = code.substring(cursor, start)
@@ -280,7 +402,7 @@ object SyntaxHighlighter {
                 val text = match.value
                 append(text)
                 val color = when {
-                    comment != null -> if (comment.startsWith("#") && language.equals("kotlin", true)) defaultColor else commentColor
+                    comment != null -> if (comment.startsWith("#") && !hashIsComment && lang !in setOf("text", "")) defaultColor else commentColor
                     str != null -> strColor
                     num != null -> numColor
                     ident != null && ident in keywords -> kwColor

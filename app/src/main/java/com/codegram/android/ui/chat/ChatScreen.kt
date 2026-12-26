@@ -178,6 +178,7 @@ fun ChatScreen(
     approvalPolicy: ApprovalPolicy = ApprovalPolicy.ASK,
     onToggleApprovalPolicy: () -> Unit = {},
     workspaceSwitcherSlot: @Composable () -> Unit = {},
+    builtApkSlot: @Composable () -> Unit = {},
     pendingApprovalSlot: @Composable () -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
@@ -603,6 +604,9 @@ fun ChatScreen(
                         }
                     }
                 }
+
+                // Detected on-device built APK 1-tap installer card
+                builtApkSlot()
 
                 // Inline ACP permission card (survives screen changes, uses exact server options)
                 pendingApprovalSlot()

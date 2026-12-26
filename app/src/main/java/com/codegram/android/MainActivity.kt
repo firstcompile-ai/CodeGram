@@ -86,6 +86,10 @@ import com.codegram.android.ui.settings.SecurityScreen
 import com.codegram.android.ui.settings.SettingsScreen
 import com.codegram.android.ui.settings.UsageScreen
 import com.codegram.android.ui.terminal.FullTerminalScreen
+import com.codegram.android.ui.workspace.BuiltApkInstallCard
+import com.codegram.android.ui.workspace.FilesEditorScreen
+import com.codegram.android.ui.workspace.GitControlScreen
+import com.codegram.android.ui.workspace.WebPreviewScreen
 import com.codegram.android.ui.update.ForcedUpdateScreen
 import com.codegram.android.update.UpdateState
 import com.codegram.android.ui.theme.AmbientGlowBackground
@@ -639,12 +643,17 @@ class MainActivity : FragmentActivity() {
                                     com.codegram.android.ui.components.WorkspaceTabBar(
                                         activeTab = com.codegram.android.ui.components.WorkspaceTab.CHAT,
                                         terminalTabCount = state.terminalTabs.size,
-                                        onSelectTab = { tab ->
-                                            if (tab == com.codegram.android.ui.components.WorkspaceTab.TERMINAL) {
-                                                viewModel.navigateTo(AppScreen.TERMINAL)
-                                            }
-                                        }
+                                        onSelectTab = { tab -> viewModel.selectWorkspaceTab(tab) }
                                     )
+                                },
+                                builtApkSlot = {
+                                    state.detectedBuiltApks.firstOrNull()?.let { apk ->
+                                        BuiltApkInstallCard(
+                                            apk = apk,
+                                            onInstall = { viewModel.installBuiltApk(it) },
+                                            onDismiss = { viewModel.dismissBuiltApkCard() }
+                                        )
+                                    }
                                 },
                                 pendingApprovalSlot = {
                                     state.pendingApproval?.let { req ->
@@ -839,6 +848,86 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
+                    AppScreen.FILES -> {
+                        FilesEditorScreen(
+                            activeWorkspacePath = state.workspacePath,
+                            currentBrowseDir = state.filesBrowseDir,
+                            entries = state.fileEntries,
+                            isLoadingDir = state.isLoadingFilesDir,
+                            hasAllFilesAccess = state.hasAllFilesAccess,
+                            terminalTabCount = state.terminalTabs.size,
+                            searchQuery = state.rgSearchQuery,
+                            searchMatches = state.rgSearchMatches,
+                            isSearching = state.isSearchingRg,
+                            openFilePath = state.editorOpenFilePath,
+                            editorText = state.editorText,
+                            isEditorDirty = state.editorText != state.editorSavedText,
+                            canUndo = state.editorCanUndo,
+                            canRedo = state.editorCanRedo,
+                            highlightLine = state.editorHighlightLine,
+                            isSaving = state.isSavingEditorFile,
+                            onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
+                            onBrowseDir = { viewModel.browseFilesDir(it) },
+                            onRefreshDir = { viewModel.browseFilesDir(state.filesBrowseDir) },
+                            onCreateFile = { viewModel.createWorkspaceFile(it) },
+                            onCreateFolder = { viewModel.createWorkspaceFolder(it) },
+                            onRenameEntry = { entry, name -> viewModel.renameWorkspaceEntry(entry, name) },
+                            onDeleteEntry = { entry -> viewModel.deleteWorkspaceEntry(entry) },
+                            onSearchQueryChange = { viewModel.updateRgSearchQuery(it) },
+                            onRunSearch = { viewModel.runRgSearch(it) },
+                            onOpenFile = { path, line -> viewModel.openEditorFile(path, line) },
+                            onCloseEditor = { viewModel.closeEditorFile() },
+                            onEditorTextChange = { viewModel.updateEditorText(it) },
+                            onUndo = { viewModel.undoEditor() },
+                            onRedo = { viewModel.redoEditor() },
+                            onSaveFile = { viewModel.saveEditorFile() },
+                            onAskAgentAboutFile = { path, line -> viewModel.askAgentAboutFile(path, line) },
+                            onPreviewHtmlFile = { path -> viewModel.openHtmlInPreview(path) },
+                            onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) }
+                        )
+                    }
+
+                    AppScreen.GIT -> {
+                        GitControlScreen(
+                            workspacePath = state.workspacePath,
+                            snapshot = state.gitWorkspaceSnapshot,
+                            isBusy = state.isGitWorkspaceBusy,
+                            diffTitle = state.gitDiffTitle,
+                            diffText = state.gitDiffText,
+                            statusMessage = state.gitStatusMessage,
+                            terminalTabCount = state.terminalTabs.size,
+                            onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
+                            onRefresh = { viewModel.refreshGitWorkspace() },
+                            onInitRepo = { viewModel.gitInitRepo() },
+                            onStageFile = { viewModel.gitStageFile(it) },
+                            onUnstageFile = { viewModel.gitUnstageFile(it) },
+                            onStageAll = { viewModel.gitStageAll() },
+                            onUnstageAll = { viewModel.gitUnstageAll() },
+                            onInspectDiff = { path, staged -> viewModel.gitInspectDiff(path, staged) },
+                            onCommit = { viewModel.gitCommit(it) },
+                            onPush = { viewModel.gitPush() },
+                            onPull = { viewModel.gitPull() },
+                            onCheckoutBranch = { viewModel.gitCheckoutBranch(it) },
+                            onCreateBranch = { viewModel.gitCreateBranch(it) },
+                            onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) }
+                        )
+                    }
+
+                    AppScreen.PREVIEW -> {
+                        WebPreviewScreen(
+                            candidates = state.previewCandidates,
+                            selectedGuestPath = state.previewSelectedGuestPath,
+                            resolveHostFile = { viewModel.resolveHostFile(it) },
+                            readFallbackHtml = { viewModel.readPreviewHtmlFallback(it) },
+                            terminalTabCount = state.terminalTabs.size,
+                            onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
+                            onSelectFile = { viewModel.selectPreviewFile(it) },
+                            onRefreshCandidates = { viewModel.refreshHtmlPreviewCandidates() },
+                            onAskAgentToFix = { path, errLog -> viewModel.askAgentToFixPreviewErrors(path, errLog) },
+                            onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) }
+                        )
+                    }
+
                     AppScreen.TERMINAL -> {
                         FullTerminalScreen(
                             tabs = state.terminalTabs,
@@ -853,6 +942,8 @@ class MainActivity : FragmentActivity() {
                             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
                             onSwitchToChat = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
+                            onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
+                            agentToolSteps = state.messages.flatMap { it.toolSteps },
                             onNewTab = { viewModel.openNewTerminalTab() },
                             onSelectTab = { viewModel.selectTerminalTab(it) },
                             onCloseTab = { viewModel.closeTerminalTab(it) },

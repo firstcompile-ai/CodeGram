@@ -1,0 +1,286 @@
+package com.codegram.android.pty
+
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.codegram.android.CodeGramApp
+import com.codegram.android.MainActivity
+import com.codegram.android.R
+
+/**
+ * Dedicated Android 14+ FOREGROUND_SERVICE_TYPE_DATA_SYNC service keeping active
+ * coding agent turns, on-demand Android SDK installs, live PTY terminal commands,
+ * and local ARM64 Gradle builds alive when minimized or screen-locked.
+ *
+ * Strictly IMPORTANCE_LOW, setSilent(true), setOnlyAlertOnce(true), ZERO fullScreenIntent,
+ * ZERO startActivity calls from service, and auto-stops cleanly when idle.
+ */
+class CodeGramWorkspaceService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannel(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                val app = application as? CodeGramApp
+                if (intent.getBooleanExtra(EXTRA_USER_REQUESTED_STOP, false)) {
+                    app?.stopActiveWorkspaceWork()
+                }
+                stopAndCleanup()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_IF_IDLE -> {
+                val app = application as? CodeGramApp
+                if (app == null || !app.hasActiveWorkspaceWork()) {
+                    stopAndCleanup()
+                    return START_NOT_STICKY
+                }
+            }
+        }
+
+        val statusTitle = intent?.getStringExtra(EXTRA_STATUS_TITLE)
+            ?.takeIf { it.isNotBlank() }
+            ?: "CodeGram workspace active"
+        val statusDetail = intent?.getStringExtra(EXTRA_STATUS_DETAIL)
+            ?.takeIf { it.isNotBlank() }
+            ?: "Keeping active coding, terminal, and build tasks running"
+        val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
+
+        if (intent?.getBooleanExtra(EXTRA_HOLD_WAKELOCK, false) == true) {
+            acquireWakeLock()
+        }
+
+        val notification = buildWorkspaceNotification(
+            context = this,
+            title = statusTitle,
+            detail = statusDetail,
+            progressPercent = progress
+        )
+
+        try {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else 0
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            isRunning = true
+            lastStatusTitle = statusTitle
+            lastStatusDetail = statusDetail
+        } catch (t: Throwable) {
+            isRunning = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
+                releaseWakeLock()
+                return START_NOT_STICKY
+            }
+            releaseWakeLock()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "codegram:workspace_task_lock").apply {
+                setReferenceCounted(false)
+                acquire(45L * 60L * 1000L)
+            }
+        }.onFailure { wakeLock = null }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+    }
+
+    private fun stopAndCleanup() {
+        isRunning = false
+        releaseWakeLock()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as? CodeGramApp
+        if (app == null || !app.hasActiveWorkspaceWork()) {
+            stopAndCleanup()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    companion object {
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var lastStatusTitle: String = ""
+            private set
+
+        @Volatile
+        var lastStatusDetail: String = ""
+            private set
+
+        const val CHANNEL_ID = "codegram_workspace_channel"
+        const val NOTIFICATION_ID = 1010
+        const val CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_LOW
+
+        const val ACTION_UPDATE = "com.codegram.android.workspace.ACTION_UPDATE"
+        const val ACTION_STOP = "com.codegram.android.workspace.ACTION_STOP"
+        const val ACTION_STOP_IF_IDLE = "com.codegram.android.workspace.ACTION_STOP_IF_IDLE"
+
+        const val EXTRA_STATUS_TITLE = "extra_status_title"
+        const val EXTRA_STATUS_DETAIL = "extra_status_detail"
+        const val EXTRA_PROGRESS = "extra_progress"
+        const val EXTRA_HOLD_WAKELOCK = "extra_hold_wakelock"
+        const val EXTRA_USER_REQUESTED_STOP = "extra_user_requested_stop"
+
+        fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val channel = NotificationChannel(
+                        CHANNEL_ID,
+                        "CodeGram Workspace Tasks",
+                        CHANNEL_IMPORTANCE
+                    ).apply {
+                        description = "Live status for active coding turns, terminal commands, SDK installs, and Gradle builds."
+                        setShowBadge(false)
+                        setSound(null, null)
+                        enableVibration(false)
+                        enableLights(false)
+                    }
+                    manager.createNotificationChannel(channel)
+                }
+            }
+        }
+
+        private fun openAppIntent(context: Context): PendingIntent {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            return PendingIntent.getActivity(
+                context,
+                301,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        private fun stopActionIntent(context: Context): PendingIntent {
+            val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
+                action = ACTION_STOP
+                putExtra(EXTRA_USER_REQUESTED_STOP, true)
+            }
+            return PendingIntent.getService(
+                context,
+                302,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        fun buildWorkspaceNotification(
+            context: Context,
+            title: String,
+            detail: String,
+            progressPercent: Int = -1
+        ): Notification {
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_terminal)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOngoing(true)
+                .setSilent(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openAppIntent(context))
+                .addAction(R.drawable.ic_stop_square, "Stop", stopActionIntent(context))
+            if (progressPercent in 0..100) {
+                builder.setProgress(100, progressPercent, progressPercent == 0)
+            }
+            return builder.build()
+        }
+
+        fun startOrUpdate(
+            context: Context,
+            title: String,
+            detail: String,
+            progressPercent: Int = -1,
+            holdWakeLock: Boolean = true
+        ) {
+            ensureChannel(context)
+            lastStatusTitle = title
+            lastStatusDetail = detail
+            val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
+                action = ACTION_UPDATE
+                putExtra(EXTRA_STATUS_TITLE, title)
+                putExtra(EXTRA_STATUS_DETAIL, detail)
+                putExtra(EXTRA_PROGRESS, progressPercent)
+                putExtra(EXTRA_HOLD_WAKELOCK, holdWakeLock)
+            }
+            runCatching {
+                if (isRunning) {
+                    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    manager.notify(
+                        NOTIFICATION_ID,
+                        buildWorkspaceNotification(context, title, detail, progressPercent)
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+
+        fun stopIfIdle(context: Context) {
+            if (!isRunning) return
+            runCatching {
+                val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
+                    action = ACTION_STOP_IF_IDLE
+                }
+                context.startService(intent)
+            }.onFailure {
+                stop(context)
+            }
+        }
+
+        fun stop(context: Context) {
+            isRunning = false
+            runCatching {
+                val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                context.stopService(intent)
+            }
+        }
+    }
+}
