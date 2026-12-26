@@ -1,7 +1,16 @@
 package com.codegram.android.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,14 +46,21 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -71,6 +87,14 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 private val AmberColor = Color(0xFFF59E0B)
+private val EmeraldCheckColor = Color(0xFF10B981)
+private val SoftErrorRed = Color(0xFFEF4444)
+
+/** Formats live elapsed duration in tenths of a second (e.g. `0.1s`, `1.4s`, `12.8s`). */
+fun formatLiveElapsedTenths(durationMs: Long): String {
+    val safe = durationMs.coerceAtLeast(0L)
+    return String.format(Locale.US, "%.1fs", safe / 1000.0)
+}
 private val EmeraldLineBg = Color(0xFF0B2E22)
 private val EmeraldLineText = Color(0xFF6EE7B7)
 private val CrimsonLineBg = Color(0xFF33141B)
@@ -191,6 +215,17 @@ fun TurnActivityBottomSheet(
     val c = CodeGramThemeTokens.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var expandedStepId by remember { mutableStateOf<String?>(null) }
+    val scrollState = rememberScrollState()
+    val runningIndex = steps.indexOfLast { it.status == StepStatus.RUNNING }
+    val hasRunningStep = runningIndex >= 0
+
+    // Gently auto-scroll to newest arriving / running step.
+    LaunchedEffect(steps.size, runningIndex) {
+        if (steps.isNotEmpty() && (hasRunningStep || steps.size > 1)) {
+            delay(80L)
+            scrollState.animateScrollTo(scrollState.maxValue, animationSpec = tween(280))
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -211,7 +246,22 @@ fun TurnActivityBottomSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Turn activity", color = c.textPrimary, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text("Turn activity", color = c.textPrimary, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                    val runningCount = steps.count { it.status == StepStatus.RUNNING }
+                    val subtitle = when {
+                        runningCount == 1 -> "1 step running"
+                        runningCount > 1 -> "$runningCount steps running"
+                        steps.size == 1 -> "1 step"
+                        else -> "${steps.size} steps"
+                    }
+                    Text(
+                        text = subtitle,
+                        color = if (runningCount > 0) c.accent else c.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
                 Text(
                     text = "Done",
                     color = c.accent,
@@ -228,7 +278,7 @@ fun TurnActivityBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(scrollState),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 steps.forEachIndexed { idx, step ->
@@ -238,41 +288,121 @@ fun TurnActivityBottomSheet(
                         step.exitCode != null
                     val isThinking = step.label.contains("think", true) || step.label.contains("reason", true)
                     val isExpanded = expandedStepId == step.id
+                    val isRunning = step.status == StepStatus.RUNNING
                     val iconRes = when {
+                        step.status == StepStatus.DONE && !isCommand && !isThinking -> R.drawable.ic_check
                         isCommand -> R.drawable.ic_terminal
                         step.label.contains("edit", true) -> R.drawable.ic_file_code
                         step.label.contains("view", true) || step.label.contains("read", true) -> R.drawable.ic_code
                         else -> R.drawable.ic_sparkle
                     }
 
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(28.dp)) {
+                    // Subtle entrance animation for newly arriving steps
+                    var appeared by remember(step.id) { mutableStateOf(false) }
+                    LaunchedEffect(step.id) { appeared = true }
+                    val enterAlpha by animateFloatAsState(
+                        targetValue = if (appeared) 1f else 0f,
+                        animationSpec = tween(220),
+                        label = "stepAlpha"
+                    )
+                    val enterShiftPx by animateFloatAsState(
+                        targetValue = if (appeared) 0f else 18f,
+                        animationSpec = tween(240),
+                        label = "stepShift"
+                    )
+
+                    // Live ticking elapsed timer while active (0.1s, 1.4s, 12.8s...)
+                    var liveElapsedMs by remember(step.id) { mutableLongStateOf(step.durationMs.coerceAtLeast(0L)) }
+                    LaunchedEffect(step.id, step.status) {
+                        if (step.status == StepStatus.RUNNING) {
+                            val origin = System.currentTimeMillis() - step.durationMs.coerceAtLeast(0L)
+                            while (true) {
+                                liveElapsedMs = (System.currentTimeMillis() - origin).coerceAtLeast(0L)
+                                delay(100L)
+                            }
+                        } else {
+                            liveElapsedMs = step.durationMs.coerceAtLeast(0L)
+                        }
+                    }
+
+                    // Smooth border/background transitions when status changes
+                    val cardBorderColor by animateColorAsState(
+                        targetValue = when (step.status) {
+                            StepStatus.RUNNING -> c.accent.copy(alpha = 0.62f)
+                            StepStatus.ERROR -> SoftErrorRed.copy(alpha = 0.45f)
+                            StepStatus.STOPPED -> c.border
+                            StepStatus.DONE -> c.border
+                        },
+                        animationSpec = tween(240),
+                        label = "stepBorderColor"
+                    )
+                    val cardBgColor by animateColorAsState(
+                        targetValue = when (step.status) {
+                            StepStatus.ERROR -> SoftErrorRed.copy(alpha = if (c.isDark) 0.10f else 0.06f)
+                            else -> c.card
+                        },
+                        animationSpec = tween(240),
+                        label = "stepBgColor"
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer {
+                                alpha = enterAlpha
+                                translationY = enterShiftPx
+                            },
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(30.dp)) {
                             Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(c.chip)
-                                    .border(1.dp, c.border, CircleShape),
+                                modifier = Modifier.size(30.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                CodeGramSvgIcon(
-                                    resId = iconRes,
-                                    contentDescription = null,
-                                    size = 13.dp,
-                                    tint = when (step.status) {
-                                        StepStatus.ERROR -> AmberColor
-                                        StepStatus.RUNNING -> c.accent
-                                        StepStatus.STOPPED -> c.textMuted
-                                        StepStatus.DONE -> c.textPrimary
-                                    }
-                                )
+                                if (isRunning) {
+                                    ActiveStepRotatingRing(color = c.accent)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when (step.status) {
+                                                StepStatus.DONE -> EmeraldCheckColor.copy(alpha = if (c.isDark) 0.14f else 0.12f)
+                                                StepStatus.ERROR -> SoftErrorRed.copy(alpha = if (c.isDark) 0.16f else 0.12f)
+                                                else -> c.chip
+                                            }
+                                        )
+                                        .border(
+                                            1.dp,
+                                            when (step.status) {
+                                                StepStatus.DONE -> EmeraldCheckColor.copy(alpha = 0.45f)
+                                                StepStatus.ERROR -> SoftErrorRed.copy(alpha = 0.45f)
+                                                else -> c.border
+                                            },
+                                            CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CodeGramSvgIcon(
+                                        resId = if (step.status == StepStatus.DONE) R.drawable.ic_check else iconRes,
+                                        contentDescription = null,
+                                        size = 12.5.dp,
+                                        tint = when (step.status) {
+                                            StepStatus.ERROR -> SoftErrorRed
+                                            StepStatus.RUNNING -> c.accent
+                                            StepStatus.STOPPED -> c.textMuted
+                                            StepStatus.DONE -> EmeraldCheckColor
+                                        }
+                                    )
+                                }
                             }
                             if (idx < steps.lastIndex) {
                                 Box(
                                     modifier = Modifier
                                         .width(1.dp)
                                         .height(if (isExpanded) 80.dp else 18.dp)
-                                        .background(c.border)
+                                        .background(if (isRunning) c.accent.copy(alpha = 0.35f) else c.border)
                                 )
                             }
                         }
@@ -282,40 +412,61 @@ fun TurnActivityBottomSheet(
                         Column(modifier = Modifier.weight(1f)) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = c.card,
-                                border = BorderStroke(1.dp, c.border),
+                                color = cardBgColor,
+                                border = BorderStroke(1.dp, cardBorderColor),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
                                     .clickable {
                                         expandedStepId = if (isExpanded) null else step.id
                                     }
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = step.label,
-                                        color = c.textPrimary,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    when (step.status) {
-                                        StepStatus.RUNNING -> StatusBadge("Running", c.accent)
-                                        StepStatus.ERROR -> StatusBadge("Failed", AmberColor)
-                                        StepStatus.STOPPED -> StatusBadge("Stopped", c.textMuted)
-                                        StepStatus.DONE -> if (step.durationMs > 0L) {
-                                            Text(
-                                                text = formatDurationSec(step.durationMs),
-                                                color = c.textMuted,
-                                                fontSize = 11.5.sp,
-                                                fontFamily = FontFamily.Monospace
-                                            )
+                                Column {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = step.label,
+                                            color = c.textPrimary,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        when (step.status) {
+                                            StepStatus.RUNNING -> {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = formatLiveElapsedTenths(liveElapsedMs),
+                                                        color = c.accent,
+                                                        fontSize = 11.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                    StatusBadge("Running", c.accent)
+                                                }
+                                            }
+                                            StepStatus.ERROR -> StatusBadge("Failed", SoftErrorRed)
+                                            StepStatus.STOPPED -> StatusBadge("Stopped", c.textMuted)
+                                            StepStatus.DONE -> if (step.durationMs > 0L) {
+                                                Text(
+                                                    text = formatDurationSec(step.durationMs),
+                                                    color = c.textMuted,
+                                                    fontSize = 11.5.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                            }
                                         }
+                                    }
+                                    // Slim indeterminate shimmer bar pinned along bottom edge of active step
+                                    if (isRunning) {
+                                        ActiveStepShimmerBar(color = c.accent)
                                     }
                                 }
                             }
@@ -378,6 +529,71 @@ fun TurnActivityBottomSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ActiveStepRotatingRing(color: Color) {
+    val infinite = rememberInfiniteTransition(label = "activeStepRing")
+    val ringAngle by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1250, easing = LinearEasing), RepeatMode.Restart),
+        label = "ringAngle"
+    )
+    val ringPulse by infinite.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+        label = "ringPulse"
+    )
+    Canvas(modifier = Modifier.size(30.dp)) {
+        val strokePx = 2.dp.toPx()
+        drawCircle(
+            color = color.copy(alpha = 0.18f * ringPulse),
+            style = Stroke(width = strokePx)
+        )
+        drawArc(
+            color = color.copy(alpha = ringPulse),
+            startAngle = ringAngle,
+            sweepAngle = 230f,
+            useCenter = false,
+            topLeft = Offset(strokePx / 2f, strokePx / 2f),
+            size = Size(size.width - strokePx, size.height - strokePx),
+            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+        )
+    }
+}
+
+@Composable
+private fun ActiveStepShimmerBar(color: Color) {
+    val infinite = rememberInfiniteTransition(label = "activeStepBar")
+    val shimmerShift by infinite.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(tween(1350, easing = LinearEasing), RepeatMode.Restart),
+        label = "barShift"
+    )
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.dp)
+    ) {
+        drawRect(color = color.copy(alpha = 0.14f))
+        val startX = shimmerShift * size.width
+        val span = size.width * 0.42f
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    color,
+                    color.copy(alpha = 0.45f),
+                    Color.Transparent
+                ),
+                startX = startX - span,
+                endX = startX + span
+            )
+        )
     }
 }
 

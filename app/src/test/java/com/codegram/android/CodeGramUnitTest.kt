@@ -971,7 +971,8 @@ class CodeGramUnitTest {
 
         // 4. Kotlin app: no system wrapper for agy, 500ms debounced SQLite flush, inline permission card, diagnostics
         val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
-        assertTrue(appSrc.contains("if (agentId == AgentId.AGY) {"))
+        assertTrue(appSrc.contains("systemPrompt = \"\""))
+        assertTrue(appSrc.contains("SessionExecutionManager"))
         assertTrue(appSrc.contains("scheduleDebouncedMessagePersist"))
         assertTrue(appSrc.contains(">= 500L"))
         assertTrue(appSrc.contains("fun requestAgentDiagnostics("))
@@ -3705,6 +3706,26 @@ class CodeGramUnitTest {
             isStopped = { true }
         )
         assertTrue(stoppedOutcome is com.codegram.android.data.CiLoopOutcome.Stopped)
+    }
+
+    @Test
+    fun turnActivityAnimations_elapsedFormatterAndWiring() {
+        assertEquals("0.0s", com.codegram.android.ui.chat.formatLiveElapsedTenths(0L))
+        assertEquals("0.1s", com.codegram.android.ui.chat.formatLiveElapsedTenths(120L))
+        assertEquals("1.4s", com.codegram.android.ui.chat.formatLiveElapsedTenths(1_420L))
+        assertEquals("12.8s", com.codegram.android.ui.chat.formatLiveElapsedTenths(12_840L))
+
+        val sheetSrc = resolveSource("com/codegram/android/ui/chat/Phase3SheetsAndViewers.kt").readText()
+        assertTrue(sheetSrc.contains("rememberInfiniteTransition"))
+        assertTrue(sheetSrc.contains("drawArc("))
+        assertTrue(sheetSrc.contains("formatLiveElapsedTenths("))
+        assertTrue(sheetSrc.contains("animateColorAsState("))
+        assertTrue(sheetSrc.contains("animateScrollTo("))
+
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("rotationZ = sparkleRotation"))
+        assertTrue(chatSrc.contains("translationY = wave1"))
+        assertTrue(chatSrc.contains("Building\\u2026"))
     }
 
     private fun resolveSource(relJavaPath: String): File {

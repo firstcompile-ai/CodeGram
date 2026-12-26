@@ -1760,11 +1760,23 @@ private fun UnifiedReasoningActivityCard(
         TurnActivityFormatter.unifiedCollapsedTitle(message)
     }
 
-    val infinite = rememberInfiniteTransition(label = "compactThinking")
-    val dot1 by infinite.animateFloat(0.28f, 1f, infiniteRepeatable(tween(520), RepeatMode.Reverse), label = "td1")
-    val dot2 by infinite.animateFloat(0.28f, 1f, infiniteRepeatable(tween(520, delayMillis = 140), RepeatMode.Reverse), label = "td2")
-    val dot3 by infinite.animateFloat(0.28f, 1f, infiniteRepeatable(tween(520, delayMillis = 280), RepeatMode.Reverse), label = "td3")
-    val sparkleAlpha by infinite.animateFloat(0.55f, 1f, infiniteRepeatable(tween(820), RepeatMode.Reverse), label = "ts")
+    val activeRunningStep = remember(realTools) {
+        realTools.lastOrNull { it.status == StepStatus.RUNNING }
+    }
+    val streamingHeaderLabel = remember(activeRunningStep) {
+        when {
+            activeRunningStep == null -> "Thinking\u2026"
+            activeRunningStep.label.contains("build", true) ||
+                activeRunningStep.label.contains("gradle", true) ||
+                activeRunningStep.label.contains("ci", true) ||
+                activeRunningStep.label.contains("actions", true) ||
+                activeRunningStep.command.contains("gradle", true) -> "Building\u2026"
+            activeRunningStep.kind.equals("execute", true) ||
+                activeRunningStep.label.contains("command", true) ||
+                activeRunningStep.label.contains("run", true) -> "Running\u2026"
+            else -> "Thinking\u2026"
+        }
+    }
 
     Row(
         modifier = Modifier
@@ -1774,52 +1786,71 @@ private fun UnifiedReasoningActivityCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        when {
-            isStreaming -> {
+        if (isStreaming) {
+            StreamingSparkleHeaderContent(label = streamingHeaderLabel)
+        } else {
+            CodeGramSvgIcon(
+                resId = if (hasFailure) R.drawable.ic_warning else R.drawable.ic_sparkle,
+                contentDescription = null,
+                size = 12.dp,
+                tint = if (hasFailure) Color(0xFFF59E0B) else c.textMuted.copy(alpha = 0.78f)
+            )
+            Text(
+                text = collapsedLabel,
+                color = if (hasFailure) Color(0xFFF59E0B) else c.textMuted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (hasDetails) {
                 CodeGramSvgIcon(
-                    resId = R.drawable.ic_sparkle,
-                    contentDescription = null,
-                    size = 13.dp,
-                    tint = c.textMuted.copy(alpha = sparkleAlpha)
-                )
-                Text(
-                    text = "Thinking\u2026",
-                    color = c.textMuted,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(3.5.dp).alpha(dot1).clip(CircleShape).background(c.textMuted))
-                    Box(Modifier.size(3.5.dp).alpha(dot2).clip(CircleShape).background(c.textMuted))
-                    Box(Modifier.size(3.5.dp).alpha(dot3).clip(CircleShape).background(c.textMuted))
-                }
-            }
-            else -> {
-                CodeGramSvgIcon(
-                    resId = if (hasFailure) R.drawable.ic_warning else R.drawable.ic_sparkle,
-                    contentDescription = null,
+                    resId = R.drawable.ic_chevron_right,
+                    contentDescription = "View details",
                     size = 12.dp,
-                    tint = if (hasFailure) Color(0xFFF59E0B) else c.textMuted.copy(alpha = 0.78f)
+                    tint = c.textMuted.copy(alpha = 0.65f)
                 )
-                Text(
-                    text = collapsedLabel,
-                    color = if (hasFailure) Color(0xFFF59E0B) else c.textMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (hasDetails) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_chevron_right,
-                        contentDescription = "View details",
-                        size = 12.dp,
-                        tint = c.textMuted.copy(alpha = 0.65f)
-                    )
-                }
             }
         }
+    }
+}
+
+@Composable
+private fun StreamingSparkleHeaderContent(label: String) {
+    val c = CodeGramThemeTokens.colors
+    val infinite = rememberInfiniteTransition(label = "compactThinking")
+    val wave1 by infinite.animateFloat(-2.5f, 2f, infiniteRepeatable(tween(460), RepeatMode.Reverse), label = "tw1")
+    val wave2 by infinite.animateFloat(-2.5f, 2f, infiniteRepeatable(tween(460, delayMillis = 120), RepeatMode.Reverse), label = "tw2")
+    val wave3 by infinite.animateFloat(-2.5f, 2f, infiniteRepeatable(tween(460, delayMillis = 240), RepeatMode.Reverse), label = "tw3")
+    val dot1 by infinite.animateFloat(0.32f, 1f, infiniteRepeatable(tween(460), RepeatMode.Reverse), label = "td1")
+    val dot2 by infinite.animateFloat(0.32f, 1f, infiniteRepeatable(tween(460, delayMillis = 120), RepeatMode.Reverse), label = "td2")
+    val dot3 by infinite.animateFloat(0.32f, 1f, infiniteRepeatable(tween(460, delayMillis = 240), RepeatMode.Reverse), label = "td3")
+    val sparkleAlpha by infinite.animateFloat(0.6f, 1f, infiniteRepeatable(tween(720), RepeatMode.Reverse), label = "ts")
+    val sparkleScale by infinite.animateFloat(0.92f, 1.12f, infiniteRepeatable(tween(720), RepeatMode.Reverse), label = "tss")
+    val sparkleRotation by infinite.animateFloat(0f, 360f, infiniteRepeatable(tween(3200, easing = LinearEasing), RepeatMode.Restart), label = "tsr")
+
+    CodeGramSvgIcon(
+        resId = R.drawable.ic_sparkle,
+        contentDescription = null,
+        size = 13.5.dp,
+        tint = c.accent.copy(alpha = sparkleAlpha),
+        modifier = Modifier.graphicsLayer {
+            rotationZ = sparkleRotation
+            scaleX = sparkleScale
+            scaleY = sparkleScale
+        }
+    )
+    Text(
+        text = label,
+        color = c.textMuted,
+        fontSize = 12.5.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(3.5.dp).graphicsLayer { translationY = wave1 * density }.alpha(dot1).clip(CircleShape).background(c.accent))
+        Box(Modifier.size(3.5.dp).graphicsLayer { translationY = wave2 * density }.alpha(dot2).clip(CircleShape).background(c.accent))
+        Box(Modifier.size(3.5.dp).graphicsLayer { translationY = wave3 * density }.alpha(dot3).clip(CircleShape).background(c.accent))
     }
 }
 

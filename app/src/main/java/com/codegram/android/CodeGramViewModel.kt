@@ -349,7 +349,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             app.activeMessages.collect { msgs ->
-                _uiState.update { it.copy(messages = msgs) }
+                _uiState.update { st ->
+                    val openSteps = st.turnActivitySteps
+                    val syncedSteps = if (openSteps != null && st.isGenerating) {
+                        val latestTools = msgs.lastOrNull { it.role == "assistant" && it.toolSteps.isNotEmpty() }
+                            ?.let { com.codegram.android.data.TurnActivityFormatter.realToolSteps(it.toolSteps) }
+                        if (!latestTools.isNullOrEmpty()) latestTools else openSteps
+                    } else {
+                        openSteps
+                    }
+                    st.copy(messages = msgs, turnActivitySteps = syncedSteps)
+                }
                 recomputeContextualWorkspaceState(checkAutoOpen = true)
             }
         }
