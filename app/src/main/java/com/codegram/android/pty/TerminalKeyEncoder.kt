@@ -230,6 +230,97 @@ object TerminalKeyEncoder {
 }
 
 /**
+ * Pure JUnit-testable Gboard / Android IME bridge handler used by NativeTermuxView's
+ * BaseInputConnection. Ensures EVERY typing path (commitText, setComposingText,
+ * finishComposingText, deleteSurroundingText, performEditorAction, and sendKeyEvent)
+ * streams characters immediately to live PTY stdin in exact order.
+ */
+class TerminalImeHandler(
+    private val onSendText: (String) -> Unit,
+    private val onSendPaste: (String) -> Unit,
+    private val onSendRawKey: (String) -> Unit
+) {
+    private var lastComposing: String = ""
+
+    fun handleCommitText(raw: CharSequence?): Boolean {
+        val s = raw?.toString().orEmpty()
+        if (s.isEmpty()) return true
+        // If keyboard commits a word that was previously composing, send only the uncommitted tail
+        val delta = if (lastComposing.isNotEmpty() && s.startsWith(lastComposing)) {
+            s.substring(lastComposing.length)
+        } else if (lastComposing.isNotEmpty() && s == lastComposing) {
+            ""
+        } else if (lastComposing.isNotEmpty()) {
+            val common = commonPrefixLength(lastComposing, s)
+            val deletes = lastComposing.length - common
+            if (deletes > 0) onSendRawKey("\u007F".repeat(deletes))
+            s.substring(common)
+        } else {
+            s
+        }
+        lastComposing = ""
+        if (delta.isNotEmpty()) {
+            if (delta.length > 1 && (delta.contains('\n') || delta.contains('\r'))) {
+                onSendPaste(delta)
+            } else {
+                onSendText(delta)
+            }
+        }
+        return true
+    }
+
+    fun handleSetComposingText(raw: CharSequence?): Boolean {
+        val s = raw?.toString().orEmpty()
+        if (s == lastComposing) return true
+        val common = commonPrefixLength(lastComposing, s)
+        val deletes = lastComposing.length - common
+        if (deletes > 0) {
+            onSendRawKey("\u007F".repeat(deletes))
+        }
+        val added = s.substring(common)
+        if (added.isNotEmpty()) {
+            onSendText(added)
+        }
+        lastComposing = s
+        return true
+    }
+
+    fun handleFinishComposingText(): Boolean {
+        lastComposing = ""
+        return true
+    }
+
+    fun handleDeleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+        @Suppress("UNUSED_PARAMETER")
+        val unused = afterLength
+        if (beforeLength > 0) {
+            lastComposing = if (beforeLength >= lastComposing.length) "" else lastComposing.dropLast(beforeLength)
+            onSendRawKey("\u007F".repeat(beforeLength))
+        } else if (beforeLength == 0 && afterLength == 0) {
+            onSendRawKey("\u007F")
+        }
+        return true
+    }
+
+    fun handlePerformEditorAction(): Boolean {
+        lastComposing = ""
+        onSendText("\r")
+        return true
+    }
+
+    fun reset() {
+        lastComposing = ""
+    }
+
+    private fun commonPrefixLength(a: String, b: String): Int {
+        val n = minOf(a.length, b.length)
+        var i = 0
+        while (i < n && a[i] == b[i]) i++
+        return i
+    }
+}
+
+/**
  * Stateful interceptor parsing OSC 52 (clipboard set/get) and OSC 777 (`codegram-open-url`)
  * sequences directly from the live PTY output stream — ZERO localhost HTTP ports.
  */

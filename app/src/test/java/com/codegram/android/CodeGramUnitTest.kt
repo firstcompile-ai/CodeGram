@@ -2489,6 +2489,71 @@ class CodeGramUnitTest {
         )
     }
 
+    @Test
+    fun terminalIme_commitTextAndEnterAndBackspaceAndCtrlCReachPtyStdin() {
+        val captured = StringBuilder()
+        var ctrl = com.codegram.android.pty.TerminalModifierState.OFF
+        val alt = com.codegram.android.pty.TerminalModifierState.OFF
+        val handler = com.codegram.android.pty.TerminalImeHandler(
+            onSendText = { raw ->
+                val enc = com.codegram.android.pty.TerminalKeyEncoder.encodeTextInput(raw, ctrl, alt)
+                if (ctrl == com.codegram.android.pty.TerminalModifierState.ARMED) {
+                    ctrl = com.codegram.android.pty.TerminalModifierState.OFF
+                }
+                captured.append(enc)
+            },
+            onSendPaste = { p -> captured.append(p.replace("\r\n", "\r").replace("\n", "\r")) },
+            onSendRawKey = { k -> captured.append(k) }
+        )
+
+        // "ls" + commitText("\n") -> "ls\r"
+        handler.handleCommitText("ls")
+        handler.handleCommitText("\n")
+        assertEquals("ls\r", captured.toString())
+        captured.clear()
+
+        // Live composing text streams exact deltas + backspace inside composing word
+        handler.handleSetComposingText("ec")
+        handler.handleSetComposingText("ech")
+        handler.handleSetComposingText("echo")
+        assertEquals("echo", captured.toString())
+        handler.handleSetComposingText("ech")
+        assertEquals("echo\u007F", captured.toString())
+        handler.handleCommitText("echo")
+        assertEquals("echo\u007Fo", captured.toString())
+        captured.clear()
+
+        // deleteSurroundingText(1, 0) -> "\u007F" (Gboard Backspace path)
+        handler.handleDeleteSurroundingText(1, 0)
+        assertEquals("\u007F", captured.toString())
+        captured.clear()
+
+        // performEditorAction (Gboard Enter/Done/Go/Send) -> "\r"
+        handler.handlePerformEditorAction()
+        assertEquals("\r", captured.toString())
+        captured.clear()
+
+        // Sticky CTRL + commitText("c") -> "\u0003" (SIGINT) and auto-releases ARMED CTRL
+        ctrl = com.codegram.android.pty.TerminalModifierState.ARMED
+        handler.handleCommitText("c")
+        assertEquals("\u0003", captured.toString())
+        assertEquals(com.codegram.android.pty.TerminalModifierState.OFF, ctrl)
+
+        // Verify NativeTermuxView enables direct editor IME flags & composing/backspace/fallback hooks
+        val viewSrc = resolveSource("com/codegram/android/ui/terminal/NativeTermuxView.kt").readText()
+        assertTrue(viewSrc.contains("isClickable = true"))
+        assertTrue(viewSrc.contains("override fun onCheckIsTextEditor(): Boolean = true"))
+        assertTrue(viewSrc.contains("override fun setComposingText("))
+        assertTrue(viewSrc.contains("override fun deleteSurroundingTextInCodePoints("))
+        assertTrue(viewSrc.contains("WindowInsetsControllerCompat"))
+        assertTrue(viewSrc.contains("TYPE_TEXT_VARIATION_VISIBLE_PASSWORD"))
+        val ptySrc = resolveSource("com/codegram/android/pty/DirectPtySession.kt").readText()
+        assertTrue(ptySrc.contains("Executors.newSingleThreadExecutor"))
+        val screenSrc = resolveSource("com/codegram/android/ui/terminal/FullTerminalScreen.kt").readText()
+        assertTrue(screenSrc.contains("focusProperties { canFocus = false }"))
+        assertTrue(screenSrc.contains("toggleSoftKeyboard()"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

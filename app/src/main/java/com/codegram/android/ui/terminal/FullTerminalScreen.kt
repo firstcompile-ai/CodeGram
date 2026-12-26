@@ -45,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -162,6 +164,12 @@ fun FullTerminalScreen(
     // Close the Termux sessions drawer first on Back before returning to Chat.
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
+    }
+
+    // Ensure Gboard opens reliably when entering Terminal screen
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(180L)
+        nativeViewRef?.focusAndShowKeyboard()
     }
 
     ModalNavigationDrawer(
@@ -448,6 +456,29 @@ fun FullTerminalScreen(
                     }
                 )
 
+                // Subtle 1-tap floating Keyboard toggle backup button (top-right corner, zero header bloat)
+                Surface(
+                    shape = CircleShape,
+                    color = if (c.isDark) Color(0x99121722) else c.card.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, c.border.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 6.dp, end = 6.dp)
+                        .size(34.dp)
+                        .focusProperties { canFocus = false }
+                        .clip(CircleShape)
+                        .clickable { nativeViewRef?.toggleSoftKeyboard() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        CodeGramSvgIcon(
+                            resId = R.drawable.ic_keyboard,
+                            contentDescription = "Toggle keyboard",
+                            size = 17.dp,
+                            tint = c.textMuted
+                        )
+                    }
+                }
+
                 // Long-press Selection & Context Pill (Copy | Paste | All | More | Cancel)
                 if (selectionState.active) {
                     Box(
@@ -555,6 +586,7 @@ fun FullTerminalScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(if (c.isDark) Color(0xFF05070B) else c.drawerBg)
+                    .focusProperties { canFocus = false }
                     .padding(top = 4.dp, bottom = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -597,6 +629,7 @@ fun FullTerminalScreen(
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(34.dp)
+                                            .focusProperties { canFocus = false }
                                             .clip(RoundedCornerShape(5.dp))
                                             .background(bg)
                                             .pressScaleAnimation(pressedScale = 0.92f)

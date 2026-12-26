@@ -17,6 +17,10 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.codegram.android.pty.TerminalImeHandler
 import com.codegram.android.pty.TerminalKeyEncoder
 import com.codegram.android.pty.TerminalModifierState
 import com.codegram.android.pty.TerminalScreenSnapshot
@@ -94,6 +98,22 @@ class NativeTermuxView(context: Context) : View(context) {
     private val scroller = OverScroller(context)
     private var lastFlingY = 0
     private var isScaling = false
+    private val imeHandler = TerminalImeHandler(
+        onSendText = { text -> onTextInput(text) },
+        onSendPaste = { text -> onPasteText(text) },
+        onSendRawKey = { raw ->
+            if (raw.all { it == '\u007F' }) {
+                repeat(raw.length) {
+                    val ev = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)
+                    if (!onKeyInput(KeyEvent.KEYCODE_DEL, ev)) {
+                        onTextInput("\u007F")
+                    }
+                }
+            } else {
+                onTextInput(raw)
+            }
+        }
+    )
 
     private val scaleDetector = ScaleGestureDetector(
         context,
@@ -184,6 +204,7 @@ class NativeTermuxView(context: Context) : View(context) {
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        isClickable = true
         updateMetrics()
     }
 
@@ -207,39 +228,48 @@ class NativeTermuxView(context: Context) : View(context) {
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        outAttrs.initialSelStart = 0
+        outAttrs.initialSelEnd = 0
+        imeHandler.reset()
         return object : BaseInputConnection(this, false) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val s = text?.toString().orEmpty()
-                if (s.isNotEmpty()) {
-                    scrollOffsetRows = 0
-                    // Multi-line IME/Gboard clipboard pastes go through bracketed paste (DECSET 2004).
-                    if (s.length > 1 && (s.contains('\n') || s.contains('\r'))) {
-                        onPasteText(s)
-                    } else {
-                        onTextInput(s)
-                    }
-                    cursorVisiblePhase = true
-                    invalidate()
-                }
-                return true
+                scrollOffsetRows = 0
+                val ok = imeHandler.handleCommitText(text)
+                cursorVisiblePhase = true
+                invalidate()
+                return ok
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                scrollOffsetRows = 0
+                val ok = imeHandler.handleSetComposingText(text)
+                cursorVisiblePhase = true
+                invalidate()
+                return ok
+            }
+
+            override fun finishComposingText(): Boolean {
+                return imeHandler.handleFinishComposingText()
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (beforeLength > 0) {
-                    repeat(beforeLength) {
-                        val ev = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)
-                        onKeyInput(KeyEvent.KEYCODE_DEL, ev)
-                    }
-                    scrollOffsetRows = 0
-                    cursorVisiblePhase = true
-                    invalidate()
-                }
-                return true
+                scrollOffsetRows = 0
+                val ok = imeHandler.handleDeleteSurroundingText(beforeLength, afterLength)
+                cursorVisiblePhase = true
+                invalidate()
+                return ok
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                return deleteSurroundingText(beforeLength, afterLength)
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_MULTIPLE) {
                     scrollOffsetRows = 0
+                    if (event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        imeHandler.reset()
+                    }
                     if (event.keyCode == KeyEvent.KEYCODE_PASTE ||
                         (event.keyCode == KeyEvent.KEYCODE_V && event.isCtrlPressed && event.isShiftPressed)
                     ) {
@@ -260,12 +290,25 @@ class NativeTermuxView(context: Context) : View(context) {
 
             override fun performEditorAction(actionCode: Int): Boolean {
                 scrollOffsetRows = 0
-                onTextInput("\r")
+                val ok = imeHandler.handlePerformEditorAction()
+                cursorVisiblePhase = true
+                invalidate()
+                return ok
+            }
+        }
+    }
+
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            (keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_TAB)
+        ) {
+            if (onKeyInput(keyCode, event)) {
                 cursorVisiblePhase = true
                 invalidate()
                 return true
             }
         }
+        return super.onKeyPreIme(keyCode, event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -288,8 +331,35 @@ class NativeTermuxView(context: Context) : View(context) {
 
     fun focusAndShowKeyboard() {
         requestFocus()
+        requestFocusFromTouch()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        val shown = imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT) ?: false
+        if (!shown) {
+            val activity = findActivity()
+            activity?.window?.let { win ->
+                WindowInsetsControllerCompat(win, this).show(WindowInsetsCompat.Type.ime())
+            }
+        }
+    }
+
+    fun toggleSoftKeyboard() {
+        val insets = ViewCompat.getRootWindowInsets(this)
+        val imeVisible = insets?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        if (imeVisible) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(windowToken, 0)
+        } else {
+            focusAndShowKeyboard()
+        }
+    }
+
+    private fun findActivity(): android.app.Activity? {
+        var ctx = context
+        while (ctx is android.content.ContextWrapper) {
+            if (ctx is android.app.Activity) return ctx
+            ctx = ctx.baseContext
+        }
+        return null
     }
 
     fun updateState(

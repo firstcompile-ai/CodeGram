@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.OutputStreamWriter
+import java.util.concurrent.Executors
 
 sealed interface PtyEvent {
     data class Ready(val pid: Int) : PtyEvent
@@ -43,6 +44,9 @@ class DirectPtySession(
     private val extraEnv: Map<String, String> = emptyMap()
 ) : PtySessionHandle {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val writeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "codegram-pty-stdin").apply { isDaemon = true }
+    }
     private val writeLock = Any()
 
     @Volatile
@@ -150,17 +154,17 @@ class DirectPtySession(
 
     override fun sendInput(data: String) {
         val payload = JSONObject().put("type", "input").put("data", data)
-        scope.launch { writeJsonSync(payload) }
+        writeExecutor.execute { writeJsonSync(payload) }
     }
 
     override fun resize(cols: Int, rows: Int) {
         val payload = JSONObject().put("type", "resize").put("cols", cols).put("rows", rows)
-        scope.launch { writeJsonSync(payload) }
+        writeExecutor.execute { writeJsonSync(payload) }
     }
 
     override fun sendSignal(sig: Int) {
         val payload = JSONObject().put("type", "signal").put("sig", sig)
-        scope.launch { writeJsonSync(payload) }
+        writeExecutor.execute { writeJsonSync(payload) }
     }
 
     override fun close() {

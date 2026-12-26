@@ -1406,6 +1406,7 @@ private fun UnifiedReasoningActivityCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AssistantTurnBlock(
     message: ChatMessage,
@@ -1483,7 +1484,7 @@ private fun AssistantTurnBlock(
 
         if (message.content.isNotBlank()) {
             RichMarkdownView(text = message.content, isStreaming = isStreaming)
-        } else if (isStreaming && !showActivity) {
+        } else if (isStreaming && !showUnifiedCard) {
             Box(modifier = Modifier.sapphireTextShimmer()) {
                 ThinkingPill()
             }
