@@ -612,6 +612,58 @@ class CodeGramUnitTest {
     }
 
     @Test
+    fun midnightSapphireMotion_shimmerMathReduceMotionAndSharedRootClock() {
+        // Reduce Motion fallback freezes shimmer at static subtle sapphire sheen
+        assertTrue(com.codegram.android.ui.theme.CodeGramShimmerMath.isReduceMotionEnabled(0f))
+        assertFalse(com.codegram.android.ui.theme.CodeGramShimmerMath.isReduceMotionEnabled(1f))
+        assertEquals(
+            com.codegram.android.ui.theme.CodeGramShimmerMath.STATIC_REDUCE_MOTION_PROGRESS,
+            com.codegram.android.ui.theme.CodeGramShimmerMath.resolveEffectiveProgress(1.2f, 0f),
+            0.0001f
+        )
+
+        // Normal mode clamps smoothly within [-0.5f, 1.5f]
+        assertEquals(
+            0.75f,
+            com.codegram.android.ui.theme.CodeGramShimmerMath.resolveEffectiveProgress(0.75f, 1f),
+            0.0001f
+        )
+        assertEquals(
+            com.codegram.android.ui.theme.CodeGramShimmerMath.START_PROGRESS,
+            com.codegram.android.ui.theme.CodeGramShimmerMath.resolveEffectiveProgress(-2.0f, 1f),
+            0.0001f
+        )
+        assertEquals(
+            com.codegram.android.ui.theme.CodeGramShimmerMath.END_PROGRESS,
+            com.codegram.android.ui.theme.CodeGramShimmerMath.resolveEffectiveProgress(3.0f, 1f),
+            0.0001f
+        )
+
+        // Diagonal offset calculation always advances cleanly across width
+        val (s0, e0) = com.codegram.android.ui.theme.CodeGramShimmerMath.diagonalOffsets(400f, 120f, 0f)
+        val (s1, e1) = com.codegram.android.ui.theme.CodeGramShimmerMath.diagonalOffsets(400f, 120f, 1f)
+        assertTrue(s1.x > s0.x && e1.x > e0.x)
+        assertTrue(e0.y > s0.y)
+
+        // Shared root shimmer clock mounted in CodeGramTheme & zero extra Settings toggle
+        val themeSrc = resolveSource("com/codegram/android/ui/theme/CodeGramTheme.kt").readText()
+        assertTrue(themeSrc.contains("CodeGramShimmerHost"))
+        val motionSrc = resolveSource("com/codegram/android/ui/theme/CodeGramMotion.kt").readText()
+        assertTrue(motionSrc.contains("LocalCodeGramShimmerProgress"))
+        assertTrue(motionSrc.contains("ANIMATOR_DURATION_SCALE"))
+        assertTrue(motionSrc.contains("fun Modifier.sapphireCardShimmer("))
+        assertTrue(motionSrc.contains("fun Modifier.sapphireSkeletonShimmer("))
+        assertTrue(motionSrc.contains("fun Modifier.sapphireTextShimmer("))
+        assertTrue(motionSrc.contains("fun Modifier.sapphireComposerPulseBorder("))
+        assertTrue(motionSrc.contains("fun Modifier.bouncyPressScale("))
+        assertFalse(resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText().contains("Shimmer"))
+
+        // LOCKED_WORKING_FEATURES.md updated
+        val lockDoc = File("../LOCKED_WORKING_FEATURES.md").takeIf { it.exists() } ?: File("LOCKED_WORKING_FEATURES.md")
+        assertTrue(lockDoc.readText().contains("Midnight Sapphire Glass Shimmer & Bouncy Spring Motion System"))
+    }
+
+    @Test
     fun phase3_taskChecklistTurnActivityUnifiedDiffScrollCompactAndSafeStop() {
         // Task Checklist parser
         val planMd = """

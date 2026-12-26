@@ -59,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
@@ -94,7 +95,13 @@ import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatDurationSec
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
+import com.codegram.android.ui.theme.CodeGramSprings
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.LocalCodeGramReduceMotion
+import com.codegram.android.ui.theme.bouncyPressScale
+import com.codegram.android.ui.theme.sapphireCardShimmer
+import com.codegram.android.ui.theme.sapphireComposerPulseBorder
+import com.codegram.android.ui.theme.sapphireTextShimmer
 import kotlinx.coroutines.launch
 import java.util.Calendar
 
@@ -174,6 +181,8 @@ fun ChatScreen(
     var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var overflowExpanded by remember { mutableStateOf(false) }
     var userScrolledUp by remember { mutableStateOf(false) }
+    val animatedMessageIds = remember { mutableSetOf<String>() }
+    val reduceMotion = LocalCodeGramReduceMotion.current
     val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
 
     val estimatedCtx = remember(messages) { ContextEstimator.estimatePercent(messages) }
@@ -382,18 +391,40 @@ fun ChatScreen(
                         ) {
                             item { Spacer(modifier = Modifier.height(4.dp)) }
                             items(messages, key = { it.id }) { msg ->
-                                if (msg.role == "user") {
-                                    UserBubble(text = msg.content, onLongPress = { onMessageLongPress(msg) })
-                                } else {
-                                    AssistantTurnBlock(
-                                        message = msg,
-                                        isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
-                                        onUndo = { onUndo(msg) },
-                                        onOpenFile = onOpenFilePreview,
-                                        onOpenTurnActivity = onOpenTurnActivity,
-                                        onOpenReviewChanges = onOpenReviewChanges,
-                                        onLongPress = { onMessageLongPress(msg) }
-                                    )
+                                val shouldAnimate = remember(msg.id) {
+                                    !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
+                                }
+                                val entryProgress = remember(msg.id) {
+                                    androidx.compose.animation.core.Animatable(if (shouldAnimate) 0f else 1f)
+                                }
+                                LaunchedEffect(msg.id) {
+                                    if (shouldAnimate) {
+                                        entryProgress.animateTo(1f, animationSpec = CodeGramSprings.BouncyEntrance)
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier.graphicsLayer {
+                                        val p = entryProgress.value
+                                        alpha = p.coerceIn(0f, 1f)
+                                        translationY = (1f - p) * 24.dp.toPx()
+                                        val s = 0.96f + 0.04f * p
+                                        scaleX = s
+                                        scaleY = s
+                                    }
+                                ) {
+                                    if (msg.role == "user") {
+                                        UserBubble(text = msg.content, onLongPress = { onMessageLongPress(msg) })
+                                    } else {
+                                        AssistantTurnBlock(
+                                            message = msg,
+                                            isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
+                                            onUndo = { onUndo(msg) },
+                                            onOpenFile = onOpenFilePreview,
+                                            onOpenTurnActivity = onOpenTurnActivity,
+                                            onOpenReviewChanges = onOpenReviewChanges,
+                                            onLongPress = { onMessageLongPress(msg) }
+                                        )
+                                    }
                                 }
                             }
                             item { Spacer(modifier = Modifier.height(8.dp)) }
@@ -595,6 +626,8 @@ fun ChatScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp)
                         .padding(bottom = 12.dp)
+                        .sapphireCardShimmer(cornerRadius = 24.dp, borderHighlight = false)
+                        .sapphireComposerPulseBorder(isStreaming = isGenerating, cornerRadius = 24.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -950,6 +983,7 @@ private fun AssistantTurnBlock(
                 border = BorderStroke(1.dp, if (hasFailure) Color(0xFFF59E0B).copy(alpha = 0.5f) else c.border),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .sapphireCardShimmer(cornerRadius = 12.dp)
                     .pressScaleAnimation(pressedScale = 0.985f)
                     .clickable { onOpenTurnActivity(message.toolSteps) }
             ) {
@@ -974,7 +1008,8 @@ private fun AssistantTurnBlock(
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = if (activeStep != null && isStreaming) Modifier.sapphireTextShimmer() else Modifier
                         )
                         if (activeStep == null || !isStreaming) {
                             Text(
@@ -999,6 +1034,7 @@ private fun AssistantTurnBlock(
                 border = BorderStroke(1.dp, c.accent.copy(alpha = 0.4f)),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .sapphireCardShimmer(cornerRadius = 12.dp)
                     .pressScaleAnimation(pressedScale = 0.985f)
                     .clickable(onClick = onOpenReviewChanges)
             ) {
@@ -1026,7 +1062,9 @@ private fun AssistantTurnBlock(
         if (message.content.isNotBlank()) {
             RichMarkdownView(text = message.content, isStreaming = isStreaming)
         } else if (isStreaming && !showActivity) {
-            ThinkingPill()
+            Box(modifier = Modifier.sapphireTextShimmer()) {
+                ThinkingPill()
+            }
         }
 
         if (!isStreaming && referencedFiles.isNotEmpty()) {

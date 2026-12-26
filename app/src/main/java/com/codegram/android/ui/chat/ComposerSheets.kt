@@ -59,6 +59,8 @@ import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.SapphireSkeletonRow
+import com.codegram.android.ui.theme.sapphireCardShimmer
 
 /**
  * Full-width Material 3 OLED ModalBottomSheet opened by the composer "+" button.
@@ -535,11 +537,18 @@ fun SelectModelBottomSheet(
                 }
             } else {
                 val selectedBaseKey = AgentModelDiscoveryParser.baseModelKey(selectedModelId)
+                if (isRefreshingModels && models.size <= 1) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        repeat(3) { SapphireSkeletonRow(showLeadingIcon = false) }
+                    }
+                } else {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = c.card,
                     border = BorderStroke(1.dp, c.border),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sapphireCardShimmer(cornerRadius = 16.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -592,6 +601,7 @@ fun SelectModelBottomSheet(
                         }
                     }
                 }
+                }
 
                 // Context >= 80% Compact warning
                 if (ContextEstimator.shouldShowCompactWarning(contextPercent)) {
@@ -639,6 +649,7 @@ fun SelectModelBottomSheet(
                     border = BorderStroke(1.dp, c.border),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .sapphireCardShimmer(cornerRadius = 14.dp)
                         .pressScaleAnimation(pressedScale = 0.98f)
                         .clickable { showingEffort = true }
                 ) {

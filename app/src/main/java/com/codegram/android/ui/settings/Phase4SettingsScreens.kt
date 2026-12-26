@@ -1,6 +1,10 @@
 package com.codegram.android.ui.settings
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -66,6 +70,8 @@ import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.SapphireSkeletonList
+import com.codegram.android.ui.theme.sapphireCardShimmer
 
 private val EmeraldRing = Color(0xFF10B981)
 private val AmberWarn = Color(0xFFF59E0B)
@@ -164,8 +170,18 @@ fun UsageScreen(
                     }
                 }
 
-                // Selected provider dedicated section
-                ProviderUsageSectionCard(stats = activeProvider)
+                // Selected provider dedicated section (shimmer skeleton while loading + animated tab switch)
+                if (isLoading) {
+                    SapphireSkeletonList(count = 3)
+                } else {
+                    AnimatedContent(
+                        targetState = activeProvider,
+                        transitionSpec = { fadeIn() togetherWith fadeOut() },
+                        label = "providerUsageSwitch"
+                    ) { prov ->
+                        ProviderUsageSectionCard(stats = prov)
+                    }
+                }
 
                 // Shared Linux Runtime Storage card
                 UsageRingCard(
@@ -228,7 +244,9 @@ private fun ProviderUsageSectionCard(stats: ProviderUsageStats) {
             shape = RoundedCornerShape(16.dp),
             color = c.card,
             border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .sapphireCardShimmer(cornerRadius = 16.dp)
         ) {
             Row(
                 modifier = Modifier.padding(16.dp),
@@ -333,7 +351,9 @@ private fun UsageRingCard(
         shape = RoundedCornerShape(16.dp),
         color = c.card,
         border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .sapphireCardShimmer(cornerRadius = 16.dp)
     ) {
         Row(
             modifier = Modifier.padding(18.dp),

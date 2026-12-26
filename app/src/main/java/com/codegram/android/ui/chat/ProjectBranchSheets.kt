@@ -57,6 +57,8 @@ import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.SapphireSkeletonList
+import com.codegram.android.ui.theme.sapphireCardShimmer
 
 /**
  * Compact 2-item OLED popup shown when tapping the active project pill:
@@ -164,15 +166,7 @@ fun SelectBranchBottomSheet(
             )
 
             if (isLoading && branches.isEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text("Loading branches...", color = c.textMuted, fontSize = 13.5.sp)
-                }
+                SapphireSkeletonList(count = 4)
             } else if (filtered.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp),
@@ -778,15 +772,7 @@ fun ProjectBottomSheet(
                     }
 
                     if (isLoadingRepos && githubRepos.isEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text("Fetching repositories...", color = c.textMuted, fontSize = 13.5.sp)
-                        }
+                        SapphireSkeletonList(count = 4)
                     } else {
                         Surface(
                             shape = RoundedCornerShape(16.dp),

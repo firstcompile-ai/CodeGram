@@ -50,6 +50,7 @@ import com.codegram.android.data.RelativeTimeFormatter
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.sapphireCardShimmer
 
 /**
  * Clean Navigation Drawer (ZERO fake "CG" badge, ZERO inline AGENTS block):
@@ -345,7 +346,8 @@ private fun DrawerConversationCard(
         border = BorderStroke(1.dp, cardBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .pressScaleAnimation(pressedScale = 0.98f)
+            .sapphireCardShimmer(cornerRadius = 14.dp, borderHighlight = isSelected)
+            .pressScaleAnimation(pressedScale = 0.96f)
             .clip(RoundedCornerShape(14.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongPress)
     ) {

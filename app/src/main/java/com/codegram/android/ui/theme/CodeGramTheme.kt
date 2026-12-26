@@ -159,14 +159,16 @@ fun CodeGramTheme(
         LocalCodeGramColors provides palette,
         LocalContentColor provides palette.textPrimary
     ) {
-        MaterialTheme(colorScheme = materialScheme) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = palette.canvasTop,
-                contentColor = palette.textPrimary
-            ) {
-                CompositionLocalProvider(LocalContentColor provides palette.textPrimary) {
-                    content()
+        CodeGramShimmerHost {
+            MaterialTheme(colorScheme = materialScheme) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = palette.canvasTop,
+                    contentColor = palette.textPrimary
+                ) {
+                    CompositionLocalProvider(LocalContentColor provides palette.textPrimary) {
+                        content()
+                    }
                 }
             }
         }

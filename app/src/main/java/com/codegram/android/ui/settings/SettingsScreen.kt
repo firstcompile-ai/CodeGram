@@ -41,6 +41,7 @@ import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.sapphireCardShimmer
 
 /**
  * Grouped Enterprise OLED Settings Hub (clean cards, zero duplicates).
@@ -235,7 +236,9 @@ private fun SettingsSection(
             modifier = Modifier.padding(horizontal = 4.dp)
         )
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .sapphireCardShimmer(cornerRadius = 14.dp),
             shape = RoundedCornerShape(14.dp),
             color = c.card,
             border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.75f))

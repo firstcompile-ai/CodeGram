@@ -54,6 +54,8 @@ import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.sapphireCardShimmer
+import com.codegram.android.ui.theme.sapphireTextShimmer
 
 /**
  * Git & GitHub Actions Bottom Sheet (Drawer -> "Git & CI").
@@ -493,7 +495,9 @@ fun McpAgentsBottomSheet(
                     shape = RoundedCornerShape(14.dp),
                     color = c.card,
                     border = BorderStroke(1.dp, c.border),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sapphireCardShimmer(cornerRadius = 14.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -562,7 +566,8 @@ fun McpAgentsBottomSheet(
                                         text = probeStatus,
                                         color = if (probeStatus.startsWith("Error")) c.danger else c.success,
                                         fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = if (probeStatus.startsWith("Testing")) Modifier.sapphireTextShimmer() else Modifier
                                     )
                                 }
                             }
