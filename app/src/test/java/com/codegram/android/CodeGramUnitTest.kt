@@ -971,7 +971,10 @@ class CodeGramUnitTest {
 
         val approvalSrc = resolveSource("com/codegram/android/ui/chat/ApprovalDialog.kt").readText()
         assertTrue(approvalSrc.contains("fun InlinePermissionCard("))
-        assertTrue(approvalSrc.contains("serverOpts.forEach"))
+        assertTrue(approvalSrc.contains("val serverOpts = request.options"))
+        assertTrue(approvalSrc.contains("\"Allow once\""))
+        assertTrue(approvalSrc.contains("\"Always allow\""))
+        assertTrue(approvalSrc.contains("\"Deny\""))
 
         val settingsSrc = resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText()
         assertTrue(settingsSrc.contains("Copy agent diagnostics"))
