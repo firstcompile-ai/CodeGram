@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.AppScreen
+import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.ThemeMode
 import com.codegram.android.pty.ForegroundRuntimeService

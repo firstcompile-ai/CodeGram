@@ -20,6 +20,8 @@ import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.SettingsStore
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.StepStatus
+import com.codegram.android.data.TaskChecklistItem
 import com.codegram.android.data.TelemetryMode
 import com.codegram.android.data.TerminalTabState
 import com.codegram.android.data.ToolStep
