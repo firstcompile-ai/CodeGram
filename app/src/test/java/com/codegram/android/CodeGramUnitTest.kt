@@ -2262,11 +2262,14 @@ class CodeGramUnitTest {
         assertEquals(52, cols)
         assertEquals(29, rows)
 
-        // 3. Direct-typing view & zero bottom input box invariant
+        // 3. Direct-typing view, pure Termux full-screen (no header bar), and zero bottom input box
         val termScreenSrc = resolveSource("com/codegram/android/ui/terminal/FullTerminalScreen.kt").readText()
         assertFalse("Must remove bottom input box", termScreenSrc.contains("Type command or input"))
         assertTrue("Must embed NativeTermuxView", termScreenSrc.contains("NativeTermuxView"))
         assertTrue("Must support swipeable HorizontalPager extra keys", termScreenSrc.contains("HorizontalPager"))
+        assertTrue("Must use left-edge ModalNavigationDrawer for sessions like Termux", termScreenSrc.contains("ModalNavigationDrawer"))
+        assertTrue("Must include NEW SESSION and KEYBOARD drawer buttons", termScreenSrc.contains("NEW SESSION") && termScreenSrc.contains("KEYBOARD"))
+        assertFalse("Must remove top header Clear button row", termScreenSrc.contains("ic_clear_eraser"))
         val nativeViewSrc = resolveSource("com/codegram/android/ui/terminal/NativeTermuxView.kt").readText()
         assertTrue(nativeViewSrc.contains("BaseInputConnection"))
         assertTrue(nativeViewSrc.contains("ScaleGestureDetector"))

@@ -1,6 +1,7 @@
 package com.codegram.android.ui.terminal
 
 import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -11,12 +12,12 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,22 +27,29 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +59,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -64,17 +73,18 @@ import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.WorkspaceTab
 import com.codegram.android.ui.components.WorkspaceTabBar
 import com.codegram.android.ui.components.pressScaleAnimation
-import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import kotlinx.coroutines.launch
 
 /**
- * 100% Native Termux-Equivalent Multi-Session Direct-Typing PTY Terminal:
- *  - ZERO bottom text input box (tap terminal viewport -> soft keyboard types straight into PTY)
- *  - Auto-matched OLED Dark (#000000 / #E6EDF3 / #60A5FA) & Light (#FFFFFF / #111827 / #1D4ED8)
- *  - Classic 2-Row Swipeable Termux Extra-Keys Bar (Page 1 & Page 2) with sticky/lockable CTRL/ALT
- *  - 2-Finger Pinch-to-Zoom (8sp..26sp) + live SIGWINCH resize
- *  - Long-press Text Selection Handles + floating Copy / Paste / Select All / Cancel pill
- *  - Named multi-sessions (create, switch, rename, close) with live OSC foreground titles
+ * Pure Edge-to-Edge Real Termux-Style Terminal:
+ *  - ZERO top header bar, ZERO toolbar buttons, ZERO tab bar clutter
+ *  - Full-bleed OLED Black (#000000) / crisp Light (#FFFFFF) direct-typing NativeTermuxView
+ *  - Classic 2-Row Swipeable Termux Extra-Keys Bar (Page 1 & Page 2) above the IME keyboard
+ *  - Left-edge swipe Drawer (exact Termux sessions drawer): Sessions list, Rename, Close,
+ *    NEW SESSION, KEYBOARD, Copy/Paste/Clear/Reconnect/Keep Awake, Back to Chat, Files/Git/Preview
+ *  - Long-press Selection teardrop handles + floating Copy | Paste | All | More | Cancel pill
+ *  - Optional WorkspaceTabBar only when user explicitly enables "Show section tabs"
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -112,8 +122,17 @@ fun FullTerminalScreen(
     onExtraKey: (String) -> Unit,
     onExtraKeyDoubleTap: (String) -> Unit = onExtraKey
 ) {
+    // Keep parameter referenced so callers remain compatible.
+    @Suppress("UNUSED_EXPRESSION")
+    agentToolSteps
+    @Suppress("UNUSED_EXPRESSION")
+    onBack
+
     val c = CodeGramThemeTokens.colors
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
     val tabId = activeTab?.id.orEmpty()
     val revision = activeTab?.outputRevision ?: 0
@@ -130,101 +149,250 @@ fun FullTerminalScreen(
 
     var nativeViewRef by remember { mutableStateOf<NativeTermuxView?>(null) }
     var selectionState by remember(tabId) { mutableStateOf(TerminalSelectionState()) }
+    var showMoreMenu by remember { mutableStateOf(false) }
     var renameTargetTab by remember { mutableStateOf<TerminalTabState?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var lastCtrlTapMs by remember { mutableLongStateOf(0L) }
     var lastAltTapMs by remember { mutableLongStateOf(0L) }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { TerminalKeyEncoder.EXTRA_KEY_PAGES.size })
 
-    val currentScrollRows = nativeViewRef?.currentScrollOffsetRows() ?: 0
-    val snapshot = remember(tabId, revision, currentScrollRows, c.isDark) {
-        if (tabId.isNotEmpty()) getSnapshot(tabId, currentScrollRows, c.isDark) else null
+    val terminalBg = if (c.isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
+    val drawerBg = if (c.isDark) Color(0xFF0A0D14) else c.drawerBg
+
+    // Close the Termux sessions drawer first on Back before returning to Chat.
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
     }
 
-    AmbientGlowBackground(terminalSurface = true) {
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = !selectionState.active,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = drawerBg,
+                drawerContentColor = c.textPrimary,
+                modifier = Modifier.width(272.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CodeGramSvgIcon(R.drawable.ic_terminal, null, size = 16.dp, tint = c.accent)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Sessions (${tabs.size})",
+                            color = c.textPrimary,
+                            fontSize = 14.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${fontSizeSp.toInt()}sp",
+                            color = c.textMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(c.border.copy(alpha = 0.6f))
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(tabs, key = { it.id }) { tab ->
+                            val selected = tab.id == activeTab?.id
+                            val cwdShort = tab.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "root" }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) (if (c.isDark) Color(0xFF142142) else c.accent.copy(alpha = 0.14f)) else Color.Transparent,
+                                border = if (selected) BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)) else null,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .combinedClickable(
+                                        onClick = {
+                                            nativeViewRef?.resetScrollToBottom()
+                                            onSelectTab(tab.id)
+                                            scope.launch { drawerState.close() }
+                                        },
+                                        onLongClick = {
+                                            renameTargetTab = tab
+                                            renameDraft = tab.displayTitle
+                                        }
+                                    )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(if (tab.isConnected) Color(0xFF22C55E) else c.textMuted.copy(alpha = 0.4f))
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = tab.displayTitle,
+                                            color = if (selected) c.textPrimary else c.textMuted,
+                                            fontSize = 13.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = cwdShort,
+                                            color = c.textMuted.copy(alpha = 0.75f),
+                                            fontSize = 10.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    if (tabs.size > 1) {
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_close,
+                                            contentDescription = "Close session",
+                                            size = 14.dp,
+                                            tint = c.textMuted,
+                                            modifier = Modifier
+                                                .clickable { onCloseTab(tab.id) }
+                                                .padding(4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(c.border.copy(alpha = 0.6f))
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Classic Termux Drawer bottom actions: KEYBOARD | NEW SESSION
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TermuxDrawerButton(
+                            label = "KEYBOARD",
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            scope.launch { drawerState.close() }
+                            nativeViewRef?.postDelayed({ nativeViewRef?.focusAndShowKeyboard() }, 120L)
+                        }
+                        TermuxDrawerButton(
+                            label = "NEW SESSION",
+                            accent = true,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            nativeViewRef?.resetScrollToBottom()
+                            onNewTab()
+                            scope.launch { drawerState.close() }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Compact utilities moved out of the header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TermuxDrawerMiniAction("Copy", Modifier.weight(1f)) {
+                            if (tabId.isNotEmpty()) {
+                                clipboard.setText(AnnotatedString(getCopyText(tabId)))
+                            }
+                            scope.launch { drawerState.close() }
+                        }
+                        TermuxDrawerMiniAction("Paste", Modifier.weight(1f)) {
+                            val pasted = clipboard.getText()?.text.orEmpty()
+                            if (pasted.isNotEmpty()) onPaste(pasted)
+                            scope.launch { drawerState.close() }
+                        }
+                        TermuxDrawerMiniAction("Clear", Modifier.weight(1f)) {
+                            nativeViewRef?.resetScrollToBottom()
+                            onClear()
+                            scope.launch { drawerState.close() }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TermuxDrawerMiniAction("Reconnect", Modifier.weight(1f)) {
+                            onReconnect()
+                            scope.launch { drawerState.close() }
+                        }
+                        TermuxDrawerMiniAction(
+                            label = if (keepScreenAwake) "Awake ON" else "Awake OFF",
+                            highlight = keepScreenAwake,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            onToggleKeepAwake(!keepScreenAwake)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Navigation back to Chat / Files / Git / Preview
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TermuxDrawerMiniAction("Chat", highlight = true, modifier = Modifier.weight(1f)) {
+                            scope.launch { drawerState.close() }
+                            onSwitchToChat()
+                        }
+                        TermuxDrawerMiniAction("Files", modifier = Modifier.weight(1f)) {
+                            scope.launch { drawerState.close() }
+                            onSelectWorkspaceTab(WorkspaceTab.FILES)
+                        }
+                        TermuxDrawerMiniAction("Git", modifier = Modifier.weight(1f)) {
+                            scope.launch { drawerState.close() }
+                            onSelectWorkspaceTab(WorkspaceTab.GIT)
+                        }
+                        TermuxDrawerMiniAction("Preview", modifier = Modifier.weight(1f)) {
+                            scope.launch { drawerState.close() }
+                            onSelectWorkspaceTab(WorkspaceTab.PREVIEW)
+                        }
+                    }
+                }
+            }
+        }
+    ) {
+        // Pure Edge-to-Edge Real Termux Canvas (ZERO top header buttons!)
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(terminalBg)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Top bar with Back, Copy, Paste, Awake, Reconnect, Clear
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(c.canvasTop.copy(alpha = 0.72f))
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onBack, modifier = Modifier.size(38.dp)) {
-                    CodeGramSvgIcon(resId = R.drawable.ic_back, contentDescription = "Back", size = 21.dp, tint = c.textPrimary)
-                }
-                Text(
-                    text = "Terminal",
-                    color = c.textPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                val cwdLabel = activeTab?.cwd?.trimEnd('/')?.substringAfterLast('/')?.ifBlank { "root" } ?: "bash"
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = c.chip,
-                    border = BorderStroke(1.dp, c.borderStrong)
-                ) {
-                    Text(
-                        text = "$cwdLabel · ${fontSizeSp.toInt()}sp",
-                        color = c.textMuted,
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.weight(1f))
-                IconButton(onClick = { onToggleKeepAwake(!keepScreenAwake) }, modifier = Modifier.size(34.dp)) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_screen_awake,
-                        contentDescription = "Keep screen awake",
-                        size = 18.dp,
-                        tint = if (keepScreenAwake) c.accent else c.textMuted
-                    )
-                }
-                IconButton(
-                    onClick = {
-                        if (tabId.isNotEmpty()) {
-                            clipboard.setText(AnnotatedString(getCopyText(tabId)))
-                        }
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    CodeGramSvgIcon(resId = R.drawable.ic_copy, contentDescription = "Copy output", size = 17.dp, tint = c.textPrimary)
-                }
-                IconButton(
-                    onClick = {
-                        val pasted = clipboard.getText()?.text.orEmpty()
-                        if (pasted.isNotEmpty()) onPaste(pasted)
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    CodeGramSvgIcon(resId = R.drawable.ic_paste, contentDescription = "Paste", size = 17.dp, tint = c.textPrimary)
-                }
-                IconButton(onClick = onReconnect, modifier = Modifier.size(34.dp)) {
-                    CodeGramSvgIcon(resId = R.drawable.ic_refresh, contentDescription = "Reconnect PTY", size = 17.dp, tint = c.textPrimary)
-                }
-                IconButton(
-                    onClick = {
-                        nativeViewRef?.resetScrollToBottom()
-                        onClear()
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    CodeGramSvgIcon(resId = R.drawable.ic_clear_eraser, contentDescription = "Clear terminal", size = 18.dp, tint = c.textPrimary)
-                }
-            }
-
-            // Optional Workspace Switcher (hidden unless "Show section tabs" is ON)
+            // Optional WorkspaceTabBar ONLY when user explicitly turns ON "Show section tabs"
             AnimatedVisibility(
                 visible = showSectionTabs,
                 enter = fadeIn() + expandVertically(),
@@ -237,156 +405,12 @@ fun FullTerminalScreen(
                 )
             }
 
-            // Optional collapsible live Agent Activity strip showing real agent-run shell commands
-            val agentShellSteps = remember(agentToolSteps) {
-                agentToolSteps.filter { it.command.isNotBlank() || it.output.isNotBlank() }.takeLast(6)
-            }
-            var showAgentLog by remember { mutableStateOf(false) }
-            if (agentShellSteps.isNotEmpty()) {
-                val latest = agentShellSteps.last()
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (c.isDark) Color(0xFF0E1320) else c.chip,
-                    border = BorderStroke(1.dp, c.accent.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 3.dp)
-                        .clickable { showAgentLog = !showAgentLog }
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CodeGramSvgIcon(R.drawable.ic_bot_agents, null, size = 13.dp, tint = c.accent)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Agent shell (${agentShellSteps.size}): ${latest.command.ifBlank { latest.label }}",
-                                color = c.textPrimary,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = if (showAgentLog) "Hide" else "View",
-                                color = c.accent,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        if (showAgentLog) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            agentShellSteps.forEach { st ->
-                                if (st.command.isNotBlank()) {
-                                    Text(
-                                        text = "$ ${st.command}",
-                                        color = c.accent,
-                                        fontSize = 10.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        maxLines = 2
-                                    )
-                                }
-                                if (st.output.isNotBlank()) {
-                                    Text(
-                                        text = st.output.take(280),
-                                        color = c.textMuted,
-                                        fontSize = 10.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        maxLines = 4
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Named Multi-Session tab bar (+ create, switch, long-press rename, close)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(c.canvasTop.copy(alpha = 0.5f))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                tabs.forEach { tab ->
-                    val selected = tab.id == activeTab?.id
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (selected) c.userBubble else c.chip,
-                        border = BorderStroke(1.dp, if (selected) c.accent.copy(alpha = 0.7f) else c.border),
-                        modifier = Modifier.combinedClickable(
-                            onClick = {
-                                nativeViewRef?.resetScrollToBottom()
-                                onSelectTab(tab.id)
-                            },
-                            onLongClick = {
-                                renameTargetTab = tab
-                                renameDraft = tab.displayTitle
-                            }
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (tab.isConnected) Color(0xFF22C55E) else c.textMuted.copy(alpha = 0.4f))
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = tab.displayTitle,
-                                color = if (selected) c.textPrimary else c.textMuted,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            if (tabs.size > 1) {
-                                Spacer(modifier = Modifier.width(6.dp))
-                                CodeGramSvgIcon(
-                                    resId = R.drawable.ic_close,
-                                    contentDescription = "Close session",
-                                    size = 13.dp,
-                                    tint = c.textMuted,
-                                    modifier = Modifier.clickable { onCloseTab(tab.id) }
-                                )
-                            }
-                        }
-                    }
-                }
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = c.chip,
-                    border = BorderStroke(1.dp, c.borderStrong),
-                    modifier = Modifier.clickable {
-                        nativeViewRef?.resetScrollToBottom()
-                        onNewTab()
-                    }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CodeGramSvgIcon(resId = R.drawable.ic_plus, contentDescription = "New session", size = 14.dp, tint = c.textPrimary)
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(c.border.copy(alpha = 0.65f))
-            )
-
-            // 100% Native Direct-Typing Termux Viewport (ZERO bottom input box!)
+            // Full-bleed native direct-typing Termux viewport
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(if (c.isDark) Color(0xFF000000) else Color(0xFFFFFFFF))
+                    .background(terminalBg)
             ) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -416,7 +440,7 @@ fun FullTerminalScreen(
                         view.updateState(
                             newSnapshot = if (tabId.isNotEmpty()) {
                                 getSnapshot(tabId, view.currentScrollOffsetRows(), c.isDark)
-                            } else snapshot,
+                            } else null,
                             newFontSizeSp = fontSizeSp,
                             darkTheme = c.isDark,
                             requestedScrollOffset = view.currentScrollOffsetRows()
@@ -424,64 +448,114 @@ fun FullTerminalScreen(
                     }
                 )
 
-                // Floating Selection Action Pill (Copy | Paste | Select All | Cancel)
+                // Long-press Selection & Context Pill (Copy | Paste | All | More | Cancel)
                 if (selectionState.active) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (c.isDark) Color(0xFF141B2D) else c.card,
-                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.7f)),
-                        shadowElevation = 6.dp,
+                    Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (c.isDark) Color(0xFF141B2D) else c.card,
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.7f)),
+                            shadowElevation = 6.dp
                         ) {
-                            SelectionActionChip("Copy", c.accent) {
-                                val text = getSelectedText(
-                                    tabId,
-                                    selectionState.startRow,
-                                    selectionState.startCol,
-                                    selectionState.endRow,
-                                    selectionState.endCol,
-                                    nativeViewRef?.currentScrollOffsetRows() ?: 0
-                                )
-                                if (text.isNotEmpty()) {
-                                    clipboard.setText(AnnotatedString(text))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SelectionActionChip("Copy", c.accent) {
+                                    val text = getSelectedText(
+                                        tabId,
+                                        selectionState.startRow,
+                                        selectionState.startCol,
+                                        selectionState.endRow,
+                                        selectionState.endCol,
+                                        nativeViewRef?.currentScrollOffsetRows() ?: 0
+                                    )
+                                    if (text.isNotEmpty()) clipboard.setText(AnnotatedString(text))
+                                    nativeViewRef?.clearSelection()
                                 }
-                                nativeViewRef?.clearSelection()
+                                SelectionActionChip("Paste", c.textPrimary) {
+                                    val pasted = clipboard.getText()?.text.orEmpty()
+                                    if (pasted.isNotEmpty()) onPaste(pasted)
+                                    nativeViewRef?.clearSelection()
+                                }
+                                SelectionActionChip("All", c.textPrimary) {
+                                    nativeViewRef?.selectAllVisible()
+                                }
+                                SelectionActionChip("More", c.textPrimary) {
+                                    showMoreMenu = true
+                                }
+                                SelectionActionChip("Cancel", c.textMuted) {
+                                    nativeViewRef?.clearSelection()
+                                }
                             }
-                            SelectionActionChip("Paste", c.textPrimary) {
-                                val pasted = clipboard.getText()?.text.orEmpty()
-                                if (pasted.isNotEmpty()) onPaste(pasted)
-                                nativeViewRef?.clearSelection()
-                            }
-                            SelectionActionChip("All", c.textPrimary) {
-                                nativeViewRef?.selectAllVisible()
-                            }
-                            SelectionActionChip("Cancel", c.textMuted) {
-                                nativeViewRef?.clearSelection()
-                            }
+                        }
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false },
+                            containerColor = if (c.isDark) Color(0xFF161B26) else c.card
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Sessions", color = c.textPrimary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    nativeViewRef?.clearSelection()
+                                    scope.launch { drawerState.open() }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Clear terminal", color = c.textPrimary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    nativeViewRef?.clearSelection()
+                                    nativeViewRef?.resetScrollToBottom()
+                                    onClear()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Reconnect PTY", color = c.textPrimary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    nativeViewRef?.clearSelection()
+                                    onReconnect()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (keepScreenAwake) "Keep Awake: ON" else "Keep Awake: OFF", color = c.textPrimary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onToggleKeepAwake(!keepScreenAwake)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Back to Chat", color = c.accent, fontWeight = FontWeight.SemiBold) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    nativeViewRef?.clearSelection()
+                                    onSwitchToChat()
+                                }
+                            )
                         }
                     }
                 }
             }
 
-            // Classic 2-Row Swipeable Termux Extra-Keys Bar docked cleanly above IME
+            // Classic 2-Row Swipeable Termux Extra-Keys Bar docked directly above IME
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(c.border.copy(alpha = 0.75f))
+                    .background(if (c.isDark) Color(0xFF1A1F2B) else c.border)
             )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(c.drawerBg)
-                    .padding(top = 4.dp, bottom = 5.dp),
+                    .background(if (c.isDark) Color(0xFF05070B) else c.drawerBg)
+                    .padding(top = 4.dp, bottom = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 HorizontalPager(
@@ -492,13 +566,13 @@ fun FullTerminalScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                            .padding(horizontal = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         rows.forEach { keyRow ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 keyRow.forEach { keySpec ->
                                     val modState = when (keySpec.id) {
@@ -511,26 +585,20 @@ fun FullTerminalScreen(
                                     val bg = when {
                                         isLocked -> c.accent
                                         isArmed -> c.accent.copy(alpha = 0.25f)
-                                        c.isDark -> Color(0xFF10131C)
+                                        c.isDark -> Color(0xFF000000)
                                         else -> c.chip
-                                    }
-                                    val borderCol = when {
-                                        isLocked -> c.accent
-                                        isArmed -> c.accent.copy(alpha = 0.75f)
-                                        else -> c.border.copy(alpha = 0.55f)
                                     }
                                     val fg = when {
                                         isLocked -> Color.White
                                         isArmed -> c.accent
                                         else -> c.textPrimary
                                     }
-                                    Surface(
-                                        shape = RoundedCornerShape(7.dp),
-                                        color = bg,
-                                        border = BorderStroke(1.dp, borderCol),
+                                    Box(
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(34.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(bg)
                                             .pressScaleAnimation(pressedScale = 0.92f)
                                             .clickable {
                                                 nativeViewRef?.resetScrollToBottom()
@@ -556,34 +624,33 @@ fun FullTerminalScreen(
                                                     }
                                                     else -> onExtraKey(keySpec.id)
                                                 }
-                                            }
+                                            },
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            if (keySpec.isArrow) {
-                                                val arrowRes = when (keySpec.id) {
-                                                    "UP" -> R.drawable.ic_arrow_up
-                                                    "DOWN" -> R.drawable.ic_arrow_down
-                                                    "LEFT" -> R.drawable.ic_arrow_left
-                                                    else -> R.drawable.ic_arrow_right
-                                                }
-                                                CodeGramSvgIcon(
-                                                    resId = arrowRes,
-                                                    contentDescription = keySpec.id,
-                                                    size = 15.dp,
-                                                    tint = fg
-                                                )
-                                            } else {
-                                                Text(
-                                                    text = if (isLocked && (keySpec.id == "CTRL" || keySpec.id == "ALT")) {
-                                                        "${keySpec.label}*"
-                                                    } else keySpec.label,
-                                                    color = fg,
-                                                    fontSize = if (keySpec.label.length >= 4) 10.sp else 12.5.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontWeight = if (modState.isActive) FontWeight.Bold else FontWeight.Medium,
-                                                    maxLines = 1
-                                                )
+                                        if (keySpec.isArrow) {
+                                            val arrowRes = when (keySpec.id) {
+                                                "UP" -> R.drawable.ic_arrow_up
+                                                "DOWN" -> R.drawable.ic_arrow_down
+                                                "LEFT" -> R.drawable.ic_arrow_left
+                                                else -> R.drawable.ic_arrow_right
                                             }
+                                            CodeGramSvgIcon(
+                                                resId = arrowRes,
+                                                contentDescription = keySpec.id,
+                                                size = 15.dp,
+                                                tint = fg
+                                            )
+                                        } else {
+                                            Text(
+                                                text = if (isLocked && (keySpec.id == "CTRL" || keySpec.id == "ALT")) {
+                                                    "${keySpec.label}*"
+                                                } else keySpec.label,
+                                                color = fg,
+                                                fontSize = if (keySpec.label.length >= 4) 10.sp else 12.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = if (modState.isActive) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1
+                                            )
                                         }
                                     }
                                 }
@@ -591,7 +658,7 @@ fun FullTerminalScreen(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(3.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -600,8 +667,8 @@ fun FullTerminalScreen(
                         val active = pagerState.currentPage == idx
                         Box(
                             modifier = Modifier
-                                .height(4.dp)
-                                .width(if (active) 16.dp else 6.dp)
+                                .height(3.dp)
+                                .width(if (active) 14.dp else 5.dp)
                                 .clip(RoundedCornerShape(2.dp))
                                 .background(if (active) c.accent else c.borderStrong)
                         )
@@ -641,6 +708,65 @@ fun FullTerminalScreen(
 }
 
 @Composable
+private fun TermuxDrawerButton(
+    label: String,
+    accent: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (accent) c.accent else (if (c.isDark) Color(0xFF141822) else c.chip),
+        border = BorderStroke(1.dp, if (accent) c.accent else c.border),
+        modifier = modifier
+            .height(38.dp)
+            .pressScaleAnimation(pressedScale = 0.95f)
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = if (accent) Color.White else c.textPrimary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun TermuxDrawerMiniAction(
+    label: String,
+    highlight: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (highlight) c.accent.copy(alpha = 0.16f) else (if (c.isDark) Color(0xFF10131C) else c.chip),
+        border = BorderStroke(1.dp, if (highlight) c.accent.copy(alpha = 0.55f) else c.border.copy(alpha = 0.6f)),
+        modifier = modifier
+            .height(32.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = if (highlight) c.accent else c.textPrimary,
+                fontSize = 10.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun SelectionActionChip(label: String, color: Color, onClick: () -> Unit) {
     Text(
         text = label,
@@ -650,6 +776,6 @@ private fun SelectionActionChip(label: String, color: Color, onClick: () -> Unit
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = 9.dp, vertical = 5.dp)
     )
 }
