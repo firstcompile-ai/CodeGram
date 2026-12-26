@@ -61,9 +61,11 @@ class PtyAuthManager(
         },
         probeAuthFn = { agentId ->
             val spec = AgentRegistry.specFor(agentId)
-            val (code, out) = runCatching {
+            val (code, out) = try {
                 launcher.runGuestCommand(spec.verifyCommand, inactivityTimeoutMs = 15_000L)
-            }.getOrDefault(-1 to "")
+            } catch (_: Exception) {
+                -1 to ""
+            }
             code == 0 && out.isNotBlank()
         }
     )
