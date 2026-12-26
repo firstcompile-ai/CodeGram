@@ -281,7 +281,9 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             attArr.put(
                 JSONObject()
                     .put("id", att.id)
+                    .put("name", att.displayName)
                     .put("display_name", att.displayName)
+                    .put("proot_path", att.guestPath)
                     .put("guest_path", att.guestPath)
                     .put("is_image", att.isImage)
                     .put("size_bytes", att.sizeBytes)

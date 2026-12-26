@@ -387,6 +387,12 @@ class MainActivity : FragmentActivity() {
                 ThemeMode.DARK -> true
             }
 
+            LaunchedEffect(effectiveDark) {
+                val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = !effectiveDark
+                controller.isAppearanceLightNavigationBars = !effectiveDark
+            }
+
             LaunchedEffect(state.keepScreenAwake) {
                 if (state.keepScreenAwake) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

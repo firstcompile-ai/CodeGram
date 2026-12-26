@@ -17,6 +17,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,9 +51,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -413,7 +421,13 @@ fun ChatScreen(
                                     }
                                 ) {
                                     if (msg.role == "user") {
-                                        UserBubble(text = msg.content, onLongPress = { onMessageLongPress(msg) })
+                                        UserBubble(
+                                            text = msg.content,
+                                            attachments = msg.attachments,
+                                            onOpenImage = { att -> previewImageAttachment = att },
+                                            onOpenFile = onOpenFilePreview,
+                                            onLongPress = { onMessageLongPress(msg) }
+                                        )
                                     } else {
                                         AssistantTurnBlock(
                                             message = msg,
@@ -478,87 +492,104 @@ fun ChatScreen(
                     )
                 }
 
-                // Removable attachment preview strip (real image thumbnail + file chip + tap-to-preview)
+                // Composer Pending Tray (72dp x 72dp real thumbnails decoded on Dispatchers.IO)
                 if (attachments.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         attachments.forEach { att ->
-                            val thumbBmp = remember(att.hostPath) {
-                                if (att.isImage && att.hostPath.isNotBlank()) {
-                                    runCatching {
-                                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
-                                        android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
-                                    }.getOrNull()
-                                } else null
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = c.card,
-                                border = BorderStroke(1.dp, c.borderStrong),
-                                modifier = Modifier.clickable {
-                                    if (att.isImage) previewImageAttachment = att else onOpenFilePreview(att.guestPath)
+                            if (att.isImage) {
+                                val thumbBmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
+                                    value = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            if (att.hostPath.isBlank()) return@runCatching null
+                                            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
+                                            android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
+                                        }.getOrNull()
+                                    }
                                 }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (thumbBmp != null) {
-                                        Image(
-                                            bitmap = thumbBmp,
-                                            contentDescription = att.displayName,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                        )
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(c.chip),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            CodeGramSvgIcon(
-                                                resId = if (att.isImage) R.drawable.ic_photo else R.drawable.ic_file_code,
-                                                contentDescription = null,
-                                                size = 16.dp,
-                                                tint = c.accent
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column {
-                                        Text(
-                                            text = att.displayName,
-                                            color = c.textPrimary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.widthIn(max = 130.dp)
-                                        )
-                                        val sizeTxt = att.formattedSize()
-                                        if (sizeTxt.isNotBlank()) {
-                                            Text(text = sizeTxt, color = c.textMuted, fontSize = 10.sp)
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    CodeGramSvgIcon(
-                                        resId = R.drawable.ic_close,
-                                        contentDescription = "Remove attachment",
-                                        size = 15.dp,
-                                        tint = c.textMuted,
+                                Box(modifier = Modifier.size(72.dp)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = c.card,
+                                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
                                         modifier = Modifier
-                                            .clickable { onRemoveAttachment(att.id) }
-                                            .padding(2.dp)
-                                    )
+                                            .fillMaxSize()
+                                            .sapphireCardShimmer(cornerRadius = 14.dp)
+                                            .clickable { previewImageAttachment = att }
+                                    ) {
+                                        if (thumbBmp != null) {
+                                            Image(
+                                                bitmap = thumbBmp!!,
+                                                contentDescription = att.displayName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                CodeGramSvgIcon(R.drawable.ic_photo, null, size = 22.dp, tint = c.accent)
+                                            }
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(4.dp)
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.72f))
+                                            .clickable { onRemoveAttachment(att.id) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CodeGramSvgIcon(R.drawable.ic_close, "Remove attachment", size = 12.dp, tint = Color.White)
+                                    }
+                                }
+                            } else {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = c.card,
+                                    border = BorderStroke(1.dp, c.borderStrong),
+                                    modifier = Modifier
+                                        .sapphireCardShimmer(cornerRadius = 14.dp)
+                                        .clickable { onOpenFilePreview(att.guestPath) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 18.dp, tint = c.accent)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column {
+                                            Text(
+                                                text = att.displayName,
+                                                color = c.textPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.widthIn(max = 130.dp)
+                                            )
+                                            val sizeTxt = att.formattedSize()
+                                            if (sizeTxt.isNotBlank()) {
+                                                Text(text = sizeTxt, color = c.textMuted, fontSize = 10.sp)
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_close,
+                                            contentDescription = "Remove attachment",
+                                            size = 15.dp,
+                                            tint = c.textMuted,
+                                            modifier = Modifier
+                                                .clickable { onRemoveAttachment(att.id) }
+                                                .padding(2.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -818,32 +849,112 @@ fun ChatScreen(
         }
 
         previewImageAttachment?.let { att ->
-            androidx.compose.ui.window.Dialog(onDismissRequest = { previewImageAttachment = null }) {
-                val fullBmp = remember(att.hostPath) {
-                    runCatching { android.graphics.BitmapFactory.decodeFile(att.hostPath)?.asImageBitmap() }.getOrNull()
+            val ctx = LocalContext.current
+            var zoom by remember(att.id) { mutableFloatStateOf(1f) }
+            var panX by remember(att.id) { mutableFloatStateOf(0f) }
+            var panY by remember(att.id) { mutableFloatStateOf(0f) }
+            val fullBmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (att.hostPath.isBlank()) return@runCatching null
+                        android.graphics.BitmapFactory.decodeFile(att.hostPath)?.asImageBitmap()
+                    }.getOrNull()
                 }
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = Color.Black,
-                    border = BorderStroke(1.dp, c.borderStrong),
-                    modifier = Modifier.fillMaxWidth()
+            }
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { previewImageAttachment = null },
+                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(att.displayName, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            IconButton(onClick = { previewImageAttachment = null }) {
-                                CodeGramSvgIcon(R.drawable.ic_close, "Close preview", size = 18.dp, tint = Color.White)
-                            }
+                    if (fullBmp != null) {
+                        Image(
+                            bitmap = fullBmp!!,
+                            contentDescription = att.displayName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(att.id) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            if (zoom > 1.2f) {
+                                                zoom = 1f; panX = 0f; panY = 0f
+                                            } else {
+                                                zoom = 2.5f
+                                            }
+                                        }
+                                    )
+                                }
+                                .pointerInput(att.id) {
+                                    detectTransformGestures { _, pan, gestureZoom, _ ->
+                                        val nextZoom = (zoom * gestureZoom).coerceIn(1f, 5f)
+                                        zoom = nextZoom
+                                        if (nextZoom > 1f) {
+                                            panX += pan.x
+                                            panY += pan.y
+                                        } else {
+                                            panX = 0f; panY = 0f
+                                        }
+                                    }
+                                }
+                                .graphicsLayer {
+                                    scaleX = zoom
+                                    scaleY = zoom
+                                    translationX = panX
+                                    translationY = panY
+                                }
+                        )
+                    } else {
+                        Text(
+                            "Preview unavailable",
+                            color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 14.sp,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.6f))
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .align(Alignment.TopCenter),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(att.displayName, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val sz = att.formattedSize()
+                            if (sz.isNotBlank()) Text(sz, color = Color.White.copy(alpha = 0.7f), fontSize = 11.5.sp)
                         }
-                        if (fullBmp != null) {
-                            Image(
-                                bitmap = fullBmp,
-                                contentDescription = att.displayName,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
-                            )
-                        } else {
-                            Text("Preview unavailable", color = c.textMuted, fontSize = 13.sp, modifier = Modifier.padding(24.dp))
+                        IconButton(
+                            onClick = {
+                                runCatching {
+                                    val file = java.io.File(att.hostPath)
+                                    val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+                                    val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                        type = att.mimeType.ifBlank { "image/*" }
+                                        putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    ctx.startActivity(android.content.Intent.createChooser(share, "Share image"))
+                                }
+                            }
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_share, "Share image", size = 20.dp, tint = Color.White)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.16f))
+                                .clickable { previewImageAttachment = null },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_close, "Close preview", size = 16.dp, tint = Color.White)
                         }
                     }
                 }
@@ -915,28 +1026,130 @@ fun ChatScreen(
 @Composable
 private fun UserBubble(
     text: String,
+    attachments: List<ChatAttachment> = emptyList(),
+    onOpenImage: (ChatAttachment) -> Unit = {},
+    onOpenFile: (String) -> Unit = {},
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    Row(
+    val imageAtts = attachments.filter { it.isImage }
+    val fileAtts = attachments.filterNot { it.isImage }
+
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = if (c.isDark) Color(0xFF1A2136) else c.userBubble,
-            border = BorderStroke(1.dp, if (c.isDark) Color(0xFF2A3554) else c.border),
-            modifier = Modifier
-                .widthIn(max = 300.dp)
-                .combinedClickable(onClick = {}, onLongClick = onLongPress)
-        ) {
-            Text(
-                text = text,
-                color = c.textPrimary,
-                fontSize = 15.sp,
-                lineHeight = 22.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-            )
+        if (imageAtts.size == 1) {
+            val att = imageAtts.first()
+            val bmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (att.hostPath.isBlank()) return@runCatching null
+                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
+                        android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
+                    }.getOrNull()
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = c.card,
+                border = BorderStroke(1.dp, c.borderStrong),
+                modifier = Modifier
+                    .widthIn(max = 220.dp)
+                    .combinedClickable(onClick = { onOpenImage(att) }, onLongClick = onLongPress)
+            ) {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp!!,
+                        contentDescription = att.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(width = 220.dp, height = 180.dp)
+                    )
+                } else {
+                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CodeGramSvgIcon(R.drawable.ic_photo, null, size = 18.dp, tint = c.accent)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(att.displayName, color = c.textPrimary, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        } else if (imageAtts.size >= 2) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp), horizontalAlignment = Alignment.End) {
+                imageAtts.chunked(2).forEach { rowItems ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        rowItems.forEach { att ->
+                            val bmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
+                                value = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        if (att.hostPath.isBlank()) return@runCatching null
+                                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
+                                        android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
+                                    }.getOrNull()
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = c.card,
+                                border = BorderStroke(1.dp, c.borderStrong),
+                                modifier = Modifier
+                                    .size(106.dp)
+                                    .clickable { onOpenImage(att) }
+                            ) {
+                                if (bmp != null) {
+                                    Image(bitmap = bmp!!, contentDescription = att.displayName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                } else {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        CodeGramSvgIcon(R.drawable.ic_photo, null, size = 22.dp, tint = c.accent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fileAtts.forEach { att ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (c.isDark) Color(0xFF1A2136) else c.userBubble,
+                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF2A3554) else c.border),
+                modifier = Modifier.clickable { onOpenFile(att.guestPath) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 16.dp, tint = c.accent)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(att.displayName, color = c.textPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val sz = att.formattedSize()
+                    if (sz.isNotBlank()) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(sz, color = c.textMuted, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        if (text.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (c.isDark) Color(0xFF1A2136) else c.userBubble,
+                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF2A3554) else c.border),
+                modifier = Modifier
+                    .widthIn(max = 300.dp)
+                    .combinedClickable(onClick = {}, onLongClick = onLongPress)
+            ) {
+                Text(
+                    text = text,
+                    color = c.textPrimary,
+                    fontSize = 15.sp,
+                    lineHeight = 22.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                )
+            }
         }
     }
 }

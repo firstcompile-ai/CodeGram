@@ -688,17 +688,18 @@ def build_effective_prompt(prompt: str, system_prompt: str, attachments: list[di
     if system_prompt.strip():
         parts.append(f"[Internal System Engine]\n{system_prompt.strip()}\n[/Internal System Engine]")
     if attachments:
-        lines = ["[Attached Workspace Files]"]
+        lines = ["[Attached Files On Disk]"]
         for att in attachments:
             if not isinstance(att, dict):
                 continue
-            gp = str(att.get("guest_path", "")).strip()
-            name = str(att.get("display_name", "")).strip()
+            gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
+            if not gp or gp.startswith("content://"):
+                continue
+            name = str(att.get("display_name") or att.get("name") or os.path.basename(gp)).strip()
             kind = "image" if att.get("is_image") else "file"
             size_b = int(att.get("size_bytes", 0) or 0)
-            if gp:
-                lines.append(f"- ({kind}, {size_b} bytes) {name}: {gp}")
-        lines.append("[/Attached Workspace Files]")
+            lines.append(f"[Attached {kind} file on disk: {gp} ({name}, {size_b} bytes)]")
+        lines.append("[/Attached Files On Disk]")
         parts.append("\n".join(lines))
     parts.append(prompt)
     return "\n\n".join(p for p in parts if p)
@@ -791,18 +792,24 @@ def execute_chat(msg: dict) -> None:
     effective_prompt = build_effective_prompt(prompt, system_prompt, attachments)
     started_at = time.monotonic()
     cmd = adapter.build_command(binary, effective_prompt, workspace, model_id=model_id, effort=effort)
-    # Forward image/file flags natively when the installed CLI declares support
+    # Forward verified PRoot image/file flags natively when supported (NEVER content:// URIs)
     if attachments:
         for att in attachments:
             if not isinstance(att, dict):
                 continue
-            gp = str(att.get("guest_path", "")).strip()
-            if not gp or not os.path.isfile(gp):
+            gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
+            if not gp or gp.startswith("content://") or not os.path.isfile(gp) or os.path.getsize(gp) <= 0:
                 continue
-            if att.get("is_image") and cli_supports_flag(binary, "--image"):
-                cmd.extend(["--image", gp])
-            elif not att.get("is_image") and cli_supports_flag(binary, "--file"):
-                cmd.extend(["--file", gp])
+            if att.get("is_image"):
+                for flag in ("--image", "--attach"):
+                    if cli_supports_flag(binary, flag):
+                        cmd.extend([flag, gp])
+                        break
+            else:
+                for flag in ("--file", "-f", "--attach"):
+                    if cli_supports_flag(binary, flag):
+                        cmd.extend([flag, gp])
+                        break
     env = build_agent_env()
     step_tracker: dict[str, float] = {}
     usage_state = {

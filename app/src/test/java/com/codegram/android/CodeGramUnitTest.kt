@@ -656,11 +656,84 @@ class CodeGramUnitTest {
         assertTrue(motionSrc.contains("fun Modifier.sapphireTextShimmer("))
         assertTrue(motionSrc.contains("fun Modifier.sapphireComposerPulseBorder("))
         assertTrue(motionSrc.contains("fun Modifier.bouncyPressScale("))
-        assertFalse(resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText().contains("Shimmer"))
+        assertFalse(resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText().contains("\"Shimmer", ignoreCase = true))
+        assertFalse(resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText().contains("Toggle shimmer", ignoreCase = true))
 
         // LOCKED_WORKING_FEATURES.md updated
         val lockDoc = File("../LOCKED_WORKING_FEATURES.md").takeIf { it.exists() } ?: File("LOCKED_WORKING_FEATURES.md")
         assertTrue(lockDoc.readText().contains("Midnight Sapphire Glass Shimmer & Bouncy Spring Motion System"))
+    }
+
+    @Test
+    fun messageAttachments_persistInSqliteAndReloadWithoutFakeCaptionText() {
+        val sample = listOf(
+            com.codegram.android.data.ChatAttachment(
+                id = "att-1",
+                displayName = "screen.png",
+                guestPath = "/root/.codegram_uploads/abcd1234_screen.png",
+                isImage = true,
+                sizeBytes = 42_500L,
+                hostPath = "/data/user/0/com.codegram.android/files/linux_runtime/rootfs/root/.codegram_uploads/abcd1234_screen.png",
+                mimeType = "image/png",
+                width = 1080,
+                height = 2400
+            )
+        )
+
+        val encoded = com.codegram.android.data.CodeGramDatabase.encodeAttachments(sample)
+        val decoded = com.codegram.android.data.CodeGramDatabase.decodeAttachments(encoded)
+        assertEquals(1, decoded.size)
+        assertEquals("att-1", decoded[0].id)
+        assertEquals("screen.png", decoded[0].displayName)
+        assertEquals("/root/.codegram_uploads/abcd1234_screen.png", decoded[0].prootPath)
+        assertEquals(42_500L, decoded[0].sizeBytes)
+        assertTrue(decoded[0].isImage)
+        assertEquals("image/png", decoded[0].mimeType)
+        assertEquals(1080, decoded[0].width)
+        assertEquals(2400, decoded[0].height)
+
+        // DB_VERSION >= 3 with non-destructive attachments_json migration
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(com.codegram.android.data.CodeGramDatabase.DB_VERSION >= 3)
+        assertTrue(dbSrc.contains("attachments_json TEXT NOT NULL DEFAULT '[]'"))
+        assertTrue(dbSrc.contains("ALTER TABLE \$TABLE_MESSAGES ADD COLUMN attachments_json"))
+
+        // CodeGramApp keeps visible user message content clean (never "Inspect the attached image(s).")
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        val sendBlock = appSrc.substringAfter("fun sendCodingPrompt(").substringBefore("fun requestModelDiscovery(")
+        assertTrue(sendBlock.contains("content = trimmed"))
+        assertTrue(sendBlock.contains("attachments = attachments"))
+        assertTrue(appSrc.contains("root/.codegram_uploads"))
+
+        // Light Mode status bar icon sync in MainActivity
+        val mainSrc = resolveSource("com/codegram/android/MainActivity.kt").readText()
+        assertTrue(mainSrc.contains("isAppearanceLightStatusBars = !effectiveDark"))
+        assertTrue(mainSrc.contains("isAppearanceLightNavigationBars = !effectiveDark"))
+
+        // Full-screen zoomable viewer + Share via FileProvider in ChatScreen
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("detectTransformGestures"))
+        assertTrue(chatSrc.contains("detectTapGestures"))
+        assertTrue(chatSrc.contains("Share image"))
+        val filePathsXml = (File("src/main/res/xml/file_paths.xml").takeIf { it.exists() }
+            ?: File("app/src/main/res/xml/file_paths.xml")).readText()
+        assertTrue(filePathsXml.contains("linux_runtime/rootfs/root/.codegram_uploads/"))
+    }
+
+    @Test
+    fun runnerAttachmentPayload_passesVerifiedProotPathsNotContentUris() {
+        val bridgeSrc = resolveSource("com/codegram/android/pty/StdioAgentBridge.kt").readText()
+        assertTrue(bridgeSrc.contains("\"proot_path\""))
+        assertTrue(bridgeSrc.contains("\"mime_type\""))
+
+        val runnerFile = File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")
+        val runnerSrc = runnerFile.readText()
+        assertTrue(runnerSrc.contains("startswith(\"content://\")"))
+        assertTrue(runnerSrc.contains("os.path.isfile(gp)"))
+        assertTrue(runnerSrc.contains("[Attached {kind} file on disk:"))
+        assertTrue(runnerSrc.contains("\"--image\", \"--attach\""))
+        assertTrue(runnerSrc.contains("\"--file\", \"-f\", \"--attach\""))
     }
 
     @Test

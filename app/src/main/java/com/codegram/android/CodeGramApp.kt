@@ -449,7 +449,8 @@ class CodeGramApp : Application() {
         ForegroundRuntimeService.start(this, acquireWakeLock = true)
         currentCodingAgentId = agentId
 
-        val cleanPromptText = trimmed.ifBlank {
+        // Keep UI bubble text clean: empty string when user sends image/file with no caption.
+        val cliPromptText = trimmed.ifBlank {
             if (attachments.any { it.isImage }) "Inspect the attached image(s)." else "Inspect the attached file(s)."
         }
 
@@ -464,8 +465,9 @@ class CodeGramApp : Application() {
             id = userMsgId,
             conversationId = convId,
             role = "user",
-            content = cleanPromptText,
-            createdAt = now
+            content = trimmed,
+            createdAt = now,
+            attachments = attachments
         )
         val assistantMsg = ChatMessage(
             id = assistantId,
@@ -480,7 +482,7 @@ class CodeGramApp : Application() {
         val selectedEffort = settings.selectedEffortLevel
         currentCodingAgentId = agentId
         currentTurnModelId = selectedModel
-        currentTurnPromptChars = cleanPromptText.length
+        currentTurnPromptChars = cliPromptText.length
         turnReceivedUsageEvent = false
 
         _activeConversationId.value = convId
@@ -533,7 +535,7 @@ class CodeGramApp : Application() {
                 sessionId = convId,
                 agentId = agentId,
                 workspace = workspace,
-                prompt = cleanPromptText,
+                prompt = cliPromptText,
                 turnId = turnId,
                 policy = settings.approvalPolicy,
                 modelId = selectedModel,
@@ -703,31 +705,83 @@ class CodeGramApp : Application() {
         }
     }
 
-    // --- Attachments (.codegram_attachments/) ---
+    // --- Persistent Multimodal Uploads (<rootfs>/root/.codegram_uploads/) ---
 
     fun copyAttachmentToWorkspace(uri: Uri, rawName: String, isImage: Boolean): ChatAttachment? {
         return runCatching {
-            val activeGuest = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
-            val activeHost = prootLauncher.resolveHostFile(activeGuest) ?: prootLauncher.workspaceDir
-            val attachDir = File(activeHost, ".codegram_attachments").apply { mkdirs() }
-            val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
-                if (isImage) "screenshot_${System.currentTimeMillis()}.png" else "file_${System.currentTimeMillis()}"
+            val uploadsDir = File(prootLauncher.rootfsDir, "root/.codegram_uploads").apply { mkdirs() }
+            val safeBase = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
+                if (isImage) "photo_${System.currentTimeMillis()}.jpg" else "file_${System.currentTimeMillis()}"
             }
-            val destFile = File(attachDir, safeName)
-            contentResolver.openInputStream(uri)?.use { input ->
-                destFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
+            val attId = UUID.randomUUID().toString()
+            val storedName = "${attId.take(8)}_$safeBase"
+            val destFile = File(uploadsDir, storedName)
             val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
-            val guestBase = activeGuest.trimEnd('/')
+                .ifBlank { if (isImage) "image/jpeg" else "application/octet-stream" }
+
+            var imgW = 0
+            var imgH = 0
+            if (isImage) {
+                val rawBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+                if (rawBytes.isEmpty()) return null
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                var sample = 1
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxDim / sample > 2048) sample *= 2
+                val decoded = android.graphics.BitmapFactory.decodeByteArray(
+                    rawBytes,
+                    0,
+                    rawBytes.size,
+                    android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                )
+                if (decoded != null) {
+                    val rotation = runCatching {
+                        val exif = android.media.ExifInterface(java.io.ByteArrayInputStream(rawBytes))
+                        when (exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)) {
+                            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                            else -> 0f
+                        }
+                    }.getOrDefault(0f)
+                    val finalBmp = if (rotation != 0f) {
+                        val mat = android.graphics.Matrix().apply { postRotate(rotation) }
+                        android.graphics.Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, mat, true)
+                    } else decoded
+                    imgW = finalBmp.width
+                    imgH = finalBmp.height
+                    val compressFmt = if (safeBase.lowercase().endsWith(".png")) {
+                        android.graphics.Bitmap.CompressFormat.PNG
+                    } else {
+                        android.graphics.Bitmap.CompressFormat.JPEG
+                    }
+                    destFile.outputStream().use { out -> finalBmp.compress(compressFmt, 90, out) }
+                    if (finalBmp !== decoded) finalBmp.recycle()
+                    decoded.recycle()
+                } else {
+                    destFile.writeBytes(rawBytes)
+                }
+            } else {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    destFile.outputStream().use { output -> input.copyTo(output) }
+                } ?: return null
+            }
+
+            if (!destFile.exists() || destFile.length() <= 0L) return null
             ChatAttachment(
-                id = UUID.randomUUID().toString(),
-                displayName = safeName,
-                guestPath = "$guestBase/.codegram_attachments/$safeName",
+                id = attId,
+                displayName = safeBase,
+                guestPath = "/root/.codegram_uploads/$storedName",
                 isImage = isImage,
                 sizeBytes = destFile.length(),
                 hostPath = destFile.absolutePath,
-                mimeType = mime
+                mimeType = mime,
+                width = imgW,
+                height = imgH
             )
+        }.onFailure {
+            _runtimeToast.value = "Failed to stage attachment"
         }.getOrNull()
     }
 

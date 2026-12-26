@@ -689,7 +689,8 @@ data class ChatMessage(
     val toolSteps: List<ToolStep> = emptyList(),
     val diffs: List<FileDiff> = emptyList(),
     val shadowGitRef: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val attachments: List<ChatAttachment> = emptyList()
 ) {
     val hasFileChanges: Boolean get() = diffs.isNotEmpty()
     val changedFileCount: Int get() = diffs.size
@@ -764,8 +765,13 @@ data class ChatAttachment(
     val isImage: Boolean,
     val sizeBytes: Long = 0L,
     val hostPath: String = "",
-    val mimeType: String = ""
+    val mimeType: String = "",
+    val width: Int = 0,
+    val height: Int = 0
 ) {
+    val prootPath: String get() = guestPath
+    val localFilePath: String get() = hostPath
+
     fun formattedSize(): String {
         if (sizeBytes <= 0L) return ""
         return when {

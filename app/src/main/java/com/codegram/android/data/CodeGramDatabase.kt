@@ -15,13 +15,56 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         const val DB_NAME = "codegram.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
 
         private const val TABLE_CONVERSATIONS = "conversations"
         private const val TABLE_MESSAGES = "messages"
         private const val TABLE_INSTALLED_AGENTS = "installed_agents"
         private const val TABLE_APPROVAL_RULES = "approval_rules"
         private const val TABLE_AGENT_USAGE = "agent_usage"
+
+        fun encodeAttachments(list: List<ChatAttachment>): String {
+            val arr = JSONArray()
+            for (att in list) {
+                arr.put(
+                    JSONObject().apply {
+                        put("id", att.id)
+                        put("display_name", att.displayName)
+                        put("proot_path", att.guestPath)
+                        put("local_file_path", att.hostPath)
+                        put("mime_type", att.mimeType)
+                        put("size_bytes", att.sizeBytes)
+                        put("is_image", att.isImage)
+                        put("width", att.width)
+                        put("height", att.height)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+
+        fun decodeAttachments(json: String): List<ChatAttachment> {
+            if (json.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(json)
+                List(arr.length()) { idx ->
+                    val o = arr.getJSONObject(idx)
+                    ChatAttachment(
+                        id = o.optString("id"),
+                        displayName = o.optString("display_name"),
+                        guestPath = o.optString("proot_path", o.optString("guest_path")),
+                        isImage = o.optBoolean("is_image", false),
+                        sizeBytes = o.optLong("size_bytes", 0L),
+                        hostPath = o.optString("local_file_path", o.optString("host_path")),
+                        mimeType = o.optString("mime_type", ""),
+                        width = o.optInt("width", 0),
+                        height = o.optInt("height", 0)
+                    )
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -55,6 +98,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 tool_steps_json TEXT NOT NULL DEFAULT '[]',
                 diffs_json TEXT NOT NULL DEFAULT '[]',
                 shadow_git_ref TEXT NOT NULL DEFAULT '',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY(conversation_id) REFERENCES $TABLE_CONVERSATIONS(id) ON DELETE CASCADE
             )
@@ -109,12 +153,18 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
         }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
+        }
         ensureUsageTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
         }
         ensureUsageTable(db)
     }
@@ -308,7 +358,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessagesPage(conversationId: String, limit: Int = 60, offset: Int = 0): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             arrayOf(conversationId, limit.toString(), offset.toString())
         ).use { c ->
@@ -321,7 +371,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     toolSteps = decodeToolSteps(c.getString(4)),
                     diffs = decodeDiffs(c.getString(5)),
                     shadowGitRef = c.getString(6),
-                    createdAt = c.getLong(7)
+                    createdAt = c.getLong(7),
+                    attachments = decodeAttachments(c.getString(8))
                 )
             }
         }
@@ -436,6 +487,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("tool_steps_json", encodeToolSteps(msg.toolSteps))
             put("diffs_json", encodeDiffs(msg.diffs))
             put("shadow_git_ref", msg.shadowGitRef)
+            put("attachments_json", encodeAttachments(msg.attachments))
             put("created_at", msg.createdAt)
         }
         val db = writableDatabase
@@ -448,7 +500,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessages(conversationId: String): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
             arrayOf(conversationId)
         ).use { c ->
@@ -461,7 +513,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     toolSteps = decodeToolSteps(c.getString(4)),
                     diffs = decodeDiffs(c.getString(5)),
                     shadowGitRef = c.getString(6),
-                    createdAt = c.getLong(7)
+                    createdAt = c.getLong(7),
+                    attachments = decodeAttachments(c.getString(8))
                 )
             }
         }
