@@ -870,7 +870,7 @@ class MainActivity : FragmentActivity() {
                             onBrowseDir = { viewModel.browseFilesDir(it) },
                             onRefreshDir = { viewModel.browseFilesDir(state.filesBrowseDir) },
                             onCreateFile = { viewModel.createWorkspaceFile(it) },
-                            onCreateFolder = { viewModel.createWorkspaceFolder(it) },
+                            onCreateFolder = { viewModel.createExplorerFolder(it) },
                             onRenameEntry = { entry, name -> viewModel.renameWorkspaceEntry(entry, name) },
                             onDeleteEntry = { entry -> viewModel.deleteWorkspaceEntry(entry) },
                             onSearchQueryChange = { viewModel.updateRgSearchQuery(it) },

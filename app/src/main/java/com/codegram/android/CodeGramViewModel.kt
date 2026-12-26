@@ -661,7 +661,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun createWorkspaceFolder(name: String) {
+    fun createExplorerFolder(name: String) {
         val dir = _uiState.value.filesBrowseDir
         viewModelScope.launch(Dispatchers.IO) {
             com.codegram.android.workspace.WorkspaceFileManager.createFolder(launcher, dir, name)
