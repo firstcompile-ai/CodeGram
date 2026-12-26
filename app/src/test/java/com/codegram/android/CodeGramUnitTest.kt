@@ -2843,7 +2843,7 @@ class CodeGramUnitTest {
         assertTrue(ext.shouldShowImagePlaceholder(runningImgMsg, isStreaming = true))
         assertFalse(ext.shouldShowImagePlaceholder(runningImgMsg, isStreaming = false))
         val doneImgMsg = runningImgMsg.copy(
-            attachments = listOf(ChatAttachment("a1", "car.png", "/root/.codegram_generated_images/car.png", isImage = true, hostPath = "/files/generated_images/car.png"))
+            attachments = listOf(com.codegram.android.data.ChatAttachment("a1", "car.png", "/root/.codegram_generated_images/car.png", isImage = true, hostPath = "/files/generated_images/car.png"))
         )
         assertFalse(ext.shouldShowImagePlaceholder(doneImgMsg, isStreaming = true))
 
