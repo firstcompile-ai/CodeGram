@@ -68,8 +68,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -189,6 +191,7 @@ fun ChatScreen(
     pendingApprovalSlot: @Composable () -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
+    val haptics = LocalHapticFeedback.current
     val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
     val listState = rememberLazyListState()
 
@@ -197,6 +200,7 @@ fun ChatScreen(
     var showMentionsSheet by remember { mutableStateOf(false) }
     var showActionsSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var showPermissionsMenu by remember { mutableStateOf(false) }
     var showProjectPillPopup by remember { mutableStateOf(false) }
     var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var overflowExpanded by remember { mutableStateOf(false) }
@@ -283,7 +287,12 @@ fun ChatScreen(
                             )
                         }
                         }
-                        IconButton(onClick = onNewChat) {
+                        IconButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onNewChat()
+                            }
+                        ) {
                             CodeGramSvgIcon(R.drawable.ic_new_chat, "New chat", size = 22.dp, tint = c.textPrimary)
                         }
                     }
@@ -624,36 +633,9 @@ fun ChatScreen(
                             )
                         }
                     }
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    val isTurbo = approvalPolicy == ApprovalPolicy.AUTO
-                    val modeColor = if (isTurbo) Color(0xFFF59E0B) else c.accent
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = modeColor.copy(alpha = if (c.isDark) 0.14f else 0.12f),
-                        border = BorderStroke(1.dp, modeColor.copy(alpha = 0.55f)),
-                        modifier = Modifier
-                            .pressScaleAnimation(pressedScale = 0.95f)
-                            .clickable(onClick = onToggleApprovalPolicy)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (isTurbo) "Turbo" else "Ask",
-                                color = modeColor,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                        }
-                    }
                 }
 
                 // 2-Row Rounded OLED Composer Card (#161820, 24.dp corners, #242A3A border)
-                // STRICTLY NO Permission/Shield icon anywhere inside the composer.
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = if (c.isDark) Color(0xFF161820) else c.composer,
@@ -751,6 +733,91 @@ fun ChatScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                }
+                            }
+
+                            // Sleek Permissions Shield SVG icon directly left of Mic
+                            val isTurboMode = approvalPolicy == ApprovalPolicy.AUTO
+                            val shieldTint = if (isTurboMode) Color(0xFFF59E0B) else c.textMuted
+                            val shieldIcon = if (isTurboMode) {
+                                R.drawable.ic_permission_shield_turbo
+                            } else {
+                                R.drawable.ic_permission_shield
+                            }
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .pressScaleAnimation(pressedScale = 0.90f)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            showPermissionsMenu = true
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CodeGramSvgIcon(
+                                        resId = shieldIcon,
+                                        contentDescription = if (isTurboMode) "Permissions: Turbo" else "Permissions: Request review",
+                                        size = 20.dp,
+                                        tint = shieldTint
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showPermissionsMenu,
+                                    onDismissRequest = { showPermissionsMenu = false },
+                                    containerColor = if (c.isDark) Color(0xFF141925) else c.card
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_permission_shield,
+                                                    contentDescription = null,
+                                                    size = 16.dp,
+                                                    tint = if (!isTurboMode) c.accent else c.textMuted
+                                                )
+                                                Text(
+                                                    text = "Request review",
+                                                    color = if (!isTurboMode) c.accent else c.textPrimary,
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = if (!isTurboMode) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            showPermissionsMenu = false
+                                            if (isTurboMode) onToggleApprovalPolicy()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_permission_shield_turbo,
+                                                    contentDescription = null,
+                                                    size = 16.dp,
+                                                    tint = if (isTurboMode) Color(0xFFF59E0B) else c.textMuted
+                                                )
+                                                Text(
+                                                    text = "Turbo",
+                                                    color = if (isTurboMode) Color(0xFFF59E0B) else c.textPrimary,
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = if (isTurboMode) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            showPermissionsMenu = false
+                                            if (!isTurboMode) onToggleApprovalPolicy()
+                                        }
+                                    )
                                 }
                             }
 

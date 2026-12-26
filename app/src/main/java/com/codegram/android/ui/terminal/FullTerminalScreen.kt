@@ -3,7 +3,6 @@ package com.codegram.android.ui.terminal
 import android.content.Intent
 import android.net.Uri
 import android.view.KeyEvent
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -589,7 +588,6 @@ fun FullTerminalScreen(
                                     if (text.isNotEmpty()) {
                                         clipboard.setText(AnnotatedString(text))
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                     }
                                     nativeViewRef?.clearSelection()
                                 }
@@ -623,9 +621,7 @@ fun FullTerminalScreen(
                                     val fullText = if (tabId.isNotEmpty()) getCopyText(tabId) else ""
                                     val urls = TerminalSelectionHelper.extractUrls(fullText)
                                     nativeViewRef?.clearSelection()
-                                    if (urls.isEmpty()) {
-                                        Toast.makeText(context, "No URLs in terminal", Toast.LENGTH_SHORT).show()
-                                    } else {
+                                    if (urls.isNotEmpty()) {
                                         detectedUrls = urls
                                     }
                                 }
@@ -697,7 +693,7 @@ fun FullTerminalScreen(
                                                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                                                 }.onFailure {
                                                     clipboard.setText(AnnotatedString(url))
-                                                    Toast.makeText(context, "Copied URL", Toast.LENGTH_SHORT).show()
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 }
                                             }
                                     ) {

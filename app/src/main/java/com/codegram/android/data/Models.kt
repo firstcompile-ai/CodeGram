@@ -457,11 +457,16 @@ data class ModelOption(
 
 object GreetingFormatter {
     fun format(hourOfDay: Int, authenticatedName: String?): String {
-        val cleanName = authenticatedName?.trim()?.takeIf { it.isNotEmpty() }
+        val raw = authenticatedName?.trim()
+        val cleanName = raw?.takeIf {
+            it.isNotEmpty() &&
+                !it.equals("null", ignoreCase = true) &&
+                !it.equals("undefined", ignoreCase = true)
+        }
         return when (hourOfDay) {
-            in 4..11 -> if (cleanName != null) "Morning, $cleanName" else "Good morning"
-            in 12..16 -> if (cleanName != null) "Afternoon, $cleanName" else "Good afternoon"
-            else -> if (cleanName != null) "Evening, $cleanName" else "Good evening"
+            in 4..11 -> if (cleanName != null) "Good morning, $cleanName" else "Good morning"
+            in 12..16 -> if (cleanName != null) "Good afternoon, $cleanName" else "Good afternoon"
+            else -> if (cleanName != null) "Good evening, $cleanName" else "Good evening"
         }
     }
 }

@@ -309,7 +309,8 @@ class CodeGramUnitTest {
         assertFalse("ChatScreen must not contain dummy Fix error chip", chatSrc.contains("Fix error"))
         assertFalse("ChatScreen must not contain dummy Run tests chip", chatSrc.contains("Run tests"))
         assertFalse("ChatScreen must not render fake CG monogram badge", chatSrc.contains("CgMonogramBadge"))
-        assertFalse("ChatScreen composer must never render permission/shield icon", chatSrc.contains("ic_shield"))
+        assertTrue("ChatScreen composer must render sleek Permissions Shield SVG", chatSrc.contains("ic_permission_shield"))
+        assertFalse("Old floating Turbo text pill must be removed", chatSrc.contains("text = if (isTurbo) \"Turbo\" else \"Ask\""))
         assertTrue("ChatScreen must use ComposerPlusPopup", chatSrc.contains("ComposerPlusPopup"))
         assertTrue("ChatScreen must use SelectModelBottomSheet", chatSrc.contains("SelectModelBottomSheet"))
         assertTrue("ChatScreen must use CodeGramFloatingToast", chatSrc.contains("CodeGramFloatingToast"))
@@ -367,13 +368,34 @@ class CodeGramUnitTest {
 
     @Test
     fun flagshipFormatters_greetingProjectPillTimeContextAndModels() {
-        // Real greeting with no hardcoded fake name
+        // Real greeting with no hardcoded fake name and never outputs literal "null"/"undefined"
         assertEquals("Good morning", GreetingFormatter.format(8, null))
         assertEquals("Good afternoon", GreetingFormatter.format(14, "   "))
         assertEquals("Good evening", GreetingFormatter.format(21, ""))
-        assertEquals("Morning, Alice", GreetingFormatter.format(9, "Alice"))
-        assertEquals("Afternoon, Alice", GreetingFormatter.format(13, "Alice"))
-        assertEquals("Evening, Alice", GreetingFormatter.format(20, "Alice"))
+        assertEquals("Good afternoon", GreetingFormatter.format(14, "null"))
+        assertEquals("Good morning", GreetingFormatter.format(9, "NULL"))
+        assertEquals("Good evening", GreetingFormatter.format(20, "undefined"))
+        assertFalse(GreetingFormatter.format(14, "null").contains("null", ignoreCase = true))
+        assertEquals("Good morning, Alice", GreetingFormatter.format(9, "Alice"))
+        assertEquals("Good afternoon, Alice", GreetingFormatter.format(13, "Alice"))
+        assertEquals("Good evening, Alice", GreetingFormatter.format(20, "Alice"))
+
+        // Clean Square-with-Pencil ic_new_chat.xml (no broken dashed arcs)
+        val newChatSvg = File("src/main/res/drawable/ic_new_chat.xml").takeIf { it.exists() }
+            ?: File("app/src/main/res/drawable/ic_new_chat.xml")
+        val newChatXml = newChatSvg.readText()
+        assertFalse("ic_new_chat.xml must not use broken dotted arc", newChatXml.contains("Dotted circle arc"))
+        assertTrue(newChatXml.contains("M11,4H6"))
+
+        // Permissions Shield SVGs exist and toggle maps cleanly between ASK and AUTO
+        val shieldSvg = File("src/main/res/drawable/ic_permission_shield.xml").takeIf { it.exists() }
+            ?: File("app/src/main/res/drawable/ic_permission_shield.xml")
+        assertTrue(shieldSvg.exists())
+        val shieldTurboSvg = File("src/main/res/drawable/ic_permission_shield_turbo.xml").takeIf { it.exists() }
+            ?: File("app/src/main/res/drawable/ic_permission_shield_turbo.xml")
+        assertTrue(shieldTurboSvg.exists())
+        assertEquals(ApprovalPolicy.AUTO, ApprovalPolicy.fromValue("auto"))
+        assertEquals(ApprovalPolicy.ASK, ApprovalPolicy.fromValue("ask"))
 
         // Project pill formatting
         assertEquals("No project", ProjectPillFormatter.formatLabel("/root/workspace", ""))
@@ -985,9 +1007,10 @@ class CodeGramUnitTest {
         assertTrue(bridgeSrc.contains("\"plan\" ->"))
         assertTrue(bridgeSrc.contains("diffText = obj.optString(\"diff_text\", \"\")"))
 
-        // 4. ChatScreen shows Ask/Turbo chip OUTSIDE composer + single unified Reasoning/Activity card
+        // 4. ChatScreen shows sleek Permissions Shield SVG left of Mic + single unified Reasoning/Activity card
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
-        assertTrue(chatSrc.contains("if (isTurbo) \"Turbo\" else \"Ask\""))
+        assertTrue(chatSrc.contains("ic_permission_shield"))
+        assertTrue(chatSrc.contains("ic_permission_shield_turbo"))
         assertTrue(chatSrc.contains("UnifiedReasoningActivityCard"))
         val modelsSrc = resolveSource("com/codegram/android/data/Models.kt").readText()
         assertTrue(modelsSrc.contains("Thought for \$durText"))
