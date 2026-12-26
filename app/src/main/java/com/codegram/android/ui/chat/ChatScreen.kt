@@ -13,6 +13,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.material3.SnackbarDuration
@@ -175,6 +177,8 @@ fun ChatScreen(
     onOpenBranchPicker: () -> Unit = {},
     onOpenFilePreview: (String) -> Unit,
     onMessageLongPress: (ChatMessage) -> Unit,
+    onRegenerateMessage: (ChatMessage) -> Unit = {},
+    onDeleteImageAttachment: (String, String) -> Unit = { _, _ -> },
     onConversationMenuAction: (String) -> Unit,
     onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
     onOpenReviewChanges: () -> Unit = {},
@@ -473,6 +477,11 @@ fun ChatScreen(
                                             onOpenFile = onOpenFilePreview,
                                             onOpenImage = { att -> previewImageAttachment = att },
                                             onSaveImage = requestSaveImage,
+                                            onRegenerate = { onRegenerateMessage(msg) },
+                                            onDeleteImage = { att -> onDeleteImageAttachment(msg.id, att.id) },
+                                            onNotify = { note ->
+                                                scrollScope.launch { snackbarHostState.showSnackbar(note) }
+                                            },
                                             onOpenTurnActivity = onOpenTurnActivity,
                                             onOpenReviewChanges = onOpenReviewChanges,
                                             onLongPress = { onMessageLongPress(msg) }
@@ -1075,68 +1084,84 @@ fun ChatScreen(
                             )
                         }
                     }
+                    // Top bar: Top-left circular Close (X) SVG button + subtle filename caption
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.6f))
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
+                                )
+                            )
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
                             .align(Alignment.TopCenter),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.16f))
+                                .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                .clickable { previewImageAttachment = null },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_close, "Close preview", size = 18.dp, tint = Color.White)
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(att.displayName, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             val sz = att.formattedSize()
                             if (sz.isNotBlank()) Text(sz, color = Color.White.copy(alpha = 0.7f), fontSize = 11.5.sp)
                         }
-                        IconButton(
-                            onClick = { requestSaveImage(att) }
-                        ) {
-                            CodeGramSvgIcon(R.drawable.ic_download, "Save to Gallery", size = 20.dp, tint = Color.White)
-                        }
-                        IconButton(
-                            onClick = {
-                                runCatching {
-                                    val file = java.io.File(att.hostPath)
-                                    if (!file.isFile || file.length() <= 0L) {
-                                        scrollScope.launch {
-                                            snackbarHostState.showSnackbar("Image file not found")
-                                        }
-                                        return@runCatching
-                                    }
-                                    val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
-                                    val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                        type = att.mimeType.ifBlank { "image/*" }
-                                        putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    ctx.startActivity(android.content.Intent.createChooser(share, "Share image"))
-                                }.onFailure {
-                                    scrollScope.launch {
-                                        snackbarHostState.showSnackbar("Unable to share image")
-                                    }
-                                }
-                            }
-                        ) {
-                            CodeGramSvgIcon(R.drawable.ic_share, "Share image", size = 20.dp, tint = Color.White)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.16f))
-                                .clickable { previewImageAttachment = null },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CodeGramSvgIcon(R.drawable.ic_close, "Close preview", size = 16.dp, tint = Color.White)
-                        }
                     }
-                    // Mirror SnackbarHost inside the full-screen preview dialog so Save feedback is immediately visible.
-                    SnackbarHost(
-                        hostState = snackbarHostState,
+
+                    // Bottom action bar: 3 real pill buttons — Share, Copy, Save
+                    Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .padding(horizontal = 16.dp, vertical = 18.dp)
-                    )
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
+                                )
+                            )
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SnackbarHost(hostState = snackbarHostState)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ViewerPillButton(
+                                iconRes = R.drawable.ic_share,
+                                label = "Share",
+                                onClick = {
+                                    shareImageFile(ctx, att) { errMsg ->
+                                        scrollScope.launch { snackbarHostState.showSnackbar(errMsg) }
+                                    }
+                                }
+                            )
+                            ViewerPillButton(
+                                iconRes = R.drawable.ic_copy,
+                                label = "Copy",
+                                onClick = {
+                                    val copied = copyImageToClipboard(ctx, att)
+                                    scrollScope.launch {
+                                        snackbarHostState.showSnackbar(if (copied) "Image copied" else "Image file not found")
+                                    }
+                                }
+                            )
+                            ViewerPillButton(
+                                iconRes = R.drawable.ic_download,
+                                label = "Save",
+                                onClick = { requestSaveImage(att) }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1216,79 +1241,151 @@ fun ChatScreen(
  * — NEVER leaks file paths or internal tool names.
  */
 @Composable
+private fun ViewerPillButton(
+    iconRes: Int,
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = Color.White.copy(alpha = 0.16f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+        modifier = Modifier
+            .pressScaleAnimation(pressedScale = 0.94f)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            CodeGramSvgIcon(resId = iconRes, contentDescription = label, size = 17.dp, tint = Color.White)
+            Text(text = label, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+private fun shareImageFile(
+    ctx: android.content.Context,
+    att: ChatAttachment,
+    onError: (String) -> Unit
+) {
+    runCatching {
+        val file = java.io.File(att.hostPath)
+        if (!file.isFile || file.length() <= 0L) {
+            onError("Image file not found")
+            return
+        }
+        val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+        val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = att.mimeType.ifBlank { "image/*" }
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(android.content.Intent.createChooser(share, "Share image"))
+    }.onFailure {
+        onError("Unable to share image")
+    }
+}
+
+private fun copyImageToClipboard(
+    ctx: android.content.Context,
+    att: ChatAttachment
+): Boolean = runCatching {
+    val file = java.io.File(att.hostPath)
+    if (!file.isFile || file.length() <= 0L) return false
+    val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+    val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    cm.setPrimaryClip(android.content.ClipData.newUri(ctx.contentResolver, att.displayName.ifBlank { "Image" }, uri))
+    true
+}.getOrDefault(false)
+
+/**
+ * Gemini-style live status line ABOVE the placeholder card driven strictly by real CLI events.
+ */
+@Composable
+private fun LiveImageStatusLine(statusText: String) {
+    val c = CodeGramThemeTokens.colors
+    val infinite = rememberInfiniteTransition(label = "liveImgStatusSparkle")
+    val pulse by infinite.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
+        label = "liveImgSparkleAlpha"
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        CodeGramSvgIcon(
+            resId = R.drawable.ic_sparkle,
+            contentDescription = null,
+            size = 15.dp,
+            tint = c.accent,
+            modifier = Modifier.alpha(pulse)
+        )
+        AnimatedContent(
+            targetState = statusText.ifBlank { "Creating image\u2026" },
+            transitionSpec = {
+                (slideInHorizontally(tween(220)) { it / 6 } + fadeIn(tween(200))) togetherWith
+                    (slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(150)))
+            },
+            label = "liveImgStatusText"
+        ) { label ->
+            Text(
+                text = label,
+                color = c.textPrimary.copy(alpha = 0.88f),
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun GeminiImagePlaceholderCard(
-    aspectRatio: Float = 4f / 3f,
+    aspectRatio: Float = 1f,
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
     val infinite = rememberInfiniteTransition(label = "geminiImgPlaceholder")
     val shift by infinite.animateFloat(
-        initialValue = -0.4f,
-        targetValue = 1.4f,
-        animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart),
+        initialValue = -0.45f,
+        targetValue = 1.45f,
+        animationSpec = infiniteRepeatable(tween(1850, easing = LinearEasing), RepeatMode.Restart),
         label = "shimmerShift"
     )
-    val sparkleScale by infinite.animateFloat(
-        initialValue = 0.88f,
-        targetValue = 1.14f,
-        animationSpec = infiniteRepeatable(tween(950), RepeatMode.Reverse),
-        label = "sparklePulse"
-    )
-    val sparkleAlpha by infinite.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(950), RepeatMode.Reverse),
-        label = "sparkleAlpha"
-    )
-    val baseBg = if (c.isDark) Color(0xFF101522) else Color(0xFFEEF2FA)
-    val midGlow = if (c.isDark) c.accent.copy(alpha = 0.24f) else c.accent.copy(alpha = 0.18f)
-    val indigoGlow = if (c.isDark) Color(0xFF4F46E5).copy(alpha = 0.20f) else Color(0xFF6366F1).copy(alpha = 0.12f)
+    val baseBg = if (c.isDark) Color(0xFF0E1320) else Color(0xFFEEF2FA)
+    val midGlow = if (c.isDark) c.accent.copy(alpha = 0.22f) else c.accent.copy(alpha = 0.16f)
+    val indigoGlow = if (c.isDark) Color(0xFF1E3A8A).copy(alpha = 0.34f) else Color(0xFF60A5FA).copy(alpha = 0.20f)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(aspectRatio.coerceIn(0.65f, 1.9f))
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(20.dp))
             .background(
                 Brush.linearGradient(
                     colors = listOf(baseBg, midGlow, indigoGlow, baseBg),
-                    start = Offset(shift * 600f - 260f, 0f),
-                    end = Offset(shift * 600f + 260f, 520f)
+                    start = Offset(shift * 680f - 280f, 0f),
+                    end = Offset(shift * 680f + 280f, 560f)
                 )
             )
-            .border(1.dp, c.accent.copy(alpha = 0.22f), RoundedCornerShape(18.dp)),
+            .border(1.dp, c.accent.copy(alpha = if (c.isDark) 0.24f else 0.18f), RoundedCornerShape(20.dp)),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .graphicsLayer {
-                        scaleX = sparkleScale
-                        scaleY = sparkleScale
-                        alpha = sparkleAlpha
-                    }
-                    .clip(CircleShape)
-                    .background(c.accent.copy(alpha = if (c.isDark) 0.18f else 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                CodeGramSvgIcon(
-                    resId = R.drawable.ic_sparkle,
-                    contentDescription = null,
-                    size = 22.dp,
-                    tint = c.accent
-                )
-            }
-            Text(
-                text = "Creating image\u2026",
-                color = c.textPrimary.copy(alpha = 0.82f),
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium
-            )
-        }
+        Text(
+            text = "Creating image\u2026",
+            color = c.textMuted.copy(alpha = 0.55f),
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 
@@ -1299,9 +1396,14 @@ private fun GeneratedImageBubbleCard(
     attachment: ChatAttachment,
     onOpenZoom: () -> Unit,
     onSaveToGallery: () -> Unit,
-    onShare: () -> Unit
+    onShare: () -> Unit,
+    onRegenerate: () -> Unit = {},
+    onCopyImage: () -> Unit = {},
+    onDeleteImage: () -> Unit = {},
+    onNotify: (String) -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
+    var moreMenuOpen by remember { mutableStateOf(false) }
     val loadResult by produceState<Pair<Boolean, androidx.compose.ui.graphics.ImageBitmap?>>(
         initialValue = false to null,
         key1 = attachment.hostPath
@@ -1325,21 +1427,20 @@ private fun GeneratedImageBubbleCard(
         if (b != null && b.width > 0 && b.height > 0) {
             (b.width.toFloat() / b.height.toFloat()).coerceIn(0.65f, 1.9f)
         } else {
-            4f / 3f
+            1f
         }
     }
 
     Crossfade(
         targetState = Pair(finishedLoading, bmp),
-        animationSpec = tween(durationMillis = 360),
+        animationSpec = tween(durationMillis = 340),
         label = "genImgCrossfade"
     ) { (done, bitmap) ->
         if (!done) {
-            GeminiImagePlaceholderCard(aspectRatio = 4f / 3f)
+            GeminiImagePlaceholderCard(aspectRatio = 1f)
         } else if (bitmap == null) {
-            // Safe error state for missing/corrupted file (never crashes)
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(20.dp),
                 color = if (c.isDark) Color(0xFF141824) else c.cardAlt,
                 border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
                 modifier = Modifier.fillMaxWidth()
@@ -1357,39 +1458,90 @@ private fun GeneratedImageBubbleCard(
                 }
             }
         } else {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = if (c.isDark) Color(0xFF0E1320) else c.card,
-                border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.65f)),
-                tonalElevation = 2.dp,
-                modifier = Modifier.fillMaxWidth()
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Image(
-                        bitmap = bitmap,
-                        contentDescription = attachment.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(imgRatio)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable(onClick = onOpenZoom)
-                    )
-                    // Subtle floating vector Download & Share pill in bottom-end corner
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(10.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(Color.Black.copy(alpha = 0.56f))
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = onSaveToGallery, modifier = Modifier.size(34.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (c.isDark) Color(0xFF0E1320) else c.card,
+                    border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.55f)),
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = attachment.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(imgRatio)
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable(onClick = onOpenZoom)
+                        )
+                        // Subtle top-right circular Download SVG overlay
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape)
+                                .clickable(onClick = onSaveToGallery),
+                            contentAlignment = Alignment.Center
+                        ) {
                             CodeGramSvgIcon(R.drawable.ic_download, "Download image", size = 17.dp, tint = Color.White)
                         }
-                        IconButton(onClick = onShare, modifier = Modifier.size(34.dp)) {
-                            CodeGramSvgIcon(R.drawable.ic_share, "Share image", size = 16.dp, tint = Color.White.copy(alpha = 0.92f))
+                    }
+                }
+
+                // Clean SVG Action Row directly below the generated image
+                Row(
+                    modifier = Modifier.padding(start = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IconButton(onClick = onRegenerate, modifier = Modifier.size(36.dp)) {
+                        CodeGramSvgIcon(R.drawable.ic_refresh, "Regenerate image", size = 18.dp, tint = c.textMuted)
+                    }
+                    IconButton(onClick = onSaveToGallery, modifier = Modifier.size(36.dp)) {
+                        CodeGramSvgIcon(R.drawable.ic_download, "Save image", size = 18.dp, tint = c.textMuted)
+                    }
+                    IconButton(onClick = onShare, modifier = Modifier.size(36.dp)) {
+                        CodeGramSvgIcon(R.drawable.ic_share, "Share image", size = 17.dp, tint = c.textMuted)
+                    }
+                    Box {
+                        IconButton(onClick = { moreMenuOpen = true }, modifier = Modifier.size(36.dp)) {
+                            CodeGramSvgIcon(R.drawable.ic_more_vert, "More options", size = 18.dp, tint = c.textMuted)
+                        }
+                        DropdownMenu(
+                            expanded = moreMenuOpen,
+                            onDismissRequest = { moreMenuOpen = false },
+                            containerColor = if (c.isDark) Color(0xFF181C26) else c.card
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Copy image", color = c.textPrimary, fontSize = 14.sp) },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    onCopyImage()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("View file path", color = c.textPrimary, fontSize = 14.sp) },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    onNotify(attachment.guestPath.ifBlank { attachment.hostPath })
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete", color = c.danger, fontSize = 14.sp) },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    onDeleteImage()
+                                }
+                            )
                         }
                     }
                 }
@@ -1701,6 +1853,9 @@ private fun AssistantTurnBlock(
     onOpenFile: (String) -> Unit,
     onOpenImage: (ChatAttachment) -> Unit = {},
     onSaveImage: (ChatAttachment) -> Unit = {},
+    onRegenerate: () -> Unit = {},
+    onDeleteImage: (ChatAttachment) -> Unit = {},
+    onNotify: (String) -> Unit = {},
     onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
     onOpenReviewChanges: () -> Unit = {},
     onLongPress: () -> Unit
@@ -1710,9 +1865,10 @@ private fun AssistantTurnBlock(
     val showUnifiedCard = remember(message.thoughtsText, message.toolSteps, message.content, isStreaming) {
         ChatDisplayGuards.shouldShowUnifiedReasoningCard(message, isStreaming)
     }
-    val showImagePlaceholder = remember(message.toolSteps, message.attachments, isStreaming) {
-        GeneratedImageExtractor.shouldShowImagePlaceholder(message, isStreaming)
+    val liveImageState = remember(message.toolSteps, message.attachments, message.currentThoughtHeading, isStreaming) {
+        GeneratedImageExtractor.resolveLiveImageState(message, isStreaming)
     }
+    val showImagePlaceholder = liveImageState.showPlaceholder
     val cleanDisplayContent = remember(message.content) {
         GeneratedImageExtractor.stripImageLinks(message.content)
     }
@@ -1756,13 +1912,48 @@ private fun AssistantTurnBlock(
             )
         }
 
-        // Gemini-style animated placeholder while image is being created
+        // Live status line ABOVE the placeholder (hidden cleanly once final image renders)
         AnimatedVisibility(
             visible = showImagePlaceholder,
             enter = fadeIn(tween(220)),
             exit = fadeOut(tween(260))
         ) {
-            GeminiImagePlaceholderCard(aspectRatio = 4f / 3f)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LiveImageStatusLine(statusText = liveImageState.statusText)
+                GeminiImagePlaceholderCard(aspectRatio = 1f)
+            }
+        }
+
+        // Real Error / Cancelled image-generation state with working Retry button
+        if (liveImageState.showErrorOrCancelled && generatedImages.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (c.isDark) Color(0xFF1A1418) else c.cardAlt,
+                border = BorderStroke(1.dp, c.danger.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CodeGramSvgIcon(R.drawable.ic_warning, null, size = 18.dp, tint = c.danger)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(liveImageState.statusText, color = c.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        if (liveImageState.errorMessage.isNotBlank()) {
+                            Text(liveImageState.errorMessage, color = c.textMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.accent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                        modifier = Modifier.clickable(onClick = onRegenerate)
+                    ) {
+                        Text("Retry", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                    }
+                }
+            }
         }
 
         // Compact inline Multi-File Edit Summary Card (excludes generated images rendered below)
@@ -1814,18 +2005,15 @@ private fun AssistantTurnBlock(
                         onOpenZoom = { onOpenImage(imgAtt) },
                         onSaveToGallery = { onSaveImage(imgAtt) },
                         onShare = {
-                            runCatching {
-                                val file = java.io.File(imgAtt.hostPath)
-                                if (!file.isFile || file.length() <= 0L) return@runCatching
-                                val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
-                                val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                    type = imgAtt.mimeType.ifBlank { "image/*" }
-                                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                ctx.startActivity(android.content.Intent.createChooser(share, "Share image"))
-                            }
-                        }
+                            shareImageFile(ctx, imgAtt) { onNotify(it) }
+                        },
+                        onRegenerate = onRegenerate,
+                        onCopyImage = {
+                            val ok = copyImageToClipboard(ctx, imgAtt)
+                            onNotify(if (ok) "Image copied" else "Image file not found")
+                        },
+                        onDeleteImage = { onDeleteImage(imgAtt) },
+                        onNotify = onNotify
                     )
                 }
             }

@@ -3027,6 +3027,85 @@ class CodeGramUnitTest {
         assertFalse(menu.searchOpen)
     }
 
+    @Test
+    fun generatedImageLiveState_transitionsAndRegeneratePromptHandling() {
+        val ext = com.codegram.android.data.GeneratedImageExtractor
+        val userMsg = ChatMessage("u1", "c1", "user", "Draw a neon coastal sports car at dusk")
+
+        // IDLE when no image tool step exists
+        val emptyAssistant = ChatMessage("a1", "c1", "assistant", "")
+        val idle = ext.resolveLiveImageState(emptyAssistant, isStreaming = true)
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.IDLE, idle.phase)
+        assertFalse(idle.showPlaceholder)
+
+        // PREPARING when real image tool starts
+        val preparingMsg = emptyAssistant.copy(
+            toolSteps = listOf(ToolStep("t1", "Starting generate_image", StepStatus.RUNNING, kind = "other"))
+        )
+        val preparing = ext.resolveLiveImageState(preparingMsg, isStreaming = true)
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.PREPARING, preparing.phase)
+        assertTrue(preparing.showPlaceholder)
+        assertEquals("Preparing request\u2026", preparing.statusText)
+
+        // GENERATING driven strictly by real thought heading
+        val genThoughtMsg = preparingMsg.copy(
+            currentThoughtHeading = "Composing coastal reflections",
+            toolSteps = listOf(ToolStep("t1", "generate_image", StepStatus.RUNNING))
+        )
+        val generating = ext.resolveLiveImageState(genThoughtMsg, isStreaming = true)
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.GENERATING, generating.phase)
+        assertEquals("Composing coastal reflections", generating.statusText)
+        assertTrue(generating.showPlaceholder)
+
+        // SAVING when real tool reports saving/writing
+        val savingMsg = genThoughtMsg.copy(
+            toolSteps = listOf(ToolStep("t1", "generate_image", StepStatus.RUNNING, detail = "Saving image to disk"))
+        )
+        val saving = ext.resolveLiveImageState(savingMsg, isStreaming = true)
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.SAVING, saving.phase)
+        assertEquals("Saving image\u2026", saving.statusText)
+        assertTrue(saving.showPlaceholder)
+
+        // READY hides live status line & shimmer placeholder immediately
+        val readyMsg = savingMsg.copy(
+            attachments = listOf(com.codegram.android.data.ChatAttachment("img1", "car.png", "/root/car.png", true, 1234L, "/files/generated_images/car.png"))
+        )
+        val ready = ext.resolveLiveImageState(readyMsg, isStreaming = true)
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.READY, ready.phase)
+        assertFalse(ready.showPlaceholder)
+        assertFalse(ready.showErrorOrCancelled)
+
+        // ERROR immediately clears shimmer and exposes real error message
+        val errMsg = emptyAssistant.copy(
+            toolSteps = listOf(ToolStep("t1", "generate_image", StepStatus.ERROR, output = "Rate limit reached"))
+        )
+        val err = ext.resolveLiveImageState(errMsg, isStreaming = false)
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.ERROR, err.phase)
+        assertFalse(err.showPlaceholder)
+        assertTrue(err.showErrorOrCancelled)
+        assertEquals("Rate limit reached", err.errorMessage)
+
+        // CANCELLED immediately clears shimmer
+        val stopMsg = emptyAssistant.copy(
+            toolSteps = listOf(ToolStep("t1", "generate_image", StepStatus.STOPPED))
+        )
+        val stopped = ext.resolveLiveImageState(stopMsg, isStreaming = false)
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.CANCELLED, stopped.phase)
+        assertFalse(stopped.showPlaceholder)
+        assertTrue(stopped.showErrorOrCancelled)
+
+        // Regenerate / Retry resolves the exact preceding user prompt
+        assertEquals(
+            "Draw a neon coastal sports car at dusk",
+            ext.findPromptForRegenerate(listOf(userMsg, errMsg), errMsg)
+        )
+        assertEquals(
+            "Draw a neon coastal sports car at dusk",
+            ext.findPromptForRegenerate(listOf(userMsg, readyMsg), readyMsg)
+        )
+        assertEquals("", ext.findPromptForRegenerate(listOf(errMsg), errMsg))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

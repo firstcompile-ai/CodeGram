@@ -628,6 +628,8 @@ class MainActivity : FragmentActivity() {
                                 onOpenBranchPicker = { viewModel.openBranchSheet() },
                                 onOpenFilePreview = { viewModel.openFilePreview(it) },
                                 onMessageLongPress = { viewModel.openMessageMenu(it) },
+                                onRegenerateMessage = { viewModel.retryMessage(it) },
+                                onDeleteImageAttachment = { msgId, attId -> viewModel.deleteImageAttachment(msgId, attId) },
                                 onConversationMenuAction = { action ->
                                     val conv = activeConv ?: return@ChatScreen
                                     when (action) {

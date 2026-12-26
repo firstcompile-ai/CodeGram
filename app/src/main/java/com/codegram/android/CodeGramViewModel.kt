@@ -1709,14 +1709,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         app.deleteMessage(messageId)
         _uiState.update { it.copy(statusToast = "Message deleted") }
     }
+    fun deleteImageAttachment(messageId: String, attachmentId: String) {
+        app.deleteImageAttachment(messageId, attachmentId)
+        _uiState.update { it.copy(statusToast = "Image deleted") }
+    }
     fun retryMessage(msg: ChatMessage) {
-        val targetPrompt = if (msg.role == "user") {
-            msg.content
-        } else {
-            val msgs = _uiState.value.messages
-            val idx = msgs.indexOfFirst { it.id == msg.id }
-            msgs.take(idx.coerceAtLeast(0)).lastOrNull { it.role == "user" }?.content.orEmpty()
-        }
+        val targetPrompt = com.codegram.android.data.GeneratedImageExtractor.findPromptForRegenerate(
+            messages = _uiState.value.messages,
+            target = msg
+        )
         if (targetPrompt.isNotBlank()) sendPrompt(targetPrompt)
     }
     fun openTurnActivity(steps: List<ToolStep>) {

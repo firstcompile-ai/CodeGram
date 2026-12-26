@@ -767,6 +767,22 @@ class CodeGramApp : Application() {
         }
     }
 
+    fun deleteImageAttachment(messageId: String, attachmentId: String) {
+        var updatedMsg: ChatMessage? = null
+        _activeMessages.update { list ->
+            list.map { msg ->
+                if (msg.id == messageId) {
+                    val next = msg.copy(attachments = msg.attachments.filterNot { it.id == attachmentId })
+                    updatedMsg = next
+                    next
+                } else msg
+            }
+        }
+        updatedMsg?.let { msg ->
+            appScope.launch { runCatching { database.upsertMessage(msg) } }
+        }
+    }
+
     fun respondToApproval(decision: String) {
         val req = _pendingApproval.value ?: return
         stdioAgentBridge.sendApprovalDecision(req.requestId, decision)
@@ -940,7 +956,7 @@ class CodeGramApp : Application() {
         val id = currentAssistantMsgId ?: return
         _activeMessages.update { list ->
             list.map { msg ->
-                if (msg.id == id) {
+                if (msg.id == id && msg.diffs.none { it.file.equals(diff.file, ignoreCase = true) }) {
                     val next = msg.copy(diffs = msg.diffs + diff)
                     database.upsertMessage(next)
                     next

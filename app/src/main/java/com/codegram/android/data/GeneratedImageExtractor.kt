@@ -295,4 +295,103 @@ object GeneratedImageExtractor {
                 (base.isNotEmpty() && (base == attName || base == attGuestBase))
         }
     }
+
+    enum class ImageGenLifecyclePhase {
+        IDLE,
+        PREPARING,
+        GENERATING,
+        SAVING,
+        READY,
+        ERROR,
+        CANCELLED
+    }
+
+    data class ImageGenLiveState(
+        val phase: ImageGenLifecyclePhase = ImageGenLifecyclePhase.IDLE,
+        val statusText: String = "",
+        val errorMessage: String = ""
+    ) {
+        val showPlaceholder: Boolean
+            get() = phase == ImageGenLifecyclePhase.PREPARING ||
+                phase == ImageGenLifecyclePhase.GENERATING ||
+                phase == ImageGenLifecyclePhase.SAVING
+
+        val showErrorOrCancelled: Boolean
+            get() = phase == ImageGenLifecyclePhase.ERROR || phase == ImageGenLifecyclePhase.CANCELLED
+    }
+
+    /**
+     * Resolves truthful live image-generation lifecycle state strictly from real CLI
+     * thought headers and tool steps — ZERO fake timers or simulated progress steps.
+     */
+    fun resolveLiveImageState(message: ChatMessage, isStreaming: Boolean): ImageGenLiveState {
+        val hasRealImage = message.attachments.any { it.isImage && it.hostPath.isNotBlank() }
+        if (hasRealImage) {
+            return ImageGenLiveState(phase = ImageGenLifecyclePhase.READY)
+        }
+        val imageSteps = message.toolSteps.filter { isImageGenerationTool(it) }
+        if (imageSteps.isEmpty()) {
+            return ImageGenLiveState(phase = ImageGenLifecyclePhase.IDLE)
+        }
+        if (!isStreaming) {
+            val failed = imageSteps.lastOrNull { it.status == StepStatus.ERROR }
+            if (failed != null) {
+                val msg = failed.output.trim().ifBlank { failed.detail.trim() }.ifBlank { "Image generation failed." }
+                return ImageGenLiveState(
+                    phase = ImageGenLifecyclePhase.ERROR,
+                    statusText = "Image generation failed",
+                    errorMessage = msg.take(180)
+                )
+            }
+            val stopped = imageSteps.lastOrNull { it.status == StepStatus.STOPPED }
+            if (stopped != null) {
+                return ImageGenLiveState(
+                    phase = ImageGenLifecyclePhase.CANCELLED,
+                    statusText = "Image generation stopped",
+                    errorMessage = "Generation was cancelled before an image was saved."
+                )
+            }
+            return ImageGenLiveState(phase = ImageGenLifecyclePhase.IDLE)
+        }
+
+        val running = imageSteps.lastOrNull { it.status == StepStatus.RUNNING }
+            ?: return ImageGenLiveState(phase = ImageGenLifecyclePhase.IDLE)
+        val rawSignal = "${running.label} ${running.detail} ${running.output}".lowercase(java.util.Locale.US)
+        val isSaving = rawSignal.contains("saving") || rawSignal.contains("writing") ||
+            rawSignal.contains("saved to") || rawSignal.contains("write_file")
+        if (isSaving) {
+            return ImageGenLiveState(
+                phase = ImageGenLifecyclePhase.SAVING,
+                statusText = "Saving image\u2026"
+            )
+        }
+        val thoughtHeading = message.currentThoughtHeading.trim()
+        if (thoughtHeading.isNotEmpty()) {
+            return ImageGenLiveState(
+                phase = ImageGenLifecyclePhase.GENERATING,
+                statusText = thoughtHeading.take(72)
+            )
+        }
+        val lowerLabel = running.label.lowercase(java.util.Locale.US)
+        if (lowerLabel.contains("prepar") || lowerLabel.contains("init") || lowerLabel.contains("start")) {
+            return ImageGenLiveState(
+                phase = ImageGenLifecyclePhase.PREPARING,
+                statusText = "Preparing request\u2026"
+            )
+        }
+        return ImageGenLiveState(
+            phase = ImageGenLifecyclePhase.GENERATING,
+            statusText = "Generating image\u2026"
+        )
+    }
+
+    /**
+     * Finds the exact user prompt preceding an assistant message for Regenerate / Retry.
+     */
+    fun findPromptForRegenerate(messages: List<ChatMessage>, target: ChatMessage): String {
+        if (target.role == "user") return target.content.trim()
+        val idx = messages.indexOfFirst { it.id == target.id }
+        if (idx <= 0) return ""
+        return messages.take(idx).lastOrNull { it.role == "user" && it.content.isNotBlank() }?.content?.trim().orEmpty()
+    }
 }
