@@ -954,7 +954,7 @@ internal fun SheetSearchBar(
 }
 
 @Composable
-private fun SheetTextInput(
+internal fun SheetTextInput(
     value: String,
     placeholder: String,
     isPassword: Boolean = false,
