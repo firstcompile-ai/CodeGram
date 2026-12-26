@@ -94,7 +94,7 @@ fun BaseSetupScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Minimal glibc runtime (~100 MB download, shared by all agents).",
+                text = "Full ARM64 Linux developer toolchain shared by all agents.",
                 color = c.textMuted,
                 fontSize = 14.sp,
                 modifier = Modifier.padding(horizontal = 22.dp)

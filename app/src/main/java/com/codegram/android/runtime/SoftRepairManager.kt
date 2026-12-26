@@ -56,13 +56,15 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
         }
 
         val (checkCode, checkOut) = launcher.runGuestCommand(
-            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && command -v node >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && command -v curl >/dev/null && echo OK || echo MISSING",
+            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && command -v node >/dev/null && command -v npm >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && command -v rg >/dev/null && command -v curl >/dev/null && command -v jq >/dev/null && echo OK || echo MISSING",
             inactivityTimeoutMs = 30_000L
         )
         if (checkCode != 0 || checkOut.contains("MISSING")) {
             val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
+            val essentialPackages =
+                "ca-certificates curl git python3 python3-pip xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
             val (fixCode, fixOut) = launcher.runGuestCommand(
-                shellCommand = "$envPrefix apt-get $aptFlags update -qq && $envPrefix apt-get $aptFlags install -y --no-install-recommends ca-certificates curl git python3 xz-utils && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /tmp/*",
+                shellCommand = "$envPrefix apt-get $aptFlags update -qq && $envPrefix apt-get $aptFlags install -y --no-install-recommends $essentialPackages && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*",
                 inactivityTimeoutMs = 90_000L
             )
             if (fixCode != 0) {
@@ -72,9 +74,9 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
                     actionsTaken = actions
                 )
             }
-            actions += "Repaired minimal core packages and cleaned caches"
+            actions += "Repaired developer toolchain and cleaned apt caches"
         } else {
-            actions += "Verified node, python3, git, and curl binaries"
+            actions += "Verified node, npm, python3, git, rg, jq, and curl binaries"
         }
 
         RepairReport(

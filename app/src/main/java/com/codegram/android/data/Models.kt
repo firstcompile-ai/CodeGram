@@ -144,7 +144,7 @@ data class SetupProgress(
         fun defaultBaseStages(): List<SetupStage> = listOf(
             SetupStage(1, "ARM64 PRoot engine verified"),
             SetupStage(2, "Linux RootFS extracted"),
-            SetupStage(3, "Node.js 22, Python 3 & Git"),
+            SetupStage(3, "Node 22, Python, Git, ripgrep & tools"),
             SetupStage(4, "Environment verified")
         )
     }
@@ -156,6 +156,22 @@ data class AgentInstallProgress(
     val percent: Int = 0,
     val statusLine: String = "",
     val error: String? = null
+)
+
+data class ChatAttachment(
+    val id: String,
+    val displayName: String,
+    val guestPath: String,
+    val isImage: Boolean
+)
+
+data class TerminalTabState(
+    val id: String,
+    val title: String,
+    val output: String = "",
+    val ctrlActive: Boolean = false,
+    val altActive: Boolean = false,
+    val isConnected: Boolean = false
 )
 
 enum class AppScreen {

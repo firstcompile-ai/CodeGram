@@ -1,15 +1,29 @@
 package com.codegram.android
 
 import android.app.Application
+import android.net.Uri
+import com.codegram.android.agents.AgentRegistry
+import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
+import com.codegram.android.data.ApprovalPolicy
+import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.data.AuthStatus
+import com.codegram.android.data.ChatAttachment
+import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.CodeGramDatabase
+import com.codegram.android.data.Conversation
+import com.codegram.android.data.FileDiff
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.SettingsStore
 import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.TelemetryMode
+import com.codegram.android.data.TerminalTabState
+import com.codegram.android.data.ToolStep
+import com.codegram.android.pty.AgentEvent
+import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.ForegroundRuntimeService
+import com.codegram.android.pty.PtyEvent
 import com.codegram.android.pty.StdioAgentBridge
 import com.codegram.android.runtime.AgentInstaller
 import com.codegram.android.runtime.BaseLinuxInstaller
@@ -26,6 +40,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.util.UUID
 
 class CodeGramApp : Application() {
     // Strictly lazy so Application.onCreate() performs ZERO disk, SQLite, or process work.
@@ -40,6 +58,9 @@ class CodeGramApp : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var baseSetupJob: Job? = null
     private val agentInstallJobs = mutableMapOf<AgentId, Job>()
+    private val terminalSessions = mutableMapOf<String, DirectPtySession>()
+    private var terminalTabCounter = 1
+    private var bridgeObserverStarted = false
 
     private val _baseSetupProgress = MutableStateFlow(SetupProgress())
     val baseSetupProgress: StateFlow<SetupProgress> = _baseSetupProgress.asStateFlow()
@@ -50,16 +71,70 @@ class CodeGramApp : Application() {
     private val _agentInstalls = MutableStateFlow<Map<AgentId, AgentInstallProgress>>(emptyMap())
     val agentInstalls: StateFlow<Map<AgentId, AgentInstallProgress>> = _agentInstalls.asStateFlow()
 
+    // App-scoped multi-tab PTY terminal state (zero-drop across rotation / app switch)
+    private val _terminalTabs = MutableStateFlow<List<TerminalTabState>>(emptyList())
+    val terminalTabs: StateFlow<List<TerminalTabState>> = _terminalTabs.asStateFlow()
+
+    private val _activeTerminalTabId = MutableStateFlow<String?>(null)
+    val activeTerminalTabId: StateFlow<String?> = _activeTerminalTabId.asStateFlow()
+
+    // App-scoped active coding turn state (zero-drop across rotation / app switch)
+    private val _activeConversationId = MutableStateFlow<String?>(null)
+    val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
+
+    private val _activeMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val activeMessages: StateFlow<List<ChatMessage>> = _activeMessages.asStateFlow()
+
+    private val _isGenerating = MutableStateFlow(false)
+    val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
+
+    private val _pendingApproval = MutableStateFlow<ApprovalRequest?>(null)
+    val pendingApproval: StateFlow<ApprovalRequest?> = _pendingApproval.asStateFlow()
+
+    private val _runtimeToast = MutableStateFlow<String?>(null)
+    val runtimeToast: StateFlow<String?> = _runtimeToast.asStateFlow()
+
+    private var currentAssistantMsgId: String? = null
+    private var currentCodingAgentId: AgentId = AgentId.AGY
+
     @Volatile
     var backgroundDownloadExplicitlyRequested: Boolean = false
+
+    override fun onCreate() {
+        super.onCreate()
+        installCrashLogger()
+    }
+
+    private fun installCrashLogger() {
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val logsDir = File(filesDir, "logs").apply { mkdirs() }
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                val masked = SecretMasker.mask(
+                    "Timestamp: ${System.currentTimeMillis()}\nThread: ${thread.name}\n$sw"
+                )
+                File(logsDir, "last_crash.txt").writeText(masked)
+            }
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
+    fun readLastCrashLog(): String? {
+        return runCatching {
+            val file = File(filesDir, "logs/last_crash.txt")
+            if (file.exists() && file.length() > 0L) file.readText() else null
+        }.getOrNull()
+    }
+
+    fun clearLastCrashLog() {
+        runCatching { File(filesDir, "logs/last_crash.txt").delete() }
+    }
 
     fun isAnyDownloadRunning(): Boolean =
         _isBaseSetupRunning.value || _agentInstalls.value.values.any { it.running }
 
-    /**
-     * Called from ForegroundRuntimeService.onTaskRemoved() when the user swipes the app away
-     * without tapping "Download in background". Cancels active jobs and cleans orphan PRoot locks.
-     */
     fun cancelActiveDownloadsAndCleanup() {
         backgroundDownloadExplicitlyRequested = false
         baseSetupJob?.cancel()
@@ -73,10 +148,8 @@ class CodeGramApp : Application() {
         }
     }
 
-    /**
-     * Runs Base Linux setup in an application-scoped coroutine backed by
-     * ForegroundRuntimeService + partial WakeLock so downloads survive backgrounding.
-     */
+    // --- Base Linux Setup ---
+
     fun startBaseLinuxSetup(resetFirst: Boolean = false) {
         if (_isBaseSetupRunning.value) return
         backgroundDownloadExplicitlyRequested = false
@@ -126,7 +199,7 @@ class CodeGramApp : Application() {
                 }
             } finally {
                 _isBaseSetupRunning.value = false
-                if (!isAnyDownloadRunning()) {
+                if (!isAnyDownloadRunning() && !_isGenerating.value) {
                     backgroundDownloadExplicitlyRequested = false
                     ForegroundRuntimeService.releaseWakeLock(this@CodeGramApp)
                 }
@@ -134,10 +207,8 @@ class CodeGramApp : Application() {
         }
     }
 
-    /**
-     * Runs on-demand coding agent installation in the application scope with
-     * ForegroundRuntimeService + WakeLock and live notification updates.
-     */
+    // --- Agent Installer ---
+
     fun startAgentInstall(agentId: AgentId, onInstalled: () -> Unit = {}) {
         if (_agentInstalls.value[agentId]?.running == true) return
         backgroundDownloadExplicitlyRequested = false
@@ -185,12 +256,452 @@ class CodeGramApp : Application() {
                 }
             } finally {
                 agentInstallJobs.remove(agentId)
-                if (!isAnyDownloadRunning()) {
+                if (!isAnyDownloadRunning() && !_isGenerating.value) {
                     backgroundDownloadExplicitlyRequested = false
                     ForegroundRuntimeService.releaseWakeLock(this@CodeGramApp)
                 }
             }
         }
         agentInstallJobs[agentId] = job
+    }
+
+    // --- App-Scoped Coding Session (Background Coding + Smart Notifications) ---
+
+    fun ensureAgentBridgeObserver() {
+        if (bridgeObserverStarted) return
+        bridgeObserverStarted = true
+        appScope.launch {
+            stdioAgentBridge.events.collect { event ->
+                when (event) {
+                    is AgentEvent.Ready -> Unit
+                    is AgentEvent.Token -> appendAssistantToken(event.text)
+                    is AgentEvent.Step -> {
+                        upsertAssistantStep(event.toolStep)
+                        ForegroundRuntimeService.updateProgress(
+                            context = this@CodeGramApp,
+                            title = "${currentCodingAgentId.displayName} working",
+                            body = event.toolStep.label,
+                            percent = 0
+                        )
+                    }
+                    is AgentEvent.Diff -> appendAssistantDiff(event.diff)
+                    is AgentEvent.Approval -> {
+                        val req = ApprovalRequest(
+                            requestId = event.requestId,
+                            command = event.command,
+                            cwd = event.cwd,
+                            agentName = currentCodingAgentId.displayName
+                        )
+                        _pendingApproval.value = req
+                        ForegroundRuntimeService.postApprovalNeeded(
+                            context = this@CodeGramApp,
+                            agentName = req.agentName,
+                            commandPreview = req.command
+                        )
+                    }
+                    is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
+                    is AgentEvent.Stopped -> finalizeAssistantTurn("", "Stopped by user.")
+                    is AgentEvent.UndoResult -> _runtimeToast.value = event.message
+                    is AgentEvent.Error -> finalizeAssistantTurn("", event.message)
+                }
+            }
+        }
+    }
+
+    fun startNewChat() {
+        _activeConversationId.value = null
+        _activeMessages.value = emptyList()
+    }
+
+    fun openConversation(conv: Conversation) {
+        _activeConversationId.value = conv.id
+        appScope.launch {
+            _activeMessages.value = database.listMessages(conv.id)
+        }
+    }
+
+    fun clearRuntimeToast() {
+        _runtimeToast.value = null
+    }
+
+    fun sendCodingPrompt(rawPrompt: String, attachments: List<ChatAttachment>, agentId: AgentId) {
+        val trimmed = rawPrompt.trim()
+        if ((trimmed.isEmpty() && attachments.isEmpty()) || _isGenerating.value) return
+        ensureAgentBridgeObserver()
+        ForegroundRuntimeService.start(this, acquireWakeLock = true)
+        currentCodingAgentId = agentId
+
+        val fullPrompt = if (attachments.isNotEmpty()) {
+            val refs = attachments.joinToString("\n") { "- Attached file: ${it.guestPath}" }
+            if (trimmed.isNotEmpty()) "$trimmed\n\n$refs" else "Please inspect the attached file(s):\n$refs"
+        } else trimmed
+
+        val now = System.currentTimeMillis()
+        val workspace = settings.activeWorkspacePath
+        val convId = _activeConversationId.value ?: UUID.randomUUID().toString()
+        val turnId = UUID.randomUUID().toString()
+        val assistantId = UUID.randomUUID().toString()
+        currentAssistantMsgId = assistantId
+
+        _activeConversationId.value = convId
+        _isGenerating.value = true
+
+        appScope.launch {
+            val existing = database.listConversations("").firstOrNull { it.id == convId }
+            val conv = existing?.copy(updatedAt = now, agentId = agentId) ?: Conversation(
+                id = convId,
+                title = (trimmed.ifBlank { attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42),
+                agentId = agentId,
+                workspacePath = workspace,
+                pinned = false,
+                createdAt = now,
+                updatedAt = now
+            )
+            database.upsertConversation(conv)
+            database.upsertMessage(
+                ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = convId,
+                    role = "user",
+                    content = fullPrompt,
+                    createdAt = now
+                )
+            )
+            database.upsertMessage(
+                ChatMessage(
+                    id = assistantId,
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "",
+                    createdAt = now + 1
+                )
+            )
+            _activeMessages.value = database.listMessages(convId)
+
+            ForegroundRuntimeService.updateProgress(
+                context = this@CodeGramApp,
+                title = "${agentId.displayName} working",
+                body = conv.title,
+                percent = 0
+            )
+            stdioAgentBridge.sendChat(
+                sessionId = convId,
+                agentId = agentId,
+                workspace = workspace,
+                prompt = fullPrompt,
+                turnId = turnId,
+                policy = settings.approvalPolicy,
+                extraEnv = buildAgentEnv()
+            )
+        }
+    }
+
+    fun stopActiveTurn() {
+        val convId = _activeConversationId.value ?: return
+        stdioAgentBridge.stop(convId)
+    }
+
+    fun respondToApproval(decision: String) {
+        val req = _pendingApproval.value ?: return
+        stdioAgentBridge.sendApprovalDecision(req.requestId, decision)
+        if (decision == "allow_session") {
+            appScope.launch { database.addApprovalRule(req.command.take(80), "session") }
+        }
+        _pendingApproval.value = null
+    }
+
+    fun undoMessageChanges(message: ChatMessage) {
+        if (message.shadowGitRef.isBlank()) {
+            _runtimeToast.value = "No ShadowGit checkpoint for this turn."
+            return
+        }
+        stdioAgentBridge.undo(settings.activeWorkspacePath, message.shadowGitRef)
+    }
+
+    private fun appendAssistantToken(text: String) {
+        val id = currentAssistantMsgId ?: return
+        _activeMessages.update { list ->
+            list.map { msg ->
+                if (msg.id == id) {
+                    val next = msg.copy(content = msg.content + text)
+                    database.upsertMessage(next)
+                    next
+                } else msg
+            }
+        }
+    }
+
+    private fun upsertAssistantStep(step: ToolStep) {
+        val id = currentAssistantMsgId ?: return
+        _activeMessages.update { list ->
+            list.map { msg ->
+                if (msg.id == id) {
+                    val mutable = msg.toolSteps.toMutableList()
+                    val idx = mutable.indexOfFirst { it.id == step.id }
+                    if (idx >= 0) mutable[idx] = step else mutable += step
+                    val next = msg.copy(toolSteps = mutable)
+                    database.upsertMessage(next)
+                    next
+                } else msg
+            }
+        }
+    }
+
+    private fun appendAssistantDiff(diff: FileDiff) {
+        val id = currentAssistantMsgId ?: return
+        _activeMessages.update { list ->
+            list.map { msg ->
+                if (msg.id == id) {
+                    val next = msg.copy(diffs = msg.diffs + diff)
+                    database.upsertMessage(next)
+                    next
+                } else msg
+            }
+        }
+    }
+
+    private fun finalizeAssistantTurn(shadowRef: String, errorText: String?) {
+        val id = currentAssistantMsgId
+        if (id != null) {
+            _activeMessages.update { list ->
+                list.map { msg ->
+                    if (msg.id == id) {
+                        val content = when {
+                            !errorText.isNullOrBlank() && msg.content.isBlank() -> errorText
+                            !errorText.isNullOrBlank() -> msg.content + "\n\n" + errorText
+                            else -> msg.content
+                        }
+                        val next = msg.copy(content = content, shadowGitRef = shadowRef)
+                        database.upsertMessage(next)
+                        next
+                    } else msg
+                }
+            }
+        }
+        currentAssistantMsgId = null
+        _isGenerating.value = false
+
+        if (!errorText.isNullOrBlank()) {
+            ForegroundRuntimeService.postError(
+                context = this,
+                title = "${currentCodingAgentId.displayName} task error",
+                body = errorText.take(90)
+            )
+        } else {
+            ForegroundRuntimeService.postCompletion(
+                context = this,
+                title = "${currentCodingAgentId.displayName} task complete",
+                body = "Tap to view response and diffs"
+            )
+        }
+        if (!isAnyDownloadRunning()) {
+            ForegroundRuntimeService.releaseWakeLock(this)
+        }
+    }
+
+    // --- Attachments (.codegram_attachments/) ---
+
+    fun copyAttachmentToWorkspace(uri: Uri, rawName: String, isImage: Boolean): ChatAttachment? {
+        return runCatching {
+            val attachDir = File(prootLauncher.workspaceDir, ".codegram_attachments").apply { mkdirs() }
+            val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
+                if (isImage) "screenshot_${System.currentTimeMillis()}.png" else "file_${System.currentTimeMillis()}"
+            }
+            val destFile = File(attachDir, safeName)
+            contentResolver.openInputStream(uri)?.use { input ->
+                destFile.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+            ChatAttachment(
+                id = UUID.randomUUID().toString(),
+                displayName = safeName,
+                guestPath = "/root/workspace/.codegram_attachments/$safeName",
+                isImage = isImage
+            )
+        }.getOrNull()
+    }
+
+    // --- App-Scoped Multi-Tab Interactive PTY Terminal + Auto-Reconnect ---
+
+    fun ensureTerminalTabExists() {
+        if (_terminalTabs.value.isEmpty()) {
+            openNewTerminalTab()
+        } else {
+            val activeId = _activeTerminalTabId.value ?: _terminalTabs.value.first().id
+            _activeTerminalTabId.value = activeId
+            val sess = terminalSessions[activeId]
+            if (sess == null || !sess.isRunning) {
+                spawnPtyForTab(activeId, isReconnect = sess != null)
+            }
+        }
+    }
+
+    fun openNewTerminalTab() {
+        val tabId = "term-${UUID.randomUUID().toString().take(8)}"
+        val tabNum = terminalTabCounter++
+        val tab = TerminalTabState(id = tabId, title = "bash $tabNum")
+        _terminalTabs.update { it + tab }
+        _activeTerminalTabId.value = tabId
+        spawnPtyForTab(tabId, isReconnect = false)
+    }
+
+    fun selectTerminalTab(tabId: String) {
+        if (_terminalTabs.value.any { it.id == tabId }) {
+            _activeTerminalTabId.value = tabId
+            val sess = terminalSessions[tabId]
+            if (sess == null || !sess.isRunning) {
+                spawnPtyForTab(tabId, isReconnect = true)
+            }
+        }
+    }
+
+    fun closeTerminalTab(tabId: String) {
+        terminalSessions.remove(tabId)?.close()
+        val remaining = _terminalTabs.value.filterNot { it.id == tabId }
+        _terminalTabs.value = remaining
+        if (remaining.isEmpty()) {
+            _activeTerminalTabId.value = null
+            openNewTerminalTab()
+        } else if (_activeTerminalTabId.value == tabId) {
+            _activeTerminalTabId.value = remaining.last().id
+        }
+    }
+
+    fun reconnectActiveTerminal() {
+        val id = _activeTerminalTabId.value ?: run {
+            openNewTerminalTab()
+            return
+        }
+        terminalSessions.remove(id)?.close()
+        spawnPtyForTab(id, isReconnect = true)
+    }
+
+    fun clearActiveTerminal() {
+        val id = _activeTerminalTabId.value ?: return
+        _terminalTabs.update { list -> list.map { if (it.id == id) it.copy(output = "") else it } }
+    }
+
+    private fun spawnPtyForTab(tabId: String, isReconnect: Boolean) {
+        if (!prootLauncher.isRootfsReady()) {
+            _terminalTabs.update { list ->
+                list.map {
+                    if (it.id == tabId) {
+                        it.copy(
+                            output = "Linux runtime is not installed yet. Complete Base Linux Setup first.\n",
+                            isConnected = false
+                        )
+                    } else it
+                }
+            }
+            return
+        }
+
+        ForegroundRuntimeService.start(this, acquireWakeLock = false)
+        val session = DirectPtySession(
+            launcher = prootLauncher,
+            mode = "shell",
+            cwd = settings.activeWorkspacePath,
+            extraEnv = buildAgentEnv()
+        )
+        terminalSessions[tabId] = session
+        if (isReconnect) {
+            appendTerminalOutput(tabId, "\n[Reconnecting PTY session...]\n")
+        }
+
+        appScope.launch {
+            session.events.collect { ev ->
+                when (ev) {
+                    is PtyEvent.Ready -> {
+                        _terminalTabs.update { list ->
+                            list.map { if (it.id == tabId) it.copy(isConnected = true) else it }
+                        }
+                    }
+                    is PtyEvent.Output -> appendTerminalOutput(tabId, ev.data)
+                    is PtyEvent.Exited -> {
+                        _terminalTabs.update { list ->
+                            list.map { if (it.id == tabId) it.copy(isConnected = false) else it }
+                        }
+                        appendTerminalOutput(tabId, "\n[Session exited (${ev.code}). Tap refresh to reconnect.]\n")
+                    }
+                    is PtyEvent.Error -> {
+                        _terminalTabs.update { list ->
+                            list.map { if (it.id == tabId) it.copy(isConnected = false) else it }
+                        }
+                        appendTerminalOutput(tabId, "\n[PTY error: ${ev.message}]\n")
+                    }
+                }
+            }
+        }
+        session.start(cols = 80, rows = 28)
+    }
+
+    private fun appendTerminalOutput(tabId: String, chunk: String) {
+        _terminalTabs.update { list ->
+            list.map { tab ->
+                if (tab.id == tabId) {
+                    val combined = tab.output + chunk
+                    val trimmed = if (combined.length > 48_000) combined.takeLast(40_000) else combined
+                    tab.copy(output = trimmed)
+                } else tab
+            }
+        }
+    }
+
+    fun sendTerminalInput(text: String) {
+        val id = _activeTerminalTabId.value ?: return
+        val tab = _terminalTabs.value.firstOrNull { it.id == id } ?: return
+        val session = terminalSessions[id]
+        if (session == null || !session.isRunning) {
+            spawnPtyForTab(id, isReconnect = true)
+            return
+        }
+        val transformed = when {
+            tab.ctrlActive && text.length == 1 -> {
+                val ch = text.lowercase()[0]
+                if (ch in 'a'..'z') ((ch - 'a' + 1).toChar()).toString() else text
+            }
+            tab.altActive -> "\u001B$text"
+            else -> text
+        }
+        if (tab.ctrlActive || tab.altActive) {
+            _terminalTabs.update { list ->
+                list.map { if (it.id == id) it.copy(ctrlActive = false, altActive = false) else it }
+            }
+        }
+        session.sendInput(transformed)
+    }
+
+    fun sendTerminalExtraKey(key: String) {
+        val id = _activeTerminalTabId.value ?: return
+        val session = terminalSessions[id]
+        when (key) {
+            "ESC" -> session?.sendInput("\u001B")
+            "TAB" -> session?.sendInput("\t")
+            "CTRL" -> _terminalTabs.update { list ->
+                list.map { if (it.id == id) it.copy(ctrlActive = !it.ctrlActive) else it }
+            }
+            "ALT" -> _terminalTabs.update { list ->
+                list.map { if (it.id == id) it.copy(altActive = !it.altActive) else it }
+            }
+            "UP" -> session?.sendInput("\u001B[A")
+            "DOWN" -> session?.sendInput("\u001B[B")
+            "LEFT" -> session?.sendInput("\u001B[D")
+            "RIGHT" -> session?.sendInput("\u001B[C")
+            "|" -> session?.sendInput("|")
+            "/" -> session?.sendInput("/")
+            "-" -> session?.sendInput("-")
+            "~" -> session?.sendInput("~")
+            "^C" -> session?.sendInput("\u0003")
+            "^D" -> session?.sendInput("\u0004")
+        }
+    }
+
+    private fun buildAgentEnv(): Map<String, String> {
+        val env = mutableMapOf<String, String>()
+        for (spec in AgentRegistry.all) {
+            val key = spec.envKeyName ?: continue
+            val value = settings.getApiKey(spec.id)
+            if (value.isNotBlank()) env[key] = value
+        }
+        return env
     }
 }

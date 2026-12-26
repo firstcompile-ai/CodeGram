@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -58,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.InstalledAgent
@@ -75,6 +78,7 @@ fun ChatScreen(
     activeAgentId: AgentId,
     installedAgents: List<InstalledAgent>,
     messages: List<ChatMessage>,
+    attachments: List<ChatAttachment>,
     isGenerating: Boolean,
     statusToast: String?,
     onOpenDrawer: () -> Unit,
@@ -83,6 +87,9 @@ fun ChatScreen(
     onSwitchAgent: (AgentId) -> Unit,
     onOpenAgentsManager: () -> Unit,
     onOpenTerminal: () -> Unit,
+    onAttachImage: () -> Unit,
+    onAttachFile: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onStop: () -> Unit,
     onUndo: (ChatMessage) -> Unit,
@@ -91,6 +98,7 @@ fun ChatScreen(
     val c = CodeGramThemeTokens.colors
     var promptText by remember { mutableStateOf("") }
     var agentMenuExpanded by remember { mutableStateOf(false) }
+    var attachMenuExpanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
@@ -315,6 +323,53 @@ fun ChatScreen(
                 )
             }
 
+            // Removable attachment preview chips above composer
+            if (attachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    attachments.forEach { att ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = c.card,
+                            border = BorderStroke(1.dp, c.borderStrong)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CodeGramSvgIcon(
+                                    resId = if (att.isImage) R.drawable.ic_image_attach else R.drawable.ic_file_code,
+                                    contentDescription = null,
+                                    size = 14.dp,
+                                    tint = c.accent
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = att.displayName,
+                                    color = c.textPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                CodeGramSvgIcon(
+                                    resId = R.drawable.ic_close,
+                                    contentDescription = "Remove attachment",
+                                    size = 14.dp,
+                                    tint = c.textMuted,
+                                    modifier = Modifier.clickable { onRemoveAttachment(att.id) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Floating full-pill composer ("Ask CodeGram")
             Row(
                 modifier = Modifier
@@ -328,16 +383,38 @@ fun ChatScreen(
                     .padding(start = 10.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = onOpenTerminal,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_plus,
-                        contentDescription = "Open tools",
-                        size = 22.dp,
-                        tint = c.textMuted
-                    )
+                Box {
+                    IconButton(
+                        onClick = { attachMenuExpanded = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        CodeGramSvgIcon(
+                            resId = R.drawable.ic_plus,
+                            contentDescription = "Attach file or screenshot",
+                            size = 22.dp,
+                            tint = c.textMuted
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = attachMenuExpanded,
+                        onDismissRequest = { attachMenuExpanded = false },
+                        modifier = Modifier.background(c.card)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Attach Photo / Screenshot", color = c.textPrimary, fontSize = 14.sp) },
+                            onClick = {
+                                attachMenuExpanded = false
+                                onAttachImage()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Attach File", color = c.textPrimary, fontSize = 14.sp) },
+                            onClick = {
+                                attachMenuExpanded = false
+                                onAttachFile()
+                            }
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.width(6.dp))
                 Box(modifier = Modifier.weight(1f)) {
@@ -366,7 +443,7 @@ fun ChatScreen(
                         .clickable {
                             if (isGenerating) {
                                 onStop()
-                            } else if (promptText.isNotBlank()) {
+                            } else if (promptText.isNotBlank() || attachments.isNotEmpty()) {
                                 val toSend = promptText
                                 promptText = ""
                                 onSendPrompt(toSend)

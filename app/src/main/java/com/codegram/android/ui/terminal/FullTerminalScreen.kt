@@ -3,6 +3,8 @@ package com.codegram.android.ui.terminal
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +38,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -43,6 +48,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
+import com.codegram.android.data.TerminalTabState
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.ui.components.ChatTerminalTogglePill
 import com.codegram.android.ui.components.CodeGramSvgIcon
@@ -50,21 +56,33 @@ import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 /**
- * Exact 1:1 Full Interactive Linux PTY Terminal matching screen-09.png.
+ * Full Interactive Multi-Tab Linux PTY Terminal with pinch-to-zoom, Copy/Paste,
+ * Keep Screen Awake toggle, auto-reconnect, and customizable extra-keys bar.
  */
 @Composable
 fun FullTerminalScreen(
-    output: String,
-    ctrlActive: Boolean,
-    altActive: Boolean,
+    tabs: List<TerminalTabState>,
+    activeTabId: String?,
+    fontSizeSp: Float,
+    keepScreenAwake: Boolean,
+    onFontSizeChange: (Float) -> Unit,
+    onToggleKeepAwake: (Boolean) -> Unit,
     onBack: () -> Unit,
     onSwitchToChat: () -> Unit,
-    onNewSession: () -> Unit,
+    onNewTab: () -> Unit,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onReconnect: () -> Unit,
     onClear: () -> Unit,
     onSendInput: (String) -> Unit,
     onExtraKey: (String) -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    val clipboard = LocalClipboardManager.current
+    val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
+    val output = activeTab?.output.orEmpty()
+    val ctrlActive = activeTab?.ctrlActive == true
+    val altActive = activeTab?.altActive == true
     val scrollState = rememberScrollState()
     var commandLine by remember { mutableStateOf("") }
 
@@ -72,7 +90,7 @@ fun FullTerminalScreen(
         AnsiParser.parse(output, c.isDark)
     }
 
-    LaunchedEffect(output.length) {
+    LaunchedEffect(output.length, activeTab?.id) {
         scrollState.animateScrollTo(scrollState.maxValue)
     }
 
@@ -84,30 +102,24 @@ fun FullTerminalScreen(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Top bar matching screen-09.png
+            // Top bar matching screen-09.png + quick Copy/Paste/Awake/Reconnect controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.canvasTop.copy(alpha = 0.72f))
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onBack) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_back,
-                        contentDescription = "Back",
-                        size = 22.dp,
-                        tint = c.textPrimary
-                    )
+                IconButton(onClick = onBack, modifier = Modifier.size(38.dp)) {
+                    CodeGramSvgIcon(resId = R.drawable.ic_back, contentDescription = "Back", size = 21.dp, tint = c.textPrimary)
                 }
-                Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = "Linux Terminal",
+                    text = "Terminal",
                     color = c.textPrimary,
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold
                 )
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = c.chip,
@@ -116,27 +128,96 @@ fun FullTerminalScreen(
                     Text(
                         text = "bash · arm64",
                         color = c.textMuted,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
-                IconButton(onClick = onNewSession) {
+                IconButton(onClick = { onToggleKeepAwake(!keepScreenAwake) }, modifier = Modifier.size(36.dp)) {
                     CodeGramSvgIcon(
-                        resId = R.drawable.ic_plus,
-                        contentDescription = "New terminal session",
-                        size = 22.dp,
-                        tint = c.textPrimary
+                        resId = R.drawable.ic_screen_awake,
+                        contentDescription = "Keep screen awake",
+                        size = 19.dp,
+                        tint = if (keepScreenAwake) c.accent else c.textMuted
                     )
                 }
-                IconButton(onClick = onClear) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_clear_eraser,
-                        contentDescription = "Clear terminal",
-                        size = 21.dp,
-                        tint = c.textPrimary
-                    )
+                IconButton(
+                    onClick = { clipboard.setText(AnnotatedString(AnsiParser.stripAnsi(output))) },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    CodeGramSvgIcon(resId = R.drawable.ic_copy, contentDescription = "Copy output", size = 18.dp, tint = c.textPrimary)
+                }
+                IconButton(
+                    onClick = {
+                        val pasted = clipboard.getText()?.text.orEmpty()
+                        if (pasted.isNotEmpty()) onSendInput(pasted)
+                    },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    CodeGramSvgIcon(resId = R.drawable.ic_paste, contentDescription = "Paste", size = 18.dp, tint = c.textPrimary)
+                }
+                IconButton(onClick = onReconnect, modifier = Modifier.size(36.dp)) {
+                    CodeGramSvgIcon(resId = R.drawable.ic_refresh, contentDescription = "Reconnect PTY", size = 18.dp, tint = c.textPrimary)
+                }
+                IconButton(onClick = onClear, modifier = Modifier.size(36.dp)) {
+                    CodeGramSvgIcon(resId = R.drawable.ic_clear_eraser, contentDescription = "Clear terminal", size = 19.dp, tint = c.textPrimary)
+                }
+            }
+
+            // Multi-tab bar (+ new tab, switch, close)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.canvasTop.copy(alpha = 0.5f))
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                tabs.forEach { tab ->
+                    val selected = tab.id == activeTab?.id
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) c.userBubble else c.chip,
+                        border = BorderStroke(1.dp, if (selected) c.accent.copy(alpha = 0.7f) else c.border),
+                        modifier = Modifier.clickable { onSelectTab(tab.id) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = tab.title,
+                                color = if (selected) c.textPrimary else c.textMuted,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            if (tabs.size > 1) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                CodeGramSvgIcon(
+                                    resId = R.drawable.ic_close,
+                                    contentDescription = "Close tab",
+                                    size = 13.dp,
+                                    tint = c.textMuted,
+                                    modifier = Modifier.clickable { onCloseTab(tab.id) }
+                                )
+                            }
+                        }
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.chip,
+                    border = BorderStroke(1.dp, c.borderStrong),
+                    modifier = Modifier.clickable(onClick = onNewTab)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CodeGramSvgIcon(resId = R.drawable.ic_plus, contentDescription = "New tab", size = 14.dp, tint = c.textPrimary)
+                    }
                 }
             }
 
@@ -147,11 +228,18 @@ fun FullTerminalScreen(
                     .background(c.border.copy(alpha = 0.65f))
             )
 
-            // ANSI-rendered PTY scrollback
+            // ANSI-rendered PTY scrollback with smooth pinch-to-zoom (10sp - 22sp)
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .pointerInput(fontSizeSp) {
+                        detectTransformGestures { _, _, zoom, _ ->
+                            if (zoom != 1f) {
+                                onFontSizeChange((fontSizeSp * zoom).coerceIn(10f, 22f))
+                            }
+                        }
+                    }
                     .verticalScroll(scrollState)
                     .padding(horizontal = 14.dp, vertical = 14.dp)
             ) {
@@ -159,15 +247,15 @@ fun FullTerminalScreen(
                     Text(
                         text = rendered,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = (fontSizeSp * 1.45f).sp,
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     if (output.isNotEmpty() && !output.endsWith("\n")) {
                         Box(
                             modifier = Modifier
                                 .padding(start = 2.dp, bottom = 2.dp)
-                                .size(width = 8.dp, height = 16.dp)
+                                .size(width = 8.dp, height = (fontSizeSp * 1.2f).dp)
                                 .background(c.accent)
                         )
                     }
@@ -238,7 +326,7 @@ fun FullTerminalScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 10.dp),
+                    .padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
                 ChatTerminalTogglePill(
@@ -248,7 +336,7 @@ fun FullTerminalScreen(
                 )
             }
 
-            // Extra-Keys Bar matching screen-09.png
+            // Scrollable Extra-Keys Bar with sticky CTRL / ALT
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -265,14 +353,19 @@ fun FullTerminalScreen(
                 "LEFT" to "\u2190",
                 "RIGHT" to "\u2192",
                 "|" to "|",
-                "/" to "/"
+                "/" to "/",
+                "-" to "-",
+                "~" to "~",
+                "^C" to "^C",
+                "^D" to "^D"
             )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.drawerBg)
-                    .padding(horizontal = 6.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 keys.forEach { (id, label) ->
@@ -282,7 +375,7 @@ fun FullTerminalScreen(
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (highlighted) c.ctaFill else c.drawerBg)
                             .clickable { onExtraKey(id) }
-                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(

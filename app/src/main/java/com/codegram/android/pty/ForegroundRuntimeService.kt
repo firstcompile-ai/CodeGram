@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.codegram.android.MainActivity
 import com.codegram.android.R
 
@@ -57,18 +58,13 @@ class ForegroundRuntimeService : Service() {
         val notification = buildRuntimeNotification(this, title, body, progress)
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else 0
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            isRunning = true
         } catch (t: Throwable) {
-            // Safely absorb Android 14+ ForegroundServiceStartNotAllowedException / SecurityException
-            // so the service never crashes and forces ActivityManager to relaunch MainActivity.
+            isRunning = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
                 releaseWakeLock()
                 return START_NOT_STICKY
@@ -117,11 +113,16 @@ class ForegroundRuntimeService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         releaseWakeLock()
         super.onDestroy()
     }
 
     companion object {
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
         const val CHANNEL_ID = "codegram_runtime_channel"
         const val ALERTS_CHANNEL_ID = "codegram_setup_alerts_channel"
         const val NOTIFICATION_ID = 1001
@@ -290,6 +291,26 @@ class ForegroundRuntimeService : Service() {
                 manager.notify(COMPLETION_NOTIFICATION_ID, notif)
             } catch (_: Throwable) {
                 // Never throw from error notifications.
+            }
+        }
+
+        fun postApprovalNeeded(context: Context, agentName: String, commandPreview: String) {
+            ensureChannels(context)
+            try {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val notif = NotificationCompat.Builder(context, ALERTS_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_shield)
+                    .setContentTitle("$agentName needs approval")
+                    .setContentText(commandPreview.take(90))
+                    .setCategory(NotificationCompat.CATEGORY_STATUS)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
+                    .setContentIntent(openAppPendingIntent(context))
+                    .build()
+                manager.notify(COMPLETION_NOTIFICATION_ID, notif)
+            } catch (_: Throwable) {
+                // Never throw from approval alert notifications.
             }
         }
 

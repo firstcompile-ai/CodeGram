@@ -286,12 +286,14 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             }
         }
 
-        // Stage 3a: Install ONLY minimal apt packages with hang-proof PRoot flags
+        // Stage 3a: Install complete essential Linux developer toolchain with hang-proof PRoot flags
         markStage(3, StageStatus.RUNNING)
         val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
+        val essentialPackages =
+            "ca-certificates curl git python3 python3-pip xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
         val aptCommands = listOf(
             "Updating package lists" to "$envPrefix apt-get $aptFlags update -qq",
-            "Installing core tools" to "$envPrefix apt-get $aptFlags install -y --no-install-recommends ca-certificates curl git python3 xz-utils"
+            "Installing developer toolchain" to "$envPrefix apt-get $aptFlags install -y --no-install-recommends $essentialPackages"
         )
 
         var lastLineEmitMs = 0L
@@ -428,12 +430,12 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             return@callbackFlow
         }
 
-        // Stage 3c: Immediately clean apt/doc/man/tmp bloat
+        // Stage 3c: Clean downloaded .deb caches & apt lists (keeps useful developer tools intact)
         publish(
             SetupProgress(
                 stageIndex = 3,
                 stageTitle = "Stage 3 of 4 — Cleaning cache",
-                activeFile = "Removing apt archives & docs",
+                activeFile = "Removing apt .deb archives",
                 diskSizeBytes = launcher.computeRuntimeSizeBytes(),
                 percent = 93,
                 telemetryMode = TelemetryMode.DISK_INSTALL,
@@ -441,18 +443,18 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             )
         )
         launcher.runGuestCommand(
-            shellCommand = "rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /tmp/*",
+            shellCommand = "rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*",
             inactivityTimeoutMs = 45_000L
         )
         markStage(3, StageStatus.DONE)
 
-        // Stage 4: Real health verification
+        // Stage 4: Verify complete developer toolchain
         markStage(4, StageStatus.RUNNING)
         publish(
             SetupProgress(
                 stageIndex = 4,
                 stageTitle = "Stage 4 of 4 — Verifying tools",
-                activeFile = "node -v && python3 --version && git --version",
+                activeFile = "node, npm, python3, git, rg, curl",
                 diskSizeBytes = launcher.computeRuntimeSizeBytes(),
                 percent = 96,
                 telemetryMode = TelemetryMode.VERIFYING,
@@ -460,7 +462,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             )
         )
         val (verifyCode, verifyOut) = launcher.runGuestCommand(
-            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && node -v && npm -v && python3 --version && git --version",
+            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && node -v && npm -v && python3 --version && git --version && rg --version | head -n 1 && curl --version | head -n 1",
             inactivityTimeoutMs = 30_000L
         )
         if (verifyCode != 0) {

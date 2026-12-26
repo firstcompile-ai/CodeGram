@@ -48,6 +48,9 @@ import com.codegram.android.ui.theme.CodeGramThemeTokens
 @Composable
 fun SettingsScreen(
     isDarkTheme: Boolean,
+    keepScreenAwake: Boolean,
+    isIgnoringBatteryOpt: Boolean,
+    hasCrashLog: Boolean,
     installedAgents: List<InstalledAgent>,
     activeAgentId: AgentId,
     agentInstalls: Map<AgentId, AgentInstallProgress>,
@@ -57,6 +60,11 @@ fun SettingsScreen(
     approvalPolicy: ApprovalPolicy,
     onBack: () -> Unit,
     onToggleTheme: (Boolean) -> Unit,
+    onToggleKeepAwake: (Boolean) -> Unit,
+    onRequestBatteryExemption: () -> Unit,
+    onCopyCrashLog: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onManageAgents: () -> Unit,
     onDownloadAgent: (AgentId) -> Unit,
     onSoftRepair: () -> Unit,
@@ -307,6 +315,136 @@ fun SettingsScreen(
                                 tint = c.textMuted
                             )
                         }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(c.border)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleKeepAwake(!keepScreenAwake) }
+                            .padding(horizontal = 18.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Keep Screen Awake",
+                                color = c.textPrimary,
+                                fontSize = 15.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (keepScreenAwake) "On during builds and terminal use" else "Off",
+                                color = c.textMuted,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                        Text(
+                            text = if (keepScreenAwake) "ON" else "OFF",
+                            color = if (keepScreenAwake) c.accent else c.textMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(c.border)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onRequestBatteryExemption)
+                            .padding(horizontal = 18.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Background Battery Mode",
+                                color = c.textPrimary,
+                                fontSize = 15.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (isIgnoringBatteryOpt) "Unrestricted background allowed" else "Allow unrestricted background",
+                                color = if (isIgnoringBatteryOpt) c.success else c.accent,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                        CodeGramSvgIcon(
+                            resId = R.drawable.ic_battery,
+                            contentDescription = null,
+                            size = 20.dp,
+                            tint = if (isIgnoringBatteryOpt) c.success else c.accent
+                        )
+                    }
+                    if (hasCrashLog) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(c.border)
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onCopyCrashLog)
+                                .padding(horizontal = 18.dp, vertical = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Copy Crash Log",
+                                color = c.danger,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_copy,
+                                contentDescription = "Copy crash log",
+                                size = 18.dp,
+                                tint = c.danger
+                            )
+                        }
+                    }
+                }
+
+                // BACKUP & RESTORE (OFFLINE LOCAL)
+                SettingsSection(title = "LOCAL BACKUP") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onExportBackup)
+                            .padding(horizontal = 18.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Export Local Backup (.json)", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Text("Chats, rules & settings (secrets excluded)", color = c.textMuted, fontSize = 12.5.sp)
+                        }
+                        CodeGramSvgIcon(resId = R.drawable.ic_chevron_right, contentDescription = null, size = 18.dp, tint = c.textMuted)
+                    }
+                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onImportBackup)
+                            .padding(horizontal = 18.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Import Local Backup (.json)", color = c.accent, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Text("Restore offline history safely", color = c.textMuted, fontSize = 12.5.sp)
+                        }
+                        CodeGramSvgIcon(resId = R.drawable.ic_chevron_right, contentDescription = null, size = 18.dp, tint = c.textMuted)
                     }
                 }
 

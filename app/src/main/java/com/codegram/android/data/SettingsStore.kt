@@ -35,6 +35,14 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_GITHUB_REPO, "") ?: ""
         set(value) = prefs.edit().putString(KEY_GITHUB_REPO, value).apply()
 
+    var keepScreenAwake: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_SCREEN_AWAKE, false)
+        set(value) = prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE, value).apply()
+
+    var terminalFontSizeSp: Float
+        get() = prefs.getFloat(KEY_TERMINAL_FONT_SIZE, 13f).coerceIn(10f, 22f)
+        set(value) = prefs.edit().putFloat(KEY_TERMINAL_FONT_SIZE, value.coerceIn(10f, 22f)).apply()
+
     fun setApiKey(agentId: AgentId, key: String) {
         prefs.edit().putString("api_key_${agentId.id}", key.trim()).apply()
     }
@@ -55,5 +63,7 @@ class SettingsStore(context: Context) {
         private const val KEY_APPROVAL_POLICY = "approval_policy"
         private const val KEY_WORKSPACE_PATH = "workspace_path"
         private const val KEY_GITHUB_REPO = "github_repo"
+        private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
+        private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
     }
 }

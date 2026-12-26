@@ -1,12 +1,22 @@
 package com.codegram.android
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
@@ -21,6 +31,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,9 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.AppScreen
-import java.util.concurrent.atomic.AtomicBoolean
-import com.codegram.android.ui.theme.AmbientGlowBackground
-import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.ChatScreen
 import com.codegram.android.ui.drawer.NavigationDrawerContent
@@ -48,8 +57,11 @@ import com.codegram.android.ui.settings.McpPluginsScreen
 import com.codegram.android.ui.settings.PermissionsScreen
 import com.codegram.android.ui.settings.SettingsScreen
 import com.codegram.android.ui.terminal.FullTerminalScreen
+import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramTheme
+import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     private val viewModel: CodeGramViewModel by viewModels()
@@ -59,14 +71,68 @@ class MainActivity : ComponentActivity() {
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        // Call moveTaskToBack(true) strictly ONCE when returning from the single permission prompt.
         if (pendingMinimizeAfterPermission.compareAndSet(true, false)) {
-            runCatching { moveTaskToBack(true) }
+            moveToBackgroundCleanly()
+        }
+    }
+
+    private val imagePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            val name = queryDisplayName(uri) ?: "screenshot_${System.currentTimeMillis()}.png"
+            viewModel.attachUri(uri, name, isImage = true)
+        }
+    }
+
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val name = queryDisplayName(uri) ?: "attachment_${System.currentTimeMillis()}"
+            viewModel.attachUri(uri, name, isImage = false)
+        }
+    }
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportBackupToUri(uri)
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importBackupFromUri(uri)
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun moveToBackgroundCleanly() {
+        runCatching {
+            if (!ForegroundRuntimeService.isRunning) {
+                ForegroundRuntimeService.start(this, acquireWakeLock = true)
+            }
+            Toast.makeText(
+                this,
+                "Downloading in background — check notification bar",
+                Toast.LENGTH_SHORT
+            ).show()
+            moveTaskToBack(true)
         }
     }
 
     private fun minimizeWithBackgroundNotification() {
         viewModel.markExplicitBackgroundDownload()
+        if (!ForegroundRuntimeService.isRunning) {
+            ForegroundRuntimeService.start(this, acquireWakeLock = true)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
@@ -79,13 +145,41 @@ class MainActivity : ComponentActivity() {
                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }.onFailure {
                     pendingMinimizeAfterPermission.set(false)
-                    runCatching { moveTaskToBack(true) }
+                    moveToBackgroundCleanly()
                 }
-                // Wait for permission callback; do NOT call moveTaskToBack(true) concurrently.
                 return
             }
         }
-        runCatching { moveTaskToBack(true) }
+        moveToBackgroundCleanly()
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        }.onFailure {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+    }
+
+    private fun copyCrashLogToClipboard() {
+        val log = viewModel.getLastCrashLog()
+        if (log.isNullOrBlank()) {
+            viewModel.showToast("No crash log found.")
+            return
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("CodeGram Crash Log", log))
+        viewModel.showToast("Crash log copied to clipboard.")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshBatteryOptAndCrashState()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -96,6 +190,14 @@ class MainActivity : ComponentActivity() {
             val state by viewModel.uiState.collectAsState()
             val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
             val scope = rememberCoroutineScope()
+
+            LaunchedEffect(state.keepScreenAwake) {
+                if (state.keepScreenAwake) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
 
             CodeGramTheme(darkTheme = state.isDarkTheme) {
                 if (state.isBootstrapping) {
@@ -203,6 +305,7 @@ class MainActivity : ComponentActivity() {
                                 activeAgentId = state.activeAgentId,
                                 installedAgents = state.installedAgents,
                                 messages = state.messages,
+                                attachments = state.attachments,
                                 isGenerating = state.isGenerating,
                                 statusToast = state.statusToast,
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
@@ -211,6 +314,17 @@ class MainActivity : ComponentActivity() {
                                 onSwitchAgent = { viewModel.selectActiveAgent(it) },
                                 onOpenAgentsManager = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) },
                                 onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
+                                onAttachImage = {
+                                    runCatching {
+                                        imagePickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    }
+                                },
+                                onAttachFile = {
+                                    runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
+                                },
+                                onRemoveAttachment = { viewModel.removeAttachment(it) },
                                 onSendPrompt = { viewModel.sendPrompt(it) },
                                 onStop = { viewModel.stopActiveTurn() },
                                 onUndo = { viewModel.undoMessageChanges(it) },
@@ -230,12 +344,18 @@ class MainActivity : ComponentActivity() {
 
                     AppScreen.TERMINAL -> {
                         FullTerminalScreen(
-                            output = state.terminalOutput,
-                            ctrlActive = state.terminalCtrlActive,
-                            altActive = state.terminalAltActive,
+                            tabs = state.terminalTabs,
+                            activeTabId = state.activeTerminalTabId,
+                            fontSizeSp = state.terminalFontSizeSp,
+                            keepScreenAwake = state.keepScreenAwake,
+                            onFontSizeChange = { viewModel.updateTerminalFontSize(it) },
+                            onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
                             onSwitchToChat = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
-                            onNewSession = { viewModel.restartTerminal() },
+                            onNewTab = { viewModel.openNewTerminalTab() },
+                            onSelectTab = { viewModel.selectTerminalTab(it) },
+                            onCloseTab = { viewModel.closeTerminalTab(it) },
+                            onReconnect = { viewModel.reconnectTerminal() },
                             onClear = { viewModel.clearTerminal() },
                             onSendInput = { viewModel.sendTerminalInput(it) },
                             onExtraKey = { viewModel.sendTerminalExtraKey(it) }
@@ -245,6 +365,9 @@ class MainActivity : ComponentActivity() {
                     AppScreen.SETTINGS -> {
                         SettingsScreen(
                             isDarkTheme = state.isDarkTheme,
+                            keepScreenAwake = state.keepScreenAwake,
+                            isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
+                            hasCrashLog = state.hasCrashLog,
                             installedAgents = state.installedAgents,
                             activeAgentId = state.activeAgentId,
                             agentInstalls = state.agentInstalls,
@@ -254,6 +377,15 @@ class MainActivity : ComponentActivity() {
                             approvalPolicy = state.approvalPolicy,
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
                             onToggleTheme = { viewModel.toggleTheme(it) },
+                            onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
+                            onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
+                            onCopyCrashLog = { copyCrashLogToClipboard() },
+                            onExportBackup = {
+                                runCatching { exportBackupLauncher.launch("codegram-backup.json") }
+                            },
+                            onImportBackup = {
+                                runCatching { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
+                            },
                             onManageAgents = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) },
                             onDownloadAgent = { viewModel.installAgent(it) },
                             onSoftRepair = { viewModel.runSoftRepair() },
