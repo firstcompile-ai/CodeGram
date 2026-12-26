@@ -151,7 +151,9 @@ fun MessageActionsBottomSheet(
     onDismiss: () -> Unit,
     onCopyFull: () -> Unit,
     onCopyCodeOnly: (String) -> Unit,
-    onEditAndResend: (String) -> Unit
+    onEditAndResend: (String) -> Unit,
+    onRetry: () -> Unit = {},
+    onDelete: () -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
     val codeOnly = remember(message.content) { MarkdownParser.extractCodeOnly(message.content) }
@@ -190,6 +192,14 @@ fun MessageActionsBottomSheet(
                     onEditAndResend(message.content)
                     onDismiss()
                 }
+            }
+            ActionSheetRow(iconRes = R.drawable.ic_refresh, label = "Retry") {
+                onRetry()
+                onDismiss()
+            }
+            ActionSheetRow(iconRes = R.drawable.ic_trash, label = "Delete") {
+                onDelete()
+                onDismiss()
             }
         }
     }

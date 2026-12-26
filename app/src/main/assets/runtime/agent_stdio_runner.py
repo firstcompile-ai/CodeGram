@@ -227,8 +227,14 @@ def kill_process_group(session_id: str) -> bool:
         return False
     try:
         pgid = os.getpgid(proc.pid)
+        # Send clean SIGINT to the child process group first (keeps PRoot alive).
+        os.killpg(pgid, signal.SIGINT)
+        for _ in range(12):
+            if proc.poll() is not None:
+                return True
+            time.sleep(0.1)
         os.killpg(pgid, signal.SIGTERM)
-        for _ in range(10):
+        for _ in range(8):
             if proc.poll() is not None:
                 return True
             time.sleep(0.1)

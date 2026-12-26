@@ -88,6 +88,9 @@ class CodeGramApp : Application() {
     private val _isGenerating = MutableStateFlow(false)
     val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
 
+    private val _isStopping = MutableStateFlow(false)
+    val isStopping: StateFlow<Boolean> = _isStopping.asStateFlow()
+
     private val _pendingApproval = MutableStateFlow<ApprovalRequest?>(null)
     val pendingApproval: StateFlow<ApprovalRequest?> = _pendingApproval.asStateFlow()
 
@@ -327,7 +330,7 @@ class CodeGramApp : Application() {
                         )
                     }
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
-                    is AgentEvent.Stopped -> finalizeAssistantTurn("", "Stopped by user.")
+                    is AgentEvent.Stopped -> finalizeAssistantTurn("", "User cancelled agent execution.", wasStopped = true)
                     is AgentEvent.UndoResult -> _runtimeToast.value = event.message
                     is AgentEvent.Error -> finalizeAssistantTurn("", event.message)
                 }
@@ -425,7 +428,24 @@ class CodeGramApp : Application() {
 
     fun stopActiveTurn() {
         val convId = _activeConversationId.value ?: return
+        _isStopping.value = true
         stdioAgentBridge.stop(convId)
+    }
+
+    fun reconnectAgentStream() {
+        stdioAgentBridge.shutdown()
+        appScope.launch {
+            kotlinx.coroutines.delay(250L)
+            stdioAgentBridge.ensureStarted(buildAgentEnv())
+            _runtimeToast.value = "Stream reconnected"
+        }
+    }
+
+    fun deleteMessage(messageId: String) {
+        _activeMessages.update { list -> list.filterNot { it.id == messageId } }
+        appScope.launch {
+            runCatching { database.deleteMessage(messageId) }
+        }
     }
 
     fun respondToApproval(decision: String) {
@@ -487,7 +507,7 @@ class CodeGramApp : Application() {
         }
     }
 
-    private fun finalizeAssistantTurn(shadowRef: String, errorText: String?) {
+    private fun finalizeAssistantTurn(shadowRef: String, errorText: String?, wasStopped: Boolean = false) {
         val id = currentAssistantMsgId
         if (id != null) {
             _activeMessages.update { list ->
@@ -498,7 +518,14 @@ class CodeGramApp : Application() {
                             !errorText.isNullOrBlank() -> msg.content + "\n\n" + errorText
                             else -> msg.content
                         }
-                        val next = msg.copy(content = content, shadowGitRef = shadowRef)
+                        val updatedSteps = if (wasStopped) {
+                            msg.toolSteps.map { step ->
+                                if (step.status == com.codegram.android.data.StepStatus.RUNNING) {
+                                    step.copy(status = com.codegram.android.data.StepStatus.STOPPED)
+                                } else step
+                            }
+                        } else msg.toolSteps
+                        val next = msg.copy(content = content, toolSteps = updatedSteps, shadowGitRef = shadowRef)
                         database.upsertMessage(next)
                         next
                     } else msg
@@ -506,6 +533,7 @@ class CodeGramApp : Application() {
             }
         }
         currentAssistantMsgId = null
+        _isStopping.value = false
         _isGenerating.value = false
 
         if (!errorText.isNullOrBlank()) {

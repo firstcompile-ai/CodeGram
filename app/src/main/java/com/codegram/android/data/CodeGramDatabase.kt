@@ -184,6 +184,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete(TABLE_CONVERSATIONS, "id = ?", arrayOf(id))
     }
 
+    fun deleteMessage(id: String) {
+        writableDatabase.delete(TABLE_MESSAGES, "id = ?", arrayOf(id))
+    }
+
     // --- Messages ---
 
     fun upsertMessage(msg: ChatMessage) {

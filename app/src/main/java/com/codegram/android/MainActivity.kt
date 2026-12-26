@@ -52,11 +52,18 @@ import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.ChatScreen
 import com.codegram.android.ui.chat.CodePreviewBottomSheet
 import com.codegram.android.ui.chat.ConversationActionsSheet
+import com.codegram.android.ui.chat.ConversationFilesBottomSheet
+import com.codegram.android.ui.chat.DeleteConversationDialog
 import com.codegram.android.ui.chat.GitCiBottomSheet
 import com.codegram.android.ui.chat.McpAgentsBottomSheet
 import com.codegram.android.ui.chat.MessageActionsBottomSheet
 import com.codegram.android.ui.chat.ProjectBottomSheet
+import com.codegram.android.ui.chat.RenameConversationDialog
+import com.codegram.android.ui.chat.ReviewChangesFullScreen
 import com.codegram.android.ui.chat.SelectBranchBottomSheet
+import com.codegram.android.ui.chat.SubagentsBottomSheet
+import com.codegram.android.ui.chat.SyntaxFileViewerFullScreen
+import com.codegram.android.ui.chat.TurnActivityBottomSheet
 import com.codegram.android.ui.drawer.NavigationDrawerContent
 import com.codegram.android.ui.onboarding.AgentPickerScreen
 import com.codegram.android.ui.onboarding.AgentSignInScreen
@@ -262,6 +269,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun shareFileContent(fileName: String, content: String) {
+        runCatching {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TITLE, fileName)
+                putExtra(Intent.EXTRA_SUBJECT, fileName)
+                putExtra(Intent.EXTRA_TEXT, content)
+            }
+            startActivity(Intent.createChooser(send, "Share $fileName"))
+        }.onFailure {
+            viewModel.showToast("Share unavailable")
+        }
+    }
+
     private fun copyCrashLogToClipboard() {
         val log = viewModel.getLastCrashLog()
         if (log.isNullOrBlank()) {
@@ -420,7 +441,10 @@ class MainActivity : ComponentActivity() {
                                 messages = state.messages,
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
+                                isStopping = state.isStopping,
                                 isListeningVoice = state.isListeningVoice,
+                                activeConversationPinned = activeConv?.pinned == true,
+                                activeConversationArchived = activeConv?.archived == true,
                                 statusToast = state.statusToast,
                                 workspacePath = state.workspacePath,
                                 githubRepoSlug = state.githubRepoSlug,
@@ -444,12 +468,17 @@ class MainActivity : ComponentActivity() {
                                 onConversationMenuAction = { action ->
                                     val conv = activeConv ?: return@ChatScreen
                                     when (action) {
-                                        "rename" -> viewModel.openConversationActions(conv)
+                                        "rename" -> viewModel.openRenameDialog()
                                         "pin" -> viewModel.togglePinConversation(conv)
                                         "archive" -> viewModel.toggleArchiveConversation(conv)
-                                        "delete" -> viewModel.deleteConversation(conv.id)
+                                        "delete" -> viewModel.openDeleteDialog()
                                     }
                                 },
+                                onOpenTurnActivity = { viewModel.openTurnActivity(it) },
+                                onOpenReviewChanges = { viewModel.openReviewChanges() },
+                                onOpenFilesSheet = { viewModel.openConversationFilesSheet() },
+                                onOpenSubagentsSheet = { viewModel.openSubagentsSheet() },
+                                onReconnectStream = { viewModel.reconnectStream() },
                                 onAttachImage = {
                                     runCatching {
                                         imagePickerLauncher.launch(
@@ -582,7 +611,71 @@ class MainActivity : ComponentActivity() {
                                     cm.setPrimaryClip(ClipData.newPlainText("CodeGram Code", code))
                                     viewModel.showToast("Code copied")
                                 },
-                                onEditAndResend = { prompt -> viewModel.updateDraft(prompt) }
+                                onEditAndResend = { prompt -> viewModel.updateDraft(prompt) },
+                                onRetry = { viewModel.retryMessage(targetMsg) },
+                                onDelete = { viewModel.deleteMessage(targetMsg.id) }
+                            )
+                        }
+
+                        state.turnActivitySteps?.let { steps ->
+                            TurnActivityBottomSheet(
+                                steps = steps,
+                                onExpandOutput = { title, body -> viewModel.openRawTextViewer(title, body) },
+                                onDismiss = { viewModel.closeTurnActivity() }
+                            )
+                        }
+
+                        if (state.showConversationFilesSheet) {
+                            val changedFiles = state.messages.flatMap { it.diffs }.map { it.file }.distinct()
+                            ConversationFilesBottomSheet(
+                                files = changedFiles,
+                                onOpenFile = { viewModel.openFullFileViewer(it) },
+                                onDismiss = { viewModel.closeConversationFilesSheet() }
+                            )
+                        }
+
+                        if (state.showSubagentsSheet) {
+                            SubagentsBottomSheet(
+                                subagents = state.subagents,
+                                onDismiss = { viewModel.closeSubagentsSheet() }
+                            )
+                        }
+
+                        if (state.showRenameDialog && activeConv != null) {
+                            RenameConversationDialog(
+                                initialTitle = activeConv.title,
+                                onSave = { newTitle -> viewModel.renameConversation(activeConv.id, newTitle) },
+                                onDismiss = { viewModel.closeRenameDialog() }
+                            )
+                        }
+
+                        if (state.showDeleteDialog && activeConv != null) {
+                            DeleteConversationDialog(
+                                title = activeConv.title,
+                                onConfirmDelete = { viewModel.deleteConversation(activeConv.id) },
+                                onDismiss = { viewModel.closeDeleteDialog() }
+                            )
+                        }
+
+                        if (state.showReviewChanges) {
+                            ReviewChangesFullScreen(
+                                summary = state.reviewChangesSummary,
+                                onViewFile = { path -> viewModel.openFullFileViewer(path) },
+                                onBack = { viewModel.closeReviewChanges() }
+                            )
+                        }
+
+                        if (state.fullFileViewerPath != null && state.fullFileViewerContent != null) {
+                            SyntaxFileViewerFullScreen(
+                                filePath = state.fullFileViewerPath!!,
+                                content = state.fullFileViewerContent!!,
+                                onShare = {
+                                    shareFileContent(
+                                        state.fullFileViewerPath!!.substringAfterLast('/'),
+                                        state.fullFileViewerContent!!
+                                    )
+                                },
+                                onBack = { viewModel.closeFullFileViewer() }
                             )
                         }
 

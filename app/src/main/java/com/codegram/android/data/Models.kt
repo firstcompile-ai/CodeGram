@@ -134,15 +134,19 @@ object RelativeTimeFormatter {
 }
 
 object ContextEstimator {
+    const val COMPACT_THRESHOLD_PERCENT = 80
+
     fun estimatePercent(messages: List<ChatMessage>, maxContextTokens: Int = 128_000): Int {
         if (messages.isEmpty()) return 0
         val chars = messages.sumOf { it.content.length + it.diffs.sumOf { d -> d.hunk.length } }
         val approxTokens = chars / 4
         return ((approxTokens.toDouble() / maxContextTokens) * 100.0).toInt().coerceIn(0, 100)
     }
+
+    fun shouldShowCompactWarning(percent: Int): Boolean = percent >= COMPACT_THRESHOLD_PERCENT
 }
 
-enum class StepStatus { RUNNING, DONE, ERROR }
+enum class StepStatus { RUNNING, DONE, ERROR, STOPPED }
 
 data class ToolStep(
     val id: String,
@@ -151,8 +155,154 @@ data class ToolStep(
     val durationMs: Long = 0L,
     val exitCode: Int? = null,
     val added: Int = 0,
-    val removed: Int = 0
+    val removed: Int = 0,
+    val detail: String = ""
 )
+
+data class TaskChecklistItem(
+    val id: String,
+    val label: String,
+    val done: Boolean,
+    val active: Boolean = false
+)
+
+data class SubagentTaskInfo(
+    val id: String,
+    val role: String,
+    val status: StepStatus,
+    val summary: String
+)
+
+enum class UnifiedLineKind { HUNK, ADDED, REMOVED, CONTEXT }
+
+data class UnifiedDiffLine(
+    val kind: UnifiedLineKind,
+    val text: String,
+    val oldLineNum: Int? = null,
+    val newLineNum: Int? = null
+)
+
+data class UnifiedDiffFile(
+    val filePath: String,
+    val statusLabel: String,
+    val added: Int,
+    val removed: Int,
+    val lines: List<UnifiedDiffLine>
+)
+
+data class UnifiedDiffSummary(
+    val files: List<UnifiedDiffFile>,
+    val totalAdded: Int,
+    val totalRemoved: Int
+)
+
+object UnifiedDiffParser {
+    private val hunkRegex = Regex("^@@\\s+-(\\d+)(?:,\\d+)?\\s+\\+(\\d+)(?:,\\d+)?\\s+@@.*$")
+
+    fun parseFromFileDiffs(diffs: List<FileDiff>): UnifiedDiffSummary {
+        var sumAdd = 0
+        var sumRem = 0
+        val parsed = diffs.map { d ->
+            val lines = parseHunkLines(d.hunk)
+            val addCount = if (d.added > 0) d.added else lines.count { it.kind == UnifiedLineKind.ADDED }
+            val remCount = if (d.removed > 0) d.removed else lines.count { it.kind == UnifiedLineKind.REMOVED }
+            sumAdd += addCount
+            sumRem += remCount
+            val status = when {
+                remCount == 0 && addCount > 0 && d.hunk.contains("new file mode") -> "Added"
+                addCount == 0 && remCount > 0 && d.hunk.contains("deleted file mode") -> "Deleted"
+                else -> "Modified"
+            }
+            UnifiedDiffFile(d.file, status, addCount, remCount, lines)
+        }
+        return UnifiedDiffSummary(parsed, sumAdd, sumRem)
+    }
+
+    fun parseHunkLines(rawHunk: String): List<UnifiedDiffLine> {
+        val out = mutableListOf<UnifiedDiffLine>()
+        var oldNum = 1
+        var newNum = 1
+        for (line in rawHunk.lines()) {
+            when {
+                line.startsWith("diff --git") || line.startsWith("index ") ||
+                    line.startsWith("--- ") || line.startsWith("+++ ") -> continue
+                line.startsWith("@@") -> {
+                    val m = hunkRegex.find(line)
+                    if (m != null) {
+                        oldNum = m.groupValues[1].toIntOrNull() ?: 1
+                        newNum = m.groupValues[2].toIntOrNull() ?: 1
+                    }
+                    out += UnifiedDiffLine(UnifiedLineKind.HUNK, line)
+                }
+                line.startsWith("+") -> {
+                    out += UnifiedDiffLine(UnifiedLineKind.ADDED, line, oldLineNum = null, newLineNum = newNum++)
+                }
+                line.startsWith("-") -> {
+                    out += UnifiedDiffLine(UnifiedLineKind.REMOVED, line, oldLineNum = oldNum++, newLineNum = null)
+                }
+                else -> {
+                    out += UnifiedDiffLine(UnifiedLineKind.CONTEXT, line, oldLineNum = oldNum++, newLineNum = newNum++)
+                }
+            }
+        }
+        return out
+    }
+}
+
+object TaskChecklistParser {
+    private val checkRegex = Regex("^\\s*[-*]\\s+\\[([ xX])]\\s+(.+)$")
+
+    fun parseFromMarkdown(text: String): List<TaskChecklistItem> {
+        val raw = mutableListOf<Pair<Boolean, String>>()
+        for (line in text.lines()) {
+            val m = checkRegex.find(line) ?: continue
+            val done = m.groupValues[1].equals("x", ignoreCase = true)
+            val label = m.groupValues[2].trim()
+            if (label.isNotEmpty()) raw += done to label
+        }
+        if (raw.size < 2) return emptyList()
+        val firstPending = raw.indexOfFirst { !it.first }
+        return raw.mapIndexed { idx, (done, label) ->
+            TaskChecklistItem(
+                id = "chk-$idx",
+                label = label,
+                done = done,
+                active = idx == firstPending
+            )
+        }
+    }
+}
+
+object TurnActivityFormatter {
+    fun summaryTitle(steps: List<ToolStep>, stopped: Boolean = false): String {
+        if (stopped || steps.any { it.status == StepStatus.STOPPED }) return "Stopped"
+        val totalMs = steps.sumOf { it.durationMs }
+        return if (totalMs >= 60_000L) {
+            "Worked for ${totalMs / 60_000L}m"
+        } else {
+            val secs = ((totalMs / 1000L).coerceAtLeast(1L))
+            "Worked for ${secs}s"
+        }
+    }
+
+    fun summarySubtitle(steps: List<ToolStep>): String {
+        if (steps.isEmpty()) return ""
+        val labels = steps.map { it.label.substringBefore(':').trim() }.distinct()
+        return when {
+            labels.size <= 2 -> "Used ${labels.joinToString(", ")}"
+            else -> "Used ${labels[0]}, ${labels[1]}, and ${labels.size - 2} more..."
+        }
+    }
+
+    fun hasFailure(steps: List<ToolStep>): Boolean = steps.any { it.status == StepStatus.ERROR }
+}
+
+object SmartScrollLogic {
+    fun shouldAutoScroll(lastVisibleIndex: Int, totalItems: Int): Boolean {
+        if (totalItems <= 1) return true
+        return lastVisibleIndex >= totalItems - 2
+    }
+}
 
 data class FileDiff(
     val file: String,

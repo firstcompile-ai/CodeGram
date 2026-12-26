@@ -32,6 +32,10 @@ import com.codegram.android.data.LocalProjectInfo
 import com.codegram.android.data.McpServerEntry
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.SubagentTaskInfo
+import com.codegram.android.data.ToolStep
+import com.codegram.android.data.UnifiedDiffParser
+import com.codegram.android.data.UnifiedDiffSummary
 import com.codegram.android.data.WorkflowRun
 import com.codegram.android.runtime.StoragePermissionHelper
 import kotlinx.coroutines.Job
@@ -145,7 +149,19 @@ data class MainUiState(
     val isSavingAgentsMd: Boolean = false,
     val agentsMdSavedFlash: Boolean = false,
     val mcpServers: List<McpServerEntry> = emptyList(),
-    val mcpConfigPath: String = ""
+    val mcpConfigPath: String = "",
+    // Phase 3: Safe Stop, Turn Activity, Review Changes, Full File Viewer, Files, Subagents, Dialogs
+    val isStopping: Boolean = false,
+    val turnActivitySteps: List<ToolStep>? = null,
+    val showReviewChanges: Boolean = false,
+    val reviewChangesSummary: UnifiedDiffSummary = UnifiedDiffSummary(emptyList(), 0, 0),
+    val fullFileViewerPath: String? = null,
+    val fullFileViewerContent: String? = null,
+    val showConversationFilesSheet: Boolean = false,
+    val showSubagentsSheet: Boolean = false,
+    val subagents: List<SubagentTaskInfo> = emptyList(),
+    val showRenameDialog: Boolean = false,
+    val showDeleteDialog: Boolean = false
 )
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
@@ -230,6 +246,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.isGenerating.collect { gen ->
                 _uiState.update { it.copy(isGenerating = gen) }
+            }
+        }
+        viewModelScope.launch {
+            app.isStopping.collect { stopping ->
+                _uiState.update { it.copy(isStopping = stopping) }
             }
         }
         viewModelScope.launch {
@@ -794,6 +815,64 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopActiveTurn() = app.stopActiveTurn()
+    fun reconnectStream() = app.reconnectAgentStream()
+    fun deleteMessage(messageId: String) {
+        app.deleteMessage(messageId)
+        _uiState.update { it.copy(statusToast = "Message deleted") }
+    }
+    fun retryMessage(msg: ChatMessage) {
+        val targetPrompt = if (msg.role == "user") {
+            msg.content
+        } else {
+            val msgs = _uiState.value.messages
+            val idx = msgs.indexOfFirst { it.id == msg.id }
+            msgs.take(idx.coerceAtLeast(0)).lastOrNull { it.role == "user" }?.content.orEmpty()
+        }
+        if (targetPrompt.isNotBlank()) sendPrompt(targetPrompt)
+    }
+    fun openTurnActivity(steps: List<ToolStep>) {
+        _uiState.update { it.copy(turnActivitySteps = steps) }
+    }
+    fun closeTurnActivity() {
+        _uiState.update { it.copy(turnActivitySteps = null) }
+    }
+    fun openReviewChanges() {
+        val diffs = _uiState.value.messages.flatMap { it.diffs }
+        val summary = UnifiedDiffParser.parseFromFileDiffs(diffs)
+        _uiState.update { it.copy(showReviewChanges = true, reviewChangesSummary = summary) }
+    }
+    fun closeReviewChanges() {
+        _uiState.update { it.copy(showReviewChanges = false) }
+    }
+    fun openFullFileViewer(path: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeGuest = _uiState.value.workspacePath.trimEnd('/')
+            val activeHost = launcher.resolveHostFile(activeGuest) ?: launcher.workspaceDir
+            val rel = path.removePrefix("$activeGuest/").removePrefix("/root/workspace/").removePrefix("./").removePrefix("/")
+            if (rel.contains("..")) return@launch
+            val candidate = File(activeHost, rel)
+            val content = if (candidate.isFile && candidate.canRead()) {
+                runCatching { candidate.readText().take(64_000) }.getOrDefault("Unable to read file.")
+            } else {
+                "File not found in active workspace:\n$rel"
+            }
+            _uiState.update { it.copy(fullFileViewerPath = path, fullFileViewerContent = content) }
+        }
+    }
+    fun openRawTextViewer(title: String, content: String) {
+        _uiState.update { it.copy(fullFileViewerPath = title, fullFileViewerContent = content) }
+    }
+    fun closeFullFileViewer() {
+        _uiState.update { it.copy(fullFileViewerPath = null, fullFileViewerContent = null) }
+    }
+    fun openConversationFilesSheet() { _uiState.update { it.copy(showConversationFilesSheet = true) } }
+    fun closeConversationFilesSheet() { _uiState.update { it.copy(showConversationFilesSheet = false) } }
+    fun openSubagentsSheet() { _uiState.update { it.copy(showSubagentsSheet = true) } }
+    fun closeSubagentsSheet() { _uiState.update { it.copy(showSubagentsSheet = false) } }
+    fun openRenameDialog() { _uiState.update { it.copy(showRenameDialog = true) } }
+    fun closeRenameDialog() { _uiState.update { it.copy(showRenameDialog = false) } }
+    fun openDeleteDialog() { _uiState.update { it.copy(showDeleteDialog = true) } }
+    fun closeDeleteDialog() { _uiState.update { it.copy(showDeleteDialog = false) } }
     fun respondToApproval(decision: String) = app.respondToApproval(decision)
     fun undoMessageChanges(message: ChatMessage) = app.undoMessageChanges(message)
 

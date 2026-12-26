@@ -81,14 +81,19 @@ import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GreetingFormatter
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.ProjectPillFormatter
+import com.codegram.android.data.SmartScrollLogic
 import com.codegram.android.data.StepStatus
+import com.codegram.android.data.TaskChecklistParser
 import com.codegram.android.data.ToolStep
+import com.codegram.android.data.TurnActivityFormatter
+import com.codegram.android.data.UnifiedDiffParser
 import com.codegram.android.ui.components.CodeGramFloatingToast
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatDurationSec
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import kotlinx.coroutines.launch
 import java.util.Calendar
 
 /**
@@ -105,7 +110,10 @@ fun ChatScreen(
     messages: List<ChatMessage>,
     attachments: List<ChatAttachment>,
     isGenerating: Boolean,
+    isStopping: Boolean = false,
     isListeningVoice: Boolean,
+    activeConversationPinned: Boolean = false,
+    activeConversationArchived: Boolean = false,
     statusToast: String?,
     workspacePath: String,
     githubRepoSlug: String,
@@ -127,6 +135,11 @@ fun ChatScreen(
     onOpenFilePreview: (String) -> Unit,
     onMessageLongPress: (ChatMessage) -> Unit,
     onConversationMenuAction: (String) -> Unit,
+    onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
+    onOpenReviewChanges: () -> Unit = {},
+    onOpenFilesSheet: () -> Unit = {},
+    onOpenSubagentsSheet: () -> Unit = {},
+    onReconnectStream: () -> Unit = {},
     onAttachImage: () -> Unit,
     onCaptureCamera: () -> Unit,
     onAttachFile: () -> Unit,
@@ -154,8 +167,16 @@ fun ChatScreen(
     var showModelSheet by remember { mutableStateOf(false) }
     var showProjectPillPopup by remember { mutableStateOf(false) }
     var overflowExpanded by remember { mutableStateOf(false) }
+    var userScrolledUp by remember { mutableStateOf(false) }
+    val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
 
     val contextPercent = remember(messages) { ContextEstimator.estimatePercent(messages) }
+    val contextWarning = ContextEstimator.shouldShowCompactWarning(contextPercent)
+    val totalChangedFilesCount = remember(messages) { messages.flatMap { it.diffs }.map { it.file }.distinct().size }
+    val checklistItems = remember(messages.lastOrNull()?.content) {
+        val last = messages.lastOrNull()
+        if (last?.role == "assistant") TaskChecklistParser.parseFromMarkdown(last.content) else emptyList()
+    }
     val projectLabel = remember(workspacePath, githubRepoSlug, activeBranch) {
         ProjectPillFormatter.formatLabel(workspacePath, githubRepoSlug, branch = activeBranch)
     }
@@ -167,8 +188,13 @@ fun ChatScreen(
         GreetingFormatter.format(hour, profileDisplayName)
     }
 
+    LaunchedEffect(listState.firstVisibleItemIndex, listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, messages.size) {
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        userScrolledUp = !SmartScrollLogic.shouldAutoScroll(lastVisible, messages.size)
+    }
+
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
-        if (messages.isNotEmpty()) {
+        if (messages.isNotEmpty() && !userScrolledUp) {
             listState.animateScrollToItem(messages.lastIndex)
         }
     }
@@ -240,40 +266,8 @@ fun ChatScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Box {
-                            IconButton(onClick = { overflowExpanded = true }) {
-                                CodeGramSvgIcon(R.drawable.ic_more_vert, "Conversation menu", size = 22.dp, tint = c.textPrimary)
-                            }
-                            DropdownMenu(
-                                expanded = overflowExpanded,
-                                onDismissRequest = { overflowExpanded = false },
-                                modifier = Modifier.background(c.card)
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Rename", color = c.textPrimary) },
-                                    onClick = { overflowExpanded = false; onConversationMenuAction("rename") }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Pin / Unpin", color = c.textPrimary) },
-                                    onClick = { overflowExpanded = false; onConversationMenuAction("pin") }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Archive", color = c.textPrimary) },
-                                    onClick = { overflowExpanded = false; onConversationMenuAction("archive") }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Open Terminal", color = c.textPrimary) },
-                                    onClick = { overflowExpanded = false; onOpenTerminal() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("New Chat", color = c.textPrimary) },
-                                    onClick = { overflowExpanded = false; onNewChat() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Delete", color = c.danger) },
-                                    onClick = { overflowExpanded = false; onConversationMenuAction("delete") }
-                                )
-                            }
+                        IconButton(onClick = { overflowExpanded = true }) {
+                            CodeGramSvgIcon(R.drawable.ic_more_vert, "Conversation menu", size = 22.dp, tint = c.textPrimary)
                         }
                     }
                 }
@@ -310,30 +304,79 @@ fun ChatScreen(
                         )
                     }
                 } else {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        item { Spacer(modifier = Modifier.height(4.dp)) }
-                        items(messages, key = { it.id }) { msg ->
-                            if (msg.role == "user") {
-                                UserBubble(text = msg.content, onLongPress = { onMessageLongPress(msg) })
-                            } else {
-                                AssistantTurnBlock(
-                                    message = msg,
-                                    isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
-                                    onUndo = { onUndo(msg) },
-                                    onOpenFile = onOpenFilePreview,
-                                    onLongPress = { onMessageLongPress(msg) }
-                                )
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            item { Spacer(modifier = Modifier.height(4.dp)) }
+                            items(messages, key = { it.id }) { msg ->
+                                if (msg.role == "user") {
+                                    UserBubble(text = msg.content, onLongPress = { onMessageLongPress(msg) })
+                                } else {
+                                    AssistantTurnBlock(
+                                        message = msg,
+                                        isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
+                                        onUndo = { onUndo(msg) },
+                                        onOpenFile = onOpenFilePreview,
+                                        onOpenTurnActivity = onOpenTurnActivity,
+                                        onOpenReviewChanges = onOpenReviewChanges,
+                                        onLongPress = { onMessageLongPress(msg) }
+                                    )
+                                }
+                            }
+                            item { Spacer(modifier = Modifier.height(8.dp)) }
+                        }
+
+                        // Floating "Jump to bottom" circular down-arrow button when scrolled up
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = userScrolledUp && messages.size > 2,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 10.dp),
+                            enter = fadeIn(tween(150)),
+                            exit = fadeOut(tween(150))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .pressScaleAnimation(pressedScale = 0.9f)
+                                    .clip(CircleShape)
+                                    .background(if (c.isDark) Color(0xFF1A2136) else c.card)
+                                    .border(1.dp, c.accent.copy(alpha = 0.6f), CircleShape)
+                                    .clickable {
+                                        userScrolledUp = false
+                                        scrollScope.launch { listState.animateScrollToItem(messages.lastIndex) }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(R.drawable.ic_arrow_down, "Jump to bottom", size = 18.dp, tint = c.textPrimary)
                             }
                         }
-                        item { Spacer(modifier = Modifier.height(8.dp)) }
                     }
+                }
+
+                // Docked Task Checklist Pill directly above composer when agent emits a multi-step plan
+                if (checklistItems.isNotEmpty()) {
+                    DockedTaskChecklistPill(
+                        items = checklistItems,
+                        isRunning = isGenerating,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                }
+
+                // Safe Stop status badge while cancelling child SIGINT
+                if (isStopping) {
+                    Text(
+                        text = "Stopping...",
+                        color = Color(0xFFF59E0B),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
+                    )
                 }
 
                 // Removable attachment preview chips
@@ -505,8 +548,8 @@ fun ChatScreen(
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(18.dp),
-                                    color = c.chip,
-                                    border = BorderStroke(1.dp, c.border),
+                                    color = if (contextWarning) Color(0xFFF59E0B).copy(alpha = 0.14f) else c.chip,
+                                    border = BorderStroke(1.dp, if (contextWarning) Color(0xFFF59E0B).copy(alpha = 0.65f) else c.border),
                                     modifier = Modifier
                                         .pressScaleAnimation(pressedScale = 0.95f)
                                         .clickable { showModelSheet = true }
@@ -515,11 +558,16 @@ fun ChatScreen(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        CodeGramSvgIcon(R.drawable.ic_sparkle, null, size = 13.dp, tint = c.accent)
+                                        CodeGramSvgIcon(
+                                            R.drawable.ic_sparkle,
+                                            null,
+                                            size = 13.dp,
+                                            tint = if (contextWarning) Color(0xFFF59E0B) else c.accent
+                                        )
                                         Spacer(modifier = Modifier.width(5.dp))
                                         Text(
                                             text = "$selectedModelLabel · ${selectedEffort.label} · $contextPercent%",
-                                            color = c.textPrimary,
+                                            color = if (contextWarning) Color(0xFFF59E0B) else c.textPrimary,
                                             fontSize = 11.5.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
@@ -642,10 +690,29 @@ fun ChatScreen(
                 selectedModelId = selectedModelId,
                 selectedEffort = selectedEffort,
                 isRefreshingModels = isRefreshingModels,
+                contextPercent = contextPercent,
+                onCompactContext = onNewChat,
                 onSelectModel = onSelectModel,
                 onSelectEffort = onSelectEffort,
                 onRefreshModels = onRefreshModels,
                 onDismiss = { showModelSheet = false }
+            )
+        }
+
+        if (overflowExpanded) {
+            ConversationOverflowPopup(
+                changedFilesCount = totalChangedFilesCount,
+                isPinned = activeConversationPinned,
+                isArchived = activeConversationArchived,
+                onReviewChanges = onOpenReviewChanges,
+                onOpenFiles = onOpenFilesSheet,
+                onOpenSubagents = onOpenSubagentsSheet,
+                onReconnectStream = onReconnectStream,
+                onRename = { onConversationMenuAction("rename") },
+                onTogglePin = { onConversationMenuAction("pin") },
+                onToggleArchive = { onConversationMenuAction("archive") },
+                onDelete = { onConversationMenuAction("delete") },
+                onDismiss = { overflowExpanded = false }
             )
         }
 
@@ -673,9 +740,10 @@ private fun UserBubble(
     ) {
         Surface(
             shape = RoundedCornerShape(18.dp),
-            color = c.userBubble,
+            color = if (c.isDark) Color(0xFF1A2136) else c.userBubble,
+            border = BorderStroke(1.dp, if (c.isDark) Color(0xFF2A3554) else c.border),
             modifier = Modifier
-                .widthIn(max = 290.dp)
+                .widthIn(max = 300.dp)
                 .combinedClickable(onClick = {}, onLongClick = onLongPress)
         ) {
             Text(
@@ -696,11 +764,12 @@ private fun AssistantTurnBlock(
     isStreaming: Boolean,
     onUndo: () -> Unit,
     onOpenFile: (String) -> Unit,
+    onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
+    onOpenReviewChanges: () -> Unit = {},
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     val clipboard = LocalClipboardManager.current
-    var stepsExpanded by remember { mutableStateOf(true) }
     val showActivity = remember(message.toolSteps) {
         ChatDisplayGuards.shouldShowActivityCard(message.toolSteps)
     }
@@ -710,6 +779,10 @@ private fun AssistantTurnBlock(
     val referencedFiles = remember(message.content, message.diffs) {
         MarkdownParser.extractFilePaths(message.content, message.diffs)
     }
+    val diffTotals = remember(message.diffs) {
+        if (message.diffs.isNotEmpty()) UnifiedDiffParser.parseFromFileDiffs(message.diffs) else null
+    }
+    val hasFailure = remember(message.toolSteps) { TurnActivityFormatter.hasFailure(message.toolSteps) }
 
     Column(
         modifier = Modifier
@@ -717,17 +790,85 @@ private fun AssistantTurnBlock(
             .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Inline compact Turn Activity trigger (hidden on plain conversational replies)
         if (showActivity) {
-            LiveActivityCard(
-                steps = message.toolSteps,
-                expanded = stepsExpanded,
-                onToggle = { stepsExpanded = !stepsExpanded }
-            )
+            val activeStep = message.toolSteps.lastOrNull { it.status == StepStatus.RUNNING }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (c.isDark) Color(0xFF121622) else c.cardAlt,
+                border = BorderStroke(1.dp, if (hasFailure) Color(0xFFF59E0B).copy(alpha = 0.5f) else c.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pressScaleAnimation(pressedScale = 0.985f)
+                    .clickable { onOpenTurnActivity(message.toolSteps) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    when {
+                        activeStep != null && isStreaming -> CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            color = c.accent,
+                            strokeWidth = 2.dp
+                        )
+                        hasFailure -> CodeGramSvgIcon(R.drawable.ic_warning, "Warning", size = 14.dp, tint = Color(0xFFF59E0B))
+                        else -> CodeGramSvgIcon(R.drawable.ic_sparkle, null, size = 13.dp, tint = c.accent)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (activeStep != null && isStreaming) activeStep.label else TurnActivityFormatter.summaryTitle(message.toolSteps),
+                            color = c.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (activeStep == null || !isStreaming) {
+                            Text(
+                                text = TurnActivityFormatter.summarySubtitle(message.toolSteps),
+                                color = c.textMuted,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    CodeGramSvgIcon(R.drawable.ic_chevron_right, null, size = 15.dp, tint = c.textMuted)
+                }
+            }
         }
 
-        if (message.hasFileChanges) {
-            message.diffs.forEach { diff ->
-                InlineDiffCard(diff = diff, onOpenFile = { onOpenFile(diff.file) })
+        // Compact inline Multi-File Edit Summary Card (tapping opens Review Changes)
+        if (message.hasFileChanges && diffTotals != null) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (c.isDark) Color(0xFF131824) else c.card,
+                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pressScaleAnimation(pressedScale = 0.985f)
+                    .clickable(onClick = onOpenReviewChanges)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CodeGramSvgIcon(R.drawable.ic_code, null, size = 16.dp, tint = c.accent)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Edited ${message.changedFileCount} ${if (message.changedFileCount == 1) "file" else "files"}",
+                        color = c.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("+${diffTotals.totalAdded} ", color = Color(0xFF6EE7B7), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                    Text("-${diffTotals.totalRemoved}", color = Color(0xFFFCA5A5), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    CodeGramSvgIcon(R.drawable.ic_chevron_right, null, size = 15.dp, tint = c.textMuted)
+                }
             }
         }
 

@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.codegram.android.R
+import com.codegram.android.data.ContextEstimator
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.ModelOption
@@ -411,6 +412,8 @@ fun SelectModelBottomSheet(
     selectedModelId: String,
     selectedEffort: EffortLevel,
     isRefreshingModels: Boolean,
+    contextPercent: Int = 0,
+    onCompactContext: () -> Unit = {},
     onSelectModel: (String) -> Unit,
     onSelectEffort: (EffortLevel) -> Unit,
     onRefreshModels: () -> Unit,
@@ -557,6 +560,45 @@ fun SelectModelBottomSheet(
                 }
 
                 Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
+
+                // Context >= 80% Compact warning
+                if (ContextEstimator.shouldShowCompactWarning(contextPercent)) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Context at $contextPercent%", color = Color(0xFFF59E0B), fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Compact to keep responses fast & accurate", color = c.textMuted, fontSize = 11.5.sp)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFF59E0B),
+                                modifier = Modifier
+                                    .pressScaleAnimation()
+                                    .clickable {
+                                        onCompactContext()
+                                        onDismiss()
+                                    }
+                            ) {
+                                Text(
+                                    text = "Compact Context",
+                                    color = Color.Black,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Effort -> High > drill-down row
                 Surface(

@@ -14,9 +14,14 @@ import com.codegram.android.data.ModelOption
 import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.RelativeTimeFormatter
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.SmartScrollLogic
 import com.codegram.android.data.StepStatus
+import com.codegram.android.data.TaskChecklistParser
 import com.codegram.android.data.TelemetryMode
 import com.codegram.android.data.ToolStep
+import com.codegram.android.data.TurnActivityFormatter
+import com.codegram.android.data.UnifiedDiffParser
+import com.codegram.android.data.UnifiedLineKind
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.StoragePermissionHelper
@@ -481,6 +486,84 @@ class CodeGramUnitTest {
         assertTrue(mcpSheetSrc.contains("AGENTS.md"))
         assertTrue(mcpSheetSrc.contains("Local MCP"))
         assertTrue(mcpSheetSrc.contains("Create AGENTS.md"))
+    }
+
+    @Test
+    fun phase3_taskChecklistTurnActivityUnifiedDiffScrollCompactAndSafeStop() {
+        // Task Checklist parser
+        val planMd = """
+            Plan:
+            - [x] Read codebase
+            - [x] Update Models
+            - [ ] Wire ChatScreen
+            - [ ] Verify CI
+        """.trimIndent()
+        val checklist = TaskChecklistParser.parseFromMarkdown(planMd)
+        assertEquals(4, checklist.size)
+        assertEquals(2, checklist.count { it.done })
+        assertTrue(checklist[2].active)
+        assertEquals("Wire ChatScreen", checklist[2].label)
+
+        // Turn Activity formatter
+        val steps = listOf(
+            ToolStep("1", "View file: Main.kt", StepStatus.DONE, durationMs = 2000L),
+            ToolStep("2", "Run command: pytest", StepStatus.ERROR, durationMs = 4000L, exitCode = 1),
+            ToolStep("3", "Edit file: App.kt", StepStatus.DONE, durationMs = 1500L)
+        )
+        assertEquals("Worked for 7s", TurnActivityFormatter.summaryTitle(steps))
+        assertTrue(TurnActivityFormatter.hasFailure(steps))
+        assertTrue(TurnActivityFormatter.summarySubtitle(steps).contains("and 1 more..."))
+        assertEquals("Stopped", TurnActivityFormatter.summaryTitle(steps, stopped = true))
+
+        // Unified Diff Parser (+X/-Y counts & hunks)
+        val diffs = listOf(
+            FileDiff(
+                file = "app/Main.kt",
+                added = 0,
+                removed = 0,
+                hunk = "@@ -10,3 +10,4 @@\n context\n-old line\n+new line 1\n+new line 2"
+            )
+        )
+        val summary = UnifiedDiffParser.parseFromFileDiffs(diffs)
+        assertEquals(1, summary.files.size)
+        assertEquals(2, summary.totalAdded)
+        assertEquals(1, summary.totalRemoved)
+        assertEquals(UnifiedLineKind.HUNK, summary.files[0].lines[0].kind)
+        assertEquals(10, summary.files[0].lines[1].oldLineNum)
+        assertEquals(10, summary.files[0].lines[1].newLineNum)
+        assertEquals(11, summary.files[0].lines[2].oldLineNum)
+        assertEquals(11, summary.files[0].lines[3].newLineNum)
+
+        // Smart Auto-Scroll lock & >= 80% Compact threshold
+        assertTrue(SmartScrollLogic.shouldAutoScroll(lastVisibleIndex = 9, totalItems = 10))
+        assertFalse(SmartScrollLogic.shouldAutoScroll(lastVisibleIndex = 4, totalItems = 10))
+        assertFalse(ContextEstimator.shouldShowCompactWarning(79))
+        assertTrue(ContextEstimator.shouldShowCompactWarning(80))
+        assertTrue(ContextEstimator.shouldShowCompactWarning(95))
+
+        // Safe SIGINT stop & Phase 3 UI wiring checks
+        val runnerFile = File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")
+        assertTrue(runnerFile.readText().contains("signal.SIGINT"))
+
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("User cancelled agent execution."))
+        assertTrue(appSrc.contains("fun reconnectAgentStream("))
+        assertTrue(appSrc.contains("fun deleteMessage("))
+
+        val phase3Src = resolveSource("com/codegram/android/ui/chat/Phase3SheetsAndViewers.kt").readText()
+        listOf(
+            "Review Changes",
+            "Files (",
+            "Subagents",
+            "Reconnect Stream",
+            "Rename Conversation",
+            "Delete Conversation?",
+            "No Files Yet",
+            "View File"
+        ).forEach { expected ->
+            assertTrue("Phase3SheetsAndViewers must contain '$expected'", phase3Src.contains(expected))
+        }
     }
 
     @Test
