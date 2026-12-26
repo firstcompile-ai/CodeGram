@@ -1108,8 +1108,6 @@ fun ChatScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
 @Composable
 private fun GeneratedImageBubbleCard(
     attachment: ChatAttachment,
@@ -1211,6 +1209,8 @@ private fun saveImageToGallery(context: android.content.Context, attachment: Cha
     }.getOrDefault(false)
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun UserBubble(
     text: String,
     attachments: List<ChatAttachment> = emptyList(),
