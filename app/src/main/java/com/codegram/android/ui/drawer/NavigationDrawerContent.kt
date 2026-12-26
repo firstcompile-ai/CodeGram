@@ -2,9 +2,11 @@ package com.codegram.android.ui.drawer
 
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -40,32 +43,57 @@ import com.codegram.android.R
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AppScreen
 import com.codegram.android.data.Conversation
-import com.codegram.android.ui.components.CgMonogramBadge
+import com.codegram.android.data.ConversationFilter
+import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.RelativeTimeFormatter
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
+/**
+ * Flagship Navigation Drawer (ZERO fake "CG" badge, ZERO duplicate buttons):
+ *   - New Chat + Search + Filter pills (All | Active | Archived)
+ *   - Dedicated per-agent sections (Antigravity CLI, Claude Code, OpenCode)
+ *   - Grouped auto-titled chat history (Pinned & Idle / Active) with long-press actions
+ *   - Bottom dedicated sections: Terminal, Git & CI, Permissions, MCP & AGENTS.md, Settings
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NavigationDrawerContent(
     searchQuery: String,
+    filter: ConversationFilter,
     conversations: List<Conversation>,
-    installedCount: Int,
+    installedAgents: List<InstalledAgent>,
     activeAgentId: AgentId,
     activeTerminalCount: Int = 0,
-    workspaceFolderName: String = "workspace",
     onSearchChange: (String) -> Unit,
+    onFilterChange: (ConversationFilter) -> Unit,
     onNewChat: () -> Unit,
+    onSelectAgent: (AgentId) -> Unit,
     onOpenConversation: (Conversation) -> Unit,
-    onOpenFolderPicker: () -> Unit = {},
+    onConversationLongPress: (Conversation) -> Unit,
     onNavigate: (AppScreen) -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    val installedIds = installedAgents.map { it.agentId }.toSet()
+
+    val filtered = conversations.filter { conv ->
+        val matchesAgent = conv.agentId == activeAgentId
+        val matchesFilter = when (filter) {
+            ConversationFilter.ALL -> true
+            ConversationFilter.ACTIVE -> !conv.archived
+            ConversationFilter.ARCHIVED -> conv.archived
+        }
+        matchesAgent && matchesFilter
+    }
+    val pinned = filtered.filter { it.pinned }
+    val idleOrActive = filtered.filterNot { it.pinned }
 
     CompositionLocalProvider(LocalContentColor provides c.textPrimary) {
         Surface(
             modifier = Modifier
                 .fillMaxHeight()
-                .width(310.dp),
+                .width(316.dp),
             color = c.drawerBg,
             border = BorderStroke(1.dp, c.border.copy(alpha = 0.7f))
         ) {
@@ -75,38 +103,50 @@ fun NavigationDrawerContent(
                     .statusBarsPadding()
                     .navigationBarsPadding()
             ) {
-                // Search chats input matching screen-08.png
+                // + New Chat full-pill button
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = c.userBubble,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .height(44.dp)
+                        .pressScaleAnimation(pressedScale = 0.97f)
+                        .clickable(onClick = onNewChat)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        CodeGramSvgIcon(R.drawable.ic_plus, null, size = 18.dp, tint = c.textPrimary)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("New Chat", color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+
+                // Search conversations
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 14.dp)
-                        .height(44.dp)
+                        .padding(horizontal = 16.dp)
+                        .height(42.dp)
                         .background(c.card, RoundedCornerShape(10.dp))
                         .border(1.dp, c.borderStrong.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
                         .padding(horizontal = 12.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        CodeGramSvgIcon(
-                            resId = R.drawable.ic_search,
-                            contentDescription = "Search",
-                            size = 18.dp,
-                            tint = c.textMuted
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
+                        CodeGramSvgIcon(R.drawable.ic_search, "Search", size = 16.dp, tint = c.textMuted)
+                        Spacer(modifier = Modifier.width(9.dp))
                         Box(modifier = Modifier.weight(1f)) {
                             if (searchQuery.isEmpty()) {
-                                Text(
-                                    text = "Search chats...",
-                                    color = c.textMuted,
-                                    fontSize = 14.5.sp
-                                )
+                                Text("Search conversations", color = c.textMuted, fontSize = 14.sp)
                             }
                             BasicTextField(
                                 value = searchQuery,
                                 onValueChange = onSearchChange,
                                 singleLine = true,
-                                textStyle = TextStyle(color = c.textPrimary, fontSize = 14.5.sp),
+                                textStyle = TextStyle(color = c.textPrimary, fontSize = 14.sp),
                                 cursorBrush = SolidColor(c.accent),
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -114,191 +154,166 @@ fun NavigationDrawerContent(
                     }
                 }
 
-                // + New Chat full-pill button
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = c.userBubble,
+                // Filter pills: All | Active | Archived
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp)
-                        .height(46.dp)
-                        .clickable(onClick = onNewChat)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        CodeGramSvgIcon(
-                            resId = R.drawable.ic_plus,
-                            contentDescription = null,
-                            size = 18.dp,
-                            tint = c.textPrimary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "New Chat",
-                            color = c.textPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                    ConversationFilter.entries.forEach { option ->
+                        val selected = option == filter
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (selected) c.ctaFill.copy(alpha = 0.45f) else c.chip,
+                            border = BorderStroke(1.dp, if (selected) c.accent else c.border),
+                            modifier = Modifier
+                                .pressScaleAnimation(pressedScale = 0.94f)
+                                .clickable { onFilterChange(option) }
+                        ) {
+                            Text(
+                                text = option.label,
+                                color = if (selected) c.textPrimary else c.textMuted,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
                     }
                 }
-
-                Spacer(modifier = Modifier.height(22.dp))
 
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp)
+                        .padding(horizontal = 16.dp)
                 ) {
+                    // Dedicated Per-Agent Sections
                     item {
-                        Text(
-                            text = "RECENT",
-                            color = c.textMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            letterSpacing = 0.8.sp,
-                            modifier = Modifier.padding(bottom = 10.dp)
-                        )
+                        DrawerSectionHeader("AGENTS")
                     }
-
-                    if (conversations.isEmpty()) {
-                        item {
-                            Text(
-                                text = "No conversations yet",
-                                color = c.textMuted.copy(alpha = 0.72f),
-                                fontSize = 13.5.sp,
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                        }
-                    } else {
-                        items(conversations.take(6), key = { it.id }) { conv ->
+                    items(AgentId.entries, key = { it.id }) { agent ->
+                        val isActive = agent == activeAgentId
+                        val isInstalled = agent in installedIds
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isActive) c.ctaFill.copy(alpha = 0.25f) else c.drawerBg,
+                            border = if (isActive) BorderStroke(1.dp, c.accent.copy(alpha = 0.65f)) else null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp)
+                                .pressScaleAnimation(pressedScale = 0.98f)
+                                .clickable { onSelectAgent(agent) }
+                        ) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenConversation(conv) }
-                                    .padding(vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = conv.title,
-                                    color = c.textPrimary,
-                                    fontSize = 14.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                isActive -> c.accent
+                                                isInstalled -> c.success
+                                                else -> c.borderStrong
+                                            }
+                                        )
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = c.chip,
-                                    border = BorderStroke(1.dp, c.border)
-                                ) {
-                                    Text(
-                                        text = conv.agentId.id,
-                                        color = c.textMuted,
-                                        fontSize = 11.5.sp,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
-                                    )
-                                }
+                                Text(
+                                    text = agent.displayName,
+                                    color = if (isActive) c.textPrimary else c.textMuted,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = if (isInstalled) "Ready" else "Setup",
+                                    color = if (isInstalled) c.success else c.textMuted,
+                                    fontSize = 11.5.sp
+                                )
                             }
                         }
                     }
 
+                    // Grouped Chat History: Pinned
+                    if (pinned.isNotEmpty()) {
+                        item {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            DrawerSectionHeader("PINNED")
+                        }
+                        items(pinned, key = { "pin-${it.id}" }) { conv ->
+                            DrawerConversationRow(
+                                conversation = conv,
+                                onClick = { onOpenConversation(conv) },
+                                onLongPress = { onConversationLongPress(conv) }
+                            )
+                        }
+                    }
+
+                    // Grouped Chat History: Idle / Active
                     item {
                         Spacer(modifier = Modifier.height(14.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(1.dp)
-                                .background(c.border)
-                        )
-                        Spacer(modifier = Modifier.height(18.dp))
-                        Text(
-                            text = "WORKSPACE",
-                            color = c.textMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            letterSpacing = 0.8.sp,
-                            modifier = Modifier.padding(bottom = 10.dp)
-                        )
+                        DrawerSectionHeader("IDLE / ACTIVE")
+                    }
+                    if (idleOrActive.isEmpty() && pinned.isEmpty()) {
+                        item {
+                            Text(
+                                text = "No conversations for ${activeAgentId.shortHeader}",
+                                color = c.textMuted.copy(alpha = 0.72f),
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    } else {
+                        items(idleOrActive, key = { "conv-${it.id}" }) { conv ->
+                            DrawerConversationRow(
+                                conversation = conv,
+                                onClick = { onOpenConversation(conv) },
+                                onLongPress = { onConversationLongPress(conv) }
+                            )
+                        }
                     }
 
-                    item {
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_terminal,
-                            label = "Terminal",
-                            trailing = if (activeTerminalCount > 0) "$activeTerminalCount active" else null,
-                            showActiveDot = activeTerminalCount > 0,
-                            onClick = { onNavigate(AppScreen.TERMINAL) }
-                        )
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_file_code,
-                            label = "Project Folder",
-                            trailing = workspaceFolderName,
-                            onClick = onOpenFolderPicker
-                        )
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_bot_agents,
-                            label = "Agents Manager",
-                            trailing = "$installedCount installed",
-                            onClick = { onNavigate(AppScreen.AGENTS_MANAGER) }
-                        )
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_cloud_build,
-                            label = "GitHub Cloud Builder",
-                            onClick = { onNavigate(AppScreen.GITHUB_BUILDER) }
-                        )
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_plugin_puzzle,
-                            label = "MCP & Plugins",
-                            onClick = { onNavigate(AppScreen.MCP_PLUGINS) }
-                        )
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_shield_lock,
-                            label = "Permissions",
-                            onClick = { onNavigate(AppScreen.PERMISSIONS) }
-                        )
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_settings,
-                            label = "Settings",
-                            onClick = { onNavigate(AppScreen.SETTINGS) }
-                        )
-                    }
+                    item { Spacer(modifier = Modifier.height(12.dp)) }
                 }
 
-                // Bottom footer anchored with hairline divider
-                Box(
+                // Bottom Dedicated Drawer Sections (zero duplicates)
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(1.dp)
-                        .background(c.border)
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onNavigate(AppScreen.SETTINGS) }
-                        .padding(horizontal = 18.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
-                    CgMonogramBadge(size = 38.dp)
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = "CodeGram",
-                            color = c.textPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = "${activeAgentId.displayName} active",
-                            color = c.textMuted,
-                            fontSize = 12.5.sp
-                        )
-                    }
+                    DrawerToolItem(
+                        iconRes = R.drawable.ic_terminal,
+                        label = "Terminal",
+                        trailing = if (activeTerminalCount > 0) "$activeTerminalCount" else null,
+                        showActiveDot = activeTerminalCount > 0,
+                        onClick = { onNavigate(AppScreen.TERMINAL) }
+                    )
+                    DrawerToolItem(
+                        iconRes = R.drawable.ic_cloud_build,
+                        label = "Git & CI",
+                        onClick = { onNavigate(AppScreen.GITHUB_BUILDER) }
+                    )
+                    DrawerToolItem(
+                        iconRes = R.drawable.ic_shield_lock,
+                        label = "Permissions",
+                        onClick = { onNavigate(AppScreen.PERMISSIONS) }
+                    )
+                    DrawerToolItem(
+                        iconRes = R.drawable.ic_plugin_puzzle,
+                        label = "MCP & AGENTS.md",
+                        onClick = { onNavigate(AppScreen.MCP_PLUGINS) }
+                    )
+                    DrawerToolItem(
+                        iconRes = R.drawable.ic_settings,
+                        label = "Settings",
+                        onClick = { onNavigate(AppScreen.SETTINGS) }
+                    )
                 }
             }
         }
@@ -306,7 +321,70 @@ fun NavigationDrawerContent(
 }
 
 @Composable
-private fun DrawerWorkspaceItem(
+private fun DrawerSectionHeader(text: String) {
+    val c = CodeGramThemeTokens.colors
+    Text(
+        text = text,
+        color = c.textMuted,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.8.sp,
+        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DrawerConversationRow(
+    conversation: Conversation,
+    onClick: () -> Unit,
+    onLongPress: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val repoSubtitle = conversation.workspacePath.trimEnd('/').substringAfterLast('/')
+        .takeIf { it.isNotBlank() && it != "workspace" }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongPress)
+            .padding(horizontal = 4.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (conversation.pinned) {
+            CodeGramSvgIcon(R.drawable.ic_pin, null, size = 13.dp, tint = c.accent)
+            Spacer(modifier = Modifier.width(6.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = conversation.title,
+                color = c.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (repoSubtitle != null) {
+                Text(
+                    text = repoSubtitle,
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = RelativeTimeFormatter.format(conversation.updatedAt),
+            color = c.textMuted,
+            fontSize = 11.5.sp
+        )
+    }
+}
+
+@Composable
+private fun DrawerToolItem(
     @DrawableRes iconRes: Int,
     label: String,
     trailing: String? = null,
@@ -319,20 +397,15 @@ private fun DrawerWorkspaceItem(
             .fillMaxWidth()
             .pressScaleAnimation(pressedScale = 0.98f)
             .clickable(onClick = onClick)
-            .padding(vertical = 12.dp),
+            .padding(vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        CodeGramSvgIcon(
-            resId = iconRes,
-            contentDescription = null,
-            size = 21.dp,
-            tint = c.textPrimary.copy(alpha = 0.9f)
-        )
-        Spacer(modifier = Modifier.width(14.dp))
+        CodeGramSvgIcon(iconRes, null, size = 19.dp, tint = c.textPrimary.copy(alpha = 0.9f))
+        Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = label,
             color = c.textPrimary,
-            fontSize = 15.sp,
+            fontSize = 14.5.sp,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.weight(1f)
         )
@@ -345,11 +418,7 @@ private fun DrawerWorkspaceItem(
             )
         }
         if (trailing != null) {
-            Text(
-                text = trailing,
-                color = if (showActiveDot) c.success else c.textMuted,
-                fontSize = 12.5.sp
-            )
+            Text(trailing, color = c.success, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
     }
 }

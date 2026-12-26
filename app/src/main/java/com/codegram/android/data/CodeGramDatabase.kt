@@ -38,6 +38,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 agent_id TEXT NOT NULL,
                 workspace_path TEXT NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -83,8 +84,18 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_convs_updated ON $TABLE_CONVERSATIONS(pinned DESC, updated_at DESC)")
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        // Non-destructive column upgrade for existing installs.
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Future migrations go here without wiping user data.
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        }
     }
 
     // --- Conversations ---
@@ -96,6 +107,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("agent_id", conv.agentId.id)
             put("workspace_path", conv.workspacePath)
             put("pinned", if (conv.pinned) 1 else 0)
+            put("archived", if (conv.archived) 1 else 0)
             put("created_at", conv.createdAt)
             put("updated_at", conv.updatedAt)
         }
@@ -107,19 +119,45 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    fun renameConversation(id: String, newTitle: String) {
+        val values = ContentValues().apply {
+            put("title", newTitle.trim())
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.update(TABLE_CONVERSATIONS, values, "id = ?", arrayOf(id))
+    }
+
+    fun setConversationPinned(id: String, pinned: Boolean) {
+        writableDatabase.update(
+            TABLE_CONVERSATIONS,
+            ContentValues().apply { put("pinned", if (pinned) 1 else 0) },
+            "id = ?",
+            arrayOf(id)
+        )
+    }
+
+    fun setConversationArchived(id: String, archived: Boolean) {
+        writableDatabase.update(
+            TABLE_CONVERSATIONS,
+            ContentValues().apply { put("archived", if (archived) 1 else 0) },
+            "id = ?",
+            arrayOf(id)
+        )
+    }
+
     fun listConversations(searchQuery: String = ""): List<Conversation> {
         val result = mutableListOf<Conversation>()
         val trimmed = searchQuery.trim()
         val cursor = if (trimmed.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, created_at, updated_at " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at " +
                     "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 null
             )
         } else {
             val like = "%$trimmed%"
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, created_at, updated_at " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at " +
                     "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
                     "ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 arrayOf(like, like)
@@ -133,8 +171,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     agentId = AgentId.fromId(c.getString(2)),
                     workspacePath = c.getString(3),
                     pinned = c.getInt(4) == 1,
-                    createdAt = c.getLong(5),
-                    updatedAt = c.getLong(6)
+                    archived = c.getInt(5) == 1,
+                    createdAt = c.getLong(6),
+                    updatedAt = c.getLong(7)
                 )
             }
         }

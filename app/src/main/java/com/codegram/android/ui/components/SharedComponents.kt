@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,29 +52,6 @@ fun CodeGramSvgIcon(
         modifier = modifier.size(size),
         tint = tint
     )
-}
-
-@Composable
-fun CgMonogramBadge(
-    onClick: (() -> Unit)? = null,
-    size: Dp = 34.dp
-) {
-    val c = CodeGramThemeTokens.colors
-    val base = Modifier
-        .size(size)
-        .clip(CircleShape)
-        .background(c.tealBadgeBg)
-        .border(1.dp, c.tealBadgeText.copy(alpha = 0.28f), CircleShape)
-    val mod = if (onClick != null) base.pressScaleAnimation().clickable(onClick = onClick) else base
-    Box(modifier = mod, contentAlignment = Alignment.Center) {
-        Text(
-            text = "CG",
-            color = c.tealBadgeText,
-            fontSize = if (size >= 38.dp) 14.sp else 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.3.sp
-        )
-    }
 }
 
 @Composable

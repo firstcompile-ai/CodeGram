@@ -20,8 +20,16 @@ import com.codegram.android.data.BackupManager
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
+import com.codegram.android.data.ConversationFilter
+import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.ModelOption
 import com.codegram.android.data.SetupProgress
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 import com.codegram.android.data.TerminalTabState
 import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.ForegroundRuntimeService
@@ -86,7 +94,19 @@ data class MainUiState(
     val previewFilePath: String? = null,
     val previewFileContent: String? = null,
     val actionMenuMessage: ChatMessage? = null,
-    val prefillPrompt: String? = null
+    val prefillPrompt: String? = null,
+    val conversationFilter: ConversationFilter = ConversationFilter.ALL,
+    val actionMenuConversation: Conversation? = null,
+    val draftText: String = "",
+    val profileDisplayName: String? = null,
+    val selectedModelId: String = "default",
+    val selectedEffort: EffortLevel = EffortLevel.HIGH,
+    val availableModels: List<ModelOption> = listOf(
+        ModelOption("default", "CLI Default", "Uses the installed agent's configured default model")
+    ),
+    val isRefreshingModels: Boolean = false,
+    val workspaceFiles: List<String> = emptyList(),
+    val isListeningVoice: Boolean = false
 )
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
@@ -216,11 +236,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val policy = settings.approvalPolicy
                         val workspace = settings.activeWorkspacePath
                         val repoSlug = settings.githubRepoSlug
+                        val profileName = settings.profileDisplayName.takeIf { it.isNotBlank() }
+                        val effort = settings.selectedEffortLevel
+                        val selectedModel = settings.getSelectedModelId(activeAgent)
+                        val cachedModels = buildModelOptions(settings.getCachedModels(activeAgent))
+                        val newChatDraft = settings.getDraft("new")
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
 
                         val baseReady = markedReady && !interrupted
                         val hasInstalled = agents.isNotEmpty()
+                        // Direct launch into clean New Chat once onboarding/runtime is ready
                         val firstScreen = when {
                             runningNow -> AppScreen.ONBOARDING_BASE_SETUP
                             interrupted -> AppScreen.ONBOARDING_BASE_SETUP
@@ -248,6 +274,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             activeAgentId = activeAgent,
                             agentInstalls = app.agentInstalls.value,
                             approvalPolicy = policy,
+                            draftText = newChatDraft,
+                            profileDisplayName = profileName,
+                            selectedModelId = selectedModel,
+                            selectedEffort = effort,
+                            availableModels = cachedModels,
                             approvalRules = rules,
                             workspacePath = workspace,
                             conversations = convs,
@@ -424,8 +455,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val installed = db.listInstalledAgents().any { it.agentId == agentId }
             if (installed) db.setActiveAgent(agentId)
             settings.activeAgentId = agentId
+            val modelId = settings.getSelectedModelId(agentId)
+            val models = buildModelOptions(settings.getCachedModels(agentId))
             _uiState.update {
-                it.copy(activeAgentId = agentId, installedAgents = db.listInstalledAgents())
+                it.copy(
+                    activeAgentId = agentId,
+                    installedAgents = db.listInstalledAgents(),
+                    selectedModelId = modelId,
+                    availableModels = models
+                )
             }
         }
     }
@@ -640,11 +678,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun startNewChat() {
         app.startNewChat()
+        val draft = settings.getDraft("new")
         _uiState.update {
             it.copy(
                 activeConversationId = null,
                 messages = emptyList(),
                 attachments = emptyList(),
+                draftText = draft,
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }
@@ -652,8 +692,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun openConversation(conv: Conversation) {
         app.openConversation(conv)
+        val draft = settings.getDraft(conv.id)
+        val modelId = settings.getSelectedModelId(conv.agentId)
+        val models = buildModelOptions(settings.getCachedModels(conv.agentId))
         _uiState.update {
-            it.copy(activeAgentId = conv.agentId, currentScreen = AppScreen.MAIN_CHAT)
+            it.copy(
+                activeAgentId = conv.agentId,
+                draftText = draft,
+                selectedModelId = modelId,
+                availableModels = models,
+                currentScreen = AppScreen.MAIN_CHAT
+            )
         }
     }
 
@@ -680,8 +729,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
+        val key = _uiState.value.activeConversationId ?: "new"
+        settings.saveDraft(key, "")
         val attached = _uiState.value.attachments
-        _uiState.update { it.copy(attachments = emptyList(), currentScreen = AppScreen.MAIN_CHAT) }
+        _uiState.update { it.copy(attachments = emptyList(), draftText = "", currentScreen = AppScreen.MAIN_CHAT) }
         app.sendCodingPrompt(rawPrompt, attached, _uiState.value.activeAgentId)
     }
 
@@ -854,11 +905,225 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun prefillComposer(text: String) {
+        updateDraft(text)
         _uiState.update { it.copy(prefillPrompt = text) }
     }
 
     fun clearPrefillPrompt() {
         _uiState.update { it.copy(prefillPrompt = null) }
+    }
+
+    // --- Phase 1 Flagship Shell: Drafts, Filter, Conversation Actions, Models, Browser, Mentions, Voice ---
+
+    fun updateDraft(text: String) {
+        val key = _uiState.value.activeConversationId ?: "new"
+        settings.saveDraft(key, text)
+        _uiState.update { it.copy(draftText = text) }
+    }
+
+    fun setConversationFilter(filter: ConversationFilter) {
+        _uiState.update { it.copy(conversationFilter = filter) }
+    }
+
+    fun openConversationActions(conv: Conversation) {
+        _uiState.update { it.copy(actionMenuConversation = conv) }
+    }
+
+    fun closeConversationActions() {
+        _uiState.update { it.copy(actionMenuConversation = null) }
+    }
+
+    fun renameConversation(id: String, newTitle: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.renameConversation(id, newTitle)
+            _uiState.update {
+                it.copy(
+                    conversations = db.listConversations(it.searchQuery),
+                    statusToast = "Conversation renamed"
+                )
+            }
+        }
+    }
+
+    fun togglePinConversation(conv: Conversation) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setConversationPinned(conv.id, !conv.pinned)
+            _uiState.update {
+                it.copy(
+                    conversations = db.listConversations(it.searchQuery),
+                    statusToast = if (!conv.pinned) "Pinned" else "Unpinned"
+                )
+            }
+        }
+    }
+
+    fun toggleArchiveConversation(conv: Conversation) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setConversationArchived(conv.id, !conv.archived)
+            _uiState.update {
+                it.copy(
+                    conversations = db.listConversations(it.searchQuery),
+                    statusToast = if (!conv.archived) "Archived" else "Unarchived"
+                )
+            }
+        }
+    }
+
+    fun deleteConversation(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteConversation(id)
+            settings.saveDraft(id, "")
+            if (_uiState.value.activeConversationId == id) {
+                app.startNewChat()
+            }
+            _uiState.update {
+                it.copy(
+                    conversations = db.listConversations(it.searchQuery),
+                    activeConversationId = if (it.activeConversationId == id) null else it.activeConversationId,
+                    messages = if (it.activeConversationId == id) emptyList() else it.messages,
+                    draftText = if (it.activeConversationId == id) settings.getDraft("new") else it.draftText,
+                    statusToast = "Conversation deleted"
+                )
+            }
+        }
+    }
+
+    fun setVoiceListening(listening: Boolean) {
+        _uiState.update { it.copy(isListeningVoice = listening) }
+    }
+
+    fun selectModel(modelId: String) {
+        val agentId = _uiState.value.activeAgentId
+        settings.setSelectedModelId(agentId, modelId)
+        _uiState.update { it.copy(selectedModelId = modelId, statusToast = "Model updated") }
+    }
+
+    fun selectEffort(level: EffortLevel) {
+        settings.selectedEffortLevel = level
+        _uiState.update { it.copy(selectedEffort = level) }
+    }
+
+    /** Queries real models dynamically from the active installed CLI inside PRoot. */
+    fun refreshModelsFromCli() {
+        val agentId = _uiState.value.activeAgentId
+        if (_uiState.value.isRefreshingModels) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isRefreshingModels = true) }
+            val cmd = when (agentId) {
+                AgentId.AGY -> "export PATH=\"/root/.local/bin:/usr/local/bin:\$PATH\" && agy models 2>/dev/null || agy --help 2>/dev/null | grep -i 'model' || true"
+                AgentId.CLAUDE -> "export PATH=\"/usr/local/bin:/root/.local/bin:\$PATH\" && claude --help 2>/dev/null | grep -i 'model' || true"
+                AgentId.OPENCODE -> "export PATH=\"/root/.opencode/bin:/root/.local/bin:/usr/local/bin:\$PATH\" && opencode models 2>/dev/null || true"
+            }
+            val (_, out) = runCatching { launcher.runGuestCommand(cmd, inactivityTimeoutMs = 15_000L) }
+                .getOrDefault(-1 to "")
+            val parsed = out.lines()
+                .map { it.trim().removePrefix("- ").removePrefix("* ").trim() }
+                .filter { it.matches(Regex("^[a-z0-9][a-z0-9._:/-]{2,48}$")) }
+                .distinct()
+                .take(20)
+            if (parsed.isNotEmpty()) {
+                settings.setCachedModels(agentId, parsed)
+                _uiState.update {
+                    it.copy(
+                        isRefreshingModels = false,
+                        availableModels = buildModelOptions(parsed),
+                        statusToast = "Loaded ${parsed.size} CLI models"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isRefreshingModels = false,
+                        availableModels = buildModelOptions(emptyList()),
+                        statusToast = "Using CLI default model"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildModelOptions(cliModels: List<String>): List<ModelOption> {
+        val list = mutableListOf(
+            ModelOption("default", "CLI Default", "Uses the installed agent's configured default model")
+        )
+        cliModels.forEach { m ->
+            if (!m.equals("default", ignoreCase = true)) {
+                list += ModelOption(m, m, "Reported by installed CLI")
+            }
+        }
+        return list
+    }
+
+    fun loadWorkspaceFilesForMentions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val root = launcher.workspaceDir
+            val results = mutableListOf<String>()
+            runCatching {
+                root.walkTopDown()
+                    .onEnter { dir -> dir.name !in setOf(".git", ".codegram_shadow", "node_modules", "build", ".gradle", ".codegram_attachments") }
+                    .filter { it.isFile }
+                    .take(150)
+                    .forEach { file ->
+                        val rel = file.relativeTo(root).path.replace('\\', '/')
+                        results += rel
+                    }
+            }
+            _uiState.update { it.copy(workspaceFiles = results.sorted()) }
+        }
+    }
+
+    fun attachBrowserUrl(url: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+            val saved = runCatching {
+                val req = Request.Builder().url(url).build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    val raw = resp.body?.string().orEmpty()
+                    val textOnly = raw
+                        .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
+                        .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+                        .replace(Regex("<[^>]+>"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(12_000)
+                    val attachDir = File(launcher.workspaceDir, ".codegram_attachments").apply { mkdirs() }
+                    val name = "web_${System.currentTimeMillis()}.txt"
+                    File(attachDir, name).writeText("URL: $url\n\n$textOnly")
+                    ChatAttachment(
+                        id = UUID.randomUUID().toString(),
+                        displayName = url.removePrefix("https://").removePrefix("http://").take(24),
+                        guestPath = "/root/workspace/.codegram_attachments/$name",
+                        isImage = false
+                    )
+                }
+            }.getOrNull()
+
+            if (saved != null) {
+                _uiState.update { it.copy(attachments = it.attachments + saved, statusToast = "Web page attached") }
+            } else {
+                _uiState.update { it.copy(statusToast = "Could not fetch URL") }
+            }
+        }
+    }
+
+    fun runGitStatusInChat() {
+        sendPrompt("Run git status in the active workspace and summarize the repository state.")
+    }
+
+    fun createCameraOutputUri(): Uri? {
+        return runCatching {
+            val dir = File(launcher.workspaceDir, ".codegram_attachments").apply { mkdirs() }
+            val photoFile = File(dir, "camera_${System.currentTimeMillis()}.jpg")
+            androidx.core.content.FileProvider.getUriForFile(
+                app,
+                "${app.packageName}.fileprovider",
+                photoFile
+            )
+        }.getOrNull()
     }
 
     private fun refreshRuntimeSize() {

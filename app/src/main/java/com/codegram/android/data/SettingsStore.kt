@@ -43,6 +43,44 @@ class SettingsStore(context: Context) {
         get() = prefs.getFloat(KEY_TERMINAL_FONT_SIZE, 13f).coerceIn(10f, 22f)
         set(value) = prefs.edit().putFloat(KEY_TERMINAL_FONT_SIZE, value.coerceIn(10f, 22f)).apply()
 
+    var profileDisplayName: String
+        get() = prefs.getString(KEY_PROFILE_NAME, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_PROFILE_NAME, value.trim()).apply()
+
+    var selectedEffortLevel: EffortLevel
+        get() = EffortLevel.entries.firstOrNull {
+            it.id == prefs.getString(KEY_EFFORT_LEVEL, EffortLevel.HIGH.id)
+        } ?: EffortLevel.HIGH
+        set(value) = prefs.edit().putString(KEY_EFFORT_LEVEL, value.id).apply()
+
+    fun getSelectedModelId(agentId: AgentId): String =
+        prefs.getString("selected_model_${agentId.id}", "default") ?: "default"
+
+    fun setSelectedModelId(agentId: AgentId, modelId: String) {
+        prefs.edit().putString("selected_model_${agentId.id}", modelId.trim().ifBlank { "default" }).apply()
+    }
+
+    fun getCachedModels(agentId: AgentId): List<String> {
+        val raw = prefs.getString("cached_models_${agentId.id}", "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun setCachedModels(agentId: AgentId, models: List<String>) {
+        prefs.edit().putString("cached_models_${agentId.id}", models.distinct().joinToString("\n")).apply()
+    }
+
+    fun getDraft(sessionKey: String): String =
+        prefs.getString("draft_$sessionKey", "") ?: ""
+
+    fun saveDraft(sessionKey: String, text: String) {
+        if (text.isEmpty()) {
+            prefs.edit().remove("draft_$sessionKey").apply()
+        } else {
+            prefs.edit().putString("draft_$sessionKey", text).apply()
+        }
+    }
+
     fun setApiKey(agentId: AgentId, key: String) {
         prefs.edit().putString("api_key_${agentId.id}", key.trim()).apply()
     }
@@ -65,5 +103,7 @@ class SettingsStore(context: Context) {
         private const val KEY_GITHUB_REPO = "github_repo"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
         private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
+        private const val KEY_PROFILE_NAME = "profile_display_name"
+        private const val KEY_EFFORT_LEVEL = "effort_level"
     }
 }

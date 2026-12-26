@@ -1,6 +1,15 @@
 package com.codegram.android.ui.chat
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -45,6 +54,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -65,39 +75,66 @@ import com.codegram.android.R
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.ContextEstimator
+import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.FileDiff
-import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.GreetingFormatter
+import com.codegram.android.data.ModelOption
+import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.ToolStep
-import com.codegram.android.ui.components.CgMonogramBadge
+import com.codegram.android.ui.components.CodeGramFloatingToast
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatDurationSec
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import java.util.Calendar
 
+/**
+ * Flagship clean mobile Chat screen:
+ *   - NO fake "CG" profile icon anywhere.
+ *   - NO permission/shield icon in the composer input bar.
+ *   - Floating project pill directly above the 2-row rounded OLED composer.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     activeAgentId: AgentId,
-    installedAgents: List<InstalledAgent>,
+    activeConversationTitle: String?,
     messages: List<ChatMessage>,
     attachments: List<ChatAttachment>,
     isGenerating: Boolean,
+    isListeningVoice: Boolean,
     statusToast: String?,
-    workspacePath: String = "/root/workspace",
-    prefillPrompt: String? = null,
-    onPrefillConsumed: () -> Unit = {},
-    onOpenFolderPicker: () -> Unit = {},
-    onOpenFilePreview: (String) -> Unit = {},
-    onMessageLongPress: (ChatMessage) -> Unit = {},
+    workspacePath: String,
+    githubRepoSlug: String,
+    profileDisplayName: String?,
+    draftText: String,
+    selectedModelLabel: String,
+    selectedModelId: String,
+    selectedEffort: EffortLevel,
+    availableModels: List<ModelOption>,
+    isRefreshingModels: Boolean,
+    workspaceFiles: List<String>,
+    onDraftChange: (String) -> Unit,
     onOpenDrawer: () -> Unit,
     onNewChat: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onSwitchAgent: (AgentId) -> Unit,
-    onOpenAgentsManager: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onOpenFolderPicker: () -> Unit,
+    onOpenFilePreview: (String) -> Unit,
+    onMessageLongPress: (ChatMessage) -> Unit,
+    onConversationMenuAction: (String) -> Unit,
     onAttachImage: () -> Unit,
+    onCaptureCamera: () -> Unit,
     onAttachFile: () -> Unit,
+    onAttachBrowserUrl: (String) -> Unit,
+    onLoadWorkspaceFiles: () -> Unit,
+    onRunGitStatus: () -> Unit,
+    onSelectModel: (String) -> Unit,
+    onSelectEffort: (EffortLevel) -> Unit,
+    onRefreshModels: () -> Unit,
+    onToggleVoiceInput: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onStop: () -> Unit,
@@ -105,19 +142,26 @@ fun ChatScreen(
     onDismissToast: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    var promptText by remember { mutableStateOf("") }
-    var agentMenuExpanded by remember { mutableStateOf(false) }
-    var showAttachmentSheet by remember { mutableStateOf(false) }
+    val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
     val listState = rememberLazyListState()
-    val folderName = remember(workspacePath) {
-        workspacePath.trimEnd('/').substringAfterLast('/').ifBlank { "workspace" }
-    }
 
-    LaunchedEffect(prefillPrompt) {
-        if (!prefillPrompt.isNullOrBlank()) {
-            promptText = prefillPrompt
-            onPrefillConsumed()
-        }
+    var showPlusPopup by remember { mutableStateOf(false) }
+    var showBrowserDialog by remember { mutableStateOf(false) }
+    var showMentionsSheet by remember { mutableStateOf(false) }
+    var showActionsSheet by remember { mutableStateOf(false) }
+    var showModelSheet by remember { mutableStateOf(false) }
+    var overflowExpanded by remember { mutableStateOf(false) }
+
+    val contextPercent = remember(messages) { ContextEstimator.estimatePercent(messages) }
+    val projectLabel = remember(workspacePath, githubRepoSlug) {
+        ProjectPillFormatter.formatLabel(workspacePath, githubRepoSlug)
+    }
+    val hasProject = remember(workspacePath, githubRepoSlug) {
+        ProjectPillFormatter.isProjectSelected(workspacePath, githubRepoSlug)
+    }
+    val greeting = remember(profileDisplayName) {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        GreetingFormatter.format(hour, profileDisplayName)
     }
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
@@ -127,42 +171,30 @@ fun ChatScreen(
     }
 
     AmbientGlowBackground {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
-        ) {
-            // Top bar: Menu | CodeGram <Agent> v | Workspace chip | New Chat | CG
-            Row(
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
             ) {
-                IconButton(onClick = onOpenDrawer) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_menu,
-                        contentDescription = "Open menu",
-                        size = 24.dp,
-                        tint = c.textPrimary
-                    )
-                }
-
-                Box(modifier = Modifier.weight(1f)) {
+                // Clean Top App Bar (ZERO fake "CG" badge, ZERO truncation)
+                if (!isActiveConversation) {
                     Row(
                         modifier = Modifier
-                            .pressScaleAnimation(pressedScale = 0.97f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { agentMenuExpanded = true }
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        IconButton(onClick = onOpenDrawer) {
+                            CodeGramSvgIcon(R.drawable.ic_menu, "Open menu", size = 24.dp, tint = c.textPrimary)
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
                             text = buildAnnotatedString {
-                                withStyle(SpanStyle(color = c.textPrimary, fontWeight = FontWeight.Medium)) {
-                                    append("CodeGram ")
+                                withStyle(SpanStyle(color = c.textPrimary, fontWeight = FontWeight.SemiBold)) {
+                                    append("CodeGram  ")
                                 }
                                 withStyle(SpanStyle(color = c.textMuted, fontWeight = FontWeight.Normal)) {
                                     append(activeAgentId.shortHeader)
@@ -170,264 +202,441 @@ fun ChatScreen(
                             },
                             fontSize = 18.sp,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        CodeGramSvgIcon(
-                            resId = R.drawable.ic_chevron_down,
-                            contentDescription = "Switch agent",
-                            size = 18.dp,
-                            tint = c.textMuted
-                        )
+                        IconButton(onClick = onNewChat) {
+                            CodeGramSvgIcon(R.drawable.ic_new_chat, "New chat", size = 22.dp, tint = c.textPrimary)
+                        }
                     }
-
-                    DropdownMenu(
-                        expanded = agentMenuExpanded,
-                        onDismissRequest = { agentMenuExpanded = false },
-                        modifier = Modifier.background(c.card)
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        installedAgents.forEach { installed ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = installed.agentId.displayName +
-                                            if (installed.agentId == activeAgentId) " (Active)" else "",
-                                        color = if (installed.agentId == activeAgentId) c.accent else c.textPrimary,
-                                        fontSize = 14.sp
-                                    )
-                                },
-                                onClick = {
-                                    agentMenuExpanded = false
-                                    onSwitchAgent(installed.agentId)
-                                }
+                        IconButton(onClick = onOpenDrawer) {
+                            CodeGramSvgIcon(R.drawable.ic_back, "Conversations", size = 22.dp, tint = c.textPrimary)
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = activeConversationTitle ?: "Conversation",
+                                color = c.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val subtitle = if (githubRepoSlug.isNotBlank()) githubRepoSlug else activeAgentId.displayName
+                            Text(
+                                text = subtitle,
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text("Manage agents...", color = c.textMuted, fontSize = 13.5.sp) },
-                            onClick = {
-                                agentMenuExpanded = false
-                                onOpenAgentsManager()
+                        Box {
+                            IconButton(onClick = { overflowExpanded = true }) {
+                                CodeGramSvgIcon(R.drawable.ic_more_vert, "Conversation menu", size = 22.dp, tint = c.textPrimary)
                             }
+                            DropdownMenu(
+                                expanded = overflowExpanded,
+                                onDismissRequest = { overflowExpanded = false },
+                                modifier = Modifier.background(c.card)
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Rename", color = c.textPrimary) },
+                                    onClick = { overflowExpanded = false; onConversationMenuAction("rename") }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Pin / Unpin", color = c.textPrimary) },
+                                    onClick = { overflowExpanded = false; onConversationMenuAction("pin") }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Archive", color = c.textPrimary) },
+                                    onClick = { overflowExpanded = false; onConversationMenuAction("archive") }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Open Terminal", color = c.textPrimary) },
+                                    onClick = { overflowExpanded = false; onOpenTerminal() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("New Chat", color = c.textPrimary) },
+                                    onClick = { overflowExpanded = false; onNewChat() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete", color = c.danger) },
+                                    onClick = { overflowExpanded = false; onConversationMenuAction("delete") }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Body: Pure OLED Empty State or Active Conversation
+                if (messages.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_codegram_mark),
+                            contentDescription = "CodeGram emblem",
+                            modifier = Modifier.size(92.dp)
+                        )
+                        Spacer(modifier = Modifier.height(22.dp))
+                        Text(
+                            text = greeting,
+                            color = c.textPrimary,
+                            fontSize = 27.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "What should we work on?",
+                            color = c.textMuted,
+                            fontSize = 15.sp,
+                            textAlign = TextAlign.Center
                         )
                     }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        item { Spacer(modifier = Modifier.height(4.dp)) }
+                        items(messages, key = { it.id }) { msg ->
+                            if (msg.role == "user") {
+                                UserBubble(text = msg.content, onLongPress = { onMessageLongPress(msg) })
+                            } else {
+                                AssistantTurnBlock(
+                                    message = msg,
+                                    isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
+                                    onUndo = { onUndo(msg) },
+                                    onOpenFile = onOpenFilePreview,
+                                    onLongPress = { onMessageLongPress(msg) }
+                                )
+                            }
+                        }
+                        item { Spacer(modifier = Modifier.height(8.dp)) }
+                    }
                 }
 
-                IconButton(onClick = onNewChat) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_new_chat,
-                        contentDescription = "New chat",
-                        size = 22.dp,
-                        tint = c.textPrimary
-                    )
-                }
-                CgMonogramBadge(onClick = onOpenSettings, size = 34.dp)
-                Spacer(modifier = Modifier.width(6.dp))
-            }
-
-            if (messages.isEmpty()) {
-                // Pure, ultra-clean flagship Gemini OLED empty state
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 26.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_codegram_mark),
-                        contentDescription = "CodeGram emblem",
-                        modifier = Modifier.size(96.dp)
-                    )
-
-                    Spacer(modifier = Modifier.height(22.dp))
-
-                    Text(
-                        text = "What shall we\ncode today?",
-                        color = c.textPrimary,
-                        fontSize = 31.sp,
-                        lineHeight = 38.sp,
-                        fontWeight = FontWeight.Normal,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            } else {
-                // Active Coding Chat with rich Markdown, syntax highlighting, strict Undo guard & file chips
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    item { Spacer(modifier = Modifier.height(4.dp)) }
-                    items(messages, key = { it.id }) { msg ->
-                        if (msg.role == "user") {
-                            UserBubble(
-                                text = msg.content,
-                                onLongPress = { onMessageLongPress(msg) }
-                            )
-                        } else {
-                            AssistantTurnBlock(
-                                message = msg,
-                                isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
-                                onUndo = { onUndo(msg) },
-                                onOpenFile = onOpenFilePreview,
-                                onLongPress = { onMessageLongPress(msg) }
-                            )
+                // Removable attachment preview chips
+                if (attachments.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        attachments.forEach { att ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = c.card,
+                                border = BorderStroke(1.dp, c.borderStrong)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CodeGramSvgIcon(
+                                        resId = if (att.isImage) R.drawable.ic_image_attach else R.drawable.ic_file_code,
+                                        contentDescription = null,
+                                        size = 14.dp,
+                                        tint = c.accent
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = att.displayName,
+                                        color = c.textPrimary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_close,
+                                        contentDescription = "Remove attachment",
+                                        size = 14.dp,
+                                        tint = c.textMuted,
+                                        modifier = Modifier.clickable { onRemoveAttachment(att.id) }
+                                    )
+                                }
+                            }
                         }
                     }
-                    item { Spacer(modifier = Modifier.height(8.dp)) }
                 }
-            }
 
-            if (!statusToast.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = c.card,
-                    border = BorderStroke(1.dp, c.border),
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(bottom = 8.dp)
-                        .pressScaleAnimation()
-                        .clickable(onClick = onDismissToast)
-                ) {
-                    Text(
-                        text = statusToast,
-                        color = c.textPrimary,
-                        fontSize = 12.5.sp,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                    )
-                }
-            }
-
-            // Removable attachment preview chips above composer
-            if (attachments.isNotEmpty()) {
+                // Floating Project Pill directly above composer on the left
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.Start
                 ) {
-                    attachments.forEach { att ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = c.card,
-                            border = BorderStroke(1.dp, c.borderStrong)
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (c.isDark) Color(0xFF141720) else c.chip,
+                        border = BorderStroke(1.dp, if (c.isDark) Color(0xFF262B38) else c.border),
+                        modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.96f)
+                            .clickable(onClick = onOpenFolderPicker)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            CodeGramSvgIcon(
+                                resId = if (hasProject) R.drawable.ic_folder else R.drawable.ic_add_box,
+                                contentDescription = null,
+                                size = 15.dp,
+                                tint = if (hasProject) c.accent else c.textMuted
+                            )
+                            Spacer(modifier = Modifier.width(7.dp))
+                            Text(
+                                text = projectLabel,
+                                color = if (hasProject) c.textPrimary else c.textMuted,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_chevron_down,
+                                contentDescription = null,
+                                size = 14.dp,
+                                tint = c.textMuted
+                            )
+                        }
+                    }
+                }
+
+                // 2-Row Rounded OLED Composer Card (#161820, 24.dp corners, #242A3A border)
+                // STRICTLY NO Permission/Shield icon anywhere inside the composer.
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = if (c.isDark) Color(0xFF161820) else c.composer,
+                    border = BorderStroke(1.dp, if (c.isDark) Color(0xFF242A3A) else c.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 10.dp, top = 12.dp, bottom = 10.dp)
+                    ) {
+                        // Top Row: auto-expanding multiline input (up to 6 lines) with draft auto-save
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = 6.dp, bottom = 10.dp)
+                        ) {
+                            if (draftText.isEmpty()) {
+                                Text(
+                                    text = if (isActiveConversation) "Steer or ask" else "Describe a task or ask a question",
+                                    color = c.textMuted,
+                                    fontSize = 15.sp
+                                )
+                            }
+                            BasicTextField(
+                                value = draftText,
+                                onValueChange = onDraftChange,
+                                maxLines = 6,
+                                textStyle = TextStyle(
+                                    color = c.textPrimary,
+                                    fontSize = 15.sp,
+                                    lineHeight = 21.sp
+                                ),
+                                cursorBrush = SolidColor(c.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        // Bottom Row: [+] [Model · Effort · %]   ...   [Mic] [Send/Stop]
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .pressScaleAnimation(pressedScale = 0.90f)
+                                    .clip(CircleShape)
+                                    .background(c.chip)
+                                    .clickable { showPlusPopup = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(R.drawable.ic_plus, "Add attachment or action", size = 19.dp, tint = c.textPrimary)
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            // Tappable Model + Effort + Context % pill
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = c.chip,
+                                    border = BorderStroke(1.dp, c.border),
+                                    modifier = Modifier
+                                        .pressScaleAnimation(pressedScale = 0.95f)
+                                        .clickable { showModelSheet = true }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CodeGramSvgIcon(R.drawable.ic_sparkle, null, size = 13.dp, tint = c.accent)
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = "$selectedModelLabel · ${selectedEffort.label} · $contextPercent%",
+                                            color = c.textPrimary,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Mic button (real Android SpeechRecognizer Voice-to-Text)
+                            val pulseAlpha = if (isListeningVoice) {
+                                val inf = rememberInfiniteTransition(label = "micPulse")
+                                val a by inf.animateFloat(0.45f, 1f, infiniteRepeatable(tween(450), RepeatMode.Reverse), label = "micA")
+                                a
+                            } else 1f
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .pressScaleAnimation(pressedScale = 0.90f)
+                                    .alpha(pulseAlpha)
+                                    .clip(CircleShape)
+                                    .background(if (isListeningVoice) c.danger.copy(alpha = 0.25f) else Color.Transparent)
+                                    .clickable(onClick = onToggleVoiceInput),
+                                contentAlignment = Alignment.Center
                             ) {
                                 CodeGramSvgIcon(
-                                    resId = if (att.isImage) R.drawable.ic_image_attach else R.drawable.ic_file_code,
-                                    contentDescription = null,
-                                    size = 14.dp,
-                                    tint = c.accent
+                                    resId = R.drawable.ic_mic,
+                                    contentDescription = "Voice input",
+                                    size = 19.dp,
+                                    tint = if (isListeningVoice) c.danger else c.textMuted
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = att.displayName,
-                                    color = c.textPrimary,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                CodeGramSvgIcon(
-                                    resId = R.drawable.ic_close,
-                                    contentDescription = "Remove attachment",
-                                    size = 14.dp,
-                                    tint = c.textMuted,
-                                    modifier = Modifier.clickable { onRemoveAttachment(att.id) }
-                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(6.dp))
+
+                            // Circular Send -> Stop animated morph button
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .pressScaleAnimation()
+                                    .clip(CircleShape)
+                                    .background(if (isGenerating) c.danger else c.ctaFill)
+                                    .clickable {
+                                        if (isGenerating) {
+                                            onStop()
+                                        } else if (draftText.isNotBlank() || attachments.isNotEmpty()) {
+                                            val toSend = draftText
+                                            onDraftChange("")
+                                            onSendPrompt(toSend)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedContent(
+                                    targetState = isGenerating,
+                                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                                    label = "sendStopMorph"
+                                ) { running ->
+                                    CodeGramSvgIcon(
+                                        resId = if (running) R.drawable.ic_stop_square else R.drawable.ic_send_up,
+                                        contentDescription = if (running) "Stop" else "Send",
+                                        size = 18.dp,
+                                        tint = Color.White
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Floating full-pill composer ("Ask CodeGram") — clean, zero floating toggle above
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp)
-                    .padding(bottom = 14.dp)
-                    .height(54.dp)
-                    .clip(RoundedCornerShape(32.dp))
-                    .background(c.composer)
-                    .border(1.dp, c.border, RoundedCornerShape(32.dp))
-                    .padding(start = 10.dp, end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = { showAttachmentSheet = true },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .pressScaleAnimation(pressedScale = 0.90f)
-                ) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_plus,
-                        contentDescription = "Attach file or screenshot",
-                        size = 22.dp,
-                        tint = c.textMuted
-                    )
-                }
-                Spacer(modifier = Modifier.width(6.dp))
-                Box(modifier = Modifier.weight(1f)) {
-                    if (promptText.isEmpty()) {
-                        Text(
-                            text = "Ask CodeGram",
-                            color = c.textMuted,
-                            fontSize = 16.sp
-                        )
-                    }
-                    BasicTextField(
-                        value = promptText,
-                        onValueChange = { promptText = it },
-                        singleLine = true,
-                        textStyle = TextStyle(color = c.textPrimary, fontSize = 16.sp),
-                        cursorBrush = SolidColor(c.accent),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .pressScaleAnimation()
-                        .clip(CircleShape)
-                        .background(if (isGenerating) c.danger else c.ctaFill)
-                        .clickable {
-                            if (isGenerating) {
-                                onStop()
-                            } else if (promptText.isNotBlank() || attachments.isNotEmpty()) {
-                                val toSend = promptText
-                                promptText = ""
-                                onSendPrompt(toSend)
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    CodeGramSvgIcon(
-                        resId = if (isGenerating) R.drawable.ic_stop_square else R.drawable.ic_send_up,
-                        contentDescription = if (isGenerating) "Stop" else "Send",
-                        size = 19.dp,
-                        tint = Color.White
-                    )
-                }
-            }
+            // Unified OLED Floating Pill Toast overlay
+            CodeGramFloatingToast(message = statusToast, onDismiss = onDismissToast)
         }
 
-        if (showAttachmentSheet) {
-            AttachmentCardSheet(
-                activeFolderName = folderName,
-                onAttachImage = onAttachImage,
-                onAttachFile = onAttachFile,
-                onSelectFolder = onOpenFolderPicker,
-                onDismiss = { showAttachmentSheet = false }
+        // "+" Floating 6-item Popup Card
+        if (showPlusPopup) {
+            ComposerPlusPopup(
+                onPhotos = onAttachImage,
+                onCamera = onCaptureCamera,
+                onFiles = onAttachFile,
+                onBrowser = { showBrowserDialog = true },
+                onMentions = {
+                    onLoadWorkspaceFiles()
+                    showMentionsSheet = true
+                },
+                onActions = { showActionsSheet = true },
+                onDismiss = { showPlusPopup = false }
+            )
+        }
+
+        if (showBrowserDialog) {
+            BrowserUrlDialog(
+                onAttachUrl = onAttachBrowserUrl,
+                onDismiss = { showBrowserDialog = false }
+            )
+        }
+
+        if (showMentionsSheet) {
+            MentionsPickerSheet(
+                files = workspaceFiles,
+                onSelectMention = { token -> onDraftChange(draftText + token) },
+                onDismiss = { showMentionsSheet = false }
+            )
+        }
+
+        if (showActionsSheet) {
+            QuickActionsSheet(
+                onOpenTerminal = onOpenTerminal,
+                onRunGitStatus = onRunGitStatus,
+                onCompactContext = onNewChat,
+                onDismiss = { showActionsSheet = false }
+            )
+        }
+
+        if (showModelSheet) {
+            SelectModelBottomSheet(
+                agentDisplayName = activeAgentId.displayName,
+                models = availableModels,
+                selectedModelId = selectedModelId,
+                selectedEffort = selectedEffort,
+                isRefreshingModels = isRefreshingModels,
+                onSelectModel = onSelectModel,
+                onSelectEffort = onSelectEffort,
+                onRefreshModels = onRefreshModels,
+                onDismiss = { showModelSheet = false }
             )
         }
     }
@@ -510,7 +719,6 @@ private fun AssistantTurnBlock(
             ThinkingPill()
         }
 
-        // Tappable file path chips -> In-App Code Preview Viewer
         if (!isStreaming && referencedFiles.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -546,7 +754,6 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Action row: minimal copy always; Undo strictly when files were actually modified
         if (!isStreaming && (message.content.isNotBlank() || message.hasFileChanges)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -565,12 +772,7 @@ private fun AssistantTurnBlock(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            CodeGramSvgIcon(
-                                resId = R.drawable.ic_undo,
-                                contentDescription = "Undo",
-                                size = 15.dp,
-                                tint = c.textPrimary
-                            )
+                            CodeGramSvgIcon(R.drawable.ic_undo, "Undo", size = 15.dp, tint = c.textPrimary)
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = ChatDisplayGuards.undoLabel(message.changedFileCount),
@@ -585,12 +787,7 @@ private fun AssistantTurnBlock(
                     onClick = { clipboard.setText(AnnotatedString(message.content)) },
                     modifier = Modifier.size(32.dp)
                 ) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_copy,
-                        contentDescription = "Copy response",
-                        size = 16.dp,
-                        tint = c.textMuted
-                    )
+                    CodeGramSvgIcon(R.drawable.ic_copy, "Copy response", size = 16.dp, tint = c.textMuted)
                 }
             }
         }
@@ -628,18 +825,8 @@ private fun LiveActivityCard(
                             color = c.accent,
                             strokeWidth = 2.dp
                         )
-                        StepStatus.ERROR -> CodeGramSvgIcon(
-                            resId = R.drawable.ic_error_circle,
-                            contentDescription = "Error",
-                            size = 15.dp,
-                            tint = Color.Unspecified
-                        )
-                        StepStatus.DONE -> CodeGramSvgIcon(
-                            resId = R.drawable.ic_check,
-                            contentDescription = "Done",
-                            size = 15.dp,
-                            tint = c.success
-                        )
+                        StepStatus.ERROR -> CodeGramSvgIcon(R.drawable.ic_error_circle, "Error", size = 15.dp, tint = Color.Unspecified)
+                        StepStatus.DONE -> CodeGramSvgIcon(R.drawable.ic_check, "Done", size = 15.dp, tint = c.success)
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
@@ -653,10 +840,7 @@ private fun LiveActivityCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     when {
                         step.added > 0 || step.removed > 0 -> {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = c.diffAddedBg
-                            ) {
+                            Surface(shape = RoundedCornerShape(6.dp), color = c.diffAddedBg) {
                                 Text(
                                     text = "+${step.added} -${step.removed}",
                                     color = c.diffAddedText,
@@ -713,12 +897,7 @@ private fun InlineDiffCard(
                     .padding(horizontal = 12.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CodeGramSvgIcon(
-                    resId = R.drawable.ic_file_code,
-                    contentDescription = null,
-                    size = 16.dp,
-                    tint = c.accent
-                )
+                CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 16.dp, tint = c.accent)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = diff.file,
@@ -727,22 +906,10 @@ private fun InlineDiffCard(
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable(onClick = onOpenFile)
+                    modifier = Modifier.weight(1f).clickable(onClick = onOpenFile)
                 )
-                Text(
-                    text = "+${diff.added} ",
-                    color = c.diffAddedText,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-                Text(
-                    text = "-${diff.removed}",
-                    color = c.diffRemovedText,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                Text("+${diff.added} ", color = c.diffAddedText, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                Text("-${diff.removed}", color = c.diffRemovedText, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
             }
             AnimatedVisibility(visible = expanded) {
                 Column {

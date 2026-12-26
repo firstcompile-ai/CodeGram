@@ -4,7 +4,14 @@ import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.ContextEstimator
+import com.codegram.android.data.ConversationFilter
+import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.FileDiff
+import com.codegram.android.data.GreetingFormatter
+import com.codegram.android.data.ModelOption
+import com.codegram.android.data.ProjectPillFormatter
+import com.codegram.android.data.RelativeTimeFormatter
 import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TelemetryMode
@@ -258,46 +265,92 @@ class CodeGramUnitTest {
     }
 
     @Test
-    fun chatScreen_isCleanAndUsesAttachmentCardSheet() {
+    fun chatScreen_isCleanUses2RowComposerAndZeroFakeOrPermissionIcons() {
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
-        assertFalse(
-            "ChatScreen must not render ChatTerminalTogglePill",
-            chatSrc.contains("ChatTerminalTogglePill")
-        )
-        assertFalse(
-            "ChatScreen must not render InAppDownloadBanner",
-            chatSrc.contains("InAppDownloadBanner")
-        )
-        assertFalse(
-            "ChatScreen must not contain dummy Explain codebase chip",
-            chatSrc.contains("Explain codebase")
-        )
-        assertFalse(
-            "ChatScreen must not contain dummy Fix error chip",
-            chatSrc.contains("Fix error")
-        )
-        assertFalse(
-            "ChatScreen must not contain dummy Run tests chip",
-            chatSrc.contains("Run tests")
-        )
-        assertFalse(
-            "ChatScreen top bar must not crowd title with workspace folder pill",
-            chatSrc.contains("widthIn(max = 88.dp)")
-        )
-        assertTrue(
-            "ChatScreen must use AttachmentCardSheet",
-            chatSrc.contains("AttachmentCardSheet")
-        )
+        assertFalse("ChatScreen must not render ChatTerminalTogglePill", chatSrc.contains("ChatTerminalTogglePill"))
+        assertFalse("ChatScreen must not render InAppDownloadBanner", chatSrc.contains("InAppDownloadBanner"))
+        assertFalse("ChatScreen must not contain dummy Explain codebase chip", chatSrc.contains("Explain codebase"))
+        assertFalse("ChatScreen must not contain dummy Fix error chip", chatSrc.contains("Fix error"))
+        assertFalse("ChatScreen must not contain dummy Run tests chip", chatSrc.contains("Run tests"))
+        assertFalse("ChatScreen must not render fake CG monogram badge", chatSrc.contains("CgMonogramBadge"))
+        assertFalse("ChatScreen composer must never render permission/shield icon", chatSrc.contains("ic_shield"))
+        assertTrue("ChatScreen must use ComposerPlusPopup", chatSrc.contains("ComposerPlusPopup"))
+        assertTrue("ChatScreen must use SelectModelBottomSheet", chatSrc.contains("SelectModelBottomSheet"))
+        assertTrue("ChatScreen must use CodeGramFloatingToast", chatSrc.contains("CodeGramFloatingToast"))
+        assertTrue("ChatScreen must show real time-of-day greeting", chatSrc.contains("GreetingFormatter.format"))
+        assertTrue("ChatScreen must show floating project pill", chatSrc.contains("ProjectPillFormatter.formatLabel"))
 
-        val sheetSrc = resolveSource("com/codegram/android/ui/chat/AttachmentSheet.kt").readText()
-        assertTrue(sheetSrc.contains("Photo / Screenshot"))
-        assertTrue(sheetSrc.contains("Attach File"))
-        assertTrue(sheetSrc.contains("Project Folder"))
+        val composerSheetsSrc = resolveSource("com/codegram/android/ui/chat/ComposerSheets.kt").readText()
+        assertFalse("ComposerSheets must never render permission/shield icon", composerSheetsSrc.contains("ic_shield"))
+        listOf("Photos", "Camera", "Files", "Browser", "Mentions", "Actions").forEach { item ->
+            assertTrue("ComposerPlusPopup must contain '$item'", composerSheetsSrc.contains("\"$item\""))
+        }
+        assertTrue("SelectModelBottomSheet must support CLI refresh", composerSheetsSrc.contains("Refresh models from CLI"))
+        assertTrue("SelectModelBottomSheet must support Effort drill-down", composerSheetsSrc.contains("Reasoning Effort"))
 
         val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
+        assertFalse("Drawer must not render fake CG monogram badge", drawerSrc.contains("CgMonogramBadge"))
+        assertTrue(drawerSrc.contains("ConversationFilter"))
+        assertTrue(drawerSrc.contains("\"AGENTS\""))
+        assertTrue(drawerSrc.contains("\"PINNED\""))
+        assertTrue(drawerSrc.contains("\"IDLE / ACTIVE\""))
         assertTrue(drawerSrc.contains("AppScreen.TERMINAL"))
         assertTrue(drawerSrc.contains("activeTerminalCount"))
-        assertTrue(drawerSrc.contains("Project Folder"))
+        assertTrue(drawerSrc.contains("Git & CI"))
+        assertTrue(drawerSrc.contains("Permissions"))
+        assertTrue(drawerSrc.contains("MCP & AGENTS.md"))
+        assertTrue(drawerSrc.contains("Settings"))
+
+        val mainDir = File("src/main/java").takeIf { it.exists() } ?: File("app/src/main/java")
+        mainDir.walkTopDown().filter { it.extension == "kt" }.forEach { f ->
+            val src = f.readText()
+            assertFalse("${f.name} must not call Toast.makeText", src.contains("Toast.makeText"))
+            assertFalse("${f.name} must not reference CgMonogramBadge", src.contains("CgMonogramBadge"))
+        }
+    }
+
+    @Test
+    fun flagshipFormatters_greetingProjectPillTimeContextAndModels() {
+        // Real greeting with no hardcoded fake name
+        assertEquals("Good morning", GreetingFormatter.format(8, null))
+        assertEquals("Good afternoon", GreetingFormatter.format(14, "   "))
+        assertEquals("Good evening", GreetingFormatter.format(21, ""))
+        assertEquals("Morning, Alice", GreetingFormatter.format(9, "Alice"))
+        assertEquals("Afternoon, Alice", GreetingFormatter.format(13, "Alice"))
+        assertEquals("Evening, Alice", GreetingFormatter.format(20, "Alice"))
+
+        // Project pill formatting
+        assertEquals("No project", ProjectPillFormatter.formatLabel("/root/workspace", ""))
+        assertFalse(ProjectPillFormatter.isProjectSelected("/root/workspace", ""))
+        assertEquals("firstcompile-ai/CodeGram · Default", ProjectPillFormatter.formatLabel("/root/workspace", "firstcompile-ai/CodeGram"))
+        assertTrue(ProjectPillFormatter.isProjectSelected("/root/workspace", "firstcompile-ai/CodeGram"))
+        assertEquals("my-app · Default", ProjectPillFormatter.formatLabel("/root/workspace/my-app", ""))
+        assertTrue(ProjectPillFormatter.isProjectSelected("/root/workspace/my-app", ""))
+
+        // Relative timestamps
+        val now = 1_700_000_000_000L
+        assertEquals("now", RelativeTimeFormatter.format(now - 20_000L, now))
+        assertEquals("5m", RelativeTimeFormatter.format(now - 5 * 60_000L, now))
+        assertEquals("7h", RelativeTimeFormatter.format(now - 7 * 3600_000L, now))
+        assertEquals("2d", RelativeTimeFormatter.format(now - 2 * 86_400_000L, now))
+
+        // Context % estimator
+        assertEquals(0, ContextEstimator.estimatePercent(emptyList()))
+        val msg = ChatMessage("m1", "c1", "user", "a".repeat(4000))
+        assertTrue(ContextEstimator.estimatePercent(listOf(msg), maxContextTokens = 10_000) == 10)
+
+        // Filter pills & Effort levels
+        assertEquals(listOf("All", "Active", "Archived"), ConversationFilter.entries.map { it.label })
+        assertEquals(listOf("Low", "Medium", "High", "Extra"), EffortLevel.entries.map { it.label })
+        val defaultModel = ModelOption("default", "CLI Default", "Uses CLI default")
+        assertEquals("default", defaultModel.id)
+
+        // Draft persistence contract check
+        val settingsSrc = resolveSource("com/codegram/android/data/SettingsStore.kt").readText()
+        assertTrue(settingsSrc.contains("fun getDraft("))
+        assertTrue(settingsSrc.contains("fun saveDraft("))
+        assertTrue(settingsSrc.contains("fun getCachedModels("))
+        assertTrue(settingsSrc.contains("fun setCachedModels("))
     }
 
     @Test

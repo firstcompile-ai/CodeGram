@@ -11,9 +11,10 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.WindowManager
-import android.widget.Toast
-import com.codegram.android.ui.components.BackgroundBannerState
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -48,6 +49,7 @@ import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.ChatScreen
 import com.codegram.android.ui.chat.CodePreviewBottomSheet
+import com.codegram.android.ui.chat.ConversationActionsSheet
 import com.codegram.android.ui.chat.MessageActionsBottomSheet
 import com.codegram.android.ui.chat.ProjectFolderPickerSheet
 import com.codegram.android.ui.drawer.NavigationDrawerContent
@@ -65,17 +67,38 @@ import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramTheme
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     private val viewModel: CodeGramViewModel by viewModels()
-    private val pendingMinimizeAfterPermission = AtomicBoolean(false)
     private var notificationPermissionRequestedOnce = false
+    private var pendingCameraUri: Uri? = null
+    private var speechRecognizer: SpeechRecognizer? = null
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        pendingMinimizeAfterPermission.set(false)
+    ) { _ -> /* silent non-blocking notification permission */ }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startSpeechRecognition() else viewModel.showToast("Microphone permission denied")
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchCameraCapture() else viewModel.showToast("Camera permission denied")
+    }
+
+    private val cameraCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (saved && uri != null) {
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "camera_${System.currentTimeMillis()}.jpg"
+            viewModel.attachUri(uri, name, isImage = true)
+        }
     }
 
     private val imagePickerLauncher = registerForActivityResult(
@@ -116,11 +139,6 @@ class MainActivity : ComponentActivity() {
         }.getOrNull()
     }
 
-    /**
-     * In-app background download flow: NEVER minimizes the app or calls finish().
-     * Navigates immediately to Main Chat while ForegroundRuntimeService continues
-     * silently with an IMPORTANCE_LOW live progress notification.
-     */
     private fun continueDownloadInBackgroundInApp() {
         if (!ForegroundRuntimeService.isRunning) {
             ForegroundRuntimeService.start(this, acquireWakeLock = true)
@@ -132,12 +150,84 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted && !notificationPermissionRequestedOnce) {
                 notificationPermissionRequestedOnce = true
-                runCatching {
-                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
+                runCatching { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
             }
         }
         viewModel.backgroundDownloadToChat()
+    }
+
+    private fun handleCameraAction() {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (granted) launchCameraCapture() else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun launchCameraCapture() {
+        val uri = viewModel.createCameraOutputUri()
+        if (uri == null) {
+            viewModel.showToast("Camera storage unavailable")
+            return
+        }
+        pendingCameraUri = uri
+        runCatching { cameraCaptureLauncher.launch(uri) }
+            .onFailure {
+                pendingCameraUri = null
+                viewModel.showToast("Could not open camera")
+            }
+    }
+
+    private fun toggleVoiceInput() {
+        if (viewModel.uiState.value.isListeningVoice) {
+            runCatching { speechRecognizer?.stopListening() }
+            viewModel.setVoiceListening(false)
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (granted) startSpeechRecognition() else audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    private fun startSpeechRecognition() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            viewModel.showToast("Speech recognition unavailable on this device")
+            return
+        }
+        runCatching {
+            speechRecognizer?.destroy()
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        viewModel.setVoiceListening(true)
+                    }
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {
+                        viewModel.setVoiceListening(false)
+                    }
+                    override fun onError(error: Int) {
+                        viewModel.setVoiceListening(false)
+                    }
+                    override fun onResults(results: Bundle?) {
+                        viewModel.setVoiceListening(false)
+                        val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                        if (!spoken.isNullOrBlank()) {
+                            val current = viewModel.uiState.value.draftText
+                            val next = if (current.isBlank()) spoken else "$current $spoken"
+                            viewModel.updateDraft(next)
+                        }
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            }
+            speechRecognizer?.startListening(intent)
+        }.onFailure {
+            viewModel.setVoiceListening(false)
+            viewModel.showToast("Voice input failed to start")
+        }
     }
 
     private fun requestBatteryOptimizationExemption() {
@@ -147,26 +237,30 @@ class MainActivity : ComponentActivity() {
             }
             startActivity(intent)
         }.onFailure {
-            runCatching {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            }
+            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         }
     }
 
     private fun copyCrashLogToClipboard() {
         val log = viewModel.getLastCrashLog()
         if (log.isNullOrBlank()) {
-            viewModel.showToast("No crash log found.")
+            viewModel.showToast("No crash log found")
             return
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("CodeGram Crash Log", log))
-        viewModel.showToast("Crash log copied to clipboard.")
+        viewModel.showToast("Crash log copied")
     }
 
     override fun onResume() {
         super.onResume()
         viewModel.refreshBatteryOptAndCrashState()
+    }
+
+    override fun onDestroy() {
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -201,18 +295,9 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.size(92.dp)
                             )
                             Spacer(modifier = Modifier.height(16.dp))
-                            Text(
-                                text = "CodeGram",
-                                color = c.textPrimary,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Text("CodeGram", color = c.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
                             Spacer(modifier = Modifier.height(20.dp))
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                color = c.accent,
-                                strokeWidth = 2.dp
-                            )
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), color = c.accent, strokeWidth = 2.dp)
                         }
                     }
                     return@CodeGramTheme
@@ -220,9 +305,7 @@ class MainActivity : ComponentActivity() {
 
                 when (state.currentScreen) {
                     AppScreen.ONBOARDING_WELCOME -> {
-                        WelcomeScreen(
-                            onGetStarted = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) }
-                        )
+                        WelcomeScreen(onGetStarted = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) })
                     }
 
                     AppScreen.ONBOARDING_BASE_SETUP -> {
@@ -269,28 +352,35 @@ class MainActivity : ComponentActivity() {
                     }
 
                     AppScreen.MAIN_CHAT -> {
+                        val activeConv = state.conversations.firstOrNull { it.id == state.activeConversationId }
+                        val selectedModelLabel = state.availableModels
+                            .firstOrNull { it.id == state.selectedModelId }?.label ?: "CLI Default"
+
                         ModalNavigationDrawer(
                             drawerState = drawerState,
                             drawerContent = {
                                 NavigationDrawerContent(
                                     searchQuery = state.searchQuery,
+                                    filter = state.conversationFilter,
                                     conversations = state.conversations,
-                                    installedCount = state.installedAgents.size,
+                                    installedAgents = state.installedAgents,
                                     activeAgentId = state.activeAgentId,
                                     activeTerminalCount = state.terminalTabs.size,
-                                    workspaceFolderName = state.workspacePath.trimEnd('/').substringAfterLast('/').ifBlank { "workspace" },
                                     onSearchChange = { viewModel.updateSearchQuery(it) },
+                                    onFilterChange = { viewModel.setConversationFilter(it) },
                                     onNewChat = {
                                         scope.launch { drawerState.close() }
                                         viewModel.startNewChat()
+                                    },
+                                    onSelectAgent = { agent ->
+                                        viewModel.selectActiveAgent(agent)
                                     },
                                     onOpenConversation = { conv ->
                                         scope.launch { drawerState.close() }
                                         viewModel.openConversation(conv)
                                     },
-                                    onOpenFolderPicker = {
-                                        scope.launch { drawerState.close() }
-                                        viewModel.openFolderPicker()
+                                    onConversationLongPress = { conv ->
+                                        viewModel.openConversationActions(conv)
                                     },
                                     onNavigate = { target ->
                                         scope.launch { drawerState.close() }
@@ -301,22 +391,38 @@ class MainActivity : ComponentActivity() {
                         ) {
                             ChatScreen(
                                 activeAgentId = state.activeAgentId,
-                                installedAgents = state.installedAgents,
+                                activeConversationTitle = activeConv?.title,
                                 messages = state.messages,
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
+                                isListeningVoice = state.isListeningVoice,
                                 statusToast = state.statusToast,
                                 workspacePath = state.workspacePath,
-                                prefillPrompt = state.prefillPrompt,
-                                onPrefillConsumed = { viewModel.clearPrefillPrompt() },
+                                githubRepoSlug = state.githubRepoSlug,
+                                profileDisplayName = state.profileDisplayName,
+                                draftText = state.draftText,
+                                selectedModelLabel = selectedModelLabel,
+                                selectedModelId = state.selectedModelId,
+                                selectedEffort = state.selectedEffort,
+                                availableModels = state.availableModels,
+                                isRefreshingModels = state.isRefreshingModels,
+                                workspaceFiles = state.workspaceFiles,
+                                onDraftChange = { viewModel.updateDraft(it) },
+                                onOpenDrawer = { scope.launch { drawerState.open() } },
+                                onNewChat = { viewModel.startNewChat() },
+                                onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                                 onOpenFolderPicker = { viewModel.openFolderPicker() },
                                 onOpenFilePreview = { viewModel.openFilePreview(it) },
                                 onMessageLongPress = { viewModel.openMessageMenu(it) },
-                                onOpenDrawer = { scope.launch { drawerState.open() } },
-                                onNewChat = { viewModel.startNewChat() },
-                                onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
-                                onSwitchAgent = { viewModel.selectActiveAgent(it) },
-                                onOpenAgentsManager = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) },
+                                onConversationMenuAction = { action ->
+                                    val conv = activeConv ?: return@ChatScreen
+                                    when (action) {
+                                        "rename" -> viewModel.openConversationActions(conv)
+                                        "pin" -> viewModel.togglePinConversation(conv)
+                                        "archive" -> viewModel.toggleArchiveConversation(conv)
+                                        "delete" -> viewModel.deleteConversation(conv.id)
+                                    }
+                                },
                                 onAttachImage = {
                                     runCatching {
                                         imagePickerLauncher.launch(
@@ -324,9 +430,15 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                 },
-                                onAttachFile = {
-                                    runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
-                                },
+                                onCaptureCamera = { handleCameraAction() },
+                                onAttachFile = { runCatching { filePickerLauncher.launch(arrayOf("*/*")) } },
+                                onAttachBrowserUrl = { viewModel.attachBrowserUrl(it) },
+                                onLoadWorkspaceFiles = { viewModel.loadWorkspaceFilesForMentions() },
+                                onRunGitStatus = { viewModel.runGitStatusInChat() },
+                                onSelectModel = { viewModel.selectModel(it) },
+                                onSelectEffort = { viewModel.selectEffort(it) },
+                                onRefreshModels = { viewModel.refreshModelsFromCli() },
+                                onToggleVoiceInput = { toggleVoiceInput() },
                                 onRemoveAttachment = { viewModel.removeAttachment(it) },
                                 onSendPrompt = { viewModel.sendPrompt(it) },
                                 onStop = { viewModel.stopActiveTurn() },
@@ -376,9 +488,18 @@ class MainActivity : ComponentActivity() {
                                     cm.setPrimaryClip(ClipData.newPlainText("CodeGram Code", code))
                                     viewModel.showToast("Code copied")
                                 },
-                                onEditAndResend = { prompt ->
-                                    viewModel.prefillComposer(prompt)
-                                }
+                                onEditAndResend = { prompt -> viewModel.updateDraft(prompt) }
+                            )
+                        }
+
+                        state.actionMenuConversation?.let { targetConv ->
+                            ConversationActionsSheet(
+                                conversation = targetConv,
+                                onRename = { newTitle -> viewModel.renameConversation(targetConv.id, newTitle) },
+                                onTogglePin = { viewModel.togglePinConversation(targetConv) },
+                                onToggleArchive = { viewModel.toggleArchiveConversation(targetConv) },
+                                onDelete = { viewModel.deleteConversation(targetConv.id) },
+                                onDismiss = { viewModel.closeConversationActions() }
                             )
                         }
                     }
@@ -421,12 +542,8 @@ class MainActivity : ComponentActivity() {
                             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
                             onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
                             onCopyCrashLog = { copyCrashLogToClipboard() },
-                            onExportBackup = {
-                                runCatching { exportBackupLauncher.launch("codegram-backup.json") }
-                            },
-                            onImportBackup = {
-                                runCatching { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
-                            },
+                            onExportBackup = { runCatching { exportBackupLauncher.launch("codegram-backup.json") } },
+                            onImportBackup = { runCatching { importBackupLauncher.launch(arrayOf("application/json", "*/*")) } },
                             onManageAgents = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) },
                             onDownloadAgent = { viewModel.installAgent(it) },
                             onSoftRepair = { viewModel.runSoftRepair() },

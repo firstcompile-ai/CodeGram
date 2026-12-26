@@ -62,9 +62,80 @@ data class Conversation(
     val agentId: AgentId,
     val workspacePath: String,
     val pinned: Boolean,
+    val archived: Boolean = false,
     val createdAt: Long,
     val updatedAt: Long
 )
+
+enum class ConversationFilter(val label: String) {
+    ALL("All"),
+    ACTIVE("Active"),
+    ARCHIVED("Archived")
+}
+
+enum class EffortLevel(val id: String, val label: String, val description: String) {
+    LOW("low", "Low", "Fast responses with concise reasoning"),
+    MEDIUM("medium", "Medium", "Balanced speed and depth"),
+    HIGH("high", "High", "Deep multi-step coding reasoning"),
+    EXTRA("extra", "Extra", "Maximum rigor for complex architecture")
+}
+
+data class ModelOption(
+    val id: String,
+    val label: String,
+    val description: String
+)
+
+object GreetingFormatter {
+    fun format(hourOfDay: Int, authenticatedName: String?): String {
+        val cleanName = authenticatedName?.trim()?.takeIf { it.isNotEmpty() }
+        return when (hourOfDay) {
+            in 4..11 -> if (cleanName != null) "Morning, $cleanName" else "Good morning"
+            in 12..16 -> if (cleanName != null) "Afternoon, $cleanName" else "Good afternoon"
+            else -> if (cleanName != null) "Evening, $cleanName" else "Good evening"
+        }
+    }
+}
+
+object ProjectPillFormatter {
+    fun formatLabel(workspacePath: String, repoSlug: String, branch: String = "Default"): String {
+        val cleanRepo = repoSlug.trim()
+        if (cleanRepo.isNotEmpty()) {
+            return "$cleanRepo · $branch"
+        }
+        val cleanPath = workspacePath.trim().trimEnd('/')
+        if (cleanPath.isEmpty() || cleanPath == "/root/workspace") {
+            return "No project"
+        }
+        val name = cleanPath.substringAfterLast('/')
+        return if (name.isBlank()) "No project" else "$name · $branch"
+    }
+
+    fun isProjectSelected(workspacePath: String, repoSlug: String): Boolean {
+        return formatLabel(workspacePath, repoSlug) != "No project"
+    }
+}
+
+object RelativeTimeFormatter {
+    fun format(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        val deltaSec = ((nowMs - timestampMs) / 1000L).coerceAtLeast(0L)
+        return when {
+            deltaSec < 60L -> "now"
+            deltaSec < 3600L -> "${deltaSec / 60L}m"
+            deltaSec < 86400L -> "${deltaSec / 3600L}h"
+            else -> "${deltaSec / 86400L}d"
+        }
+    }
+}
+
+object ContextEstimator {
+    fun estimatePercent(messages: List<ChatMessage>, maxContextTokens: Int = 128_000): Int {
+        if (messages.isEmpty()) return 0
+        val chars = messages.sumOf { it.content.length + it.diffs.sumOf { d -> d.hunk.length } }
+        val approxTokens = chars / 4
+        return ((approxTokens.toDouble() / maxContextTokens) * 100.0).toInt().coerceIn(0, 100)
+    }
+}
 
 enum class StepStatus { RUNNING, DONE, ERROR }
 
