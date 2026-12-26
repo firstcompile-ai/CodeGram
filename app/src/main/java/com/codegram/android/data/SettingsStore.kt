@@ -6,8 +6,25 @@ class SettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     var isDarkTheme: Boolean
-        get() = prefs.getBoolean(KEY_DARK_THEME, true)
-        set(value) = prefs.edit().putBoolean(KEY_DARK_THEME, value).apply()
+        get() = themeMode != ThemeMode.LIGHT
+        set(value) {
+            themeMode = if (value) ThemeMode.DARK else ThemeMode.LIGHT
+        }
+
+    var themeMode: ThemeMode
+        get() = ThemeMode.fromId(prefs.getString(KEY_THEME_MODE, if (prefs.getBoolean(KEY_DARK_THEME, true)) "dark" else "light") ?: "dark")
+        set(value) = prefs.edit()
+            .putString(KEY_THEME_MODE, value.id)
+            .putBoolean(KEY_DARK_THEME, value != ThemeMode.LIGHT)
+            .apply()
+
+    var logoStyle: LogoStyle
+        get() = LogoStyle.fromId(prefs.getString(KEY_LOGO_STYLE, LogoStyle.FULL_COLOR.id) ?: LogoStyle.FULL_COLOR.id)
+        set(value) = prefs.edit().putString(KEY_LOGO_STYLE, value.id).apply()
+
+    var biometricLockEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BIOMETRIC_LOCK, false)
+        set(value) = prefs.edit().putBoolean(KEY_BIOMETRIC_LOCK, value).apply()
 
     var onboardingComplete: Boolean
         get() = prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
@@ -104,19 +121,42 @@ class SettingsStore(context: Context) {
     }
 
     fun setApiKey(agentId: AgentId, key: String) {
-        prefs.edit().putString("api_key_${agentId.id}", key.trim()).apply()
+        val clean = key.trim()
+        if (clean.isEmpty()) {
+            prefs.edit().remove("api_key_enc_${agentId.id}").remove("api_key_${agentId.id}").apply()
+        } else {
+            prefs.edit()
+                .putString("api_key_enc_${agentId.id}", TokenCipher.encrypt(clean))
+                .remove("api_key_${agentId.id}")
+                .apply()
+        }
     }
 
-    fun getApiKey(agentId: AgentId): String =
-        prefs.getString("api_key_${agentId.id}", "") ?: ""
+    fun getApiKey(agentId: AgentId): String {
+        val enc = prefs.getString("api_key_enc_${agentId.id}", "") ?: ""
+        if (enc.isNotBlank()) return TokenCipher.decrypt(enc)
+        return prefs.getString("api_key_${agentId.id}", "") ?: ""
+    }
 
     fun clearApiKey(agentId: AgentId) {
-        prefs.edit().remove("api_key_${agentId.id}").apply()
+        prefs.edit().remove("api_key_enc_${agentId.id}").remove("api_key_${agentId.id}").apply()
+    }
+
+    /** Clears ONLY auth tokens & credentials; preserves chats, projects, and preferences. */
+    fun clearAllAuthTokensOnly() {
+        val editor = prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).remove(KEY_PROFILE_NAME)
+        AgentId.entries.forEach { agent ->
+            editor.remove("api_key_enc_${agent.id}").remove("api_key_${agent.id}")
+        }
+        editor.apply()
     }
 
     companion object {
         private const val PREFS_NAME = "codegram_settings"
         private const val KEY_DARK_THEME = "dark_theme"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_LOGO_STYLE = "logo_style"
+        private const val KEY_BIOMETRIC_LOCK = "biometric_lock_enabled"
         private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
         private const val KEY_BASE_RUNTIME_READY = "base_runtime_ready"
         private const val KEY_ACTIVE_AGENT = "active_agent"

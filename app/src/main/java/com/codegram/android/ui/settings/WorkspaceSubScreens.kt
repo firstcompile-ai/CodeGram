@@ -182,6 +182,8 @@ fun AgentsManagerScreen(
 fun PermissionsScreen(
     policy: ApprovalPolicy,
     rules: List<ApprovalRule>,
+    hasAllFilesAccess: Boolean = false,
+    onRequestAllFilesAccess: () -> Unit = {},
     onBack: () -> Unit,
     onSelectPolicy: (ApprovalPolicy) -> Unit,
     onDeleteRule: (Long) -> Unit
@@ -195,8 +197,13 @@ fun PermissionsScreen(
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
                     .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                Text(
+                    text = "New conversations start with this preset.",
+                    color = c.textMuted,
+                    fontSize = 13.sp
+                )
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = c.card,
@@ -205,22 +212,75 @@ fun PermissionsScreen(
                 ) {
                     Column {
                         ApprovalPolicy.entries.forEachIndexed { idx, opt ->
+                            val selected = opt == policy
+                            val iconRes = if (opt == ApprovalPolicy.ASK) R.drawable.ic_lock else R.drawable.ic_shield
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable { onSelectPolicy(opt) }
                                     .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(opt.label, color = c.textPrimary, fontSize = 15.sp)
-                                if (opt == policy) {
-                                    CodeGramSvgIcon(resId = R.drawable.ic_check_circle, contentDescription = "Selected", size = 20.dp, tint = androidx.compose.ui.graphics.Color.Unspecified)
+                                CodeGramSvgIcon(
+                                    resId = iconRes,
+                                    contentDescription = null,
+                                    size = 19.dp,
+                                    tint = if (selected) c.accent else c.textMuted
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(opt.label, color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(opt.description, color = c.textMuted, fontSize = 12.5.sp)
+                                }
+                                if (selected) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_check,
+                                        contentDescription = "Selected",
+                                        size = 18.dp,
+                                        tint = c.accent
+                                    )
                                 }
                             }
                             if (idx < ApprovalPolicy.entries.lastIndex) {
                                 Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
                             }
+                        }
+                    }
+                }
+
+                Text("STORAGE ACCESS", color = c.textMuted, fontSize = 12.sp, letterSpacing = 0.7.sp)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.card,
+                    border = BorderStroke(1.dp, if (hasAllFilesAccess) c.success.copy(alpha = 0.45f) else androidx.compose.ui.graphics.Color(0xFFF59E0B).copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("All Files Access", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text("MANAGE_EXTERNAL_STORAGE for /sdcard/CodeGramProjects", color = c.textMuted, fontSize = 12.sp)
+                            }
+                            Text(
+                                text = if (hasAllFilesAccess) "Granted" else "Required",
+                                color = if (hasAllFilesAccess) c.success else androidx.compose.ui.graphics.Color(0xFFF59E0B),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (!hasAllFilesAccess) {
+                            SapphirePillButton(
+                                text = "Grant All Files Access",
+                                onClick = onRequestAllFilesAccess,
+                                height = 42.dp
+                            )
                         }
                     }
                 }

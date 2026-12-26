@@ -188,6 +188,88 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete(TABLE_MESSAGES, "id = ?", arrayOf(id))
     }
 
+    fun countConversations(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM $TABLE_CONVERSATIONS", null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun listConversationsPage(searchQuery: String = "", limit: Int = 50, offset: Int = 0): List<Conversation> {
+        val result = mutableListOf<Conversation>()
+        val trimmed = searchQuery.trim()
+        val cursor = if (trimmed.isEmpty()) {
+            readableDatabase.rawQuery(
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at " +
+                    "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT ? OFFSET ?",
+                arrayOf(limit.toString(), offset.toString())
+            )
+        } else {
+            val like = "%$trimmed%"
+            readableDatabase.rawQuery(
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at " +
+                    "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
+                    "ORDER BY pinned DESC, updated_at DESC LIMIT ? OFFSET ?",
+                arrayOf(like, like, limit.toString(), offset.toString())
+            )
+        }
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                result += Conversation(
+                    id = c.getString(0),
+                    title = c.getString(1),
+                    agentId = AgentId.fromId(c.getString(2)),
+                    workspacePath = c.getString(3),
+                    pinned = c.getInt(4) == 1,
+                    archived = c.getInt(5) == 1,
+                    createdAt = c.getLong(6),
+                    updatedAt = c.getLong(7)
+                )
+            }
+        }
+        return result
+    }
+
+    fun listMessagesPage(conversationId: String, limit: Int = 60, offset: Int = 0): List<ChatMessage> {
+        val result = mutableListOf<ChatMessage>()
+        readableDatabase.rawQuery(
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at " +
+                "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+            arrayOf(conversationId, limit.toString(), offset.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                result += ChatMessage(
+                    id = c.getString(0),
+                    conversationId = c.getString(1),
+                    role = c.getString(2),
+                    content = c.getString(3),
+                    toolSteps = decodeToolSteps(c.getString(4)),
+                    diffs = decodeDiffs(c.getString(5)),
+                    shadowGitRef = c.getString(6),
+                    createdAt = c.getLong(7)
+                )
+            }
+        }
+        return result
+    }
+
+    fun countTodayUserTurns(dayStartMs: Long): Int {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM $TABLE_MESSAGES WHERE role = 'user' AND created_at >= ?",
+            arrayOf(dayStartMs.toString())
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun sumTodayChars(dayStartMs: Long): Long {
+        readableDatabase.rawQuery(
+            "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM $TABLE_MESSAGES WHERE created_at >= ?",
+            arrayOf(dayStartMs.toString())
+        ).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
+
     // --- Messages ---
 
     fun upsertMessage(msg: ChatMessage) {

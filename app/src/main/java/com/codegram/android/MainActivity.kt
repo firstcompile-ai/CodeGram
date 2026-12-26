@@ -15,13 +15,16 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -46,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.AppScreen
 import com.codegram.android.data.ProjectPillFormatter
+import com.codegram.android.data.ThemeMode
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ApprovalDialog
@@ -70,21 +74,55 @@ import com.codegram.android.ui.onboarding.AgentSignInScreen
 import com.codegram.android.ui.onboarding.BaseSetupScreen
 import com.codegram.android.ui.onboarding.WelcomeScreen
 import com.codegram.android.ui.settings.AgentsManagerScreen
+import com.codegram.android.ui.settings.AppearanceScreen
 import com.codegram.android.ui.settings.GitHubBuilderScreen
+import com.codegram.android.ui.settings.ManagePluginsScreen
 import com.codegram.android.ui.settings.McpPluginsScreen
 import com.codegram.android.ui.settings.PermissionsScreen
+import com.codegram.android.ui.settings.SecurityScreen
 import com.codegram.android.ui.settings.SettingsScreen
+import com.codegram.android.ui.settings.UsageScreen
 import com.codegram.android.ui.terminal.FullTerminalScreen
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramTheme
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val viewModel: CodeGramViewModel by viewModels()
     private var notificationPermissionRequestedOnce = false
     private var pendingCameraUri: Uri? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var biometricUnlockedThisSession = false
+
+    private fun promptBiometricUnlockIfNeeded() {
+        if (biometricUnlockedThisSession) return
+        val enabled = (application as CodeGramApp).settings.biometricLockEnabled
+        if (!enabled) return
+        val manager = BiometricManager.from(this)
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        if (manager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) return
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    biometricUnlockedThisSession = true
+                }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    viewModel.showToast("Unlock required: $errString")
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock CodeGram")
+            .setSubtitle("Verify your identity to access your workspace & tokens")
+            .setAllowedAuthenticators(authenticators)
+            .build()
+        prompt.authenticate(info)
+    }
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -308,11 +346,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        promptBiometricUnlockIfNeeded()
 
         setContent {
             val state by viewModel.uiState.collectAsState()
             val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
             val scope = rememberCoroutineScope()
+            val effectiveDark = when (state.themeMode) {
+                ThemeMode.SYSTEM -> isSystemInDarkTheme()
+                ThemeMode.LIGHT -> false
+                ThemeMode.DARK -> true
+            }
 
             LaunchedEffect(state.keepScreenAwake) {
                 if (state.keepScreenAwake) {
@@ -322,7 +366,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            CodeGramTheme(darkTheme = state.isDarkTheme) {
+            CodeGramTheme(darkTheme = effectiveDark) {
                 if (state.isBootstrapping) {
                     val c = CodeGramThemeTokens.colors
                     AmbientGlowBackground {
@@ -713,7 +757,7 @@ class MainActivity : ComponentActivity() {
 
                     AppScreen.SETTINGS -> {
                         SettingsScreen(
-                            isDarkTheme = state.isDarkTheme,
+                            isDarkTheme = effectiveDark,
                             keepScreenAwake = state.keepScreenAwake,
                             isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
                             hasCrashLog = state.hasCrashLog,
@@ -724,6 +768,8 @@ class MainActivity : ComponentActivity() {
                             baseRuntimeSizeBytes = state.baseRuntimeSizeBytes,
                             isRepairRunning = state.isRepairRunning,
                             approvalPolicy = state.approvalPolicy,
+                            profileDisplayName = state.profileDisplayName,
+                            isGitHubAuthorized = state.isGitHubAuthorized,
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
                             onToggleTheme = { viewModel.toggleTheme(it) },
                             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
@@ -735,7 +781,54 @@ class MainActivity : ComponentActivity() {
                             onDownloadAgent = { viewModel.installAgent(it) },
                             onSoftRepair = { viewModel.runSoftRepair() },
                             onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
-                            onSignOut = { viewModel.signOutActiveAgent() }
+                            onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
+                            onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
+                            onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
+                            onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
+                            onSignOut = { viewModel.cleanLogoutAndSwitchAccount() }
+                        )
+                    }
+
+                    AppScreen.SETTINGS_USAGE -> {
+                        UsageScreen(
+                            metrics = state.usageMetrics,
+                            isLoading = state.isLoadingUsage,
+                            onRefresh = { viewModel.refreshUsageMetrics() },
+                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+                        )
+                    }
+
+                    AppScreen.SETTINGS_PLUGINS -> {
+                        ManagePluginsScreen(
+                            tools = state.pluginTools,
+                            isLoading = state.isLoadingPlugins,
+                            isGitHubConnected = state.isGitHubAuthorized,
+                            onConnectGitHub = {
+                                viewModel.navigateTo(AppScreen.MAIN_CHAT)
+                                viewModel.openProjectSheet()
+                            },
+                            onRefresh = { viewModel.refreshPluginTools() },
+                            onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
+                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+                        )
+                    }
+
+                    AppScreen.SETTINGS_APPEARANCE -> {
+                        AppearanceScreen(
+                            themeMode = state.themeMode,
+                            logoStyle = state.logoStyle,
+                            onSelectThemeMode = { viewModel.setThemeMode(it) },
+                            onSelectLogoStyle = { viewModel.setLogoStyle(it) },
+                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+                        )
+                    }
+
+                    AppScreen.SETTINGS_SECURITY -> {
+                        SecurityScreen(
+                            biometricEnabled = state.biometricLockEnabled,
+                            hasGitHubToken = state.isGitHubAuthorized,
+                            onToggleBiometric = { viewModel.setBiometricLockEnabled(it) },
+                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
                     }
 
@@ -759,6 +852,8 @@ class MainActivity : ComponentActivity() {
                         PermissionsScreen(
                             policy = state.approvalPolicy,
                             rules = state.approvalRules,
+                            hasAllFilesAccess = state.hasAllFilesAccess,
+                            onRequestAllFilesAccess = { requestAllFilesAccess() },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) },
                             onSelectPolicy = { viewModel.setApprovalPolicy(it) },
                             onDeleteRule = { viewModel.deleteApprovalRule(it) }

@@ -22,14 +22,144 @@ enum class AuthStatus(val value: String) {
     }
 }
 
-enum class ApprovalPolicy(val value: String, val label: String) {
-    ASK("ask", "Ask before shell commands"),
-    AUTO("auto", "Auto-approve workspace commands");
+enum class ApprovalPolicy(val value: String, val label: String, val description: String) {
+    ASK("ask", "Request review", "Run sandboxed commands; ask for sensitive actions."),
+    AUTO("auto", "Turbo", "Run all commands without asking.");
 
     companion object {
         fun fromValue(v: String): ApprovalPolicy =
             entries.firstOrNull { it.value == v } ?: ASK
     }
+}
+
+enum class ThemeMode(val id: String, val label: String) {
+    SYSTEM("system", "System"),
+    LIGHT("light", "Light"),
+    DARK("dark", "Dark");
+
+    companion object {
+        fun fromId(v: String): ThemeMode = entries.firstOrNull { it.id == v } ?: DARK
+    }
+}
+
+enum class LogoStyle(val id: String, val label: String) {
+    FULL_COLOR("full_color", "Full color"),
+    ZENITH("zenith", "Zenith"),
+    GRAPHITE("graphite", "Graphite");
+
+    companion object {
+        fun fromId(v: String): LogoStyle = entries.firstOrNull { it.id == v } ?: FULL_COLOR
+    }
+}
+
+data class RealUsageMetrics(
+    val contextPercent: Int = 0,
+    val runtimeSizeBytes: Long = 0L,
+    val runtimeBudgetBytes: Long = 1024L * 1024L * 1024L,
+    val todayTurns: Int = 0,
+    val todayEstimatedTokens: Int = 0,
+    val totalConversations: Int = 0
+) {
+    val runtimeDiskPercent: Int
+        get() = if (runtimeBudgetBytes <= 0L) 0 else ((runtimeSizeBytes.toDouble() / runtimeBudgetBytes) * 100.0).toInt().coerceIn(0, 100)
+}
+
+object UsageCalculator {
+    fun compute(
+        messages: List<ChatMessage>,
+        runtimeSizeBytes: Long,
+        todayTurns: Int,
+        todayChars: Long,
+        totalConversations: Int
+    ): RealUsageMetrics {
+        val ctxPct = ContextEstimator.estimatePercent(messages)
+        val estTokens = (todayChars / 4L).toInt().coerceAtLeast(0)
+        return RealUsageMetrics(
+            contextPercent = ctxPct,
+            runtimeSizeBytes = runtimeSizeBytes.coerceAtLeast(0L),
+            todayTurns = todayTurns.coerceAtLeast(0),
+            todayEstimatedTokens = estTokens,
+            totalConversations = totalConversations.coerceAtLeast(0)
+        )
+    }
+}
+
+enum class SmartErrorKind { OFFLINE, AGENT_AUTH_EXPIRED, GITHUB_AUTH_REQUIRED, CLI_FAILURE }
+
+data class SmartErrorState(
+    val kind: SmartErrorKind,
+    val title: String,
+    val message: String,
+    val actionLabel: String,
+    val detail: String = ""
+)
+
+object SmartErrorMapper {
+    fun map(rawError: String): SmartErrorState {
+        val lower = rawError.lowercase()
+        return when {
+            lower.contains("unknownhostexception") || lower.contains("unable to resolve host") ||
+                lower.contains("no internet") || lower.contains("network is unreachable") ||
+                lower.contains("failed to connect") -> SmartErrorState(
+                kind = SmartErrorKind.OFFLINE,
+                title = "You're offline",
+                message = "Check your internet connection and retry.",
+                actionLabel = "Retry",
+                detail = rawError
+            )
+            lower.contains("401") || lower.contains("unauthorized") ||
+                lower.contains("token expired") || lower.contains("invalid_grant") ||
+                lower.contains("not logged in") || lower.contains("sign in required") -> {
+                if (lower.contains("github")) {
+                    SmartErrorState(
+                        kind = SmartErrorKind.GITHUB_AUTH_REQUIRED,
+                        title = "Connect GitHub",
+                        message = "GitHub authorization is required or expired.",
+                        actionLabel = "Authorize",
+                        detail = rawError
+                    )
+                } else {
+                    SmartErrorState(
+                        kind = SmartErrorKind.AGENT_AUTH_EXPIRED,
+                        title = "Authentication expired",
+                        message = "Please re-authenticate your active coding agent.",
+                        actionLabel = "Re-Authenticate",
+                        detail = rawError
+                    )
+                }
+            }
+            else -> SmartErrorState(
+                kind = SmartErrorKind.CLI_FAILURE,
+                title = "Command failed",
+                message = rawError.lines().firstOrNull()?.take(120).orEmpty().ifBlank { "An unexpected error occurred." },
+                actionLabel = "Retry",
+                detail = rawError
+            )
+        }
+    }
+}
+
+data class PluginToolItem(
+    val id: String,
+    val name: String,
+    val category: String,
+    val description: String,
+    val installed: Boolean,
+    val version: String = "",
+    val isGitHubCli: Boolean = false,
+    val connected: Boolean = false
+)
+
+object RealPluginsCatalog {
+    fun baseTools(): List<PluginToolItem> = listOf(
+        PluginToolItem("gh", "GitHub CLI (gh)", "CLI", "Direct OAuth/PAT git workflows and PRs", installed = false, isGitHubCli = true),
+        PluginToolItem("node", "Node.js 22 LTS", "Runtime", "JavaScript runtime & npm package manager", installed = false),
+        PluginToolItem("python3", "Python 3", "Runtime", "Python runtime for scripts, PTY & stdio bridges", installed = false),
+        PluginToolItem("git", "Git", "VCS", "Version control, branching & ShadowGit Undo", installed = false),
+        PluginToolItem("rg", "ripgrep (rg)", "Search", "Fast recursive code search inside workspace", installed = false),
+        PluginToolItem("jq", "jq", "CLI", "Command-line JSON processor for tooling", installed = false),
+        PluginToolItem("ssh", "OpenSSH Client", "Network", "SSH keys & remote git transport", installed = false)
+    )
 }
 
 data class AgentSpec(
@@ -411,6 +541,10 @@ enum class AppScreen {
     MAIN_CHAT,
     TERMINAL,
     SETTINGS,
+    SETTINGS_USAGE,
+    SETTINGS_PLUGINS,
+    SETTINGS_APPEARANCE,
+    SETTINGS_SECURITY,
     AGENTS_MANAGER,
     PERMISSIONS,
     GITHUB_BUILDER,

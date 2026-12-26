@@ -1,5 +1,6 @@
 package com.codegram.android.ui.settings
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,13 +27,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.codegram.android.BuildConfig
 import com.codegram.android.R
-import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
 import com.codegram.android.data.ApprovalPolicy
@@ -44,7 +43,7 @@ import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 /**
- * Exact 1:1 Settings & Agents Manager screen matching screen-10.png.
+ * Grouped Enterprise OLED Settings Hub (clean cards, zero duplicates).
  */
 @Composable
 fun SettingsScreen(
@@ -59,6 +58,8 @@ fun SettingsScreen(
     baseRuntimeSizeBytes: Long,
     isRepairRunning: Boolean,
     approvalPolicy: ApprovalPolicy,
+    profileDisplayName: String? = null,
+    isGitHubAuthorized: Boolean = false,
     onBack: () -> Unit,
     onToggleTheme: (Boolean) -> Unit,
     onToggleKeepAwake: (Boolean) -> Unit,
@@ -70,10 +71,14 @@ fun SettingsScreen(
     onDownloadAgent: (AgentId) -> Unit,
     onSoftRepair: () -> Unit,
     onOpenPermissions: () -> Unit,
+    onOpenUsage: () -> Unit = {},
+    onOpenPlugins: () -> Unit = {},
+    onOpenAppearance: () -> Unit = {},
+    onOpenSecurity: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    val installedMap = installedAgents.associateBy { it.agentId }
+    val activeInstalled = installedAgents.firstOrNull { it.agentId == activeAgentId }
 
     AmbientGlowBackground {
         Column(
@@ -90,414 +95,175 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onBack) {
-                    CodeGramSvgIcon(
-                        resId = R.drawable.ic_back,
-                        contentDescription = "Back",
-                        size = 22.dp,
-                        tint = c.textPrimary
-                    )
+                    CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
                 }
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Settings",
-                    color = c.textPrimary,
-                    fontSize = 21.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Text("Settings", color = c.textPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(c.border.copy(alpha = 0.65f))
-            )
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
 
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp)
+                    .padding(horizontal = 18.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                // APPEARANCE
-                SettingsSection(title = "APPEARANCE") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Theme",
-                            color = c.textPrimary,
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = c.diffBg,
-                            border = BorderStroke(1.dp, c.borderStrong)
-                        ) {
-                            Row(modifier = Modifier.padding(2.dp)) {
-                                Box(
-                                    modifier = Modifier
-                                        .pressScaleAnimation()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (isDarkTheme) c.ctaFill else Color.Transparent)
-                                        .clickable { onToggleTheme(true) }
-                                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = "Dark",
-                                        color = if (isDarkTheme) Color.White else c.textMuted,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .pressScaleAnimation()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (!isDarkTheme) c.ctaFill else Color.Transparent)
-                                        .clickable { onToggleTheme(false) }
-                                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = "Light",
-                                        color = if (!isDarkTheme) Color.White else c.textMuted,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // CODING AGENTS
-                SettingsSection(title = "CODING AGENTS") {
-                    AgentRegistry.all.forEachIndexed { idx, spec ->
-                        val installed = installedMap[spec.id]
-                        val progress = agentInstalls[spec.id]
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    if (installed != null) onManageAgents()
-                                }
-                                .padding(horizontal = 18.dp, vertical = 15.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = spec.id.displayName,
-                                    color = c.textPrimary,
-                                    fontSize = 15.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(modifier = Modifier.height(3.dp))
-                                val statusText = when {
-                                    progress?.running == true -> "Installing... ${progress.percent}%"
-                                    installed != null && spec.id == activeAgentId -> "Installed · Active"
-                                    installed != null -> "Installed"
-                                    else -> "Not installed"
-                                }
-                                val statusColor = if (installed != null && spec.id == activeAgentId) c.success else c.textMuted
-                                Text(
-                                    text = statusText,
-                                    color = statusColor,
-                                    fontSize = 13.sp
-                                )
-                            }
-
-                            when {
-                                progress?.running == true -> {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        color = c.accent,
-                                        strokeWidth = 2.dp
-                                    )
-                                }
-                                installed != null -> {
-                                    Text(
-                                        text = "Manage",
-                                        color = c.textMuted,
-                                        fontSize = 14.sp,
-                                        modifier = Modifier
-                                            .clickable(onClick = onManageAgents)
-                                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                                    )
-                                }
-                                else -> {
-                                    Surface(
-                                        shape = RoundedCornerShape(20.dp),
-                                        color = c.userBubble,
-                                        border = BorderStroke(1.dp, c.borderStrong),
-                                        modifier = Modifier.pressScaleAnimation().clickable { onDownloadAgent(spec.id) }
-                                    ) {
-                                        Text(
-                                            text = "Download",
-                                            color = c.textPrimary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (idx < AgentRegistry.all.lastIndex) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(1.dp)
-                                    .background(c.border)
-                            )
-                        }
-                    }
-                }
-
-                // LINUX RUNTIME
-                SettingsSection(title = "LINUX RUNTIME") {
+                // Account Card + Clean Logout / Switch Account
+                SettingsSection(title = "ACCOUNT") {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 15.dp)
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 15.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = "Base Environment",
+                            text = profileDisplayName?.takeIf { it.isNotBlank() } ?: activeAgentId.displayName,
                             color = c.textPrimary,
-                            fontSize = 15.5.sp,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        val sizeText = if (baseRuntimeReady) {
-                            "Ready · ${formatMb(baseRuntimeSizeBytes)}"
-                        } else {
-                            "Not installed"
+                        val authSummary = buildString {
+                            append(if (activeInstalled != null) "Agent: ${activeAgentId.shortHeader} (${activeInstalled.authStatus.value})" else "Agent not installed")
+                            append(" · ")
+                            append(if (isGitHubAuthorized) "GitHub connected" else "GitHub disconnected")
+                        }
+                        Text(authSummary, color = c.textMuted, fontSize = 12.5.sp)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = c.danger.copy(alpha = 0.1f),
+                            border = BorderStroke(1.dp, c.danger.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pressScaleAnimation(pressedScale = 0.98f)
+                                .clickable(onClick = onSignOut)
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "Clean Logout / Switch Account",
+                                    color = c.danger,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                         Text(
-                            text = sizeText,
+                            text = "Clears only auth tokens; preserves all projects, cloned repos, and chats.",
                             color = c.textMuted,
-                            fontSize = 13.sp
+                            fontSize = 11.5.sp
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(c.border)
+                }
+
+                // Grouped Navigation Cards (clean, zero duplicates)
+                SettingsSection(title = "WORKSPACE & PREFERENCES") {
+                    SettingsNavRow(R.drawable.ic_sparkle, "Usage", "Real local context, disk & token metrics", onClick = onOpenUsage)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_plugin_puzzle, "Manage plugins", "CLI tools, GitHub CLI & local integrations", onClick = onOpenPlugins)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_bot_agents, "Coding agents", "Install, switch, or remove agy / claude / opencode", onClick = onManageAgents)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_layers, "Appearance", if (isDarkTheme) "Dark theme · Emblem style" else "Light theme · Emblem style", onClick = onOpenAppearance)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_shield_lock, "Permissions", approvalPolicy.label, onClick = onOpenPermissions)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_lock, "Security", "Keystore encryption & Biometric Guard", onClick = onOpenSecurity)
+                }
+
+                // Diagnostics & Runtime
+                SettingsSection(title = "DIAGNOSTICS & RUNTIME") {
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_wrench,
+                        title = if (isRepairRunning) "Repairing Environment..." else "Soft-Repair Environment",
+                        subtitle = if (baseRuntimeReady) "Linux runtime ready · ${formatMb(baseRuntimeSizeBytes)}" else "Not installed",
+                        trailingBusy = isRepairRunning,
+                        onClick = { if (!isRepairRunning) onSoftRepair() }
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .pressScaleAnimation(enabled = !isRepairRunning, pressedScale = 0.985f)
-                            .clickable(enabled = !isRepairRunning, onClick = onSoftRepair)
-                            .padding(horizontal = 18.dp, vertical = 15.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = if (isRepairRunning) "Repairing Environment..." else "Soft-Repair Environment",
-                            color = c.accent,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        if (isRepairRunning) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                color = c.accent,
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            CodeGramSvgIcon(
-                                resId = R.drawable.ic_chevron_right,
-                                contentDescription = null,
-                                size = 18.dp,
-                                tint = c.textMuted
-                            )
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(c.border)
-                    )
+                    SettingsDivider()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onToggleKeepAwake(!keepScreenAwake) }
-                            .padding(horizontal = 18.dp, vertical = 15.dp),
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Keep Screen Awake",
-                                color = c.textPrimary,
-                                fontSize = 15.5.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = if (keepScreenAwake) "On during builds and terminal use" else "Off",
-                                color = c.textMuted,
-                                fontSize = 12.5.sp
-                            )
+                            Text("Keep Screen Awake", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Text(if (keepScreenAwake) "On during builds and terminal use" else "Off", color = c.textMuted, fontSize = 12.sp)
                         }
-                        Text(
-                            text = if (keepScreenAwake) "ON" else "OFF",
-                            color = if (keepScreenAwake) c.accent else c.textMuted,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Text(if (keepScreenAwake) "ON" else "OFF", color = if (keepScreenAwake) c.accent else c.textMuted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(c.border)
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_battery,
+                        title = "Background Battery Mode",
+                        subtitle = if (isIgnoringBatteryOpt) "Unrestricted background allowed" else "Allow unrestricted background",
+                        onClick = onRequestBatteryExemption
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(onClick = onRequestBatteryExemption)
-                            .padding(horizontal = 18.dp, vertical = 15.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Background Battery Mode",
-                                color = c.textPrimary,
-                                fontSize = 15.5.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = if (isIgnoringBatteryOpt) "Unrestricted background allowed" else "Allow unrestricted background",
-                                color = if (isIgnoringBatteryOpt) c.success else c.accent,
-                                fontSize = 12.5.sp
-                            )
-                        }
-                        CodeGramSvgIcon(
-                            resId = R.drawable.ic_battery,
-                            contentDescription = null,
-                            size = 20.dp,
-                            tint = if (isIgnoringBatteryOpt) c.success else c.accent
-                        )
-                    }
-                    if (hasCrashLog) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(1.dp)
-                                .background(c.border)
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onCopyCrashLog)
-                                .padding(horizontal = 18.dp, vertical = 15.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Copy Crash Log",
-                                color = c.danger,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            CodeGramSvgIcon(
-                                resId = R.drawable.ic_copy,
-                                contentDescription = "Copy crash log",
-                                size = 18.dp,
-                                tint = c.danger
-                            )
-                        }
-                    }
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_copy,
+                        title = "Copy Crash Log",
+                        subtitle = if (hasCrashLog) "Masked crash trace available" else "No crash log recorded",
+                        onClick = onCopyCrashLog
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_archive, "Export Local Backup (.json)", "Chats, rules & settings (secrets excluded)", onClick = onExportBackup)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_folder, "Import Local Backup (.json)", "Restore offline history safely", onClick = onImportBackup)
                 }
 
-                // BACKUP & RESTORE (OFFLINE LOCAL)
-                SettingsSection(title = "LOCAL BACKUP") {
+                // Version Card
+                SettingsSection(title = "ABOUT") {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .pressScaleAnimation(pressedScale = 0.985f)
-                            .clickable(onClick = onExportBackup)
-                            .padding(horizontal = 18.dp, vertical = 15.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Export Local Backup (.json)", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                            Text("Chats, rules & settings (secrets excluded)", color = c.textMuted, fontSize = 12.5.sp)
-                        }
-                        CodeGramSvgIcon(resId = R.drawable.ic_chevron_right, contentDescription = null, size = 18.dp, tint = c.textMuted)
-                    }
-                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .pressScaleAnimation(pressedScale = 0.985f)
-                            .clickable(onClick = onImportBackup)
-                            .padding(horizontal = 18.dp, vertical = 15.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Import Local Backup (.json)", color = c.accent, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                            Text("Restore offline history safely", color = c.textMuted, fontSize = 12.5.sp)
-                        }
-                        CodeGramSvgIcon(resId = R.drawable.ic_chevron_right, contentDescription = null, size = 18.dp, tint = c.textMuted)
-                    }
-                }
-
-                // SECURITY & ACCOUNT
-                SettingsSection(title = "SECURITY & ACCOUNT") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(onClick = onOpenPermissions)
-                            .padding(horizontal = 18.dp, vertical = 15.dp)
-                    ) {
-                        Text(
-                            text = "Command Approval Policy",
-                            color = c.textPrimary,
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = approvalPolicy.label,
-                            color = c.textMuted,
-                            fontSize = 13.sp
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(c.border)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(onClick = onSignOut)
-                            .padding(horizontal = 18.dp, vertical = 15.dp)
-                    ) {
-                        Text(
-                            text = "Sign Out",
-                            color = c.danger,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Text("Version", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", color = c.textMuted, fontSize = 13.5.sp)
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SettingsNavRow(
+    @DrawableRes iconRes: Int,
+    title: String,
+    subtitle: String,
+    trailingBusy: Boolean = false,
+    onClick: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pressScaleAnimation(pressedScale = 0.985f)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CodeGramSvgIcon(iconRes, null, size = 19.dp, tint = c.accent)
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = c.textMuted, fontSize = 12.sp)
+        }
+        if (trailingBusy) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = c.accent, strokeWidth = 2.dp)
+        } else {
+            CodeGramSvgIcon(R.drawable.ic_chevron_right, null, size = 17.dp, tint = c.textMuted)
+        }
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    val c = CodeGramThemeTokens.colors
+    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.7f)))
 }
 
 @Composable
@@ -510,7 +276,7 @@ private fun SettingsSection(
         Text(
             text = title,
             color = c.textMuted,
-            fontSize = 12.5.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             letterSpacing = 0.7.sp,
             modifier = Modifier.padding(horizontal = 4.dp)

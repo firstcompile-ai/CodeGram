@@ -29,13 +29,19 @@ import com.codegram.android.data.GitHubRestClient
 import com.codegram.android.data.GitStatusEntry
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.LocalProjectInfo
+import com.codegram.android.data.LogoStyle
 import com.codegram.android.data.McpServerEntry
 import com.codegram.android.data.ModelOption
+import com.codegram.android.data.PluginToolItem
+import com.codegram.android.data.RealPluginsCatalog
+import com.codegram.android.data.RealUsageMetrics
 import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.SubagentTaskInfo
+import com.codegram.android.data.ThemeMode
 import com.codegram.android.data.ToolStep
 import com.codegram.android.data.UnifiedDiffParser
 import com.codegram.android.data.UnifiedDiffSummary
+import com.codegram.android.data.UsageCalculator
 import com.codegram.android.data.WorkflowRun
 import com.codegram.android.runtime.StoragePermissionHelper
 import kotlinx.coroutines.Job
@@ -161,7 +167,15 @@ data class MainUiState(
     val showSubagentsSheet: Boolean = false,
     val subagents: List<SubagentTaskInfo> = emptyList(),
     val showRenameDialog: Boolean = false,
-    val showDeleteDialog: Boolean = false
+    val showDeleteDialog: Boolean = false,
+    // Phase 4: Enterprise Settings Suite, Usage, Plugins, Appearance & Biometric Security
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val logoStyle: LogoStyle = LogoStyle.FULL_COLOR,
+    val biometricLockEnabled: Boolean = false,
+    val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
+    val isLoadingUsage: Boolean = false,
+    val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
+    val isLoadingPlugins: Boolean = false
 )
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
@@ -295,6 +309,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val convs = db.listConversations()
                         val rules = db.listApprovalRules()
                         val isDark = settings.isDarkTheme
+                        val themeMode = settings.themeMode
+                        val logoStyle = settings.logoStyle
+                        val biometricEnabled = settings.biometricLockEnabled
                         val keepAwake = settings.keepScreenAwake
                         val fontSp = settings.terminalFontSizeSp
                         val onboardingDone = settings.onboardingComplete
@@ -333,6 +350,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             needsSetupRecovery = interrupted && !runningNow,
                             currentScreen = firstScreen,
                             isDarkTheme = isDark,
+                            themeMode = themeMode,
+                            logoStyle = logoStyle,
+                            biometricLockEnabled = biometricEnabled,
                             keepScreenAwake = keepAwake,
                             terminalFontSizeSp = fontSp,
                             isIgnoringBatteryOpt = batteryIgnored,
@@ -413,6 +433,112 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (screen == AppScreen.SETTINGS || screen == AppScreen.AGENTS_MANAGER) {
             refreshRuntimeSize()
             refreshBatteryOptAndCrashState()
+        }
+        if (screen == AppScreen.SETTINGS_USAGE) {
+            refreshUsageMetrics()
+        }
+        if (screen == AppScreen.SETTINGS_PLUGINS) {
+            refreshPluginTools()
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        settings.themeMode = mode
+        _uiState.update { it.copy(themeMode = mode, isDarkTheme = mode != ThemeMode.LIGHT) }
+    }
+
+    fun setLogoStyle(style: LogoStyle) {
+        settings.logoStyle = style
+        _uiState.update { it.copy(logoStyle = style) }
+    }
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        settings.biometricLockEnabled = enabled
+        _uiState.update {
+            it.copy(
+                biometricLockEnabled = enabled,
+                statusToast = if (enabled) "Biometric Guard enabled" else "Biometric Guard disabled"
+            )
+        }
+    }
+
+    fun refreshUsageMetrics() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isLoadingUsage = true) }
+            val runtimeBytes = launcher.computeRuntimeSizeBytes()
+            val cal = java.util.Calendar.getInstance().apply {
+                set(java.util.Calendar.HOUR_OF_DAY, 0)
+                set(java.util.Calendar.MINUTE, 0)
+                set(java.util.Calendar.SECOND, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }
+            val dayStartMs = cal.timeInMillis
+            val turns = runCatching { db.countTodayUserTurns(dayStartMs) }.getOrDefault(0)
+            val chars = runCatching { db.sumTodayChars(dayStartMs) }.getOrDefault(0L)
+            val totalConvs = runCatching { db.countConversations() }.getOrDefault(0)
+            val metrics = UsageCalculator.compute(
+                messages = _uiState.value.messages,
+                runtimeSizeBytes = runtimeBytes,
+                todayTurns = turns,
+                todayChars = chars,
+                totalConversations = totalConvs
+            )
+            _uiState.update {
+                it.copy(
+                    isLoadingUsage = false,
+                    usageMetrics = metrics,
+                    baseRuntimeSizeBytes = runtimeBytes
+                )
+            }
+        }
+    }
+
+    fun refreshPluginTools() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isLoadingPlugins = true) }
+            val ghConnected = settings.githubToken.isNotBlank()
+            val probeCmd = "for t in gh node python3 git rg jq ssh; do if command -v \$t >/dev/null 2>&1; then v=\$(\$t --version 2>&1 | head -n1); echo \"OK|\$t|\$v\"; else echo \"NO|\$t|\"; fi; done"
+            val (_, out) = runCatching { launcher.runGuestCommand(probeCmd, inactivityTimeoutMs = 15_000L) }
+                .getOrDefault(-1 to "")
+            val statusMap = out.lines()
+                .mapNotNull { line ->
+                    val parts = line.split("|", limit = 3)
+                    if (parts.size == 3) parts[1] to (parts[0] == "OK" to parts[2].take(36)) else null
+                }
+                .toMap()
+            val updated = RealPluginsCatalog.baseTools().map { item ->
+                val hit = statusMap[item.id]
+                item.copy(
+                    installed = hit?.first == true,
+                    version = hit?.second.orEmpty(),
+                    connected = if (item.isGitHubCli) ghConnected else false
+                )
+            }
+            _uiState.update {
+                it.copy(isLoadingPlugins = false, pluginTools = updated, isGitHubAuthorized = ghConnected)
+            }
+        }
+    }
+
+    /** Clean Logout: clears ONLY auth tokens/keys; preserves projects, cloned repos & chat history. */
+    fun cleanLogoutAndSwitchAccount() {
+        val agentId = _uiState.value.activeAgentId
+        viewModelScope.launch(Dispatchers.IO) {
+            AgentId.entries.forEach { id ->
+                launcher.authVault.clearAgentCredentials(id)
+                db.updateAgentAuthStatus(id, AuthStatus.SIGNED_OUT)
+            }
+            settings.clearAllAuthTokensOnly()
+            _uiState.update {
+                it.copy(
+                    isGitHubAuthorized = false,
+                    githubRepos = emptyList(),
+                    profileDisplayName = null,
+                    installedAgents = db.listInstalledAgents(),
+                    currentScreen = AppScreen.ONBOARDING_SIGN_IN,
+                    authStatusMessage = "Signed out safely. All projects and chats were preserved."
+                )
+            }
         }
     }
 

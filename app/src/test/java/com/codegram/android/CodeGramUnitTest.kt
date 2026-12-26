@@ -3,6 +3,7 @@ package com.codegram.android
 import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.ContextEstimator
 import com.codegram.android.data.ConversationFilter
@@ -10,18 +11,24 @@ import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubRestClient
 import com.codegram.android.data.GreetingFormatter
+import com.codegram.android.data.LogoStyle
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.ProjectPillFormatter
+import com.codegram.android.data.RealPluginsCatalog
 import com.codegram.android.data.RelativeTimeFormatter
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.SmartErrorKind
+import com.codegram.android.data.SmartErrorMapper
 import com.codegram.android.data.SmartScrollLogic
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TaskChecklistParser
 import com.codegram.android.data.TelemetryMode
+import com.codegram.android.data.ThemeMode
 import com.codegram.android.data.ToolStep
 import com.codegram.android.data.TurnActivityFormatter
 import com.codegram.android.data.UnifiedDiffParser
 import com.codegram.android.data.UnifiedLineKind
+import com.codegram.android.data.UsageCalculator
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.StoragePermissionHelper
@@ -564,6 +571,66 @@ class CodeGramUnitTest {
         ).forEach { expected ->
             assertTrue("Phase3SheetsAndViewers must contain '$expected'", phase3Src.contains(expected))
         }
+    }
+
+    @Test
+    fun phase4_settingsPermissionsUsagePluginsAppearanceSecurityAndSmartErrors() {
+        // Permissions presets wired to agent_stdio_runner.py ("ask" / "auto")
+        assertEquals("ask", ApprovalPolicy.ASK.value)
+        assertEquals("Request review", ApprovalPolicy.ASK.label)
+        assertEquals("auto", ApprovalPolicy.AUTO.value)
+        assertEquals("Turbo", ApprovalPolicy.AUTO.label)
+
+        // Real Usage Calculator (zero hardcoded 60% quotas)
+        val usage = UsageCalculator.compute(
+            messages = listOf(ChatMessage("1", "c1", "user", "x".repeat(400))),
+            runtimeSizeBytes = 256L * 1024L * 1024L,
+            todayTurns = 7,
+            todayChars = 8000L,
+            totalConversations = 3
+        )
+        assertEquals(7, usage.todayTurns)
+        assertEquals(2000, usage.todayEstimatedTokens)
+        assertEquals(3, usage.totalConversations)
+        assertEquals(25, usage.runtimeDiskPercent)
+
+        // Manage Plugins real catalog (ZERO Firebase, ZERO Google Drive fake cards, ZERO GitHub MCP)
+        val tools = RealPluginsCatalog.baseTools()
+        assertTrue(tools.any { it.id == "gh" && it.isGitHubCli })
+        assertTrue(tools.any { it.id == "node" })
+        assertTrue(tools.any { it.id == "python3" })
+        assertTrue(tools.any { it.id == "git" })
+        assertTrue(tools.any { it.id == "rg" })
+        assertFalse(tools.any { it.name.contains("Firebase", ignoreCase = true) })
+        assertFalse(tools.any { it.name.contains("Google Drive", ignoreCase = true) })
+        assertFalse(tools.any { it.name.contains("GitHub MCP", ignoreCase = true) })
+
+        // Appearance ThemeMode & LogoStyle
+        assertEquals(listOf("System", "Light", "Dark"), ThemeMode.entries.map { it.label })
+        assertEquals(listOf("Full color", "Zenith", "Graphite"), LogoStyle.entries.map { it.label })
+
+        // Clean Logout & Biometric Guard persistence contracts
+        val settingsStoreSrc = resolveSource("com/codegram/android/data/SettingsStore.kt").readText()
+        assertTrue(settingsStoreSrc.contains("fun clearAllAuthTokensOnly("))
+        assertTrue(settingsStoreSrc.contains("biometricLockEnabled"))
+        assertTrue(settingsStoreSrc.contains("TokenCipher.encrypt"))
+
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertTrue(vmSrc.contains("fun cleanLogoutAndSwitchAccount("))
+        assertTrue(vmSrc.contains("fun refreshUsageMetrics("))
+        assertTrue(vmSrc.contains("fun refreshPluginTools("))
+
+        // Smart Error State Mapper
+        assertEquals(SmartErrorKind.OFFLINE, SmartErrorMapper.map("UnknownHostException: api.github.com").kind)
+        assertEquals(SmartErrorKind.GITHUB_AUTH_REQUIRED, SmartErrorMapper.map("GitHub 401 unauthorized").kind)
+        assertEquals(SmartErrorKind.AGENT_AUTH_EXPIRED, SmartErrorMapper.map("401 invalid_grant token expired").kind)
+        assertEquals(SmartErrorKind.CLI_FAILURE, SmartErrorMapper.map("exit code 127: command not found").kind)
+
+        // SQLite WAL pagination queries
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("fun listConversationsPage("))
+        assertTrue(dbSrc.contains("fun listMessagesPage("))
+        assertTrue(dbSrc.contains("fun countTodayUserTurns("))
     }
 
     @Test
