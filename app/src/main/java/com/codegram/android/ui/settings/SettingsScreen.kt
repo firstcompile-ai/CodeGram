@@ -75,6 +75,8 @@ fun SettingsScreen(
     onOpenPlugins: () -> Unit = {},
     onOpenAppearance: () -> Unit = {},
     onOpenSecurity: () -> Unit = {},
+    updateStatusLabel: String = "Check for Updates",
+    onCheckForUpdates: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -223,6 +225,13 @@ fun SettingsScreen(
                         Text("Version", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", color = c.textMuted, fontSize = 13.5.sp)
                     }
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_refresh,
+                        title = "Check for Updates",
+                        subtitle = updateStatusLabel,
+                        onClick = onCheckForUpdates
+                    )
                 }
             }
         }

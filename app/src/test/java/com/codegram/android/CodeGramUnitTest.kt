@@ -34,6 +34,8 @@ import com.codegram.android.pty.AnsiParser
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.StoragePermissionHelper
+import com.codegram.android.update.ReleaseUpdateParser
+import com.codegram.android.update.UpdateState
 import com.codegram.android.ui.chat.ChatDisplayGuards
 import com.codegram.android.ui.chat.DiffLineKind
 import com.codegram.android.ui.chat.MarkdownBlock
@@ -712,6 +714,56 @@ class CodeGramUnitTest {
         val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
         assertTrue(appSrc.contains("Download cancelled"))
         assertTrue(appSrc.contains("rootfs_download.tar.gz"))
+    }
+
+    @Test
+    fun updateSystem_semverReleaseParserManifestAndGitignoreSecurity() {
+        // Semver comparisons
+        assertTrue(ReleaseUpdateParser.isNewerVersion("v2.1.0", "2.0.0"))
+        assertTrue(ReleaseUpdateParser.isNewerVersion("v2.0.1", "2.0.0"))
+        assertTrue(ReleaseUpdateParser.isNewerVersion("1.1.0", "1.0.0"))
+        assertFalse(ReleaseUpdateParser.isNewerVersion("v2.0.0", "2.0.0"))
+        assertFalse(ReleaseUpdateParser.isNewerVersion("v1.9.9", "2.0.0"))
+
+        // GitHub Releases JSON parser
+        val sampleSha = "a".repeat(64)
+        val releaseJson = """
+            {
+              "tag_name": "v2.1.0",
+              "body": "Major update\nSHA-256: $sampleSha",
+              "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://example.com/notes.txt", "size": 100},
+                {"name": "app-release.apk", "browser_download_url": "https://github.com/firstcompile-ai/CodeGram/releases/download/v2.1.0/app-release.apk", "size": 14800000}
+              ]
+            }
+        """.trimIndent()
+        val parsed = ReleaseUpdateParser.parseLatestReleaseJson(releaseJson)
+        assertNotNull(parsed)
+        assertEquals("v2.1.0", parsed!!.versionTag)
+        assertEquals("app-release.apk", parsed.apkFileName)
+        assertEquals(14800000L, parsed.apkSizeBytes)
+        assertEquals(sampleSha, parsed.expectedSha256)
+
+        // Forced update blocking & state machine checks
+        val forcedSrc = resolveSource("com/codegram/android/ui/update/ForcedUpdateScreen.kt").readText()
+        assertTrue("ForcedUpdateScreen must block back exit", forcedSrc.contains("BackHandler(enabled = true)"))
+        assertTrue(forcedSrc.contains("UpdateState.UpdateAvailable"))
+        assertTrue(forcedSrc.contains("UpdateState.Downloading"))
+        assertTrue(forcedSrc.contains("UpdateState.Verifying"))
+        assertTrue(forcedSrc.contains("UpdateState.PermissionNeeded"))
+        assertTrue(forcedSrc.contains("UpdateState.ReadyToInstall"))
+        assertTrue(forcedSrc.contains("UpdateState.Error"))
+
+        // Manifest REQUEST_INSTALL_PACKAGES
+        val manifest = (File("src/main/AndroidManifest.xml").takeIf { it.exists() }
+            ?: File("app/src/main/AndroidManifest.xml")).readText()
+        assertTrue(manifest.contains("android.permission.REQUEST_INSTALL_PACKAGES"))
+
+        // .gitignore must block all keystore & properties secrets
+        val gitignore = (File("../.gitignore").takeIf { it.exists() } ?: File(".gitignore")).readText()
+        assertTrue(gitignore.contains("*.jks"))
+        assertTrue(gitignore.contains("*.keystore"))
+        assertTrue(gitignore.contains("keystore.properties"))
     }
 
     @Test

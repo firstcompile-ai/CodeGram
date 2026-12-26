@@ -31,6 +31,7 @@ import com.codegram.android.runtime.PRootLauncher
 import com.codegram.android.runtime.SoftRepairManager
 import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.formatSpeedMbPerSec
+import com.codegram.android.update.UpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +55,7 @@ class CodeGramApp : Application() {
     val agentInstaller: AgentInstaller by lazy { AgentInstaller(prootLauncher) }
     val softRepairManager: SoftRepairManager by lazy { SoftRepairManager(prootLauncher) }
     val stdioAgentBridge: StdioAgentBridge by lazy { StdioAgentBridge(prootLauncher) }
+    val updateManager: UpdateManager by lazy { UpdateManager(this) }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var baseSetupJob: Job? = null

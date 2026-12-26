@@ -84,6 +84,8 @@ import com.codegram.android.ui.settings.SecurityScreen
 import com.codegram.android.ui.settings.SettingsScreen
 import com.codegram.android.ui.settings.UsageScreen
 import com.codegram.android.ui.terminal.FullTerminalScreen
+import com.codegram.android.ui.update.ForcedUpdateScreen
+import com.codegram.android.update.UpdateState
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramTheme
 import com.codegram.android.ui.theme.CodeGramThemeTokens
@@ -336,6 +338,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshBatteryOptAndCrashState()
+        (application as CodeGramApp).updateManager.onResumeCheckPendingInstall()
     }
 
     override fun onDestroy() {
@@ -370,8 +373,14 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val state by viewModel.uiState.collectAsState()
+            val updateMgr = (application as CodeGramApp).updateManager
+            val updateState by updateMgr.state.collectAsState()
             val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
             val scope = rememberCoroutineScope()
+
+            LaunchedEffect(Unit) {
+                updateMgr.checkForUpdates(manual = false)
+            }
             val effectiveDark = when (state.themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
@@ -387,6 +396,28 @@ class MainActivity : FragmentActivity() {
             }
 
             CodeGramTheme(darkTheme = effectiveDark) {
+                val showForcedUpdate = when (val u = updateState) {
+                    is UpdateState.UpdateAvailable -> u.forced
+                    is UpdateState.Downloading,
+                    is UpdateState.Verifying,
+                    is UpdateState.PermissionNeeded,
+                    is UpdateState.ReadyToInstall -> true
+                    is UpdateState.Error -> u.release != null
+                    else -> false
+                }
+                if (showForcedUpdate) {
+                    ForcedUpdateScreen(
+                        updateState = updateState,
+                        onStartDownload = { rel -> updateMgr.startDownload(rel) },
+                        onRequestInstallPermission = {
+                            runCatching { startActivity(updateMgr.createUnknownSourcesIntent()) }
+                        },
+                        onInstallNow = { ready -> updateMgr.launchApkInstaller(ready.apkFile) },
+                        onRetry = { rel -> updateMgr.startDownload(rel) }
+                    )
+                    return@CodeGramTheme
+                }
+
                 if (state.isBootstrapping) {
                     val c = CodeGramThemeTokens.colors
                     AmbientGlowBackground {
@@ -827,6 +858,13 @@ class MainActivity : FragmentActivity() {
                             onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
                             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
                             onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
+                            updateStatusLabel = when (updateState) {
+                                is UpdateState.Checking -> "Checking GitHub Releases..."
+                                is UpdateState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
+                                is UpdateState.Error -> "Could not check — tap to retry"
+                                else -> "GitHub Releases auto-updater"
+                            },
+                            onCheckForUpdates = { updateMgr.checkForUpdates(manual = true) },
                             onSignOut = { viewModel.cleanLogoutAndSwitchAccount() }
                         )
                     }

@@ -1,8 +1,21 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val localKeystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(envKey: String, propKey: String): String? =
+    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: localKeystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.codegram.android"
@@ -22,9 +35,25 @@ android {
         }
     }
 
+    signingConfigs {
+        val ksPath = signingProp("CODEGRAM_KEYSTORE_PATH", "storeFile")
+        val ksPass = signingProp("CODEGRAM_KEYSTORE_PASSWORD", "storePassword")
+        val kAlias = signingProp("CODEGRAM_KEY_ALIAS", "keyAlias")
+        val kPass = signingProp("CODEGRAM_KEY_PASSWORD", "keyPassword")
+        if (ksPath != null && ksPass != null && kAlias != null && kPass != null) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

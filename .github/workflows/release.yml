@@ -1,0 +1,128 @@
+name: Android Signed Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  signed-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Zero-emoji verification gate
+        run: python3 scripts/check_zero_emoji.py
+
+      - name: Python PTY and stdio runner syntax check
+        run: python3 -m py_compile app/src/main/assets/runtime/*.py
+
+      - name: Raster UI icon check (SVG Vector Drawables only)
+        run: |
+          RASTER="$(find app/src/main/res/drawable* -type f \( -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" \) 2>/dev/null || true)"
+          if [ -n "$RASTER" ]; then
+            echo "ERROR: Raster UI icons found:" >&2
+            echo "$RASTER" >&2
+            exit 1
+          fi
+          echo "PASS: 0 raster UI icons in res/drawable*."
+
+      - name: Zero-backend and zero-port grep check
+        run: |
+          FORBIDDEN='8787|8797|http\.createServer|ServerSocket|firebase|google-services|mongodb|supabase|venom'
+          if grep -rnE "$FORBIDDEN" app/ 2>/dev/null; then
+            echo "ERROR: Forbidden pattern detected in app/!" >&2
+            exit 1
+          fi
+          echo "PASS: 0 forbidden matches."
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Fetch official Termux ARM64 PRoot binaries
+        run: |
+          chmod +x scripts/fetch_termux_proot.sh
+          bash scripts/fetch_termux_proot.sh
+
+      - name: Generate Gradle wrapper jar if absent
+        run: |
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version 8.9
+          fi
+          chmod +x gradlew
+
+      - name: Decode permanent release keystore
+        env:
+          CODEGRAM_KEYSTORE_BASE64: ${{ secrets.CODEGRAM_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$CODEGRAM_KEYSTORE_BASE64" ]; then
+            echo "ERROR: CODEGRAM_KEYSTORE_BASE64 secret missing!" >&2
+            exit 1
+          fi
+          echo "$CODEGRAM_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/codegram-release.jks"
+          test -s "$RUNNER_TEMP/codegram-release.jks"
+
+      - name: Build signed release APK
+        env:
+          CODEGRAM_KEYSTORE_PATH: ${{ runner.temp }}/codegram-release.jks
+          CODEGRAM_KEYSTORE_PASSWORD: ${{ secrets.CODEGRAM_KEYSTORE_PASSWORD }}
+          CODEGRAM_KEY_ALIAS: ${{ secrets.CODEGRAM_KEY_ALIAS }}
+          CODEGRAM_KEY_PASSWORD: ${{ secrets.CODEGRAM_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --build-cache --parallel -x lintRelease
+
+      - name: Verify APK signature, SHA-256 checksum & PRoot native libs
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_PATH"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --print-certs "$APK_PATH"
+          unzip -l "$APK_PATH" | grep "lib/arm64-v8a/"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libproot.so"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libproot_loader.so"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libtalloc.so"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libandroid-shmem.so"
+          sha256sum "$APK_PATH" | tee "${APK_PATH}.sha256"
+          ls -lh "$APK_PATH" "${APK_PATH}.sha256"
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/codegram-release.jks"
+
+      - name: Upload signed release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codegram-app-release-signed
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/app-release.apk.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          SHA_PATH="${APK_PATH}.sha256"
+          SHA_VAL="$(awk '{print $1}' "$SHA_PATH")"
+          NOTES="$(printf 'CodeGram signed release %s\n\nSHA-256: %s\n' "$TAG" "$SHA_VAL")"
+          gh release create "$TAG" "$APK_PATH" "$SHA_PATH" \
+            --title "CodeGram $TAG" \
+            --notes "$NOTES" || \
+          gh release upload "$TAG" "$APK_PATH" "$SHA_PATH" --clobber

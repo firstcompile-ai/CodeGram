@@ -12,6 +12,7 @@
 *.aab
 *.keystore
 *.jks
+keystore.properties
 __pycache__/
 *.pyc
 app/src/main/jniLibs/arm64-v8a/*.so
