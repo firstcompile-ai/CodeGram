@@ -1100,8 +1100,8 @@ class CodeGramUnitTest {
         // Permissions presets wired to agent_stdio_runner.py ("ask" / "auto")
         assertEquals("ask", ApprovalPolicy.ASK.value)
         assertEquals("Request review", ApprovalPolicy.ASK.label)
-        assertEquals("auto", ApprovalPolicy.AUTO.value)
-        assertEquals("Turbo", ApprovalPolicy.AUTO.label)
+        assertEquals("full_access", ApprovalPolicy.AUTO.value)
+        assertEquals("Full Access", ApprovalPolicy.AUTO.label)
 
         // Real Usage Calculator (zero hardcoded 60% quotas)
         val usage = UsageCalculator.compute(
