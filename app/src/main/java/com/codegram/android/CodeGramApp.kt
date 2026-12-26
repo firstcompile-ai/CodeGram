@@ -15,6 +15,8 @@ import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.CodeGramDatabase
 import com.codegram.android.data.Conversation
+import com.codegram.android.data.ApkArtifactDownloader
+import com.codegram.android.data.ApkArtifactMeta
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
@@ -248,6 +250,47 @@ class CodeGramApp : Application() {
 
     private val _activeInterview = MutableStateFlow<InterviewWizardState?>(null)
     val activeInterview: StateFlow<InterviewWizardState?> = _activeInterview.asStateFlow()
+
+    private val _apkArtifacts = MutableStateFlow<Map<String, ApkArtifactMeta>>(emptyMap())
+    val apkArtifacts: StateFlow<Map<String, ApkArtifactMeta>> = _apkArtifacts.asStateFlow()
+
+    private val _apkDownloadProgress = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val apkDownloadProgress: StateFlow<Map<String, Int>> = _apkDownloadProgress.asStateFlow()
+
+    private val _apkDownloadErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val apkDownloadErrors: StateFlow<Map<String, String>> = _apkDownloadErrors.asStateFlow()
+
+    fun refreshApkArtifacts() {
+        appScope.launch {
+            _apkArtifacts.value = database.listApkArtifacts()
+        }
+    }
+
+    fun downloadApkArtifact(meta: ApkArtifactMeta) {
+        if (_apkDownloadProgress.value.containsKey(meta.id)) return
+        _apkDownloadErrors.update { it - meta.id }
+        _apkDownloadProgress.update { it + (meta.id to 0) }
+        appScope.launch {
+            val result = ApkArtifactDownloader.downloadAndStageApk(
+                context = this@CodeGramApp,
+                token = settings.githubToken,
+                meta = meta,
+                onProgress = { pct ->
+                    _apkDownloadProgress.update { it + (meta.id to pct) }
+                }
+            )
+            _apkDownloadProgress.update { it - meta.id }
+            result.onSuccess { updated ->
+                database.upsertApkArtifact(updated)
+                _apkArtifacts.update { it + (updated.id to updated) }
+                _runtimeToast.value = "Downloaded ${updated.fileName}"
+            }.onFailure { err ->
+                val msg = err.message ?: "APK download failed"
+                _apkDownloadErrors.update { it + (meta.id to msg) }
+                _runtimeToast.value = msg
+            }
+        }
+    }
 
     fun dismissInterview() {
         _activeInterview.value = null
@@ -1178,6 +1221,7 @@ class CodeGramApp : Application() {
                                 initialSha = afterSha,
                                 wantsRelease = wantsRelease,
                                 client = ciClient,
+                                autoDownloadApk = false,
                                 onStatus = { status ->
                                     activeHandle.ciStatusText.value = status
                                     CodeGramWorkspaceService.startOrUpdate(
@@ -1239,13 +1283,28 @@ class CodeGramApp : Application() {
                             )
                             when (outcome) {
                                 is com.codegram.android.data.CiLoopOutcome.Green -> {
-                                    val summary = GitHubCiAutomation.formatBuildSummaryMessage(
+                                    val buildType = if (wantsRelease) "release" else "debug"
+                                    val apkFileName = GitHubCiAutomation.buildApkFileName(repoSlug, buildType, outcome.run.runNumber)
+                                    val apkMeta = ApkArtifactMeta(
+                                        id = "$repoSlug:${outcome.run.id}",
                                         repoSlug = repoSlug,
-                                        run = outcome.run,
-                                        downloadedApk = outcome.downloadedApk,
-                                        downloadError = outcome.downloadError,
-                                        attempts = outcome.attempts
+                                        branch = activeBranch,
+                                        runId = outcome.run.id,
+                                        runNumber = outcome.run.runNumber,
+                                        buildType = buildType,
+                                        fileName = apkFileName,
+                                        htmlUrl = outcome.run.htmlUrl,
+                                        isRelease = wantsRelease
                                     )
+                                    database.upsertApkArtifact(apkMeta)
+                                    _apkArtifacts.update { it + (apkMeta.id to apkMeta) }
+                                    val summary = buildString {
+                                        appendLine("GitHub Actions Build Passed (`$repoSlug`, run #${outcome.run.runNumber}${if (outcome.attempts > 1) ", fixed on attempt #${outcome.attempts}" else ""})")
+                                        appendLine("- **APK Ready:** Tap **Download** on the APK card below (`Downloads/CodeGram/apks/$apkFileName`).")
+                                        if (outcome.run.htmlUrl.isNotBlank()) {
+                                            appendLine("- **CI Run:** ${outcome.run.htmlUrl}")
+                                        }
+                                    }.trim()
                                     sessionManager.appendSystemSummaryMessage(activeHandle, summary)
                                 }
                                 is com.codegram.android.data.CiLoopOutcome.Stopped -> {

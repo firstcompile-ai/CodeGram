@@ -364,6 +364,46 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun installApkArtifact(meta: com.codegram.android.data.ApkArtifactMeta) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            viewModel.showToast("Allow Install unknown apps for CodeGram, then tap Install again")
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            }
+            return
+        }
+        val apkFile = java.io.File(meta.stagedPath)
+        if (!apkFile.isFile || apkFile.length() <= 0L) {
+            viewModel.showToast("APK file missing — tap Download again")
+            return
+        }
+        runCatching {
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        }.onFailure {
+            viewModel.showToast("Unable to launch Android installer")
+        }
+    }
+
+    private fun openInstalledApp(pkgName: String) {
+        if (pkgName.isBlank()) return
+        val launch = packageManager.getLaunchIntentForPackage(pkgName)
+        if (launch != null) {
+            runCatching { startActivity(launch) }.onFailure { viewModel.showToast("Could not launch app") }
+        } else {
+            viewModel.showToast("App is not launchable")
+        }
+    }
+
     private fun copyCrashLogToClipboard() {
         val log = viewModel.getLastCrashLog()
         if (log.isNullOrBlank()) {
@@ -708,6 +748,13 @@ class MainActivity : FragmentActivity() {
                                 onDownloadDeliverable = { viewModel.downloadDeliverableFile(it) },
                                 onOpenHtmlPreview = { viewModel.openHtmlInPreview(it) },
                                 resolveHostFile = { viewModel.resolveHostFile(it) },
+                                apkArtifacts = state.apkArtifacts,
+                                apkDownloadProgress = state.apkDownloadProgress,
+                                apkDownloadErrors = state.apkDownloadErrors,
+                                onDownloadApkArtifact = { viewModel.downloadApkArtifact(it) },
+                                onInstallApkArtifact = { installApkArtifact(it) },
+                                onOpenInstalledApp = { openInstalledApp(it) },
+                                onOpenCiUrl = { openExternalUrl(it) },
                                 onOpenFilesSheet = { viewModel.openConversationFilesSheet() },
                                 onOpenSubagentsSheet = { viewModel.openSubagentsSheet() },
                                 onReconnectStream = { viewModel.reconnectStream() },

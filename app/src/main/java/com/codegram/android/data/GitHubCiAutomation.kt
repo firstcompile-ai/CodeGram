@@ -328,6 +328,7 @@ object GitHubCiAutomation {
         client: CiAutomationClient,
         pollIntervalMs: Long = 10_000L,
         initialRunAppearWaitMs: Long = 90_000L,
+        autoDownloadApk: Boolean = true,
         onStatus: (String) -> Unit,
         runFixTurn: suspend (fixPrompt: String, attempt: Int) -> String?, // returns new HEAD sha (or null if stopped/error)
         isStopped: () -> Boolean
@@ -356,12 +357,21 @@ object GitHubCiAutomation {
             }
 
             if (run.isSuccess) {
-                onStatus("CI #${run.runNumber} passed — downloading APK...")
-                val dl = client.downloadApk(repoSlug, run, wantsRelease)
+                if (autoDownloadApk) {
+                    onStatus("CI #${run.runNumber} passed — downloading APK...")
+                    val dl = client.downloadApk(repoSlug, run, wantsRelease)
+                    return CiLoopOutcome.Green(
+                        run = run,
+                        downloadedApk = dl.getOrNull(),
+                        downloadError = dl.exceptionOrNull()?.message,
+                        attempts = attempt
+                    )
+                }
+                onStatus("CI #${run.runNumber} passed — APK ready to download.")
                 return CiLoopOutcome.Green(
                     run = run,
-                    downloadedApk = dl.getOrNull(),
-                    downloadError = dl.exceptionOrNull()?.message,
+                    downloadedApk = null,
+                    downloadError = null,
                     attempts = attempt
                 )
             }

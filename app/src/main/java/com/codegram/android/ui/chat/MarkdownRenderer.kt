@@ -17,8 +17,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -214,6 +217,19 @@ object MarkdownParser {
         return parseBlocks(raw)
             .filterIsInstance<MarkdownBlock.CodeBlock>()
             .joinToString("\n\n") { it.code }
+    }
+
+    fun sanitizeDisplayPath(rawUrlOrPath: String): String {
+        return rawUrlOrPath.trim()
+            .removePrefix("file://")
+            .substringBefore('#')
+            .substringBefore('?')
+            .trimEnd('.', ',', ';', ':')
+    }
+
+    fun extractFileNameOnly(rawUrlOrPath: String): String {
+        val clean = sanitizeDisplayPath(rawUrlOrPath)
+        return clean.substringAfterLast('/').ifBlank { clean }
     }
 
     fun extractFilePaths(text: String, diffs: List<FileDiff>): List<String> {
@@ -470,31 +486,38 @@ fun ThinkingPill() {
 fun RichMarkdownView(
     text: String,
     isStreaming: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenFile: (String) -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
     val blocks = remember(text) { MarkdownParser.parseBlocks(text) }
-    val primaryColor = if (c.isDark) Color(0xFFECEFF4) else Color(0xFF1F1F1F)
-    val secondaryColor = if (c.isDark) Color(0xFF9BA3B4) else Color(0xFF5F6368)
+    val primaryColor = if (c.isDark) Color(0xFFE6EAF2) else Color(0xFF1A202C)
+    val secondaryColor = if (c.isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+    val accentColor = c.accent
+    val tableBg = if (c.isDark) Color(0xFF0D1017) else Color(0xFFF8FAFC)
+    val tableHeaderBg = if (c.isDark) Color(0xFF141925) else Color(0xFFEEF2F7)
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         blocks.forEach { block ->
             when (block) {
                 is MarkdownBlock.Heading -> {
                     val size = when (block.level) {
-                        1 -> 20.sp
+                        1 -> 19.sp
                         2 -> 17.5.sp
                         else -> 16.sp
                     }
-                    Text(
-                        text = buildInlineStyled(block.text, c.isDark, primaryColor),
+                    InlineLinkedText(
+                        raw = block.text,
+                        isDark = c.isDark,
+                        defaultColor = primaryColor,
+                        accentColor = accentColor,
                         fontSize = size,
                         lineHeight = size * 1.32f,
                         fontWeight = FontWeight.SemiBold,
-                        color = primaryColor
+                        onOpenFile = onOpenFile
                     )
                 }
                 is MarkdownBlock.CodeBlock -> {
@@ -504,21 +527,29 @@ fun RichMarkdownView(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(c.card.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                            .height(IntrinsicSize.Min)
+                            .background(
+                                if (c.isDark) Color(0xFF111622) else Color(0xFFF1F5FB),
+                                RoundedCornerShape(8.dp)
+                            )
                             .padding(vertical = 8.dp, horizontal = 10.dp)
                     ) {
                         Box(
                             modifier = Modifier
                                 .width(3.dp)
-                                .height(22.dp)
-                                .background(c.accent, RoundedCornerShape(2.dp))
+                                .fillMaxHeight()
+                                .background(accentColor, RoundedCornerShape(2.dp))
                         )
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = buildInlineStyled(block.text, c.isDark, secondaryColor),
-                            fontSize = 14.5.sp,
+                        InlineLinkedText(
+                            raw = block.text,
+                            isDark = c.isDark,
+                            defaultColor = secondaryColor,
+                            accentColor = accentColor,
+                            fontSize = 14.sp,
                             lineHeight = 21.sp,
-                            color = secondaryColor
+                            fontWeight = FontWeight.Normal,
+                            onOpenFile = onOpenFile
                         )
                     }
                 }
@@ -529,16 +560,21 @@ fun RichMarkdownView(
                     ) {
                         Text(
                             text = "-",
-                            color = c.accent,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
+                            color = accentColor,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(end = 8.dp)
                         )
-                        Text(
-                            text = buildInlineStyled(block.text, c.isDark, primaryColor),
-                            fontSize = 15.5.sp,
-                            lineHeight = 23.sp,
-                            color = primaryColor
+                        InlineLinkedText(
+                            raw = block.text,
+                            isDark = c.isDark,
+                            defaultColor = primaryColor,
+                            accentColor = accentColor,
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Normal,
+                            onOpenFile = onOpenFile,
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
@@ -549,16 +585,21 @@ fun RichMarkdownView(
                     ) {
                         Text(
                             text = "${block.number}.",
-                            color = c.accent,
-                            fontSize = 15.sp,
+                            color = accentColor,
+                            fontSize = 14.5.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(end = 8.dp)
                         )
-                        Text(
-                            text = buildInlineStyled(block.text, c.isDark, primaryColor),
-                            fontSize = 15.5.sp,
-                            lineHeight = 23.sp,
-                            color = primaryColor
+                        InlineLinkedText(
+                            raw = block.text,
+                            isDark = c.isDark,
+                            defaultColor = primaryColor,
+                            accentColor = accentColor,
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Normal,
+                            onOpenFile = onOpenFile,
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
@@ -569,28 +610,33 @@ fun RichMarkdownView(
                             .clip(RoundedCornerShape(10.dp))
                             .border(1.dp, c.border, RoundedCornerShape(10.dp))
                             .horizontalScroll(rememberScrollState())
-                            .background(Color(0xFF0D1017))
+                            .background(tableBg)
                     ) {
-                        Row(modifier = Modifier.background(Color(0xFF141925))) {
+                        Row(modifier = Modifier.background(tableHeaderBg)) {
                             block.headers.forEach { header ->
                                 Text(
                                     text = header,
                                     color = primaryColor,
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(120.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(124.dp)
                                 )
                             }
                         }
                         block.rows.forEach { row ->
-                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.6f)))
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
                             Row {
                                 row.forEach { cell ->
-                                    Text(
-                                        text = cell,
-                                        color = secondaryColor,
+                                    InlineLinkedText(
+                                        raw = cell,
+                                        isDark = c.isDark,
+                                        defaultColor = secondaryColor,
+                                        accentColor = accentColor,
                                         fontSize = 12.5.sp,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(120.dp)
+                                        lineHeight = 18.sp,
+                                        fontWeight = FontWeight.Normal,
+                                        onOpenFile = onOpenFile,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(124.dp)
                                     )
                                 }
                             }
@@ -598,11 +644,15 @@ fun RichMarkdownView(
                     }
                 }
                 is MarkdownBlock.Paragraph -> {
-                    Text(
-                        text = buildInlineStyled(block.text, c.isDark, primaryColor),
-                        fontSize = 15.5.sp,
-                        lineHeight = 23.sp,
-                        color = primaryColor
+                    InlineLinkedText(
+                        raw = block.text,
+                        isDark = c.isDark,
+                        defaultColor = primaryColor,
+                        accentColor = accentColor,
+                        fontSize = 14.5.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = FontWeight.Normal,
+                        onOpenFile = onOpenFile
                     )
                 }
             }
@@ -623,6 +673,40 @@ fun RichMarkdownView(
             )
         }
     }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun InlineLinkedText(
+    raw: String,
+    isDark: Boolean,
+    defaultColor: Color,
+    accentColor: Color,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    lineHeight: androidx.compose.ui.unit.TextUnit,
+    fontWeight: FontWeight,
+    onOpenFile: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val styled = remember(raw, isDark, defaultColor, accentColor, fontWeight) {
+        buildInlineStyled(raw, isDark, defaultColor, accentColor, fontWeight)
+    }
+    ClickableText(
+        text = styled,
+        style = androidx.compose.ui.text.TextStyle(
+            color = defaultColor,
+            fontSize = fontSize,
+            lineHeight = lineHeight,
+            fontWeight = fontWeight
+        ),
+        modifier = modifier,
+        onClick = { offset ->
+            styled.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset)
+                .firstOrNull()?.let { ann ->
+                    onOpenFile(ann.item)
+                }
+        }
+    )
 }
 
 @Composable
@@ -717,10 +801,17 @@ private fun FencedCodeBlockCard(language: String, code: String) {
     }
 }
 
-private fun buildInlineStyled(text: String, isDark: Boolean, defaultColor: Color): AnnotatedString {
-    val inlineCodeBg = if (isDark) Color(0xFF1B2130) else Color(0xFFE8EEF7)
-    val inlineCodeFg = if (isDark) Color(0xFFA5D6FF) else Color(0xFF0A4DA2)
-    val regex = Regex("""(`[^`\n]+`|\*\*[^*\n]+\*\*)""")
+fun buildInlineStyled(
+    text: String,
+    isDark: Boolean,
+    defaultColor: Color,
+    accentColor: Color = if (isDark) Color(0xFF4F8BFF) else Color(0xFF2563EB),
+    baseWeight: FontWeight = FontWeight.Normal
+): AnnotatedString {
+    val inlineCodeBg = if (isDark) Color(0xFF171E2E) else Color(0xFFE9EFF8)
+    val inlineCodeFg = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+    // Matches Markdown file links [Label](file:///...), bare file:/// URLs, `code`, and **bold**
+    val regex = Regex("""(\[[^\]]+\]\(file://[^)\s]+\)|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*)""")
 
     return buildAnnotatedString {
         var cursor = 0
@@ -728,35 +819,75 @@ private fun buildInlineStyled(text: String, isDark: Boolean, defaultColor: Color
             if (match.range.first > cursor) {
                 val s = length
                 append(text.substring(cursor, match.range.first))
-                addStyle(SpanStyle(color = defaultColor), s, length)
+                addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
             }
             val token = match.value
-            if (token.startsWith("`")) {
-                val inner = token.removeSurrounding("`")
-                val s = length
-                append(" $inner ")
-                addStyle(
-                    SpanStyle(
-                        color = inlineCodeFg,
-                        background = inlineCodeBg,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.5.sp
-                    ),
-                    s,
-                    length
-                )
-            } else if (token.startsWith("**")) {
-                val inner = token.removeSurrounding("**")
-                val s = length
-                append(inner)
-                addStyle(SpanStyle(color = defaultColor, fontWeight = FontWeight.SemiBold), s, length)
+            when {
+                token.startsWith("[") && token.contains("](file://") -> {
+                    val labelRaw = token.substringAfter("[").substringBefore("](")
+                    val targetRaw = token.substringAfter("](").removeSuffix(")")
+                    val cleanPath = MarkdownParser.sanitizeDisplayPath(targetRaw)
+                    val displayName = MarkdownParser.extractFileNameOnly(labelRaw.ifBlank { cleanPath })
+                    pushStringAnnotation(tag = "FILE_LINK", annotation = cleanPath)
+                    val s = length
+                    append(displayName)
+                    addStyle(
+                        SpanStyle(
+                            color = accentColor,
+                            background = inlineCodeBg.copy(alpha = 0.65f),
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.5.sp
+                        ),
+                        s,
+                        length
+                    )
+                    pop()
+                }
+                token.startsWith("file://") -> {
+                    val cleanPath = MarkdownParser.sanitizeDisplayPath(token)
+                    val displayName = MarkdownParser.extractFileNameOnly(cleanPath)
+                    pushStringAnnotation(tag = "FILE_LINK", annotation = cleanPath)
+                    val s = length
+                    append(displayName)
+                    addStyle(
+                        SpanStyle(
+                            color = accentColor,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        s,
+                        length
+                    )
+                    pop()
+                }
+                token.startsWith("`") -> {
+                    val inner = token.removeSurrounding("`")
+                    val s = length
+                    append(" $inner ")
+                    addStyle(
+                        SpanStyle(
+                            color = inlineCodeFg,
+                            background = inlineCodeBg,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Normal
+                        ),
+                        s,
+                        length
+                    )
+                }
+                token.startsWith("**") -> {
+                    val inner = token.removeSurrounding("**")
+                    val s = length
+                    append(inner)
+                    addStyle(SpanStyle(color = defaultColor, fontWeight = FontWeight.SemiBold), s, length)
+                }
             }
             cursor = match.range.last + 1
         }
         if (cursor < text.length) {
             val s = length
             append(text.substring(cursor))
-            addStyle(SpanStyle(color = defaultColor), s, length)
+            addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
         }
     }
 }

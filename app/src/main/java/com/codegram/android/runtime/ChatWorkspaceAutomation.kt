@@ -84,6 +84,20 @@ object ChatWorkspaceAutomation {
     }
 
     /**
+     * Permanent production-ready Android App Build Standards injected into every Android build/update.
+     */
+    fun buildAndroidProductionStandardsBlock(): String {
+        return buildString {
+            appendLine("[Mandatory Android Production Standards]")
+            appendLine("- Stack: 100% Kotlin + Jetpack Compose + Material 3, edge-to-edge insets (`statusBarsPadding`, `navigationBarsPadding`, `imePadding`), full Dark Mode + Light Mode.")
+            appendLine("- Flagship UI/UX & Animations: crisp hierarchy, smooth lightweight Compose animations (`AnimatedVisibility`, `AnimatedContent`, `animateContentSize`), zero clipped text or overlapping controls.")
+            appendLine("- Complete Real Resources: all Vector Drawables (`res/drawable/ic_*.xml`), adaptive launcher icons (`mipmap-*`), `themes.xml`, `strings.xml` — ZERO missing resources, ZERO Unicode emojis as UI icons.")
+            appendLine("- 100% Real, Functional & Production-Ready: real persistence (SQLite/Room/DataStore), real navigation, validation, loading/empty/error states — STRICTLY ZERO fake data, ZERO demo screens, ZERO dummy buttons, ZERO `TODO()` stubs.")
+            appendLine("- Mandatory Accurate `README.md`: always create/update root `README.md` documenting ONLY verified details (Overview, Tech Stack, Real Features, Project Structure, Build/Test/CI instructions), plus unit tests and `.github/workflows/android.yml`.")
+        }.trim()
+    }
+
+    /**
      * Structured, concise workspace & GitHub Actions Cloud Build context injected
      * into `agy` when a GitHub repository is attached to the chat.
      */
@@ -107,7 +121,9 @@ object ChatWorkspaceAutomation {
             appendLine("- Auth: PRoot git credentials & GitHub REST API are pre-configured; `git push` works directly with zero password prompts.")
             appendLine("- Cloud CI Rule: ALWAYS build Android apps on GitHub Actions cloud servers (ZERO heavy local Gradle builds on the phone). Read all user requirements carefully before coding, create/update `.github/workflows/*.yml` so builds run on push and upload APK artifacts, then commit & push your changes.")
             appendLine("- $buildMode")
-            appendLine("- After you push, CodeGram automatically polls GitHub Actions, feeds any failed job logs back into this chat to auto-fix until GREEN, and downloads the final APK to `Downloads/CodeGram/`.")
+            appendLine("- After you push, CodeGram automatically polls GitHub Actions, feeds any failed job logs back into this chat to auto-fix until GREEN, and renders an in-chat APK Artifact Card (`Download` -> `Install` -> `Open App` / `Update`).")
+            appendLine()
+            appendLine(buildAndroidProductionStandardsBlock())
         }.trim()
     }
 }

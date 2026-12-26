@@ -177,6 +177,9 @@ data class MainUiState(
     val isStopping: Boolean = false,
     val turnActivitySteps: List<ToolStep>? = null,
     val activeInterview: com.codegram.android.data.InterviewWizardState? = null,
+    val apkArtifacts: Map<String, com.codegram.android.data.ApkArtifactMeta> = emptyMap(),
+    val apkDownloadProgress: Map<String, Int> = emptyMap(),
+    val apkDownloadErrors: Map<String, String> = emptyMap(),
     val showReviewChanges: Boolean = false,
     val reviewChangesSummary: UnifiedDiffSummary = UnifiedDiffSummary(emptyList(), 0, 0),
     val fullFileViewerPath: String? = null,
@@ -393,6 +396,22 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(activeInterview = wizard) }
             }
         }
+        viewModelScope.launch {
+            app.apkArtifacts.collect { map ->
+                _uiState.update { it.copy(apkArtifacts = map) }
+            }
+        }
+        viewModelScope.launch {
+            app.apkDownloadProgress.collect { prog ->
+                _uiState.update { it.copy(apkDownloadProgress = prog) }
+            }
+        }
+        viewModelScope.launch {
+            app.apkDownloadErrors.collect { errs ->
+                _uiState.update { it.copy(apkDownloadErrors = errs) }
+            }
+        }
+        app.refreshApkArtifacts()
         viewModelScope.launch {
             app.isStopping.collect { stopping ->
                 _uiState.update { it.copy(isStopping = stopping) }
@@ -1817,6 +1836,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissInterview() {
         app.dismissInterview()
+    }
+
+    fun downloadApkArtifact(meta: com.codegram.android.data.ApkArtifactMeta) {
+        app.downloadApkArtifact(meta)
     }
 
     fun downloadDeliverableFile(deliverable: com.codegram.android.data.DeliverableFile) {

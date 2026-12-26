@@ -175,6 +175,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
         }
         ensureUsageTable(db)
+        ensureApkArtifactsTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -197,6 +198,92 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
         }
         ensureUsageTable(db)
+        ensureApkArtifactsTable(db)
+    }
+
+    private fun ensureApkArtifactsTable(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS apk_artifacts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    message_id TEXT NOT NULL DEFAULT '',
+                    repo_slug TEXT NOT NULL,
+                    branch TEXT NOT NULL DEFAULT 'main',
+                    run_id INTEGER NOT NULL DEFAULT 0,
+                    run_number INTEGER NOT NULL DEFAULT 1,
+                    build_type TEXT NOT NULL DEFAULT 'debug',
+                    file_name TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    html_url TEXT NOT NULL DEFAULT '',
+                    staged_path TEXT NOT NULL DEFAULT '',
+                    saved_display_path TEXT NOT NULL DEFAULT '',
+                    package_name TEXT NOT NULL DEFAULT '',
+                    apk_version_code INTEGER NOT NULL DEFAULT 0,
+                    is_release INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent()
+            )
+        }
+    }
+
+    fun upsertApkArtifact(meta: ApkArtifactMeta) {
+        val db = writableDatabase
+        ensureApkArtifactsTable(db)
+        val cv = ContentValues().apply {
+            put("id", meta.id)
+            put("message_id", meta.messageId)
+            put("repo_slug", meta.repoSlug)
+            put("branch", meta.branch)
+            put("run_id", meta.runId)
+            put("run_number", meta.runNumber)
+            put("build_type", meta.buildType)
+            put("file_name", meta.fileName)
+            put("size_bytes", meta.sizeBytes)
+            put("html_url", meta.htmlUrl)
+            put("staged_path", meta.stagedPath)
+            put("saved_display_path", meta.savedDisplayPath)
+            put("package_name", meta.packageName)
+            put("apk_version_code", meta.apkVersionCode)
+            put("is_release", if (meta.isRelease) 1 else 0)
+            put("updated_at", System.currentTimeMillis())
+        }
+        db.insertWithOnConflict("apk_artifacts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun listApkArtifacts(): Map<String, ApkArtifactMeta> {
+        val db = readableDatabase
+        ensureApkArtifactsTable(db)
+        val out = linkedMapOf<String, ApkArtifactMeta>()
+        runCatching {
+            db.rawQuery(
+                "SELECT id, message_id, repo_slug, branch, run_id, run_number, build_type, file_name, size_bytes, html_url, staged_path, saved_display_path, package_name, apk_version_code, is_release FROM apk_artifacts",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val m = ApkArtifactMeta(
+                        id = c.getString(0),
+                        messageId = c.getString(1) ?: "",
+                        repoSlug = c.getString(2),
+                        branch = c.getString(3) ?: "main",
+                        runId = c.getLong(4),
+                        runNumber = c.getInt(5),
+                        buildType = c.getString(6) ?: "debug",
+                        fileName = c.getString(7),
+                        sizeBytes = c.getLong(8),
+                        htmlUrl = c.getString(9) ?: "",
+                        stagedPath = c.getString(10) ?: "",
+                        savedDisplayPath = c.getString(11) ?: "",
+                        packageName = c.getString(12) ?: "",
+                        apkVersionCode = c.getLong(13),
+                        isRelease = c.getInt(14) == 1
+                    )
+                    out[m.id] = m
+                }
+            }
+        }
+        return out
     }
 
     private fun ensureUsageTable(db: SQLiteDatabase) {

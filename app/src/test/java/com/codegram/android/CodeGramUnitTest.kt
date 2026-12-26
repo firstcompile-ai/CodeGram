@@ -3909,6 +3909,143 @@ class CodeGramUnitTest {
         assertTrue(uiSrc.contains("fun DeliverableFileCardView("))
     }
 
+    @Test
+    fun editorialMarkdown_fileLinksTablesCodeBlocksAndActionStrip() {
+        assertEquals(
+            "/root/workspace/app/MainActivity.kt",
+            MarkdownParser.sanitizeDisplayPath("file:///root/workspace/app/MainActivity.kt#L10-L25")
+        )
+        assertEquals(
+            "MainActivity.kt",
+            MarkdownParser.extractFileNameOnly("file:///root/workspace/app/MainActivity.kt#L10-L25")
+        )
+
+        val blocks = MarkdownParser.parseBlocks(
+            """
+            ## Summary
+            Updated [MainActivity.kt](file:///root/workspace/MainActivity.kt#L10-L20) and `README.md`.
+
+            > Real verified build output
+
+            ```kotlin
+            val ok = true
+            ```
+
+            | Test | Status |
+            | --- | --- |
+            | Unit | PASS |
+            """.trimIndent()
+        )
+        assertTrue(blocks.any { it is MarkdownBlock.Heading && it.level == 2 })
+        assertTrue(blocks.any { it is MarkdownBlock.Paragraph })
+        assertTrue(blocks.any { it is MarkdownBlock.Blockquote })
+        assertTrue(blocks.any { it is MarkdownBlock.CodeBlock && it.language == "kotlin" })
+        assertTrue(blocks.any { it is MarkdownBlock.TableBlock && it.headers == listOf("Test", "Status") })
+
+        val mdSrc = resolveSource("com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
+        assertTrue(mdSrc.contains("FILE_LINK"))
+        assertTrue(mdSrc.contains("14.5.sp"))
+        assertTrue(mdSrc.contains("FontWeight.Normal"))
+
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("ApkArtifactCard("))
+        assertTrue(chatSrc.contains("\"CI Run\""))
+        assertTrue(chatSrc.contains("\"Copy\""))
+    }
+
+    @Test
+    fun apkArtifactCard_stateMachineZipExtractAndManifestVisibility() {
+        val sm = com.codegram.android.data.ApkArtifactStateMachine
+        val st = com.codegram.android.data.ApkCardStatus
+
+        assertEquals(st.NOT_DOWNLOADED, sm.resolveStatus(isDownloading = false, stagedFileExists = false, apkVersionCode = 5, installedVersionCode = null))
+        assertEquals(st.DOWNLOADING, sm.resolveStatus(isDownloading = true, stagedFileExists = false, apkVersionCode = 5, installedVersionCode = null))
+        assertEquals(st.INSTALL, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 5, installedVersionCode = null))
+        assertEquals(st.UPDATE, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 6, installedVersionCode = 5))
+        assertEquals(st.OPEN_APP, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 5, installedVersionCode = 5))
+        assertEquals(st.OPEN_APP, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 4, installedVersionCode = 5))
+
+        val ref = sm.extractCiRunRef(
+            "GitHub Actions Build Passed (`firstcompile-ai/CodeGram`, run #42)\n- CI Run: https://github.com/firstcompile-ai/CodeGram/actions/runs/987654321"
+        )
+        assertNotNull(ref)
+        ref!!
+        assertEquals("firstcompile-ai/CodeGram", ref.repoSlug)
+        assertEquals(987654321L, ref.runId)
+        assertEquals(42, ref.runNumber)
+        assertEquals("debug", ref.buildType)
+
+        // Zip extraction verification
+        val tmpZipBytes = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(tmpZipBytes).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("app-debug.apk"))
+            zos.write("FAKE_APK_PAYLOAD_12345".toByteArray())
+            zos.closeEntry()
+        }
+        val destApk = kotlin.io.path.createTempFile("cg_apk_test", ".apk").toFile()
+        var lastPct = 0
+        try {
+            val extractedBytes = sm.extractApkFromZipStream(
+                java.io.ByteArrayInputStream(tmpZipBytes.toByteArray()),
+                destApk,
+                expectedBytes = 22L,
+                onProgress = { lastPct = it }
+            )
+            assertEquals(22L, extractedBytes)
+            assertEquals(100, lastPct)
+            assertEquals("FAKE_APK_PAYLOAD_12345", destApk.readText())
+        } finally {
+            destApk.delete()
+        }
+
+        // Manifest, FileProvider & broadcast receiver wiring
+        val manifest = (File("src/main/AndroidManifest.xml").takeIf { it.exists() }
+            ?: File("app/src/main/AndroidManifest.xml")).readText()
+        assertTrue(manifest.contains("REQUEST_INSTALL_PACKAGES"))
+        assertTrue(manifest.contains("<queries>"))
+        assertTrue(manifest.contains("android.intent.category.LAUNCHER"))
+
+        val pathsXml = (File("src/main/res/xml/file_paths.xml").takeIf { it.exists() }
+            ?: File("app/src/main/res/xml/file_paths.xml")).readText()
+        assertTrue(pathsXml.contains("staged_apks/"))
+
+        val mainSrc = resolveSource("com/codegram/android/MainActivity.kt").readText()
+        assertTrue(mainSrc.contains("canRequestPackageInstalls()"))
+        assertTrue(mainSrc.contains("ACTION_MANAGE_UNKNOWN_APP_SOURCES"))
+        assertTrue(mainSrc.contains("getLaunchIntentForPackage"))
+
+        val cardSrc = resolveSource("com/codegram/android/ui/chat/ApkArtifactCard.kt").readText()
+        assertTrue(cardSrc.contains("ACTION_PACKAGE_ADDED"))
+        assertTrue(cardSrc.contains("ACTION_PACKAGE_REPLACED"))
+        assertTrue(cardSrc.contains("ACTION_PACKAGE_REMOVED"))
+        assertTrue(cardSrc.contains("ON_RESUME"))
+    }
+
+    @Test
+    fun androidProductionStandards_promptInjectorAndDocs() {
+        val ctx = com.codegram.android.runtime.ChatWorkspaceAutomation.buildCloudCiContextBlock(
+            repoSlug = "owner/MyApp",
+            guestWorkspacePath = "/root/workspaces/c1/MyApp",
+            branch = "main",
+            wantsSignedRelease = false
+        )
+        assertTrue(ctx.contains("Kotlin + Jetpack Compose + Material 3"))
+        assertTrue(ctx.contains("statusBarsPadding"))
+        assertTrue(ctx.contains("Dark Mode + Light Mode"))
+        assertTrue(ctx.contains("AnimatedVisibility"))
+        assertTrue(ctx.contains("res/drawable/ic_*.xml"))
+        assertTrue(ctx.contains("ZERO fake data"))
+        assertTrue(ctx.contains("ZERO `TODO()` stubs"))
+        assertTrue(ctx.contains("README.md"))
+
+        val agentsFile = File("AGENTS.md").takeIf { it.exists() } ?: File("../AGENTS.md")
+        val readmeFile = File("README.md").takeIf { it.exists() } ?: File("../README.md")
+        assertTrue(agentsFile.readText().contains("Kotlin + Jetpack Compose + Material 3"))
+        assertTrue(agentsFile.readText().contains("README.md"))
+        assertTrue(readmeFile.readText().contains("SessionExecutionManager"))
+        assertTrue(readmeFile.readText().contains("Downloads/CodeGram/apks/"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

@@ -31,9 +31,12 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.core.content.ContextCompat
+import com.codegram.android.data.ApkArtifactMeta
+import com.codegram.android.data.ApkArtifactStateMachine
 import com.codegram.android.data.DeliverableFile
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
+import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InterviewParser
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
@@ -204,6 +207,13 @@ fun ChatScreen(
     onDownloadDeliverable: (DeliverableFile) -> Unit = {},
     onOpenHtmlPreview: (String) -> Unit = {},
     resolveHostFile: (String) -> java.io.File? = { null },
+    apkArtifacts: Map<String, ApkArtifactMeta> = emptyMap(),
+    apkDownloadProgress: Map<String, Int> = emptyMap(),
+    apkDownloadErrors: Map<String, String> = emptyMap(),
+    onDownloadApkArtifact: (ApkArtifactMeta) -> Unit = {},
+    onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
+    onOpenInstalledApp: (String) -> Unit = {},
+    onOpenCiUrl: (String) -> Unit = {},
     onOpenFilesSheet: () -> Unit = {},
     onOpenSubagentsSheet: () -> Unit = {},
     onReconnectStream: () -> Unit = {},
@@ -518,6 +528,13 @@ fun ChatScreen(
                                             onDownloadDeliverable = onDownloadDeliverable,
                                             onOpenHtmlPreview = onOpenHtmlPreview,
                                             resolveHostFile = resolveHostFile,
+                                            apkArtifacts = apkArtifacts,
+                                            apkDownloadProgress = apkDownloadProgress,
+                                            apkDownloadErrors = apkDownloadErrors,
+                                            onDownloadApkArtifact = onDownloadApkArtifact,
+                                            onInstallApkArtifact = onInstallApkArtifact,
+                                            onOpenInstalledApp = onOpenInstalledApp,
+                                            onOpenCiUrl = onOpenCiUrl,
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
                                     }
@@ -2163,6 +2180,13 @@ private fun AssistantTurnBlock(
     onDownloadDeliverable: (DeliverableFile) -> Unit = {},
     onOpenHtmlPreview: (String) -> Unit = {},
     resolveHostFile: (String) -> java.io.File? = { null },
+    apkArtifacts: Map<String, ApkArtifactMeta> = emptyMap(),
+    apkDownloadProgress: Map<String, Int> = emptyMap(),
+    apkDownloadErrors: Map<String, String> = emptyMap(),
+    onDownloadApkArtifact: (ApkArtifactMeta) -> Unit = {},
+    onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
+    onOpenInstalledApp: (String) -> Unit = {},
+    onOpenCiUrl: (String) -> Unit = {},
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -2302,9 +2326,44 @@ private fun AssistantTurnBlock(
         }
 
         if (cleanDisplayContent.isNotBlank()) {
-            RichMarkdownView(text = cleanDisplayContent, isStreaming = isStreaming)
+            RichMarkdownView(
+                text = cleanDisplayContent,
+                isStreaming = isStreaming,
+                onOpenFile = onOpenFile
+            )
         } else if (isStreaming && !showUnifiedCard && !showImagePlaceholder && message.attachments.none { it.isImage }) {
             ThinkingPill()
+        }
+
+        // In-chat APK Artifact Card (Download -> Downloading % -> Install -> Open App / Update)
+        val ciRef = remember(message.content) {
+            ApkArtifactStateMachine.extractCiRunRef(message.content)
+        }
+        if (!isStreaming && ciRef != null) {
+            val artifactId = "${ciRef.repoSlug}:${ciRef.runId}"
+            val meta = apkArtifacts[artifactId] ?: ApkArtifactMeta(
+                id = artifactId,
+                messageId = message.id,
+                repoSlug = ciRef.repoSlug,
+                runId = ciRef.runId,
+                runNumber = ciRef.runNumber,
+                buildType = ciRef.buildType,
+                fileName = GitHubCiAutomation.buildApkFileName(ciRef.repoSlug, ciRef.buildType, ciRef.runNumber),
+                htmlUrl = ciRef.htmlUrl,
+                isRelease = ciRef.buildType == "release"
+            )
+            val dlPct = apkDownloadProgress[artifactId]
+            val dlErr = apkDownloadErrors[artifactId].orEmpty()
+            ApkArtifactCard(
+                meta = meta,
+                isDownloading = dlPct != null,
+                downloadPercent = dlPct ?: 0,
+                errorMessage = dlErr,
+                onDownload = { onDownloadApkArtifact(meta) },
+                onInstall = onInstallApkArtifact,
+                onOpenApp = onOpenInstalledApp,
+                onOpenCiUrl = onOpenCiUrl
+            )
         }
 
         // Deduplicated multi-format real deliverable CardViews (PDF, MD, TXT, HTML, JSON, CSV, ZIP, APK)
@@ -2401,37 +2460,73 @@ private fun AssistantTurnBlock(
         if (!isStreaming && (message.content.isNotBlank() || message.hasFileChanges)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.chip,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier
+                        .pressScaleAnimation(pressedScale = 0.94f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            clipboard.setText(AnnotatedString(message.content))
+                            onNotify("Copied")
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        CodeGramSvgIcon(R.drawable.ic_copy, "Copy response", size = 13.5.dp, tint = c.textMuted)
+                        Text("Copy", color = c.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+                if (ciRef != null && ciRef.htmlUrl.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.chip,
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.94f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { onOpenCiUrl(ciRef.htmlUrl) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_external_link, "CI Run", size = 13.5.dp, tint = c.accent)
+                            Text("CI Run", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
                 if (showUndo) {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = c.card,
                         border = BorderStroke(1.dp, c.borderStrong),
                         modifier = Modifier
-                            .pressScaleAnimation()
+                            .pressScaleAnimation(pressedScale = 0.94f)
+                            .clip(RoundedCornerShape(999.dp))
                             .clickable(onClick = onUndo)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            CodeGramSvgIcon(R.drawable.ic_undo, "Undo", size = 15.dp, tint = c.textPrimary)
-                            Spacer(modifier = Modifier.width(6.dp))
+                            CodeGramSvgIcon(R.drawable.ic_undo, "Undo", size = 13.5.dp, tint = c.textPrimary)
                             Text(
                                 text = ChatDisplayGuards.undoLabel(message.changedFileCount),
                                 color = c.textPrimary,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium
                             )
                         }
                     }
-                }
-                IconButton(
-                    onClick = { clipboard.setText(AnnotatedString(message.content)) },
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    CodeGramSvgIcon(R.drawable.ic_copy, "Copy response", size = 16.dp, tint = c.textMuted)
                 }
             }
         }
