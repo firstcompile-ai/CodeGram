@@ -33,6 +33,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -51,11 +52,12 @@ import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 /**
- * Flagship Navigation Drawer (ZERO fake "CG" badge, ZERO duplicate buttons):
+ * Clean Navigation Drawer (ZERO fake "CG" badge, ZERO inline AGENTS block):
  *   - New Chat + Search + Filter pills (All | Active | Archived)
- *   - Dedicated per-agent sections (Antigravity CLI, Claude Code, OpenCode)
- *   - Grouped auto-titled chat history (Pinned & Idle / Active) with long-press actions
+ *   - Premium OLED Recent History cards (PINNED & RECENT) with long-press actions
  *   - Bottom dedicated sections: Terminal, Git & CI, Permissions, MCP & AGENTS.md, Settings
+ *
+ * Agent switching lives cleanly in the top Chat header and Settings -> Coding agents.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -66,6 +68,7 @@ fun NavigationDrawerContent(
     installedAgents: List<InstalledAgent>,
     activeAgentId: AgentId,
     activeTerminalCount: Int = 0,
+    activeConversationId: String? = null,
     onSearchChange: (String) -> Unit,
     onFilterChange: (ConversationFilter) -> Unit,
     onNewChat: () -> Unit,
@@ -75,19 +78,23 @@ fun NavigationDrawerContent(
     onNavigate: (AppScreen) -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    val installedIds = installedAgents.map { it.agentId }.toSet()
+    // Keep unused parameters referenced cleanly so callers remain binary/source compatible.
+    @Suppress("UNUSED_EXPRESSION")
+    installedAgents
+    @Suppress("UNUSED_EXPRESSION")
+    activeAgentId
+    @Suppress("UNUSED_EXPRESSION")
+    onSelectAgent
 
     val filtered = conversations.filter { conv ->
-        val matchesAgent = conv.agentId == activeAgentId
-        val matchesFilter = when (filter) {
+        when (filter) {
             ConversationFilter.ALL -> true
             ConversationFilter.ACTIVE -> !conv.archived
             ConversationFilter.ARCHIVED -> conv.archived
         }
-        matchesAgent && matchesFilter
     }
     val pinned = filtered.filter { it.pinned }
-    val idleOrActive = filtered.filterNot { it.pinned }
+    val recent = filtered.filterNot { it.pinned }
 
     CompositionLocalProvider(LocalContentColor provides c.textPrimary) {
         Surface(
@@ -186,98 +193,68 @@ fun NavigationDrawerContent(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Dedicated Per-Agent Sections
-                    item {
-                        DrawerSectionHeader("AGENTS")
-                    }
-                    items(AgentId.entries, key = { it.id }) { agent ->
-                        val isActive = agent == activeAgentId
-                        val isInstalled = agent in installedIds
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (isActive) c.ctaFill.copy(alpha = 0.25f) else c.drawerBg,
-                            border = if (isActive) BorderStroke(1.dp, c.accent.copy(alpha = 0.65f)) else null,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 2.dp)
-                                .pressScaleAnimation(pressedScale = 0.98f)
-                                .clickable { onSelectAgent(agent) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                isActive -> c.accent
-                                                isInstalled -> c.success
-                                                else -> c.borderStrong
-                                            }
-                                        )
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = agent.displayName,
-                                    color = if (isActive) c.textPrimary else c.textMuted,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = if (isInstalled) "Ready" else "Setup",
-                                    color = if (isInstalled) c.success else c.textMuted,
-                                    fontSize = 11.5.sp
-                                )
-                            }
-                        }
-                    }
-
                     // Grouped Chat History: Pinned
                     if (pinned.isNotEmpty()) {
                         item {
-                            Spacer(modifier = Modifier.height(14.dp))
                             DrawerSectionHeader("PINNED")
                         }
                         items(pinned, key = { "pin-${it.id}" }) { conv ->
-                            DrawerConversationRow(
+                            DrawerConversationCard(
                                 conversation = conv,
+                                isSelected = activeConversationId != null && conv.id == activeConversationId,
                                 onClick = { onOpenConversation(conv) },
                                 onLongPress = { onConversationLongPress(conv) }
                             )
                         }
+                        item { Spacer(modifier = Modifier.height(6.dp)) }
                     }
 
-                    // Grouped Chat History: Idle / Active
+                    // Grouped Chat History: Recent
                     item {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        DrawerSectionHeader("IDLE / ACTIVE")
+                        DrawerSectionHeader("RECENT")
                     }
-                    if (idleOrActive.isEmpty() && pinned.isEmpty()) {
+                    if (recent.isEmpty() && pinned.isEmpty()) {
                         item {
-                            Text(
-                                text = "No conversations for ${activeAgentId.shortHeader}",
-                                color = c.textMuted.copy(alpha = 0.72f),
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (c.isDark) Color(0xFF101218) else c.card,
+                                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF1A1E2A) else c.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 22.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = if (searchQuery.isNotBlank()) "No matching chats" else "No conversations yet",
+                                        color = c.textPrimary,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = if (searchQuery.isNotBlank()) "Try a different search or filter." else "Start a new chat to begin coding.",
+                                        color = c.textMuted,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
                         }
                     } else {
-                        items(idleOrActive, key = { "conv-${it.id}" }) { conv ->
-                            DrawerConversationRow(
+                        items(recent, key = { "conv-${it.id}" }) { conv ->
+                            DrawerConversationCard(
                                 conversation = conv,
+                                isSelected = activeConversationId != null && conv.id == activeConversationId,
                                 onClick = { onOpenConversation(conv) },
                                 onLongPress = { onConversationLongPress(conv) }
                             )
                         }
                     }
 
-                    item { Spacer(modifier = Modifier.height(12.dp)) }
+                    item { Spacer(modifier = Modifier.height(10.dp)) }
                 }
 
                 // Bottom Dedicated Drawer Sections (zero duplicates)
@@ -327,59 +304,120 @@ private fun DrawerSectionHeader(text: String) {
         text = text,
         color = c.textMuted,
         fontSize = 11.5.sp,
-        fontWeight = FontWeight.Medium,
+        fontWeight = FontWeight.SemiBold,
         letterSpacing = 0.8.sp,
-        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp, start = 2.dp)
     )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DrawerConversationRow(
+private fun DrawerConversationCard(
     conversation: Conversation,
+    isSelected: Boolean,
     onClick: () -> Unit,
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    val cardFill = when {
+        isSelected && c.isDark -> Color(0xFF141B2D)
+        isSelected -> c.userBubble
+        c.isDark -> Color(0xFF101218)
+        else -> c.card
+    }
+    val cardBorder = when {
+        isSelected && c.isDark -> Color(0xFF263B6B)
+        isSelected -> c.accent.copy(alpha = 0.65f)
+        c.isDark -> Color(0xFF1A1E2A)
+        else -> c.border
+    }
     val repoSubtitle = conversation.workspacePath.trimEnd('/').substringAfterLast('/')
         .takeIf { it.isNotBlank() && it != "workspace" }
-    Row(
+    val agentBadgeLabel = when (conversation.agentId) {
+        AgentId.AGY -> "Antigravity"
+        AgentId.CLAUDE -> "Claude"
+        AgentId.OPENCODE -> "OpenCode"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = cardFill,
+        border = BorderStroke(1.dp, cardBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .pressScaleAnimation(pressedScale = 0.98f)
+            .clip(RoundedCornerShape(14.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongPress)
-            .padding(horizontal = 4.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (conversation.pinned) {
-            CodeGramSvgIcon(R.drawable.ic_pin, null, size = 13.dp, tint = c.accent)
-            Spacer(modifier = Modifier.width(6.dp))
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = conversation.title,
-                color = c.textPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (repoSubtitle != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            // Row 1: bold title + subtle pin SVG + muted right-aligned timestamp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (conversation.pinned) {
+                    CodeGramSvgIcon(R.drawable.ic_pin, "Pinned", size = 12.dp, tint = c.accent)
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
                 Text(
-                    text = repoSubtitle,
-                    color = c.textMuted,
-                    fontSize = 11.5.sp,
+                    text = conversation.title,
+                    color = c.textPrimary,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = RelativeTimeFormatter.format(conversation.updatedAt),
+                    color = c.textMuted,
+                    fontSize = 11.5.sp
                 )
             }
+
+            // Row 2: compact metadata line (repo/folder icon + name + subtle agent badge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (repoSubtitle != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f, fill = false)
+                    ) {
+                        CodeGramSvgIcon(R.drawable.ic_folder, null, size = 12.dp, tint = c.textMuted)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = repoSubtitle,
+                            color = c.textMuted,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (isSelected) c.accent.copy(alpha = 0.16f) else c.chip,
+                    border = BorderStroke(0.5.dp, if (isSelected) c.accent.copy(alpha = 0.45f) else c.border)
+                ) {
+                    Text(
+                        text = agentBadgeLabel,
+                        color = if (isSelected) c.accent else c.textMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = RelativeTimeFormatter.format(conversation.updatedAt),
-            color = c.textMuted,
-            fontSize = 11.5.sp
-        )
     }
 }
 

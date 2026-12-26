@@ -2,6 +2,14 @@
 
 > **CRITICAL RULE:** Every contract listed below has been verified on real Android devices and GitHub Actions CI. **NEVER modify, weaken, or remove any of these locked contracts without explicit user approval.**
 
+## Verified & Locked Features Checklist (Updated: 2026-12-26)
+
+- [x] **Stage 3 PRoot `apt-get` pipeline** — zero `stdbuf`, `Acquire::ForceIPv4=true`, `resolv.conf` (`1.1.1.1` / `8.8.8.8`), 2-batch install (no `python3-pip`), `300_000L` activity-aware watchdog, 8-binary Stage 4 verify.
+- [x] **Unified permanent release keystore signing & Forced Update** — Debug & Release both signed with permanent certificate (`37:23:00:84:CA:3B:82:9D:9C:68:1B:0C:E6:89:BE:A6:2A:2F:19:E7:B7:D0:33:ED:43:10:DE:77:9E:F4:38:8C`), zero-backend GitHub Releases forced updater via `DownloadManager` + `FileProvider`.
+- [x] **Live Application-scoped PTY OAuth & API-key auth** — `Antigravity CLI` (`agy`), `Claude Code` (`claude`), and `OpenCode` (`opencode`) using persistent `CodeGramApp.ptyAuthManager`, synchronous CRLF flush, 45s verify poll, `TokenCipher` AES-256-GCM encryption, and collapsible auth log.
+- [x] **Real dynamic CLI model discovery & per-provider real usage** — `discover_models` in `agent_stdio_runner.py`, `--model` forwarding, circular Refresh button, short model label in composer pill, and `DB_VERSION = 2` SQLite `agent_usage` table backing dedicated `Antigravity` / `Claude` / `OpenCode` Usage tabs.
+- [x] **Clean flagship Chat Shell & Drawer** — 2-row composer (zero permission/shield icon), flush full-width `+` `ModalBottomSheet`, zero fake `CG` badge, zero dummy suggestion chips, and clean Navigation Drawer without the inline `AGENTS` block (featuring polished `PINNED` & `RECENT` OLED conversation cards).
+
 ## 1. Stage 3 PRoot `apt-get` Pipeline (Zero `stdbuf`, ForceIPv4, 2-Batch Install)
 - **Files:** `BaseLinuxInstaller.kt`, `SoftRepairManager.kt`, `PRootLauncher.kt`
 - **Locked Invariants:**
@@ -14,12 +22,13 @@
   - `300_000L` (5-minute) activity-aware watchdog checking `/var/lib/dpkg/status` mtime/size and apt directories every 15s.
   - Stage 4 verifies all 8 binaries: `node`, `npm`, `git`, `python3`, `rg`, `jq`, `curl`, `ssh`.
 
-## 2. Unified Permanent Release Keystore Signing
-- **Files:** `app/build.gradle.kts`, `.github/workflows/android-debug.yml`, `.github/workflows/release.yml`, `.gitignore`
+## 2. Unified Permanent Release Keystore Signing & Forced Self-Update
+- **Files:** `app/build.gradle.kts`, `.github/workflows/android-debug.yml`, `.github/workflows/release.yml`, `.gitignore`, `UpdateManager.kt`, `ForcedUpdateScreen.kt`
 - **Locked Invariants:**
   - BOTH `buildTypes.debug` and `buildTypes.release` sign with the exact same permanent `codegram-release.jks` keystore (`37:23:00:84:CA:3B:82:9D:9C:68:1B:0C:E6:89:BE:A6:2A:2F:19:E7:B7:D0:33:ED:43:10:DE:77:9E:F4:38:8C`).
   - Both CI workflows verify the exact SHA-256 fingerprint via `apksigner verify --print-certs` and remove the temp keystore with `if: always()`.
   - `.gitignore` blocks `*.jks`, `*.keystore`, and `keystore.properties` — NEVER commit keystores or passwords.
+  - Forced update checks GitHub Releases API, downloads via Android `DownloadManager`, and installs via `FileProvider` (`${applicationId}.fileprovider`).
 
 ## 3. Application-Scoped Live PTY OAuth & API-Key Auth (`agy`, `claude`, `opencode`)
 - **Files:** `PtyAuthManager.kt`, `DirectPtySession.kt`, `StdioAgentBridge.kt`, `CodeGramApp.kt`, `CodeGramViewModel.kt`, `AgentSignInScreen.kt`, `SettingsStore.kt`
@@ -32,7 +41,21 @@
   - API keys (`sk-ant-...`, `AIza...`, `sk-or-...`, `sk-...`, `gsk_...`) are encrypted with Android Keystore AES-256-GCM (`TokenCipher`) and mapped to their real provider env var (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`).
   - Real sanitized CLI errors and a collapsible `"Show auth log"` toggle are always exposed.
 
-## 4. Zero-Backend, Zero-Firebase, Zero-Port Direct PTY / Stdio Architecture
+## 4. Real Dynamic CLI Model Discovery & Per-Provider Real Usage
+- **Files:** `agent_stdio_runner.py`, `Models.kt`, `CodeGramDatabase.kt`, `ComposerSheets.kt`, `Phase4SettingsScreens.kt`
+- **Locked Invariants:**
+  - `discover_models` probes the real installed `agy`, `claude`, and `opencode` CLIs + local config dirs; `--model` (and `--effort` when supported) are forwarded via `cli_supports_flag`.
+  - `SelectModelBottomSheet` exposes a circular Refresh button and displays real short model labels in the composer pill.
+  - `CodeGramDatabase` (`DB_VERSION = 2`) persists per-agent usage rows in `agent_usage` powering isolated `Antigravity` / `Claude` / `OpenCode` tabs on `UsageScreen` (ZERO fake `60%` quotas).
+
+## 5. Clean Chat Shell & Navigation Drawer
+- **Files:** `ChatScreen.kt`, `ComposerSheets.kt`, `NavigationDrawerContent.kt`
+- **Locked Invariants:**
+  - 2-row composer with ZERO permission/shield icon and flush full-width `+` `ModalBottomSheet`.
+  - ZERO fake `CG` monogram badge and ZERO dummy suggestion chips anywhere.
+  - Clean Navigation Drawer without the inline `AGENTS` block; features `PINNED` & `RECENT` tactile OLED cards (`#141B2D`/`#263B6B` selected, `#101218`/`#1A1E2A` inactive) with agent badge, repo folder metadata, pin SVG, timestamp, and long-press actions.
+
+## 6. Zero-Backend, Zero-Firebase, Zero-Port Direct PTY / Stdio Architecture
 - **Locked Invariants:**
   - ZERO Firebase, ZERO cloud backend, ZERO MongoDB/Supabase/Render, ZERO GitHub MCP, ZERO localhost HTTP ports (`8787`/`8797`), ZERO emojis (`check_zero_emoji.py = 0`), SVG Vector Drawables ONLY, ZERO `moveTaskToBack(`.
   - Notifications remain strictly `IMPORTANCE_LOW`, `setSilent(true)`, `setOnlyAlertOnce(true)`, ZERO `fullScreenIntent`, ZERO `startActivity` from service.
