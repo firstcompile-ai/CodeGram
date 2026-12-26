@@ -434,7 +434,8 @@ data class Conversation(
     val pinned: Boolean,
     val archived: Boolean = false,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val cliSessionId: String = ""
 )
 
 enum class ConversationFilter(val label: String) {

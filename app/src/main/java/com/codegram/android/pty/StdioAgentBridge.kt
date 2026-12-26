@@ -28,6 +28,7 @@ sealed interface AgentEvent {
     data class Diff(val diff: FileDiff) : AgentEvent
     data class Approval(val requestId: String, val command: String, val cwd: String) : AgentEvent
     data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
+    data class SessionId(val sessionId: String, val cliSessionId: String, val agentId: AgentId) : AgentEvent
     data class Stopped(val sessionId: String, val killed: Boolean) : AgentEvent
     data class UndoResult(val ok: Boolean, val message: String) : AgentEvent
     data class McpProbeResult(
@@ -198,6 +199,14 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     )
                 )
             }
+            "session_id" -> {
+                val sid = obj.optString("session_id")
+                val cliSid = obj.optString("cli_session_id")
+                val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
+                if (sid.isNotBlank() && cliSid.isNotBlank()) {
+                    _events.emit(AgentEvent.SessionId(sid, cliSid, aid))
+                }
+            }
             "stopped" -> {
                 _events.emit(
                     AgentEvent.Stopped(
@@ -272,6 +281,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         effort: String = "",
         systemPrompt: String = "",
         attachments: List<ChatAttachment> = emptyList(),
+        cliSessionId: String = "",
         extraEnv: Map<String, String> = emptyMap()
     ) {
         val mergedEnv = extraEnv.toMutableMap().apply { put("PYTHONUNBUFFERED", "1") }
@@ -301,6 +311,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("model_id", modelId)
             .put("effort", effort)
             .put("system_prompt", systemPrompt)
+            .put("cli_session_id", cliSessionId)
             .put("attachments", attArr)
         writeJson(payload)
     }

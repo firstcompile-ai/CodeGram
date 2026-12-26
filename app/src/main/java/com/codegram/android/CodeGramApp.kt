@@ -379,6 +379,11 @@ class CodeGramApp : Application() {
                         )
                     }
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
+                    is AgentEvent.SessionId -> {
+                        appScope.launch {
+                            database.updateConversationCliSessionId(event.sessionId, event.cliSessionId)
+                        }
+                    }
                     is AgentEvent.Stopped -> finalizeAssistantTurn("", "User cancelled agent execution.", wasStopped = true)
                     is AgentEvent.UndoResult -> _runtimeToast.value = event.message
                     is AgentEvent.McpProbeResult -> {
@@ -451,7 +456,11 @@ class CodeGramApp : Application() {
 
         // Keep UI bubble text clean: empty string when user sends image/file with no caption.
         val cliPromptText = trimmed.ifBlank {
-            if (attachments.any { it.isImage }) "Inspect the attached image(s)." else "Inspect the attached file(s)."
+            if (attachments.any { it.isImage }) {
+                "Inspect and deeply analyze the attached image(s) directly using your file/image reading tool. Describe exact visible text, UI layout, errors, code, colors, and actionable details."
+            } else {
+                "Inspect and analyze the attached file(s) directly from disk."
+            }
         }
 
         val now = System.currentTimeMillis()
@@ -531,6 +540,7 @@ class CodeGramApp : Application() {
                 activeBranch = "main",
                 hasAllFilesAccess = prootLauncher.hasAllFilesAccess()
             )
+            val resumeCliSessionId = if (existing?.agentId == agentId) existing.cliSessionId else ""
             stdioAgentBridge.sendChat(
                 sessionId = convId,
                 agentId = agentId,
@@ -542,6 +552,7 @@ class CodeGramApp : Application() {
                 effort = selectedEffort.name.lowercase(),
                 systemPrompt = systemPrompt,
                 attachments = attachments,
+                cliSessionId = resumeCliSessionId,
                 extraEnv = buildAgentEnv()
             )
         }
@@ -769,6 +780,9 @@ class CodeGramApp : Application() {
             }
 
             if (!destFile.exists() || destFile.length() <= 0L) return null
+            // Guarantee PRoot readability (chmod 644) for sandboxed CLIs.
+            runCatching { android.system.Os.chmod(destFile.absolutePath, 0b110_100_100) }
+                .onFailure { destFile.setReadable(true, false) }
             ChatAttachment(
                 id = attId,
                 displayName = safeBase,

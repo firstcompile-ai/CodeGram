@@ -365,7 +365,7 @@ class ShadowGit:
             exclude_path = os.path.join(self.git_dir, "info", "exclude")
             os.makedirs(os.path.dirname(exclude_path), exist_ok=True)
             with open(exclude_path, "w", encoding="utf-8") as fh:
-                fh.write(".codegram_shadow/\n.git/\nnode_modules/\nbuild/\n.gradle/\n")
+                fh.write(".codegram_shadow/\n.codegram_uploads/\n.git/\nnode_modules/\nbuild/\n.gradle/\n")
         return True
 
     def snapshot(self, label: str) -> str | None:
@@ -391,7 +391,7 @@ class ShadowGit:
             if len(parts) < 3:
                 continue
             added_s, removed_s, filepath = parts[0], parts[1], parts[2]
-            if filepath.startswith(".codegram_shadow"):
+            if filepath.startswith(".codegram_shadow") or filepath.startswith(".codegram_uploads"):
                 continue
             added = int(added_s) if added_s.isdigit() else 0
             removed = int(removed_s) if removed_s.isdigit() else 0
@@ -514,54 +514,326 @@ def _update_usage_from_obj(obj: dict, usage_state: dict) -> None:
             usage_state["quota_label"] = str(val).strip()[:64]
 
 
+def sanitize_command_preview(cmd: list[str]) -> str:
+    safe_parts: list[str] = []
+    skip_next = False
+    for i, part in enumerate(cmd):
+        if skip_next:
+            skip_next = False
+            safe_parts.append(f"<{len(part)} chars>")
+            continue
+        if part in ("--print", "--prompt", "-p") and i + 1 < len(cmd):
+            safe_parts.append(part)
+            skip_next = True
+            continue
+        txt = mask_secrets(str(part))
+        if len(txt) > 120:
+            txt = txt[:117] + "..."
+        safe_parts.append(txt)
+    return " ".join(safe_parts)[:360]
+
+
+def prepare_attachments(attachments: list[dict], workspace: str) -> tuple[list[dict], list[str]]:
+    """Verify PRoot-readable files, chmod 644, collect --add-dir roots, and mirror into workspace."""
+    verified: list[dict] = []
+    add_dirs: list[str] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(d: str) -> None:
+        norm = os.path.abspath(d) if d else ""
+        if norm and os.path.isdir(norm) and norm not in seen_dirs:
+            seen_dirs.add(norm)
+            add_dirs.append(norm)
+
+    if os.path.isdir("/root/.codegram_uploads"):
+        _add_dir("/root/.codegram_uploads")
+
+    ws_uploads = os.path.join(workspace, ".codegram_uploads") if workspace else ""
+    ws_abs = os.path.abspath(workspace) if workspace else ""
+
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
+        if not gp or gp.startswith("content://") or not os.path.isfile(gp) or os.path.getsize(gp) <= 0:
+            continue
+        try:
+            os.chmod(gp, 0o644)
+        except OSError:
+            pass
+        parent = os.path.dirname(os.path.abspath(gp))
+        _add_dir(parent)
+        effective_path = os.path.abspath(gp)
+        # Ensure workspace-jailed CLIs can also access the exact image/file inside active workspace.
+        if ws_uploads and ws_abs and not effective_path.startswith(ws_abs + os.sep):
+            try:
+                os.makedirs(ws_uploads, exist_ok=True)
+                mirror = os.path.join(ws_uploads, os.path.basename(effective_path))
+                if not os.path.exists(mirror):
+                    try:
+                        os.symlink(effective_path, mirror)
+                    except OSError:
+                        shutil.copy2(effective_path, mirror)
+                        os.chmod(mirror, 0o644)
+            except OSError:
+                pass
+        enriched = dict(att)
+        enriched["proot_path"] = effective_path
+        enriched["guest_path"] = effective_path
+        enriched["size_bytes"] = os.path.getsize(effective_path)
+        verified.append(enriched)
+    return verified, add_dirs
+
+
+def _extract_tool_detail(params: dict) -> str:
+    if not isinstance(params, dict):
+        return ""
+    for key in ("Path", "file_path", "TargetFile", "CommandLine", "command", "Query", "pattern", "SearchPath", "Url", "url"):
+        val = params.get(key)
+        if val:
+            s = str(val).strip()
+            if s:
+                return s[:72]
+    return ""
+
+
+def _record_cli_session(session_id: str, agent_id: str, cli_sid: str, usage_state: dict) -> None:
+    clean = str(cli_sid or "").strip()
+    if not clean or clean == usage_state.get("cli_session_id"):
+        return
+    usage_state["cli_session_id"] = clean
+    emit({
+        "type": "session_id",
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "cli_session_id": clean,
+    })
+
+
+def _emit_token(txt: str, usage_state: dict) -> None:
+    if not txt:
+        return
+    cleaned = sanitize_output(txt)
+    if cleaned:
+        usage_state["output_chars"] += len(cleaned)
+        emit({"type": "token", "text": cleaned})
+
+
 class BaseAdapter:
     agent_id = "base"
     binary_candidates: list[str] = []
 
-    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
+    def build_command(
+        self,
+        binary: str,
+        prompt: str,
+        workspace: str,
+        model_id: str = "",
+        effort: str = "",
+        approval_policy: str = "ask",
+        cli_session_id: str = "",
+        add_dirs: list[str] | None = None,
+        attachments: list[dict] | None = None,
+        minimal: bool = False,
+    ) -> list[str]:
         raise NotImplementedError
 
     def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
-        cleaned = mask_secrets(line.rstrip("\n"))
+        cleaned = line.rstrip("\n")
         if cleaned:
-            usage_state["output_chars"] += len(cleaned)
-            emit({"type": "token", "text": cleaned + "\n"})
+            _emit_token(cleaned + "\n", usage_state)
 
 
 class AgyAdapter(BaseAdapter):
     agent_id = "agy"
     binary_candidates = ["agy", "/root/.local/bin/agy"]
 
-    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
+    def build_command(
+        self,
+        binary: str,
+        prompt: str,
+        workspace: str,
+        model_id: str = "",
+        effort: str = "",
+        approval_policy: str = "ask",
+        cli_session_id: str = "",
+        add_dirs: list[str] | None = None,
+        attachments: list[dict] | None = None,
+        minimal: bool = False,
+    ) -> list[str]:
         cmd = [binary]
+        if not minimal and cli_supports_flag(binary, "--no-server"):
+            cmd += ["--no-server"]
+        if not minimal and cli_supports_flag(binary, "--output-format"):
+            cmd += ["--output-format", "stream-json"]
         if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
             cmd += ["--model", model_id]
-        if effort and cli_supports_flag(binary, "--effort"):
+        if effort and not minimal and cli_supports_flag(binary, "--effort"):
             cmd += ["--effort", effort]
+        if approval_policy == "auto" and cli_supports_flag(binary, "--dangerously-skip-permissions"):
+            cmd += ["--dangerously-skip-permissions"]
+        elif not minimal and cli_supports_flag(binary, "--mode"):
+            cmd += ["--mode", "accept-edits"]
+        if not minimal and add_dirs and cli_supports_flag(binary, "--add-dir"):
+            for d in add_dirs:
+                cmd += ["--add-dir", d]
+        if not minimal and cli_session_id:
+            if cli_supports_flag(binary, "--conversation"):
+                cmd += ["--conversation", cli_session_id]
+            elif cli_supports_flag(binary, "--resume"):
+                cmd += ["--resume", cli_session_id]
         cmd += ["--print", prompt]
         return cmd
 
     def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
         raw = line.strip()
-        if raw.startswith("{") and raw.endswith("}"):
-            try:
-                obj = json.loads(raw)
-                _update_usage_from_obj(obj, usage_state)
-            except Exception:
-                pass
-        super().handle_stdout_line(line, step_tracker, usage_state)
+        if not raw:
+            return
+        if not raw.startswith("{"):
+            _emit_token(line, usage_state)
+            return
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            _emit_token(line, usage_state)
+            return
+
+        _update_usage_from_obj(obj, usage_state)
+        ev = obj.get("event", "")
+        sid_top = obj.get("conversation_id") or obj.get("session_id")
+        if sid_top:
+            _record_cli_session(usage_state["session_id"], self.agent_id, str(sid_top), usage_state)
+
+        if ev == "init":
+            init_obj = obj.get("init") or {}
+            if isinstance(init_obj, dict) and init_obj.get("conversation_id"):
+                _record_cli_session(usage_state["session_id"], self.agent_id, str(init_obj["conversation_id"]), usage_state)
+            return
+
+        if ev == "step_update":
+            su = obj.get("step_update") or {}
+            if not isinstance(su, dict):
+                return
+            _update_usage_from_obj(su, usage_state)
+            if su.get("conversation_id"):
+                _record_cli_session(usage_state["session_id"], self.agent_id, str(su["conversation_id"]), usage_state)
+            step_type = str(su.get("step_type", ""))
+            state = str(su.get("state", "")).upper()
+            step_idx = str(su.get("step_index", ""))
+            dur_s = su.get("duration_seconds")
+            dur_ms = int(float(dur_s) * 1000) if isinstance(dur_s, (int, float)) else 0
+
+            if step_type == "agent_response":
+                td = su.get("text_delta")
+                if isinstance(td, str) and td:
+                    _emit_token(td, usage_state)
+                think = su.get("thinking_delta")
+                if isinstance(think, str) and think.strip() and state == "ACTIVE":
+                    emit({
+                        "type": "tool_step",
+                        "id": f"think-{step_idx or uuid.uuid4()}",
+                        "label": "Thinking",
+                        "status": "running",
+                    })
+                return
+
+            if step_type == "tool":
+                tinfo = su.get("tool_info") or {}
+                tname = str(su.get("tool_name") or (tinfo.get("name") if isinstance(tinfo, dict) else "") or "tool")
+                params = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
+                detail = _extract_tool_detail(params)
+                label = f"{tname}: {detail}".strip(": ")[:96]
+                tid = f"agy-step-{step_idx or tname}"
+                if state in ("ACTIVE", "RUNNING", ""):
+                    step_tracker[tid] = time.monotonic()
+                    status = "running"
+                elif state in ("ERROR", "FAILED", "DENIED"):
+                    step_tracker.pop(tid, None)
+                    status = "error"
+                else:
+                    started = step_tracker.pop(tid, None)
+                    if dur_ms <= 0 and started:
+                        dur_ms = int((time.monotonic() - started) * 1000)
+                    status = "done"
+                emit({
+                    "type": "tool_step",
+                    "id": tid,
+                    "label": mask_secrets(label),
+                    "status": status,
+                    "duration_ms": dur_ms,
+                    "exit_code": 1 if status == "error" else (0 if status == "done" else None),
+                })
+                return
+
+            if state in ("ERROR", "FAILED"):
+                err_msg = str(su.get("error") or su.get("message") or "").strip()
+                if err_msg:
+                    usage_state["result_error"] = mask_secrets(err_msg)
+            return
+
+        if ev == "result":
+            res_obj = obj.get("result") or {}
+            if not isinstance(res_obj, dict):
+                return
+            _update_usage_from_obj(res_obj, usage_state)
+            if res_obj.get("conversation_id"):
+                _record_cli_session(usage_state["session_id"], self.agent_id, str(res_obj["conversation_id"]), usage_state)
+            status = str(res_obj.get("status", "")).upper()
+            response_text = res_obj.get("response")
+            if isinstance(response_text, str) and response_text.strip() and usage_state["output_chars"] == 0:
+                _emit_token(response_text, usage_state)
+            if status in ("ERROR", "FAILED", "CANCELLED", "TIMEOUT"):
+                err_detail = str(res_obj.get("error") or res_obj.get("message") or f"agy returned status {status}").strip()
+                usage_state["result_error"] = mask_secrets(err_detail)
+            return
+
+        if ev == "error":
+            usage_state["result_error"] = mask_secrets(str(obj.get("error") or obj.get("message") or raw))
+            return
+
+        # Generic JSON fallback (e.g., older agy builds)
+        for key in ("text", "response", "content", "result"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                _emit_token(val, usage_state)
+                return
 
 
 class ClaudeCodeAdapter(BaseAdapter):
     agent_id = "claude"
     binary_candidates = ["claude", "/usr/local/bin/claude", "/root/.local/bin/claude"]
 
-    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
-        cmd = [binary, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+    def build_command(
+        self,
+        binary: str,
+        prompt: str,
+        workspace: str,
+        model_id: str = "",
+        effort: str = "",
+        approval_policy: str = "ask",
+        cli_session_id: str = "",
+        add_dirs: list[str] | None = None,
+        attachments: list[dict] | None = None,
+        minimal: bool = False,
+    ) -> list[str]:
+        cmd = [binary, "-p", prompt]
+        if not minimal and cli_supports_flag(binary, "--output-format"):
+            cmd += ["--output-format", "stream-json"]
+        if not minimal and cli_supports_flag(binary, "--verbose"):
+            cmd += ["--verbose"]
         if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
             cmd += ["--model", model_id]
-        if effort and cli_supports_flag(binary, "--effort"):
+        if effort and not minimal and cli_supports_flag(binary, "--effort"):
             cmd += ["--effort", effort]
+        if approval_policy == "auto" and cli_supports_flag(binary, "--dangerously-skip-permissions"):
+            cmd += ["--dangerously-skip-permissions"]
+        elif not minimal and cli_supports_flag(binary, "--permission-mode"):
+            cmd += ["--permission-mode", "acceptEdits"]
+        if not minimal and add_dirs and cli_supports_flag(binary, "--add-dir"):
+            for d in add_dirs:
+                cmd += ["--add-dir", d]
+        if not minimal and cli_session_id and cli_supports_flag(binary, "--resume"):
+            cmd += ["--resume", cli_session_id]
         return cmd
 
     def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
@@ -571,11 +843,12 @@ class ClaudeCodeAdapter(BaseAdapter):
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
-            usage_state["output_chars"] += len(line)
-            emit({"type": "token", "text": mask_secrets(line)})
+            _emit_token(line, usage_state)
             return
 
         _update_usage_from_obj(obj, usage_state)
+        if obj.get("session_id"):
+            _record_cli_session(usage_state["session_id"], self.agent_id, str(obj["session_id"]), usage_state)
         etype = obj.get("type", "")
         if etype == "assistant":
             message = obj.get("message", {})
@@ -584,15 +857,20 @@ class ClaudeCodeAdapter(BaseAdapter):
             for part in message.get("content", []):
                 ptype = part.get("type")
                 if ptype == "text":
-                    txt = mask_secrets(part.get("text", ""))
-                    usage_state["output_chars"] += len(txt)
-                    emit({"type": "token", "text": txt})
+                    _emit_token(part.get("text", ""), usage_state)
+                elif ptype == "thinking":
+                    emit({
+                        "type": "tool_step",
+                        "id": f"claude-think-{uuid.uuid4().hex[:8]}",
+                        "label": "Thinking",
+                        "status": "done",
+                    })
                 elif ptype == "tool_use":
                     tid = str(part.get("id", uuid.uuid4()))
                     name = part.get("name", "tool")
                     inp = part.get("input", {})
-                    detail = inp.get("file_path") or inp.get("command") or inp.get("pattern") or ""
-                    label = f"{name} {detail}".strip()[:90]
+                    detail = _extract_tool_detail(inp) if isinstance(inp, dict) else ""
+                    label = f"{name}: {detail}".strip(": ")[:96]
                     step_tracker[tid] = time.monotonic()
                     emit({
                         "type": "tool_step",
@@ -618,20 +896,46 @@ class ClaudeCodeAdapter(BaseAdapter):
                     })
         elif etype == "result":
             result_text = obj.get("result")
-            if isinstance(result_text, str) and result_text:
-                txt = mask_secrets(result_text)
-                usage_state["output_chars"] += len(txt)
-                emit({"type": "token", "text": "\n" + txt})
+            if isinstance(result_text, str) and result_text.strip() and usage_state["output_chars"] == 0:
+                _emit_token(result_text, usage_state)
+            if obj.get("is_error"):
+                usage_state["result_error"] = mask_secrets(str(result_text or obj.get("subtype") or "Claude returned an error"))
 
 
 class OpenCodeAdapter(BaseAdapter):
     agent_id = "opencode"
     binary_candidates = ["opencode", "/root/.opencode/bin/opencode", "/root/.local/bin/opencode"]
 
-    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
-        cmd = [binary, "run", "--format", "json"]
+    def build_command(
+        self,
+        binary: str,
+        prompt: str,
+        workspace: str,
+        model_id: str = "",
+        effort: str = "",
+        approval_policy: str = "ask",
+        cli_session_id: str = "",
+        add_dirs: list[str] | None = None,
+        attachments: list[dict] | None = None,
+        minimal: bool = False,
+    ) -> list[str]:
+        cmd = [binary, "run"]
+        if not minimal and cli_supports_flag(binary, "--format"):
+            cmd += ["--format", "json"]
         if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
             cmd += ["--model", model_id]
+        if not minimal and cli_session_id:
+            if cli_supports_flag(binary, "--session"):
+                cmd += ["--session", cli_session_id]
+            elif cli_supports_flag(binary, "-s"):
+                cmd += ["-s", cli_session_id]
+        if attachments:
+            file_flag = next((fl for fl in ("--file", "-f", "--attach") if cli_supports_flag(binary, fl)), "")
+            if file_flag:
+                for att in attachments:
+                    gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
+                    if gp and os.path.isfile(gp):
+                        cmd += [file_flag, gp]
         cmd.append(prompt)
         return cmd
 
@@ -642,27 +946,34 @@ class OpenCodeAdapter(BaseAdapter):
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
-            usage_state["output_chars"] += len(line)
-            emit({"type": "token", "text": mask_secrets(line)})
+            _emit_token(line, usage_state)
             return
         _update_usage_from_obj(obj, usage_state)
+        oc_sid = obj.get("sessionID") or obj.get("session_id")
+        if oc_sid:
+            _record_cli_session(usage_state["session_id"], self.agent_id, str(oc_sid), usage_state)
         etype = obj.get("type", "")
         if etype in ("text", "assistant", "message"):
             text = obj.get("text") or obj.get("content") or ""
+            if not text and isinstance(obj.get("part"), dict):
+                text = obj["part"].get("text") or ""
             if isinstance(text, str) and text:
-                txt = mask_secrets(text)
-                usage_state["output_chars"] += len(txt)
-                emit({"type": "token", "text": txt})
+                _emit_token(text, usage_state)
         elif etype in ("tool", "tool_call", "tool_use"):
-            tid = str(obj.get("id", uuid.uuid4()))
-            label = str(obj.get("title") or obj.get("name") or "Running tool")
-            status = str(obj.get("status", "running"))
+            part = obj.get("part") if isinstance(obj.get("part"), dict) else obj
+            tid = str(part.get("id") or obj.get("id") or uuid.uuid4())
+            label = str(part.get("title") or part.get("tool") or part.get("name") or "Running tool")
+            state_obj = part.get("state")
+            status = state_obj.get("status", "running") if isinstance(state_obj, dict) else str(part.get("status", "running"))
             emit({
                 "type": "tool_step",
                 "id": tid,
                 "label": mask_secrets(label),
                 "status": status if status in ("running", "done", "error") else "running",
             })
+        elif etype == "error":
+            err = obj.get("error") or obj.get("message") or raw
+            usage_state["result_error"] = mask_secrets(str(err))
 
 
 ADAPTERS: dict[str, BaseAdapter] = {
@@ -688,7 +999,7 @@ def build_effective_prompt(prompt: str, system_prompt: str, attachments: list[di
     if system_prompt.strip():
         parts.append(f"[Internal System Engine]\n{system_prompt.strip()}\n[/Internal System Engine]")
     if attachments:
-        lines = ["[Attached Files On Disk]"]
+        lines = ["[Attached Files On Disk — inspect pixels/contents directly with your file/image reading tool]"]
         for att in attachments:
             if not isinstance(att, dict):
                 continue
@@ -699,6 +1010,7 @@ def build_effective_prompt(prompt: str, system_prompt: str, attachments: list[di
             kind = "image" if att.get("is_image") else "file"
             size_b = int(att.get("size_bytes", 0) or 0)
             lines.append(f"[Attached {kind} file on disk: {gp} ({name}, {size_b} bytes)]")
+        lines.append("CRITICAL: Call read_file / view_file / Read directly on the exact disk path(s) above so you inspect the actual image pixels or file contents before replying.")
         lines.append("[/Attached Files On Disk]")
         parts.append("\n".join(lines))
     parts.append(prompt)
@@ -753,16 +1065,109 @@ def probe_mcp_server(msg: dict) -> None:
         emit({"type": "mcp_probe", "request_id": req_id, "name": name, "ok": False, "tools": [], "message": str(exc)[:180]})
 
 
+def _should_retry_minimal(stderr_text: str) -> bool:
+    low = (stderr_text or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "unknown flag",
+            "flag provided but not defined",
+            "unrecognized option",
+            "unknown option",
+            "invalid conversation",
+            "conversation not found",
+            "session not found",
+            "no conversation found",
+        )
+    )
+
+
+def _run_adapter_turn(
+    session_id: str,
+    agent_id: str,
+    adapter: BaseAdapter,
+    cmd: list[str],
+    workspace: str,
+    env: dict[str, str],
+    step_tracker: dict,
+    usage_state: dict,
+) -> tuple[int, str]:
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=workspace,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        return -1, mask_secrets(f"Failed to launch {agent_id}: {exc}")
+
+    with ACTIVE_LOCK:
+        ACTIVE_PROCS[session_id] = proc
+
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        if not proc.stderr:
+            return
+        for err_line in proc.stderr:
+            stderr_chunks.append(mask_secrets(err_line))
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    try:
+        if proc.stdout:
+            for line in proc.stdout:
+                adapter.handle_stdout_line(line, step_tracker, usage_state)
+        rc = proc.wait()
+    finally:
+        with ACTIVE_LOCK:
+            ACTIVE_PROCS.pop(session_id, None)
+        stderr_thread.join(timeout=2)
+
+    return rc, "".join(stderr_chunks).strip()
+
+
+def _append_native_attachment_flags(binary: str, cmd: list[str], attachments: list[dict]) -> list[str]:
+    # OpenCode already attaches -f/--file directly inside OpenCodeAdapter.build_command
+    if os.path.basename(binary).startswith("opencode"):
+        return cmd
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
+        if not gp or gp.startswith("content://") or not os.path.isfile(gp) or os.path.getsize(gp) <= 0:
+            continue
+        if att.get("is_image"):
+            for flag in ("--image", "--attach"):
+                if cli_supports_flag(binary, flag):
+                    cmd.extend([flag, gp])
+                    break
+        else:
+            for flag in ("--file", "-f", "--attach"):
+                if cli_supports_flag(binary, flag):
+                    cmd.extend([flag, gp])
+                    break
+    return cmd
+
+
 def execute_chat(msg: dict) -> None:
     session_id = str(msg.get("session_id", "default"))
     agent_id = str(msg.get("agent_id", "agy"))
     workspace = str(msg.get("workspace", "/root/workspace"))
     prompt = str(msg.get("prompt", ""))
     system_prompt = str(msg.get("system_prompt", "")).strip() or build_default_system_prompt(agent_id, workspace)
-    attachments = msg.get("attachments") if isinstance(msg.get("attachments"), list) else []
+    raw_attachments = msg.get("attachments") if isinstance(msg.get("attachments"), list) else []
     model_id = str(msg.get("model_id", "")).strip()
     effort = str(msg.get("effort", "")).strip()
     approval_policy = str(msg.get("approval_policy", "ask"))
+    cli_session_id = str(msg.get("cli_session_id", "")).strip()
     turn_id = str(msg.get("turn_id", uuid.uuid4()))
 
     os.makedirs(workspace, exist_ok=True)
@@ -789,30 +1194,27 @@ def execute_chat(msg: dict) -> None:
     shadow = ShadowGit(workspace)
     base_ref = shadow.snapshot(turn_id)
 
-    effective_prompt = build_effective_prompt(prompt, system_prompt, attachments)
+    verified_attachments, add_dirs = prepare_attachments(raw_attachments, workspace)
+    effective_prompt = build_effective_prompt(prompt, system_prompt, verified_attachments)
     started_at = time.monotonic()
-    cmd = adapter.build_command(binary, effective_prompt, workspace, model_id=model_id, effort=effort)
-    # Forward verified PRoot image/file flags natively when supported (NEVER content:// URIs)
-    if attachments:
-        for att in attachments:
-            if not isinstance(att, dict):
-                continue
-            gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
-            if not gp or gp.startswith("content://") or not os.path.isfile(gp) or os.path.getsize(gp) <= 0:
-                continue
-            if att.get("is_image"):
-                for flag in ("--image", "--attach"):
-                    if cli_supports_flag(binary, flag):
-                        cmd.extend([flag, gp])
-                        break
-            else:
-                for flag in ("--file", "-f", "--attach"):
-                    if cli_supports_flag(binary, flag):
-                        cmd.extend([flag, gp])
-                        break
+    cmd = adapter.build_command(
+        binary,
+        effective_prompt,
+        workspace,
+        model_id=model_id,
+        effort=effort,
+        approval_policy=approval_policy,
+        cli_session_id=cli_session_id,
+        add_dirs=add_dirs,
+        attachments=verified_attachments,
+        minimal=False,
+    )
+    cmd = _append_native_attachment_flags(binary, cmd, verified_attachments)
     env = build_agent_env()
     step_tracker: dict[str, float] = {}
     usage_state = {
+        "session_id": session_id,
+        "cli_session_id": cli_session_id,
         "reported": False,
         "input_tokens": 0,
         "output_tokens": 0,
@@ -821,47 +1223,29 @@ def execute_chat(msg: dict) -> None:
         "context_window": 128000,
         "context_percent": -1,
         "quota_label": "",
+        "result_error": "",
     }
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=workspace,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
+    rc, err_text = _run_adapter_turn(session_id, agent_id, adapter, cmd, workspace, env, step_tracker, usage_state)
+
+    # Automatic single retry with minimal flags if CLI rejected an optional flag or stale session ID
+    if rc != 0 and usage_state["output_chars"] == 0 and _should_retry_minimal(err_text):
+        cmd_retry = adapter.build_command(
+            binary,
+            effective_prompt,
+            workspace,
+            model_id=model_id,
+            effort="",
+            approval_policy=approval_policy,
+            cli_session_id="",
+            add_dirs=add_dirs,
+            attachments=verified_attachments,
+            minimal=True,
         )
-    except Exception as exc:
-        emit({"type": "error", "message": mask_secrets(f"Failed to launch {agent_id}: {exc}")})
-        return
-
-    with ACTIVE_LOCK:
-        ACTIVE_PROCS[session_id] = proc
-
-    stderr_chunks: list[str] = []
-
-    def _drain_stderr() -> None:
-        if not proc.stderr:
-            return
-        for err_line in proc.stderr:
-            stderr_chunks.append(mask_secrets(err_line))
-
-    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-    stderr_thread.start()
-
-    try:
-        if proc.stdout:
-            for line in proc.stdout:
-                adapter.handle_stdout_line(line, step_tracker, usage_state)
-        rc = proc.wait()
-    finally:
-        with ACTIVE_LOCK:
-            ACTIVE_PROCS.pop(session_id, None)
-        stderr_thread.join(timeout=2)
+        cmd_retry = _append_native_attachment_flags(binary, cmd_retry, verified_attachments)
+        cmd = cmd_retry
+        usage_state["result_error"] = ""
+        rc, err_text = _run_adapter_turn(session_id, agent_id, adapter, cmd, workspace, env, step_tracker, usage_state)
 
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
 
@@ -901,11 +1285,18 @@ def execute_chat(msg: dict) -> None:
         "estimated": estimated,
     })
 
-    if rc != 0:
-        err_text = "".join(stderr_chunks).strip()
-        if err_text:
-            emit({"type": "token", "text": "\n" + err_text + "\n"})
-        emit({"type": "error", "message": f"{agent_id} exited with code {rc} ({elapsed_ms}ms)."})
+    # ZERO silent empty replies: fail loudly with real diagnostic cause + sanitized command preview
+    if rc != 0 or usage_state["result_error"] or usage_state["output_chars"] == 0:
+        cmd_preview = sanitize_command_preview(cmd)
+        reason_parts = [f"{agent_id} exited with code {rc} ({elapsed_ms}ms)."]
+        if usage_state["result_error"]:
+            reason_parts.append(usage_state["result_error"])
+        elif err_text:
+            reason_parts.append(err_text[:800])
+        elif usage_state["output_chars"] == 0:
+            reason_parts.append("CLI returned an empty response with no output.")
+        reason_parts.append(f"Command: {cmd_preview}")
+        emit({"type": "error", "message": "\n".join(reason_parts)})
         return
 
     emit({

@@ -737,6 +737,69 @@ class CodeGramUnitTest {
     }
 
     @Test
+    fun multimodalVisionAndFullIdeEngine_flagsSessionPersistenceAndNoEmptyReplies() {
+        // 1. DB_VERSION >= 4 with non-destructive cli_session_id column for multi-turn resume
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(com.codegram.android.data.CodeGramDatabase.DB_VERSION >= 4)
+        assertTrue(dbSrc.contains("cli_session_id TEXT NOT NULL DEFAULT ''"))
+        assertTrue(dbSrc.contains("ALTER TABLE \$TABLE_CONVERSATIONS ADD COLUMN cli_session_id"))
+        assertTrue(dbSrc.contains("fun updateConversationCliSessionId("))
+
+        val conv = com.codegram.android.data.Conversation(
+            id = "c1",
+            title = "Vision Test",
+            agentId = AgentId.AGY,
+            workspacePath = "/root/workspace",
+            pinned = false,
+            archived = false,
+            createdAt = 1L,
+            updatedAt = 2L,
+            cliSessionId = "agy-conv-abc"
+        )
+        assertEquals("agy-conv-abc", conv.cliSessionId)
+
+        // 2. StdioAgentBridge forwards cli_session_id and parses session_id events
+        val bridgeSrc = resolveSource("com/codegram/android/pty/StdioAgentBridge.kt").readText()
+        assertTrue(bridgeSrc.contains("data class SessionId("))
+        assertTrue(bridgeSrc.contains("\"session_id\" ->"))
+        assertTrue(bridgeSrc.contains(".put(\"cli_session_id\", cliSessionId)"))
+
+        // 3. CodeGramApp chmods uploads, persists CLI session ID, and guards same-agent resume
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("Os.chmod(destFile.absolutePath, 0b110_100_100)"))
+        assertTrue(appSrc.contains("is AgentEvent.SessionId ->"))
+        assertTrue(appSrc.contains("updateConversationCliSessionId(event.sessionId, event.cliSessionId)"))
+        assertTrue(appSrc.contains("if (existing?.agentId == agentId) existing.cliSessionId else \"\""))
+        assertTrue(appSrc.contains("deeply analyze the attached image(s)"))
+
+        // 4. Runner implements verified agy 1.6.4 stream-json, Turbo/Ask flags, workspace mirror,
+        //    auto-retry, and ZERO silent empty replies
+        val runnerFile = File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")
+        val runnerSrc = runnerFile.readText()
+        assertTrue(runnerSrc.contains("def prepare_attachments("))
+        assertTrue(runnerSrc.contains("\"--output-format\", \"stream-json\""))
+        assertTrue(runnerSrc.contains("\"--no-server\""))
+        assertTrue(runnerSrc.contains("\"--dangerously-skip-permissions\""))
+        assertTrue(runnerSrc.contains("\"--mode\", \"accept-edits\""))
+        assertTrue(runnerSrc.contains("\"--permission-mode\", \"acceptEdits\""))
+        assertTrue(runnerSrc.contains("\"--add-dir\""))
+        assertTrue(runnerSrc.contains("\"--conversation\""))
+        assertTrue(runnerSrc.contains("\"--resume\""))
+        assertTrue(runnerSrc.contains("\"--session\""))
+        assertTrue(runnerSrc.contains("step_update"))
+        assertTrue(runnerSrc.contains("text_delta"))
+        assertTrue(runnerSrc.contains("tool_info"))
+        assertTrue(runnerSrc.contains("CLI returned an empty response with no output."))
+        assertTrue(runnerSrc.contains("if rc != 0 or usage_state[\"result_error\"] or usage_state[\"output_chars\"] == 0:"))
+        assertTrue(runnerSrc.contains(".codegram_uploads/"))
+
+        // 5. LOCKED_WORKING_FEATURES.md records the lock
+        val lockDoc = File("../LOCKED_WORKING_FEATURES.md").takeIf { it.exists() } ?: File("LOCKED_WORKING_FEATURES.md")
+        assertTrue(lockDoc.readText().contains("Real Multimodal Image Vision & Full Coding-IDE Tool Execution Engine"))
+    }
+
+    @Test
     fun phase3_taskChecklistTurnActivityUnifiedDiffScrollCompactAndSafeStop() {
         // Task Checklist parser
         val planMd = """
