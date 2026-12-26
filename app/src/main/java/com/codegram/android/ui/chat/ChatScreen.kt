@@ -109,6 +109,7 @@ fun ChatScreen(
     statusToast: String?,
     workspacePath: String,
     githubRepoSlug: String,
+    activeBranch: String = "Default",
     profileDisplayName: String?,
     draftText: String,
     selectedModelLabel: String,
@@ -122,6 +123,7 @@ fun ChatScreen(
     onNewChat: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenFolderPicker: () -> Unit,
+    onOpenBranchPicker: () -> Unit = {},
     onOpenFilePreview: (String) -> Unit,
     onMessageLongPress: (ChatMessage) -> Unit,
     onConversationMenuAction: (String) -> Unit,
@@ -150,11 +152,12 @@ fun ChatScreen(
     var showMentionsSheet by remember { mutableStateOf(false) }
     var showActionsSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var showProjectPillPopup by remember { mutableStateOf(false) }
     var overflowExpanded by remember { mutableStateOf(false) }
 
     val contextPercent = remember(messages) { ContextEstimator.estimatePercent(messages) }
-    val projectLabel = remember(workspacePath, githubRepoSlug) {
-        ProjectPillFormatter.formatLabel(workspacePath, githubRepoSlug)
+    val projectLabel = remember(workspacePath, githubRepoSlug, activeBranch) {
+        ProjectPillFormatter.formatLabel(workspacePath, githubRepoSlug, branch = activeBranch)
     }
     val hasProject = remember(workspacePath, githubRepoSlug) {
         ProjectPillFormatter.isProjectSelected(workspacePath, githubRepoSlug)
@@ -393,14 +396,20 @@ fun ChatScreen(
                         border = BorderStroke(1.dp, if (c.isDark) Color(0xFF262B38) else c.border),
                         modifier = Modifier
                             .pressScaleAnimation(pressedScale = 0.96f)
-                            .clickable(onClick = onOpenFolderPicker)
+                            .clickable {
+                                if (hasProject) showProjectPillPopup = true else onOpenFolderPicker()
+                            }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             CodeGramSvgIcon(
-                                resId = if (hasProject) R.drawable.ic_folder else R.drawable.ic_add_box,
+                                resId = when {
+                                    hasProject && githubRepoSlug.isNotBlank() -> R.drawable.ic_github
+                                    hasProject -> R.drawable.ic_folder
+                                    else -> R.drawable.ic_add_box
+                                },
                                 contentDescription = null,
                                 size = 15.dp,
                                 tint = if (hasProject) c.accent else c.textMuted
@@ -637,6 +646,15 @@ fun ChatScreen(
                 onSelectEffort = onSelectEffort,
                 onRefreshModels = onRefreshModels,
                 onDismiss = { showModelSheet = false }
+            )
+        }
+
+        if (showProjectPillPopup) {
+            ProjectPillPopup(
+                projectLabel = projectLabel,
+                onChangeBranch = onOpenBranchPicker,
+                onChangeProject = onOpenFolderPicker,
+                onDismiss = { showProjectPillPopup = false }
             )
         }
     }

@@ -33,7 +33,29 @@ class SettingsStore(context: Context) {
 
     var githubRepoSlug: String
         get() = prefs.getString(KEY_GITHUB_REPO, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_GITHUB_REPO, value).apply()
+        set(value) = prefs.edit().putString(KEY_GITHUB_REPO, value.trim()).apply()
+
+    var activeBranch: String
+        get() = prefs.getString(KEY_ACTIVE_BRANCH, "Default") ?: "Default"
+        set(value) = prefs.edit().putString(KEY_ACTIVE_BRANCH, value.trim().ifBlank { "Default" }).apply()
+
+    var githubOAuthClientId: String
+        get() = prefs.getString(KEY_GITHUB_OAUTH_CLIENT_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_GITHUB_OAUTH_CLIENT_ID, value.trim()).apply()
+
+    var githubToken: String
+        get() {
+            val enc = prefs.getString(KEY_GITHUB_TOKEN_ENC, "") ?: ""
+            return TokenCipher.decrypt(enc)
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) {
+                prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).apply()
+            } else {
+                prefs.edit().putString(KEY_GITHUB_TOKEN_ENC, TokenCipher.encrypt(clean)).apply()
+            }
+        }
 
     var keepScreenAwake: Boolean
         get() = prefs.getBoolean(KEY_KEEP_SCREEN_AWAKE, false)
@@ -101,6 +123,9 @@ class SettingsStore(context: Context) {
         private const val KEY_APPROVAL_POLICY = "approval_policy"
         private const val KEY_WORKSPACE_PATH = "workspace_path"
         private const val KEY_GITHUB_REPO = "github_repo"
+        private const val KEY_ACTIVE_BRANCH = "active_branch"
+        private const val KEY_GITHUB_OAUTH_CLIENT_ID = "github_oauth_client_id"
+        private const val KEY_GITHUB_TOKEN_ENC = "github_token_enc"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
         private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
         private const val KEY_PROFILE_NAME = "profile_display_name"

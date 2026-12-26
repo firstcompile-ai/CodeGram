@@ -21,10 +21,20 @@ import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.ConversationFilter
+import com.codegram.android.data.DeviceAuthChallenge
 import com.codegram.android.data.EffortLevel
+import com.codegram.android.data.GitBranchInfo
+import com.codegram.android.data.GitHubRepo
+import com.codegram.android.data.GitHubRestClient
+import com.codegram.android.data.GitStatusEntry
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.LocalProjectInfo
+import com.codegram.android.data.McpServerEntry
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.WorkflowRun
+import com.codegram.android.runtime.StoragePermissionHelper
+import kotlinx.coroutines.Job
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -106,7 +116,36 @@ data class MainUiState(
     ),
     val isRefreshingModels: Boolean = false,
     val workspaceFiles: List<String> = emptyList(),
-    val isListeningVoice: Boolean = false
+    val isListeningVoice: Boolean = false,
+    // Phase 2: Project/Branch Sheets, MANAGE_EXTERNAL_STORAGE, Git & CI, MCP & AGENTS.md
+    val activeBranch: String = "Default",
+    val hasAllFilesAccess: Boolean = false,
+    val showProjectSheet: Boolean = false,
+    val showBranchSheet: Boolean = false,
+    val showGitCiSheet: Boolean = false,
+    val showMcpAgentsSheet: Boolean = false,
+    val localProjects: List<LocalProjectInfo> = emptyList(),
+    val gitBranches: List<GitBranchInfo> = emptyList(),
+    val isLoadingBranches: Boolean = false,
+    val checkingOutBranch: String? = null,
+    val isGitHubAuthorized: Boolean = false,
+    val githubOAuthClientId: String = "",
+    val githubRepos: List<GitHubRepo> = emptyList(),
+    val isLoadingRepos: Boolean = false,
+    val cloningRepoFullName: String? = null,
+    val deviceAuthChallenge: DeviceAuthChallenge? = null,
+    val deviceAuthBusy: Boolean = false,
+    val githubError: String? = null,
+    val gitStatusEntries: List<GitStatusEntry> = emptyList(),
+    val ciWorkflowRuns: List<WorkflowRun> = emptyList(),
+    val isLoadingGitCi: Boolean = false,
+    val gitCiError: String? = null,
+    val agentsMdExists: Boolean = false,
+    val agentsMdContent: String = "",
+    val isSavingAgentsMd: Boolean = false,
+    val agentsMdSavedFlash: Boolean = false,
+    val mcpServers: List<McpServerEntry> = emptyList(),
+    val mcpConfigPath: String = ""
 )
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
@@ -117,6 +156,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private val launcher get() = app.prootLauncher
 
     private var authPtySession: DirectPtySession? = null
+    private var devicePollJob: Job? = null
     private val verifyMachine = VerifyButtonStateMachine()
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -215,6 +255,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(activeTerminalTabId = id) }
             }
         }
+        viewModelScope.launch {
+            app.activeWorkspacePath.collect { path ->
+                _uiState.update { it.copy(workspacePath = path) }
+            }
+        }
     }
 
     private fun runSafeStartup() {
@@ -235,7 +280,12 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val activeAgent = agents.firstOrNull { it.isActive }?.agentId ?: settings.activeAgentId
                         val policy = settings.approvalPolicy
                         val workspace = settings.activeWorkspacePath
+                        app.syncActiveWorkspaceFromSettings()
                         val repoSlug = settings.githubRepoSlug
+                        val activeBranch = settings.activeBranch
+                        val hasAllFiles = launcher.hasAllFilesAccess()
+                        val hasGhToken = settings.githubToken.isNotBlank()
+                        val oauthClientId = settings.githubOAuthClientId
                         val profileName = settings.profileDisplayName.takeIf { it.isNotBlank() }
                         val effort = settings.selectedEffortLevel
                         val selectedModel = settings.getSelectedModelId(activeAgent)
@@ -288,7 +338,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             pendingApproval = app.pendingApproval.value,
                             terminalTabs = app.terminalTabs.value,
                             activeTerminalTabId = app.activeTerminalTabId.value,
-                            githubRepoSlug = repoSlug
+                            githubRepoSlug = repoSlug,
+                            activeBranch = activeBranch,
+                            hasAllFilesAccess = hasAllFiles,
+                            isGitHubAuthorized = hasGhToken,
+                            githubOAuthClientId = oauthClientId
                         )
                     }.getOrNull()
                 }
@@ -315,10 +369,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshBatteryOptAndCrashState() {
+        val allFiles = launcher.hasAllFilesAccess()
         _uiState.update {
             it.copy(
                 isIgnoringBatteryOpt = checkBatteryOptIgnored(),
-                hasCrashLog = app.readLastCrashLog() != null
+                hasCrashLog = app.readLastCrashLog() != null,
+                hasAllFilesAccess = allFiles,
+                isGitHubAuthorized = settings.githubToken.isNotBlank()
             )
         }
     }
@@ -831,56 +888,505 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     // --- Phase 2: Project Folder Switcher, File Preview & Long-Press Menu ---
 
     fun openFolderPicker() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val baseDir = launcher.workspaceDir
-            val discovered = mutableListOf("/root/workspace")
-            baseDir.listFiles()
-                ?.filter { it.isDirectory && !it.name.startsWith(".") }
-                ?.sortedBy { it.name.lowercase() }
-                ?.forEach { discovered += "/root/workspace/${it.name}" }
-            _uiState.update { it.copy(workspaceFolders = discovered, showFolderPicker = true) }
-        }
+        openProjectSheet()
     }
 
     fun closeFolderPicker() {
-        _uiState.update { it.copy(showFolderPicker = false) }
+        _uiState.update { it.copy(showFolderPicker = false, showProjectSheet = false) }
     }
 
     fun selectWorkspaceFolder(guestPath: String) {
-        settings.activeWorkspacePath = guestPath
+        app.setActiveWorkspacePath(guestPath)
         _uiState.update {
             it.copy(
                 workspacePath = guestPath,
                 showFolderPicker = false,
+                showProjectSheet = false,
                 statusToast = "Workspace: $guestPath"
             )
         }
     }
 
     fun createWorkspaceFolder(rawName: String) {
+        createEmptyProject(rawName)
+    }
+
+    // --- Phase 2: Project / Branch Bottom Sheets, GitHub REST + Device OAuth, Git & CI, MCP & AGENTS.md ---
+
+    fun openProjectSheet() {
+        _uiState.update {
+            it.copy(
+                showProjectSheet = true,
+                hasAllFilesAccess = launcher.hasAllFilesAccess(),
+                isGitHubAuthorized = settings.githubToken.isNotBlank(),
+                githubError = null
+            )
+        }
+        refreshLocalProjects()
+    }
+
+    fun closeProjectSheet() {
+        devicePollJob?.cancel()
+        _uiState.update { it.copy(showProjectSheet = false, deviceAuthBusy = false) }
+    }
+
+    fun refreshLocalProjects() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val found = mutableListOf<LocalProjectInfo>()
+            val roots = buildList {
+                if (launcher.hasAllFilesAccess()) {
+                    add(StoragePermissionHelper.SHARED_PROJECTS_GUEST_PATH to File(StoragePermissionHelper.SHARED_PROJECTS_HOST_PATH))
+                }
+                add(StoragePermissionHelper.INTERNAL_WORKSPACE_GUEST_PATH to launcher.workspaceDir)
+            }
+            for ((guestBase, hostBase) in roots) {
+                hostBase.mkdirs()
+                val dirs = hostBase.listFiles()
+                    ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                    ?.sortedBy { it.name.lowercase() }
+                    ?: emptyList()
+                for (dir in dirs) {
+                    val gitConfig = File(dir, ".git/config")
+                    val isGit = gitConfig.exists()
+                    val remoteUrl = if (isGit) {
+                        runCatching {
+                            gitConfig.readLines()
+                                .firstOrNull { it.trim().startsWith("url =") }
+                                ?.substringAfter("url =")?.trim().orEmpty()
+                        }.getOrDefault("")
+                    } else ""
+                    val slug = if (remoteUrl.isNotBlank()) GitHubRestClient.extractRepoSlugFromRemote(remoteUrl) else ""
+                    val headFile = File(dir, ".git/HEAD")
+                    val branch = if (headFile.exists()) {
+                        runCatching {
+                            val txt = headFile.readText().trim()
+                            if (txt.startsWith("ref: refs/heads/")) txt.removePrefix("ref: refs/heads/") else "HEAD"
+                        }.getOrDefault("Default")
+                    } else "Default"
+                    found += LocalProjectInfo(
+                        name = dir.name,
+                        guestPath = "$guestBase/${dir.name}",
+                        repoSlug = slug,
+                        defaultBranch = branch,
+                        isGitRepo = isGit
+                    )
+                }
+            }
+            _uiState.update { it.copy(localProjects = found) }
+        }
+    }
+
+    fun selectProject(project: LocalProjectInfo) {
+        val branch = project.defaultBranch.ifBlank { "Default" }
+        app.setActiveWorkspacePath(project.guestPath, repoSlug = project.repoSlug, branch = branch)
+        _uiState.update {
+            it.copy(
+                workspacePath = project.guestPath,
+                githubRepoSlug = project.repoSlug,
+                activeBranch = branch,
+                showProjectSheet = false,
+                statusToast = "Project: ${project.repoSlug.ifBlank { project.name }}"
+            )
+        }
+    }
+
+    fun clearActiveProject() {
+        val fallback = launcher.projectsRootGuestPath()
+        app.setActiveWorkspacePath(fallback, repoSlug = "", branch = "Default")
+        _uiState.update {
+            it.copy(
+                workspacePath = fallback,
+                githubRepoSlug = "",
+                activeBranch = "Default",
+                showProjectSheet = false,
+                statusToast = "Cleared active project"
+            )
+        }
+    }
+
+    fun createEmptyProject(rawName: String) {
         val safe = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_')
         if (safe.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val hostDir = java.io.File(launcher.workspaceDir, safe)
-            hostDir.mkdirs()
-            val guestPath = "/root/workspace/$safe"
-            settings.activeWorkspacePath = guestPath
+            val hostRoot = launcher.projectsRootHostDir()
+            val guestRoot = launcher.projectsRootGuestPath()
+            val target = File(hostRoot, safe)
+            target.mkdirs()
+            val guestPath = "$guestRoot/$safe"
+            app.setActiveWorkspacePath(guestPath, repoSlug = "", branch = "Default")
             _uiState.update {
                 it.copy(
                     workspacePath = guestPath,
+                    githubRepoSlug = "",
+                    activeBranch = "Default",
+                    showProjectSheet = false,
                     showFolderPicker = false,
-                    statusToast = "Created $guestPath"
+                    statusToast = "Created $safe"
                 )
             }
         }
     }
 
+    fun openTerminalInWorkspace(guestPath: String) {
+        app.openTerminalInWorkspace(guestPath)
+        _uiState.update { it.copy(currentScreen = AppScreen.TERMINAL) }
+    }
+
+    fun launchGhAuthInTerminal() {
+        val path = _uiState.value.workspacePath
+        app.openTerminalInWorkspace(path)
+        _uiState.update { it.copy(currentScreen = AppScreen.TERMINAL, statusToast = "Run: gh auth login") }
+        viewModelScope.launch {
+            delay(1_200L)
+            app.sendTerminalInput("gh auth login\r")
+        }
+    }
+
+    fun saveGitHubPat(token: String) {
+        val clean = token.trim()
+        if (clean.isEmpty()) return
+        settings.githubToken = clean
+        _uiState.update { it.copy(isGitHubAuthorized = true, githubError = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            GitHubRestClient.fetchAuthenticatedLogin(clean).onSuccess { name ->
+                if (name.isNotBlank()) {
+                    settings.profileDisplayName = name
+                    _uiState.update { it.copy(profileDisplayName = name) }
+                }
+            }
+        }
+        loadGitHubRepos()
+    }
+
+    fun signOutGitHub() {
+        devicePollJob?.cancel()
+        settings.githubToken = ""
+        _uiState.update {
+            it.copy(
+                isGitHubAuthorized = false,
+                githubRepos = emptyList(),
+                deviceAuthChallenge = null,
+                githubError = null,
+                statusToast = "Signed out of GitHub"
+            )
+        }
+    }
+
+    fun startGitHubDeviceOAuth(clientId: String) {
+        val cleanId = clientId.trim()
+        if (cleanId.isEmpty()) return
+        settings.githubOAuthClientId = cleanId
+        devicePollJob?.cancel()
+        _uiState.update { it.copy(deviceAuthBusy = true, githubError = null, githubOAuthClientId = cleanId) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = GitHubRestClient.requestDeviceCode(cleanId)
+            res.onSuccess { challenge ->
+                _uiState.update { it.copy(deviceAuthChallenge = challenge, deviceAuthBusy = false) }
+                pollDeviceTokenLoop(cleanId, challenge)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(deviceAuthBusy = false, githubError = err.message ?: "Device OAuth failed")
+                }
+            }
+        }
+    }
+
+    private fun pollDeviceTokenLoop(clientId: String, challenge: DeviceAuthChallenge) {
+        devicePollJob?.cancel()
+        devicePollJob = viewModelScope.launch(Dispatchers.IO) {
+            val deadlineMs = System.currentTimeMillis() + challenge.expiresInSec * 1000L
+            while (System.currentTimeMillis() < deadlineMs) {
+                delay(challenge.intervalSec * 1000L)
+                val poll = GitHubRestClient.pollDeviceToken(clientId, challenge.deviceCode)
+                if (poll.isFailure) {
+                    _uiState.update {
+                        it.copy(deviceAuthChallenge = null, githubError = poll.exceptionOrNull()?.message)
+                    }
+                    return@launch
+                }
+                val token = poll.getOrNull()
+                if (!token.isNullOrBlank()) {
+                    _uiState.update { it.copy(deviceAuthChallenge = null) }
+                    saveGitHubPat(token)
+                    return@launch
+                }
+            }
+            _uiState.update { it.copy(deviceAuthChallenge = null, githubError = "Device code expired.") }
+        }
+    }
+
+    fun loadGitHubRepos() {
+        val token = settings.githubToken
+        if (token.isBlank()) {
+            _uiState.update { it.copy(isGitHubAuthorized = false, githubError = "Authorize GitHub first.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isLoadingRepos = true, githubError = null) }
+            GitHubRestClient.fetchUserRepos(token)
+                .onSuccess { repos ->
+                    _uiState.update { it.copy(isLoadingRepos = false, githubRepos = repos) }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isLoadingRepos = false, githubError = err.message ?: "Failed to load repositories")
+                    }
+                }
+        }
+    }
+
+    fun cloneGitHubRepo(repo: GitHubRepo) {
+        if (_uiState.value.cloningRepoFullName != null) return
+        val token = settings.githubToken
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(cloningRepoFullName = repo.fullName, githubError = null) }
+            val guestRoot = launcher.projectsRootGuestPath()
+            val safeDir = repo.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val targetGuest = "$guestRoot/$safeDir"
+            val authUrl = if (token.isNotBlank() && repo.cloneUrl.startsWith("https://")) {
+                repo.cloneUrl.replace("https://", "https://x-access-token:${token}@")
+            } else repo.cloneUrl
+            val cmd = "mkdir -p \"$guestRoot\" && if [ -d \"$targetGuest/.git\" ]; then git -C \"$targetGuest\" fetch --all --prune; else git clone \"$authUrl\" \"$targetGuest\"; fi"
+            val (code, out) = launcher.runGuestCommand(cmd, guestCwd = guestRoot, inactivityTimeoutMs = 120_000L)
+            if (code == 0) {
+                app.setActiveWorkspacePath(targetGuest, repoSlug = repo.fullName, branch = repo.defaultBranch)
+                _uiState.update {
+                    it.copy(
+                        cloningRepoFullName = null,
+                        workspacePath = targetGuest,
+                        githubRepoSlug = repo.fullName,
+                        activeBranch = repo.defaultBranch,
+                        showProjectSheet = false,
+                        statusToast = "Cloned ${repo.fullName}"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        cloningRepoFullName = null,
+                        githubError = SecretMasker.mask(out).take(200).ifBlank { "git clone failed ($code)" }
+                    )
+                }
+            }
+        }
+    }
+
+    fun openBranchSheet() {
+        _uiState.update { it.copy(showBranchSheet = true) }
+        refreshBranches()
+    }
+
+    fun closeBranchSheet() {
+        _uiState.update { it.copy(showBranchSheet = false, checkingOutBranch = null) }
+    }
+
+    fun refreshBranches() {
+        val cwd = _uiState.value.workspacePath
+        val defaultBranch = settings.activeBranch.takeIf { it != "Default" } ?: "main"
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isLoadingBranches = true) }
+            val (_, out) = runCatching {
+                launcher.runGuestCommand("git branch -a", guestCwd = cwd, inactivityTimeoutMs = 15_000L)
+            }.getOrDefault(-1 to "")
+            val parsed = GitHubRestClient.parseBranches(out, defaultBranch = defaultBranch)
+            _uiState.update { it.copy(isLoadingBranches = false, gitBranches = parsed) }
+        }
+    }
+
+    fun checkoutBranch(branchName: String) {
+        val cwd = _uiState.value.workspacePath
+        if (_uiState.value.checkingOutBranch != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(checkingOutBranch = branchName) }
+            val safeBranch = branchName.replace("'", "")
+            val (code, out) = launcher.runGuestCommand(
+                "git checkout '$safeBranch'",
+                guestCwd = cwd,
+                inactivityTimeoutMs = 25_000L
+            )
+            if (code == 0) {
+                settings.activeBranch = branchName
+                _uiState.update {
+                    it.copy(
+                        checkingOutBranch = null,
+                        activeBranch = branchName,
+                        showBranchSheet = false,
+                        statusToast = "Switched to $branchName"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        checkingOutBranch = null,
+                        statusToast = SecretMasker.mask(out).lines().firstOrNull()?.take(80) ?: "Checkout failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun openGitCiSheet() {
+        _uiState.update { it.copy(showGitCiSheet = true, gitCiError = null) }
+        refreshGitCi()
+    }
+
+    fun closeGitCiSheet() {
+        _uiState.update { it.copy(showGitCiSheet = false) }
+    }
+
+    fun refreshGitCi() {
+        val cwd = _uiState.value.workspacePath
+        val slug = _uiState.value.githubRepoSlug
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isLoadingGitCi = true, gitCiError = null) }
+            val (_, statusOut) = runCatching {
+                launcher.runGuestCommand("git status --short", guestCwd = cwd, inactivityTimeoutMs = 15_000L)
+            }.getOrDefault(-1 to "")
+            val (_, branchOut) = runCatching {
+                launcher.runGuestCommand("git rev-parse --abbrev-ref HEAD", guestCwd = cwd, inactivityTimeoutMs = 10_000L)
+            }.getOrDefault(-1 to "")
+            val cleanBranch = branchOut.lines().firstOrNull()?.trim()
+                ?.takeIf { it.isNotBlank() && !it.startsWith("fatal:") } ?: _uiState.value.activeBranch
+            val entries = GitHubRestClient.parseGitStatusShort(statusOut)
+            var runs = _uiState.value.ciWorkflowRuns
+            var errMsg: String? = null
+            if (slug.isNotBlank()) {
+                GitHubRestClient.fetchActionsRuns(settings.githubToken, slug)
+                    .onSuccess { runs = it }
+                    .onFailure { errMsg = it.message }
+            }
+            settings.activeBranch = cleanBranch
+            _uiState.update {
+                it.copy(
+                    isLoadingGitCi = false,
+                    activeBranch = cleanBranch,
+                    gitStatusEntries = entries,
+                    ciWorkflowRuns = runs,
+                    gitCiError = errMsg
+                )
+            }
+        }
+    }
+
+    fun previewGitDiff(relPath: String) {
+        val cwd = _uiState.value.workspacePath
+        viewModelScope.launch(Dispatchers.IO) {
+            val safe = relPath.replace("'", "")
+            val (_, diffOut) = runCatching {
+                launcher.runGuestCommand("git diff -- '$safe'", guestCwd = cwd, inactivityTimeoutMs = 15_000L)
+            }.getOrDefault(-1 to "")
+            val content = if (diffOut.isNotBlank()) {
+                diffOut
+            } else {
+                val hostFile = launcher.resolveHostFile("${cwd.trimEnd('/')}/$relPath")
+                if (hostFile != null && hostFile.isFile) runCatching { hostFile.readText().take(24_000) }.getOrDefault("Unable to read file.")
+                else "No diff output for $relPath"
+            }
+            _uiState.update { it.copy(previewFilePath = relPath, previewFileContent = content) }
+        }
+    }
+
+    fun openMcpAgentsSheet() {
+        _uiState.update { it.copy(showMcpAgentsSheet = true, agentsMdSavedFlash = false) }
+        loadAgentsMdAndMcp()
+    }
+
+    fun closeMcpAgentsSheet() {
+        _uiState.update { it.copy(showMcpAgentsSheet = false) }
+    }
+
+    private fun loadAgentsMdAndMcp() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cwd = _uiState.value.workspacePath
+            val hostRoot = launcher.resolveHostFile(cwd) ?: launcher.workspaceDir
+            val agentsFile = File(hostRoot, "AGENTS.md")
+            val exists = agentsFile.exists()
+            val text = if (exists) runCatching { agentsFile.readText() }.getOrDefault("") else ""
+
+            val candidates = listOf(
+                File(launcher.authVault.vaultRoot, "claude/mcp.json") to "/root/.claude/mcp.json",
+                File(launcher.authVault.vaultRoot, "config/opencode/opencode.json") to "/root/.config/opencode/opencode.json",
+                File(launcher.authVault.vaultRoot, "config/antigravity/mcp.json") to "/root/.config/antigravity/mcp.json",
+                File(launcher.authVault.vaultRoot, "antigravity/mcp.json") to "/root/.antigravity/mcp.json"
+            )
+            var foundPath = ""
+            var servers = emptyList<McpServerEntry>()
+            for ((hostFile, guestPath) in candidates) {
+                if (hostFile.exists() && hostFile.isFile) {
+                    val raw = runCatching { hostFile.readText() }.getOrDefault("")
+                    val parsed = GitHubRestClient.parseMcpConfig(raw, guestPath)
+                    if (parsed.isNotEmpty()) {
+                        foundPath = guestPath
+                        servers = parsed
+                        break
+                    }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    agentsMdExists = exists,
+                    agentsMdContent = text,
+                    mcpServers = servers,
+                    mcpConfigPath = foundPath
+                )
+            }
+        }
+    }
+
+    fun createAgentsMd() {
+        val template = "# AGENTS.md\n\n## Project Overview\nDescribe the repository architecture and coding conventions.\n\n## Commands\n- Build:\n- Test:\n"
+        saveAgentsMd(template)
+    }
+
+    fun saveAgentsMd(content: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isSavingAgentsMd = true, agentsMdSavedFlash = false) }
+            val cwd = _uiState.value.workspacePath
+            val hostRoot = launcher.resolveHostFile(cwd) ?: launcher.workspaceDir
+            runCatching {
+                hostRoot.mkdirs()
+                File(hostRoot, "AGENTS.md").writeText(content)
+            }
+            _uiState.update {
+                it.copy(
+                    isSavingAgentsMd = false,
+                    agentsMdExists = true,
+                    agentsMdContent = content,
+                    agentsMdSavedFlash = true,
+                    statusToast = "Saved AGENTS.md"
+                )
+            }
+            delay(2_000L)
+            _uiState.update { it.copy(agentsMdSavedFlash = false) }
+        }
+    }
+
+    fun toggleMcpServer(server: McpServerEntry, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val hostPath = when {
+                server.configPath.startsWith("/root/.claude/") -> File(launcher.authVault.vaultRoot, "claude/" + server.configPath.removePrefix("/root/.claude/"))
+                server.configPath.startsWith("/root/.antigravity/") -> File(launcher.authVault.vaultRoot, "antigravity/" + server.configPath.removePrefix("/root/.antigravity/"))
+                server.configPath.startsWith("/root/.config/") -> File(launcher.authVault.vaultRoot, "config/" + server.configPath.removePrefix("/root/.config/"))
+                else -> return@launch
+            }
+            if (!hostPath.exists()) return@launch
+            val updated = runCatching {
+                val raw = hostPath.readText()
+                GitHubRestClient.toggleMcpServerInJson(raw, server.name, enabled)
+            }.getOrNull() ?: return@launch
+            runCatching { hostPath.writeText(updated) }
+            loadAgentsMdAndMcp()
+        }
+    }
+
     fun openFilePreview(path: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val rel = path.removePrefix("/root/workspace/").removePrefix("./").removePrefix("/")
+            val activeGuest = _uiState.value.workspacePath.trimEnd('/')
+            val activeHost = launcher.resolveHostFile(activeGuest) ?: launcher.workspaceDir
+            val rel = path.removePrefix("$activeGuest/").removePrefix("/root/workspace/").removePrefix("./").removePrefix("/")
             if (rel.contains("..")) return@launch
-            val candidate = java.io.File(launcher.workspaceDir, rel)
-            val rootCanonical = runCatching { launcher.workspaceDir.canonicalPath }.getOrNull() ?: return@launch
+            val candidate = java.io.File(activeHost, rel)
+            val rootCanonical = runCatching { activeHost.canonicalPath }.getOrNull() ?: return@launch
             val fileCanonical = runCatching { candidate.canonicalPath }.getOrNull() ?: return@launch
             if (!fileCanonical.startsWith(rootCanonical)) return@launch
             val content = if (candidate.isFile && candidate.canRead()) {
@@ -1056,7 +1562,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun loadWorkspaceFilesForMentions() {
         viewModelScope.launch(Dispatchers.IO) {
-            val root = launcher.workspaceDir
+            val root = launcher.resolveHostFile(_uiState.value.workspacePath) ?: launcher.workspaceDir
             val results = mutableListOf<String>()
             runCatching {
                 root.walkTopDown()

@@ -94,6 +94,33 @@ class CodeGramApp : Application() {
     private val _runtimeToast = MutableStateFlow<String?>(null)
     val runtimeToast: StateFlow<String?> = _runtimeToast.asStateFlow()
 
+    // Single source-of-truth workspace path shared across Chat, ShadowGit, Git & CI, AGENTS.md, and PTY Terminal.
+    private val _activeWorkspacePath = MutableStateFlow("/root/workspace")
+    val activeWorkspacePath: StateFlow<String> = _activeWorkspacePath.asStateFlow()
+
+    fun syncActiveWorkspaceFromSettings() {
+        _activeWorkspacePath.value = settings.activeWorkspacePath
+    }
+
+    fun setActiveWorkspacePath(guestPath: String, repoSlug: String? = null, branch: String? = null) {
+        val clean = guestPath.trim().ifBlank { "/root/workspace" }
+        settings.activeWorkspacePath = clean
+        if (repoSlug != null) settings.githubRepoSlug = repoSlug.trim()
+        if (branch != null) settings.activeBranch = branch.trim().ifBlank { "Default" }
+        _activeWorkspacePath.value = clean
+    }
+
+    fun openTerminalInWorkspace(guestPath: String) {
+        setActiveWorkspacePath(guestPath)
+        val tabId = "term-${UUID.randomUUID().toString().take(8)}"
+        val tabNum = terminalTabCounter++
+        val folderName = guestPath.trimEnd('/').substringAfterLast('/').ifBlank { "bash" }
+        val tab = TerminalTabState(id = tabId, title = "$folderName $tabNum")
+        _terminalTabs.update { it + tab }
+        _activeTerminalTabId.value = tabId
+        spawnPtyForTab(tabId, isReconnect = false, overrideCwd = guestPath)
+    }
+
     private var currentAssistantMsgId: String? = null
     private var currentCodingAgentId: AgentId = AgentId.AGY
 
@@ -337,7 +364,7 @@ class CodeGramApp : Application() {
         } else trimmed
 
         val now = System.currentTimeMillis()
-        val workspace = settings.activeWorkspacePath
+        val workspace = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
         val convId = _activeConversationId.value ?: UUID.randomUUID().toString()
         val turnId = UUID.randomUUID().toString()
         val assistantId = UUID.randomUUID().toString()
@@ -415,7 +442,7 @@ class CodeGramApp : Application() {
             _runtimeToast.value = "No ShadowGit checkpoint for this turn."
             return
         }
-        stdioAgentBridge.undo(settings.activeWorkspacePath, message.shadowGitRef)
+        stdioAgentBridge.undo(_activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }, message.shadowGitRef)
     }
 
     private fun appendAssistantToken(text: String) {
@@ -503,7 +530,9 @@ class CodeGramApp : Application() {
 
     fun copyAttachmentToWorkspace(uri: Uri, rawName: String, isImage: Boolean): ChatAttachment? {
         return runCatching {
-            val attachDir = File(prootLauncher.workspaceDir, ".codegram_attachments").apply { mkdirs() }
+            val activeGuest = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
+            val activeHost = prootLauncher.resolveHostFile(activeGuest) ?: prootLauncher.workspaceDir
+            val attachDir = File(activeHost, ".codegram_attachments").apply { mkdirs() }
             val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
                 if (isImage) "screenshot_${System.currentTimeMillis()}.png" else "file_${System.currentTimeMillis()}"
             }
@@ -511,10 +540,11 @@ class CodeGramApp : Application() {
             contentResolver.openInputStream(uri)?.use { input ->
                 destFile.outputStream().use { output -> input.copyTo(output) }
             } ?: return null
+            val guestBase = activeGuest.trimEnd('/')
             ChatAttachment(
                 id = UUID.randomUUID().toString(),
                 displayName = safeName,
-                guestPath = "/root/workspace/.codegram_attachments/$safeName",
+                guestPath = "$guestBase/.codegram_attachments/$safeName",
                 isImage = isImage
             )
         }.getOrNull()
@@ -580,7 +610,7 @@ class CodeGramApp : Application() {
         _terminalTabs.update { list -> list.map { if (it.id == id) it.copy(output = "") else it } }
     }
 
-    private fun spawnPtyForTab(tabId: String, isReconnect: Boolean) {
+    private fun spawnPtyForTab(tabId: String, isReconnect: Boolean, overrideCwd: String? = null) {
         if (!prootLauncher.isRootfsReady()) {
             _terminalTabs.update { list ->
                 list.map {
@@ -596,10 +626,11 @@ class CodeGramApp : Application() {
         }
 
         ForegroundRuntimeService.start(this, acquireWakeLock = false)
+        val targetCwd = overrideCwd ?: _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
         val session = DirectPtySession(
             launcher = prootLauncher,
             mode = "shell",
-            cwd = settings.activeWorkspacePath,
+            cwd = targetCwd,
             extraEnv = buildAgentEnv()
         )
         terminalSessions[tabId] = session

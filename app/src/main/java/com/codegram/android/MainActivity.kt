@@ -45,13 +45,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.AppScreen
+import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.pty.ForegroundRuntimeService
+import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.ChatScreen
 import com.codegram.android.ui.chat.CodePreviewBottomSheet
 import com.codegram.android.ui.chat.ConversationActionsSheet
+import com.codegram.android.ui.chat.GitCiBottomSheet
+import com.codegram.android.ui.chat.McpAgentsBottomSheet
 import com.codegram.android.ui.chat.MessageActionsBottomSheet
-import com.codegram.android.ui.chat.ProjectFolderPickerSheet
+import com.codegram.android.ui.chat.ProjectBottomSheet
+import com.codegram.android.ui.chat.SelectBranchBottomSheet
 import com.codegram.android.ui.drawer.NavigationDrawerContent
 import com.codegram.android.ui.onboarding.AgentPickerScreen
 import com.codegram.android.ui.onboarding.AgentSignInScreen
@@ -241,6 +246,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestAllFilesAccess() {
+        runCatching {
+            startActivity(StoragePermissionHelper.createAllFilesAccessIntent(this))
+        }.onFailure {
+            runCatching { startActivity(StoragePermissionHelper.createFallbackAllFilesIntent()) }
+        }
+    }
+
+    private fun openExternalUrl(url: String) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            viewModel.showToast("Could not open browser")
+        }
+    }
+
     private fun copyCrashLogToClipboard() {
         val log = viewModel.getLastCrashLog()
         if (log.isNullOrBlank()) {
@@ -384,7 +405,11 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onNavigate = { target ->
                                         scope.launch { drawerState.close() }
-                                        viewModel.navigateTo(target)
+                                        when (target) {
+                                            AppScreen.GITHUB_BUILDER -> viewModel.openGitCiSheet()
+                                            AppScreen.MCP_PLUGINS -> viewModel.openMcpAgentsSheet()
+                                            else -> viewModel.navigateTo(target)
+                                        }
                                     }
                                 )
                             }
@@ -399,6 +424,7 @@ class MainActivity : ComponentActivity() {
                                 statusToast = state.statusToast,
                                 workspacePath = state.workspacePath,
                                 githubRepoSlug = state.githubRepoSlug,
+                                activeBranch = state.activeBranch,
                                 profileDisplayName = state.profileDisplayName,
                                 draftText = state.draftText,
                                 selectedModelLabel = selectedModelLabel,
@@ -411,7 +437,8 @@ class MainActivity : ComponentActivity() {
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onNewChat = { viewModel.startNewChat() },
                                 onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
-                                onOpenFolderPicker = { viewModel.openFolderPicker() },
+                                onOpenFolderPicker = { viewModel.openProjectSheet() },
+                                onOpenBranchPicker = { viewModel.openBranchSheet() },
                                 onOpenFilePreview = { viewModel.openFilePreview(it) },
                                 onMessageLongPress = { viewModel.openMessageMenu(it) },
                                 onConversationMenuAction = { action ->
@@ -456,13 +483,80 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
-                        if (state.showFolderPicker) {
-                            ProjectFolderPickerSheet(
-                                currentPath = state.workspacePath,
-                                folders = state.workspaceFolders,
-                                onSelectFolder = { viewModel.selectWorkspaceFolder(it) },
-                                onCreateFolder = { viewModel.createWorkspaceFolder(it) },
-                                onDismiss = { viewModel.closeFolderPicker() }
+                        if (state.showProjectSheet || state.showFolderPicker) {
+                            ProjectBottomSheet(
+                                currentWorkspacePath = state.workspacePath,
+                                projects = state.localProjects,
+                                hasAllFilesAccess = state.hasAllFilesAccess,
+                                isGitHubAuthorized = state.isGitHubAuthorized,
+                                githubRepos = state.githubRepos,
+                                isLoadingRepos = state.isLoadingRepos,
+                                cloningRepoFullName = state.cloningRepoFullName,
+                                githubOAuthClientId = state.githubOAuthClientId,
+                                deviceAuthChallenge = state.deviceAuthChallenge,
+                                deviceAuthBusy = state.deviceAuthBusy,
+                                githubError = state.githubError,
+                                onRequestAllFilesAccess = { requestAllFilesAccess() },
+                                onSelectProject = { viewModel.selectProject(it) },
+                                onClearProject = { viewModel.clearActiveProject() },
+                                onCreateEmptyProject = { viewModel.createEmptyProject(it) },
+                                onOpenTerminalInProject = { viewModel.openTerminalInWorkspace(it) },
+                                onSaveGitHubPat = { viewModel.saveGitHubPat(it) },
+                                onSignOutGitHub = { viewModel.signOutGitHub() },
+                                onStartDeviceOAuth = { viewModel.startGitHubDeviceOAuth(it) },
+                                onOpenBrowserUrl = { openExternalUrl(it) },
+                                onLaunchGhAuthInTerminal = { viewModel.launchGhAuthInTerminal() },
+                                onLoadGitHubRepos = { viewModel.loadGitHubRepos() },
+                                onCloneGitHubRepo = { viewModel.cloneGitHubRepo(it) },
+                                onDismiss = { viewModel.closeProjectSheet() }
+                            )
+                        }
+
+                        if (state.showBranchSheet) {
+                            SelectBranchBottomSheet(
+                                repoSubtitle = state.githubRepoSlug.ifBlank { state.workspacePath },
+                                branches = state.gitBranches,
+                                isLoading = state.isLoadingBranches,
+                                checkingOutBranch = state.checkingOutBranch,
+                                onSelectBranch = { viewModel.checkoutBranch(it) },
+                                onRefresh = { viewModel.refreshBranches() },
+                                onDismiss = { viewModel.closeBranchSheet() }
+                            )
+                        }
+
+                        if (state.showGitCiSheet) {
+                            val hasProj = ProjectPillFormatter.isProjectSelected(state.workspacePath, state.githubRepoSlug)
+                            val projLabel = ProjectPillFormatter.formatLabel(state.workspacePath, state.githubRepoSlug, state.activeBranch)
+                            GitCiBottomSheet(
+                                hasProject = hasProj,
+                                projectLabel = projLabel,
+                                activeBranch = state.activeBranch,
+                                repoSlug = state.githubRepoSlug,
+                                changedFiles = state.gitStatusEntries,
+                                ciRuns = state.ciWorkflowRuns,
+                                isLoading = state.isLoadingGitCi,
+                                errorMessage = state.gitCiError,
+                                onOpenBranchSwitcher = { viewModel.openBranchSheet() },
+                                onOpenProjectPicker = { viewModel.openProjectSheet() },
+                                onPreviewDiff = { viewModel.previewGitDiff(it) },
+                                onRefresh = { viewModel.refreshGitCi() },
+                                onOpenTerminal = { viewModel.openTerminalInWorkspace(state.workspacePath) },
+                                onDismiss = { viewModel.closeGitCiSheet() }
+                            )
+                        }
+
+                        if (state.showMcpAgentsSheet) {
+                            McpAgentsBottomSheet(
+                                agentsMdExists = state.agentsMdExists,
+                                agentsMdContent = state.agentsMdContent,
+                                isSavingAgentsMd = state.isSavingAgentsMd,
+                                agentsMdSavedFlash = state.agentsMdSavedFlash,
+                                mcpServers = state.mcpServers,
+                                mcpConfigPath = state.mcpConfigPath,
+                                onCreateAgentsMd = { viewModel.createAgentsMd() },
+                                onSaveAgentsMd = { viewModel.saveAgentsMd(it) },
+                                onToggleMcpServer = { srv, enabled -> viewModel.toggleMcpServer(srv, enabled) },
+                                onDismiss = { viewModel.closeMcpAgentsSheet() }
                             )
                         }
 

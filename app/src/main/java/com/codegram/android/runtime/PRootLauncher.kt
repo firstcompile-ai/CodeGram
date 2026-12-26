@@ -222,7 +222,36 @@ class PRootLauncher(private val context: Context) {
         }
         File(rootfsDir, "root/workspace").mkdirs()
         File(rootfsDir, "root/.local/bin").mkdirs()
+        File(rootfsDir, "sdcard").mkdirs()
         File(rootfsDir, "tmp").mkdirs()
+    }
+
+    fun hasAllFilesAccess(): Boolean = StoragePermissionHelper.hasAllFilesAccess(appContext)
+
+    fun projectsRootGuestPath(): String =
+        StoragePermissionHelper.preferredProjectsRootGuest(hasAllFilesAccess())
+
+    fun projectsRootHostDir(): File =
+        StoragePermissionHelper.preferredProjectsRootHost(hasAllFilesAccess(), workspaceDir)
+
+    /**
+     * Maps a guest PRoot path (/sdcard/... or /root/workspace/...) to its real host File.
+     */
+    fun resolveHostFile(guestPath: String): File? {
+        val clean = guestPath.trim()
+        return when {
+            clean == "/sdcard" -> File("/storage/emulated/0")
+            clean.startsWith("/sdcard/") -> {
+                val rel = clean.removePrefix("/sdcard/")
+                if (rel.contains("..")) null else File("/storage/emulated/0", rel)
+            }
+            clean == "/root/workspace" -> workspaceDir
+            clean.startsWith("/root/workspace/") -> {
+                val rel = clean.removePrefix("/root/workspace/")
+                if (rel.contains("..")) null else File(workspaceDir, rel)
+            }
+            else -> null
+        }
     }
 
     fun buildProcessBuilder(
@@ -244,6 +273,7 @@ class PRootLauncher(private val context: Context) {
             "-b", "${workspaceDir.absolutePath}:/root/workspace",
             "-b", "${tmpDir.absolutePath}:/dev/shm"
         )
+        cmd.addAll(StoragePermissionHelper.storageBindMountArgs(hasAllFilesAccess()))
         cmd.addAll(authVault.bindMountArgs())
         cmd += listOf("-w", guestCwd, "/usr/bin/env", "-i")
         cmd += listOf(

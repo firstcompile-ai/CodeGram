@@ -99,16 +99,21 @@ object GreetingFormatter {
 
 object ProjectPillFormatter {
     fun formatLabel(workspacePath: String, repoSlug: String, branch: String = "Default"): String {
+        val cleanBranch = branch.trim().ifBlank { "Default" }
         val cleanRepo = repoSlug.trim()
         if (cleanRepo.isNotEmpty()) {
-            return "$cleanRepo · $branch"
+            return "$cleanRepo · $cleanBranch"
         }
         val cleanPath = workspacePath.trim().trimEnd('/')
-        if (cleanPath.isEmpty() || cleanPath == "/root/workspace") {
+        if (
+            cleanPath.isEmpty() ||
+            cleanPath == "/root/workspace" ||
+            cleanPath == "/sdcard/CodeGramProjects"
+        ) {
             return "No project"
         }
         val name = cleanPath.substringAfterLast('/')
-        return if (name.isBlank()) "No project" else "$name · $branch"
+        return if (name.isBlank()) "No project" else "$name · $cleanBranch"
     }
 
     fun isProjectSelected(workspacePath: String, repoSlug: String): Boolean {

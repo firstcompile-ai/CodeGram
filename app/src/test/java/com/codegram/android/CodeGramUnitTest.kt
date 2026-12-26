@@ -8,6 +8,7 @@ import com.codegram.android.data.ContextEstimator
 import com.codegram.android.data.ConversationFilter
 import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.FileDiff
+import com.codegram.android.data.GitHubRestClient
 import com.codegram.android.data.GreetingFormatter
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.ProjectPillFormatter
@@ -18,6 +19,7 @@ import com.codegram.android.data.TelemetryMode
 import com.codegram.android.data.ToolStep
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.runtime.BaseLinuxInstaller
+import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ChatDisplayGuards
 import com.codegram.android.ui.chat.DiffLineKind
 import com.codegram.android.ui.chat.MarkdownBlock
@@ -351,6 +353,122 @@ class CodeGramUnitTest {
         assertTrue(settingsSrc.contains("fun saveDraft("))
         assertTrue(settingsSrc.contains("fun getCachedModels("))
         assertTrue(settingsSrc.contains("fun setCachedModels("))
+    }
+
+    @Test
+    fun phase2_githubRestParsersRepoFilterBranchesAndActions() {
+        val reposJson = """
+            [
+              {"id": 1, "name": "CodeGram", "full_name": "firstcompile-ai/CodeGram", "default_branch": "main", "private": false, "clone_url": "https://github.com/firstcompile-ai/CodeGram.git", "updated_at": "2026-12-26T00:00:00Z"},
+              {"id": 2, "name": "SecretApp", "full_name": "firstcompile-ai/SecretApp", "default_branch": "develop", "private": true, "clone_url": "https://github.com/firstcompile-ai/SecretApp.git", "updated_at": "2026-12-25T00:00:00Z"}
+            ]
+        """.trimIndent()
+        val repos = GitHubRestClient.parseReposJson(reposJson)
+        assertEquals(2, repos.size)
+        assertFalse(repos[0].isPrivate)
+        assertTrue(repos[1].isPrivate)
+        assertEquals(1, GitHubRestClient.filterRepos(repos, "secret").size)
+        assertEquals("firstcompile-ai/CodeGram", GitHubRestClient.filterRepos(repos, "codegram")[0].fullName)
+
+        assertEquals("firstcompile-ai/CodeGram", GitHubRestClient.extractRepoSlugFromRemote("https://github.com/firstcompile-ai/CodeGram.git"))
+        assertEquals("firstcompile-ai/CodeGram", GitHubRestClient.extractRepoSlugFromRemote("git@github.com:firstcompile-ai/CodeGram.git"))
+
+        val branchOut = """
+            * feat/mobile-shell
+              main
+              remotes/origin/HEAD -> origin/main
+              remotes/origin/main
+              remotes/origin/release-1
+        """.trimIndent()
+        val branches = GitHubRestClient.parseBranches(branchOut, defaultBranch = "main")
+        assertEquals("feat/mobile-shell", branches[0].name)
+        assertTrue(branches[0].isCurrent)
+        assertTrue(branches.first { it.name == "main" }.isDefault)
+        assertFalse(branches.any { it.name == "HEAD" })
+
+        val statusOut = " M app/src/Main.kt\n?? new_file.txt\nD  old.txt\nR  a.kt -> b.kt\n"
+        val entries = GitHubRestClient.parseGitStatusShort(statusOut)
+        assertEquals(4, entries.size)
+        assertEquals("app/src/Main.kt", entries[0].path)
+        assertEquals("b.kt", entries[3].path)
+
+        val runsJson = """
+            {
+              "workflow_runs": [
+                {
+                  "id": 55,
+                  "name": "Android Debug Build",
+                  "status": "completed",
+                  "conclusion": "success",
+                  "head_sha": "86db1342cf423233a098",
+                  "head_branch": "main",
+                  "run_started_at": "2026-12-26T03:50:00Z",
+                  "updated_at": "2026-12-26T03:51:40Z",
+                  "html_url": "https://github.com/firstcompile-ai/CodeGram/actions/runs/55"
+                }
+              ]
+            }
+        """.trimIndent()
+        val runs = GitHubRestClient.parseWorkflowRunsJson(runsJson)
+        assertEquals(1, runs.size)
+        assertEquals("86db134", runs[0].headSha)
+        assertEquals(100L, runs[0].durationSec)
+        assertEquals("1m 40s", GitHubRestClient.formatDuration(runs[0].durationSec))
+    }
+
+    @Test
+    fun phase2_storagePermissionManifestSdcardBindMountAndWorkspaceSync() {
+        val manifestFile = File("src/main/AndroidManifest.xml").takeIf { it.exists() }
+            ?: File("app/src/main/AndroidManifest.xml")
+        val manifest = manifestFile.readText()
+        assertTrue(manifest.contains("android.permission.MANAGE_EXTERNAL_STORAGE"))
+        assertTrue(manifest.contains("android.permission.READ_EXTERNAL_STORAGE"))
+        assertTrue(manifest.contains("android.permission.WRITE_EXTERNAL_STORAGE"))
+        assertTrue(manifest.contains("android:maxSdkVersion=\"32\""))
+
+        assertEquals(listOf("-b", "/storage/emulated/0:/sdcard"), StoragePermissionHelper.storageBindMountArgs(true))
+        assertTrue(StoragePermissionHelper.storageBindMountArgs(false).isEmpty())
+        assertEquals("/sdcard/CodeGramProjects", StoragePermissionHelper.preferredProjectsRootGuest(true))
+        assertEquals("/root/workspace", StoragePermissionHelper.preferredProjectsRootGuest(false))
+
+        assertEquals("No project", ProjectPillFormatter.formatLabel("/sdcard/CodeGramProjects", ""))
+        assertEquals("owner/repo · feat/ui", ProjectPillFormatter.formatLabel("/sdcard/CodeGramProjects/repo", "owner/repo", "feat/ui"))
+
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("val activeWorkspacePath: StateFlow<String>"))
+        assertTrue(appSrc.contains("fun setActiveWorkspacePath("))
+        assertTrue(appSrc.contains("fun openTerminalInWorkspace("))
+
+        val prootSrc = resolveSource("com/codegram/android/runtime/PRootLauncher.kt").readText()
+        assertTrue(prootSrc.contains("StoragePermissionHelper.storageBindMountArgs"))
+        assertTrue(prootSrc.contains("fun resolveHostFile("))
+    }
+
+    @Test
+    fun phase2_mcpConfigParserExcludesGitHubMcpAndTogglesCleanly() {
+        val raw = """
+            {
+              "mcpServers": {
+                "filesystem": {"command": "npx @modelcontextprotocol/server-filesystem", "disabled": false},
+                "github-mcp": {"command": "npx @modelcontextprotocol/server-github", "disabled": false},
+                "sqlite": {"command": "sqlite-mcp", "disabled": true}
+              }
+            }
+        """.trimIndent()
+        val servers = GitHubRestClient.parseMcpConfig(raw, "/root/.config/mcp.json")
+        assertEquals(2, servers.size)
+        assertFalse("GitHub MCP must be strictly excluded", servers.any { it.name.contains("github", ignoreCase = true) })
+        assertTrue(servers.first { it.name == "filesystem" }.enabled)
+        assertFalse(servers.first { it.name == "sqlite" }.enabled)
+
+        val toggled = GitHubRestClient.toggleMcpServerInJson(raw, "sqlite", enabled = true)
+        val after = GitHubRestClient.parseMcpConfig(toggled, "/root/.config/mcp.json")
+        assertTrue(after.first { it.name == "sqlite" }.enabled)
+
+        val mcpSheetSrc = resolveSource("com/codegram/android/ui/chat/GitCiAndMcpSheets.kt").readText()
+        assertTrue(mcpSheetSrc.contains("AGENTS.md"))
+        assertTrue(mcpSheetSrc.contains("Local MCP"))
+        assertTrue(mcpSheetSrc.contains("Create AGENTS.md"))
     }
 
     @Test
