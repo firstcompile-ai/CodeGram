@@ -271,7 +271,7 @@ fun SelectBranchBottomSheet(
     }
 }
 
-private enum class ProjectSheetPage { MAIN, NEW_EMPTY, GITHUB_AUTH, GITHUB_REPOS }
+private enum class ProjectSheetPage { MAIN, NEW_EMPTY, NEW_GITHUB_REPO, GITHUB_AUTH, GITHUB_REPOS }
 
 /**
  * "Project" Bottom Sheet ("Local & GitHub") supporting:
@@ -299,6 +299,7 @@ fun ProjectBottomSheet(
     onSelectProject: (LocalProjectInfo) -> Unit,
     onClearProject: () -> Unit,
     onCreateEmptyProject: (String) -> Unit,
+    onCreateGitHubRepoProject: (String, String, Boolean) -> Unit = { _, _, _ -> },
     onOpenTerminalInProject: (String) -> Unit,
     onSaveGitHubPat: (String) -> Unit,
     onSignOutGitHub: () -> Unit,
@@ -315,6 +316,9 @@ fun ProjectBottomSheet(
     var page by remember { mutableStateOf(ProjectSheetPage.MAIN) }
     var search by remember { mutableStateOf("") }
     var newFolderName by remember { mutableStateOf("") }
+    var newRepoName by remember { mutableStateOf("") }
+    var newRepoDesc by remember { mutableStateOf("") }
+    var newRepoPrivate by remember { mutableStateOf(true) }
     var patInput by remember { mutableStateOf("") }
     var clientIdInput by remember(githubOAuthClientId) { mutableStateOf(githubOAuthClientId) }
 
@@ -397,6 +401,15 @@ fun ProjectBottomSheet(
                                 title = "Empty project",
                                 subtitle = "Start fresh in a new folder",
                                 onClick = { page = ProjectSheetPage.NEW_EMPTY }
+                            )
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
+                            SheetActionRow(
+                                iconRes = R.drawable.ic_add_box,
+                                title = "Create GitHub repo...",
+                                subtitle = if (isGitHubAuthorized) "Create via GitHub API & clone locally" else "Authorize GitHub first",
+                                onClick = {
+                                    page = if (isGitHubAuthorized) ProjectSheetPage.NEW_GITHUB_REPO else ProjectSheetPage.GITHUB_AUTH
+                                }
                             )
                             Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
                             SheetActionRow(
@@ -544,6 +557,53 @@ fun ProjectBottomSheet(
                         onClick = {
                             onCreateEmptyProject(newFolderName.trim())
                             onDismiss()
+                        },
+                        height = 48.dp
+                    )
+                }
+
+                ProjectSheetPage.NEW_GITHUB_REPO -> {
+                    SheetBackHeader(title = "New GitHub Repo", onBack = { page = ProjectSheetPage.MAIN }, onClose = onDismiss)
+                    Text(
+                        text = "Creates a real repository on GitHub (POST /user/repos) and clones it locally.",
+                        color = c.textMuted,
+                        fontSize = 12.5.sp
+                    )
+                    SheetTextInput(
+                        value = newRepoName,
+                        placeholder = "my-new-repo",
+                        onValueChange = { newRepoName = it }
+                    )
+                    SheetTextInput(
+                        value = newRepoDesc,
+                        placeholder = "Optional description",
+                        onValueChange = { newRepoDesc = it }
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(true to "Private", false to "Public").forEach { (isPriv, lbl) ->
+                            val selected = newRepoPrivate == isPriv
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) c.ctaFill.copy(alpha = 0.4f) else c.chip,
+                                border = BorderStroke(1.dp, if (selected) c.accent else c.border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { newRepoPrivate = isPriv }
+                            ) {
+                                Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                                    Text(lbl, color = if (selected) c.textPrimary else c.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+                    SapphirePillButton(
+                        text = if (cloningRepoFullName != null) "Creating & Cloning..." else "Create & Open Repo",
+                        enabled = newRepoName.isNotBlank() && cloningRepoFullName == null,
+                        onClick = {
+                            onCreateGitHubRepoProject(newRepoName.trim(), newRepoDesc.trim(), newRepoPrivate)
                         },
                         height = 48.dp
                     )

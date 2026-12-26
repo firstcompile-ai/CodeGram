@@ -111,52 +111,7 @@ fun SettingsScreen(
                     .padding(horizontal = 18.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                // Account Card + Clean Logout / Switch Account
-                SettingsSection(title = "ACCOUNT") {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 15.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = profileDisplayName?.takeIf { it.isNotBlank() } ?: activeAgentId.displayName,
-                            color = c.textPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        val authSummary = buildString {
-                            append(if (activeInstalled != null) "Agent: ${activeAgentId.shortHeader} (${activeInstalled.authStatus.value})" else "Agent not installed")
-                            append(" · ")
-                            append(if (isGitHubAuthorized) "GitHub connected" else "GitHub disconnected")
-                        }
-                        Text(authSummary, color = c.textMuted, fontSize = 12.5.sp)
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = c.danger.copy(alpha = 0.1f),
-                            border = BorderStroke(1.dp, c.danger.copy(alpha = 0.45f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .pressScaleAnimation(pressedScale = 0.98f)
-                                .clickable(onClick = onSignOut)
-                        ) {
-                            Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "Clean Logout / Switch Account",
-                                    color = c.danger,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                        Text(
-                            text = "Clears only auth tokens; preserves all projects, cloned repos, and chats.",
-                            color = c.textMuted,
-                            fontSize = 11.5.sp
-                        )
-                    }
-                }
-
-                // Grouped Navigation Cards (clean, zero duplicates)
+                // Grouped Navigation Cards (Account card removed per user request)
                 SettingsSection(title = "WORKSPACE & PREFERENCES") {
                     SettingsNavRow(R.drawable.ic_sparkle, "Usage", "Real local context, disk & token metrics", onClick = onOpenUsage)
                     SettingsDivider()
@@ -202,17 +157,6 @@ fun SettingsScreen(
                         subtitle = if (isIgnoringBatteryOpt) "Unrestricted background allowed" else "Allow unrestricted background",
                         onClick = onRequestBatteryExemption
                     )
-                    SettingsDivider()
-                    SettingsNavRow(
-                        iconRes = R.drawable.ic_copy,
-                        title = "Copy Crash Log",
-                        subtitle = if (hasCrashLog) "Masked crash trace available" else "No crash log recorded",
-                        onClick = onCopyCrashLog
-                    )
-                    SettingsDivider()
-                    SettingsNavRow(R.drawable.ic_archive, "Export Local Backup (.json)", "Chats, rules & settings (secrets excluded)", onClick = onExportBackup)
-                    SettingsDivider()
-                    SettingsNavRow(R.drawable.ic_folder, "Import Local Backup (.json)", "Restore offline history safely", onClick = onImportBackup)
                 }
 
                 // Version Card

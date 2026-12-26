@@ -1,8 +1,10 @@
 package com.codegram.android.pty
 
+import com.codegram.android.agents.CodingAgentSystemPromptEngine
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentModelDiscoveryParser
 import com.codegram.android.data.ApprovalPolicy
+import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.StepStatus
@@ -28,6 +30,13 @@ sealed interface AgentEvent {
     data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
     data class Stopped(val sessionId: String, val killed: Boolean) : AgentEvent
     data class UndoResult(val ok: Boolean, val message: String) : AgentEvent
+    data class McpProbeResult(
+        val requestId: String,
+        val name: String,
+        val ok: Boolean,
+        val tools: List<String>,
+        val message: String
+    ) : AgentEvent
     data class ModelsDiscovered(
         val agentId: AgentId,
         val models: List<ModelOption>,
@@ -141,7 +150,10 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return
         when (obj.optString("type")) {
             "ready" -> _events.emit(AgentEvent.Ready)
-            "token" -> _events.emit(AgentEvent.Token(obj.optString("text", "")))
+            "token" -> {
+                val clean = CodingAgentSystemPromptEngine.sanitizeAssistantOutput(obj.optString("text", ""))
+                if (clean.isNotEmpty()) _events.emit(AgentEvent.Token(clean))
+            }
             "tool_step" -> {
                 val status = when (obj.optString("status")) {
                     "running" -> StepStatus.RUNNING
@@ -230,6 +242,19 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     )
                 )
             }
+            "mcp_probe" -> {
+                val toolsArr = obj.optJSONArray("tools")
+                val toolsList = if (toolsArr != null) List(toolsArr.length()) { i -> toolsArr.optString(i) }.filter { it.isNotBlank() } else emptyList()
+                _events.emit(
+                    AgentEvent.McpProbeResult(
+                        requestId = obj.optString("request_id"),
+                        name = obj.optString("name"),
+                        ok = obj.optBoolean("ok", false),
+                        tools = toolsList,
+                        message = obj.optString("message", "")
+                    )
+                )
+            }
             "error" -> {
                 _events.emit(AgentEvent.Error(obj.optString("message", "Unknown agent error")))
             }
@@ -245,9 +270,24 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         policy: ApprovalPolicy,
         modelId: String = "",
         effort: String = "",
+        systemPrompt: String = "",
+        attachments: List<ChatAttachment> = emptyList(),
         extraEnv: Map<String, String> = emptyMap()
     ) {
-        ensureStarted(extraEnv)
+        val mergedEnv = extraEnv.toMutableMap().apply { put("PYTHONUNBUFFERED", "1") }
+        ensureStarted(mergedEnv)
+        val attArr = org.json.JSONArray()
+        attachments.forEach { att ->
+            attArr.put(
+                JSONObject()
+                    .put("id", att.id)
+                    .put("display_name", att.displayName)
+                    .put("guest_path", att.guestPath)
+                    .put("is_image", att.isImage)
+                    .put("size_bytes", att.sizeBytes)
+                    .put("mime_type", att.mimeType)
+            )
+        }
         val payload = JSONObject()
             .put("type", "chat")
             .put("session_id", sessionId)
@@ -258,7 +298,31 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("approval_policy", policy.value)
             .put("model_id", modelId)
             .put("effort", effort)
+            .put("system_prompt", systemPrompt)
+            .put("attachments", attArr)
         writeJson(payload)
+    }
+
+    fun probeMcpServer(
+        requestId: String,
+        name: String,
+        transport: String,
+        commandOrUrl: String,
+        args: List<String> = emptyList(),
+        env: Map<String, String> = emptyMap(),
+        extraEnv: Map<String, String> = emptyMap()
+    ) {
+        ensureStarted(extraEnv.toMutableMap().apply { put("PYTHONUNBUFFERED", "1") })
+        writeJson(
+            JSONObject()
+                .put("type", "probe_mcp")
+                .put("request_id", requestId)
+                .put("name", name)
+                .put("transport", transport)
+                .put("command", commandOrUrl)
+                .put("args", org.json.JSONArray(args))
+                .put("env", JSONObject(env))
+        )
     }
 
     fun discoverModels(agentId: AgentId, extraEnv: Map<String, String> = emptyMap()) {

@@ -3,6 +3,7 @@ package com.codegram.android
 import android.app.Application
 import android.net.Uri
 import com.codegram.android.agents.AgentRegistry
+import com.codegram.android.agents.CodingAgentSystemPromptEngine
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
@@ -111,6 +112,9 @@ class CodeGramApp : Application() {
 
     private val _usageUpdatedTick = MutableStateFlow(0L)
     val usageUpdatedTick: StateFlow<Long> = _usageUpdatedTick.asStateFlow()
+
+    private val _mcpProbeStatus = MutableStateFlow<Pair<String, String>?>(null)
+    val mcpProbeStatus: StateFlow<Pair<String, String>?> = _mcpProbeStatus.asStateFlow()
 
     @Volatile
     private var turnReceivedUsageEvent: Boolean = false
@@ -377,6 +381,15 @@ class CodeGramApp : Application() {
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
                     is AgentEvent.Stopped -> finalizeAssistantTurn("", "User cancelled agent execution.", wasStopped = true)
                     is AgentEvent.UndoResult -> _runtimeToast.value = event.message
+                    is AgentEvent.McpProbeResult -> {
+                        val statusText = if (event.ok) {
+                            if (event.tools.isNotEmpty()) "OK: ${event.tools.joinToString(", ")}" else event.message.ifBlank { "Connected" }
+                        } else {
+                            "Error: ${event.message}"
+                        }
+                        _mcpProbeStatus.value = event.name to statusText
+                        _runtimeToast.value = "${event.name}: $statusText".take(90)
+                    }
                     is AgentEvent.ModelsDiscovered -> {
                         if (event.models.isNotEmpty()) {
                             settings.setCachedModels(event.agentId, AgentModelDiscoveryParser.serializeModels(event.models))
@@ -436,10 +449,9 @@ class CodeGramApp : Application() {
         ForegroundRuntimeService.start(this, acquireWakeLock = true)
         currentCodingAgentId = agentId
 
-        val fullPrompt = if (attachments.isNotEmpty()) {
-            val refs = attachments.joinToString("\n") { "- Attached file: ${it.guestPath}" }
-            if (trimmed.isNotEmpty()) "$trimmed\n\n$refs" else "Please inspect the attached file(s):\n$refs"
-        } else trimmed
+        val cleanPromptText = trimmed.ifBlank {
+            if (attachments.any { it.isImage }) "Inspect the attached image(s)." else "Inspect the attached file(s)."
+        }
 
         val now = System.currentTimeMillis()
         val workspace = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
@@ -452,7 +464,7 @@ class CodeGramApp : Application() {
             id = userMsgId,
             conversationId = convId,
             role = "user",
-            content = fullPrompt,
+            content = cleanPromptText,
             createdAt = now
         )
         val assistantMsg = ChatMessage(
@@ -468,7 +480,7 @@ class CodeGramApp : Application() {
         val selectedEffort = settings.selectedEffortLevel
         currentCodingAgentId = agentId
         currentTurnModelId = selectedModel
-        currentTurnPromptChars = fullPrompt.length
+        currentTurnPromptChars = cleanPromptText.length
         turnReceivedUsageEvent = false
 
         _activeConversationId.value = convId
@@ -511,15 +523,23 @@ class CodeGramApp : Application() {
                 body = convTitle,
                 percent = 0
             )
+            val systemPrompt = CodingAgentSystemPromptEngine.buildSystemPrompt(
+                agentId = agentId,
+                workspacePath = workspace,
+                activeBranch = "main",
+                hasAllFilesAccess = prootLauncher.hasAllFilesAccess()
+            )
             stdioAgentBridge.sendChat(
                 sessionId = convId,
                 agentId = agentId,
                 workspace = workspace,
-                prompt = fullPrompt,
+                prompt = cleanPromptText,
                 turnId = turnId,
                 policy = settings.approvalPolicy,
                 modelId = selectedModel,
                 effort = selectedEffort.name.lowercase(),
+                systemPrompt = systemPrompt,
+                attachments = attachments,
                 extraEnv = buildAgentEnv()
             )
         }
@@ -697,12 +717,16 @@ class CodeGramApp : Application() {
             contentResolver.openInputStream(uri)?.use { input ->
                 destFile.outputStream().use { output -> input.copyTo(output) }
             } ?: return null
+            val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
             val guestBase = activeGuest.trimEnd('/')
             ChatAttachment(
                 id = UUID.randomUUID().toString(),
                 displayName = safeName,
                 guestPath = "$guestBase/.codegram_attachments/$safeName",
-                isImage = isImage
+                isImage = isImage,
+                sizeBytes = destFile.length(),
+                hostPath = destFile.absolutePath,
+                mimeType = mime
             )
         }.getOrNull()
     }

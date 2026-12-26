@@ -323,28 +323,37 @@ fun GitCiBottomSheet(
 }
 
 /**
- * MCP & AGENTS.md Bottom Sheet (Drawer -> "MCP & AGENTS.md"):
- *   - Tab 1: AGENTS.md real reader/creator/monospace editor + Save (spinner -> "Saved")
- *   - Tab 2: Local MCP JSON config toggles — STRICTLY ZERO GitHub MCP.
+ * Real MCP Servers Bottom Sheet (Drawer -> "MCP Servers"):
+ *   - Supports stdio (command, args, env) and sse / streamable-http (URL, headers).
+ *   - Persists directly into real CLI MCP JSON config inside PRoot Auth Vault.
+ *   - Real "Test" probe executes MCP initialize + tools/list inside PRoot.
+ *   - STRICTLY ZERO AGENTS.md tab, ZERO GitHub MCP.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun McpAgentsBottomSheet(
-    agentsMdExists: Boolean,
-    agentsMdContent: String,
-    isSavingAgentsMd: Boolean,
-    agentsMdSavedFlash: Boolean,
+    agentsMdExists: Boolean = false,
+    agentsMdContent: String = "",
+    isSavingAgentsMd: Boolean = false,
+    agentsMdSavedFlash: Boolean = false,
     mcpServers: List<McpServerEntry>,
     mcpConfigPath: String,
-    onCreateAgentsMd: () -> Unit,
-    onSaveAgentsMd: (String) -> Unit,
+    mcpProbeStatuses: Map<String, String> = emptyMap(),
+    onCreateAgentsMd: () -> Unit = {},
+    onSaveAgentsMd: (String) -> Unit = {},
     onToggleMcpServer: (McpServerEntry, Boolean) -> Unit,
+    onAddOrUpdateMcpServer: (McpServerEntry) -> Unit = {},
+    onDeleteMcpServer: (McpServerEntry) -> Unit = {},
+    onTestMcpServer: (McpServerEntry) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var editorText by remember(agentsMdContent) { mutableStateOf(agentsMdContent) }
+    var showForm by remember { mutableStateOf(false) }
+    var editingName by remember { mutableStateOf("") }
+    var transport by remember { mutableStateOf("stdio") }
+    var commandOrUrl by remember { mutableStateOf("") }
+    var argsText by remember { mutableStateOf("") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -358,164 +367,153 @@ fun McpAgentsBottomSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 18.dp)
-                .padding(bottom = 24.dp),
+                .padding(bottom = 24.dp)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             SheetHeaderRow(
-                title = "MCP & AGENTS.md",
-                subtitle = if (selectedTab == 0) "Workspace agent instructions" else "Local CLI MCP servers",
+                title = "MCP Servers",
+                subtitle = if (mcpConfigPath.isNotBlank()) mcpConfigPath else "Real stdio & HTTP/SSE servers",
                 onClose = onDismiss
             )
 
-            // Segmented Tabs: AGENTS.md | Local MCP
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(c.chip, RoundedCornerShape(22.dp))
-                    .border(1.dp, c.border, RoundedCornerShape(22.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf("AGENTS.md", "Local MCP").forEachIndexed { idx, label ->
-                    val active = idx == selectedTab
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (active) c.ctaFill.copy(alpha = 0.5f) else Color.Transparent,
-                        border = if (active) BorderStroke(1.dp, c.accent) else null,
-                        modifier = Modifier
-                            .weight(1f)
-                            .pressScaleAnimation(pressedScale = 0.96f)
-                            .clickable { selectedTab = idx }
+            if (showForm) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.card,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (active) c.textPrimary else c.textMuted,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (selectedTab == 0) {
-                if (!agentsMdExists) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = c.card,
-                        border = BorderStroke(1.dp, c.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text("No AGENTS.md found", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "Create AGENTS.md in the active workspace root to guide coding agents on repo rules, commands, and conventions.",
-                                color = c.textMuted,
-                                fontSize = 12.5.sp
-                            )
-                            SapphirePillButton(text = "Create AGENTS.md", onClick = onCreateAgentsMd, height = 44.dp)
-                        }
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 180.dp, max = 300.dp)
-                            .background(c.diffBg, RoundedCornerShape(12.dp))
-                            .border(1.dp, c.border, RoundedCornerShape(12.dp))
-                            .padding(12.dp)
-                    ) {
-                        BasicTextField(
-                            value = editorText,
-                            onValueChange = { editorText = it },
-                            textStyle = TextStyle(
-                                color = c.textPrimary,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.5.sp,
-                                lineHeight = 18.sp
-                            ),
-                            cursorBrush = SolidColor(c.accent),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(24.dp),
-                        color = if (agentsMdSavedFlash) c.success.copy(alpha = 0.25f) else c.ctaFill,
-                        border = BorderStroke(1.dp, if (agentsMdSavedFlash) c.success else c.accent.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .pressScaleAnimation(enabled = !isSavingAgentsMd)
-                            .clickable(enabled = !isSavingAgentsMd) { onSaveAgentsMd(editorText) }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            when {
-                                isSavingAgentsMd -> CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
-                                agentsMdSavedFlash -> Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CodeGramSvgIcon(R.drawable.ic_check, null, size = 16.dp, tint = c.success)
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Saved", color = c.success, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Add / Edit MCP Server", color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("stdio", "streamable-http", "sse").forEach { mode ->
+                                val active = transport == mode
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (active) c.ctaFill.copy(alpha = 0.45f) else c.chip,
+                                    border = BorderStroke(1.dp, if (active) c.accent else c.border),
+                                    modifier = Modifier.clickable { transport = mode }
+                                ) {
+                                    Text(
+                                        mode,
+                                        color = if (active) c.textPrimary else c.textMuted,
+                                        fontSize = 11.5.sp,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
                                 }
-                                else -> Text("Save AGENTS.md", color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        SheetTextInput(value = editingName, placeholder = "Server name (e.g. filesystem)", onValueChange = { editingName = it })
+                        SheetTextInput(
+                            value = commandOrUrl,
+                            placeholder = if (transport == "stdio") "Command (e.g. npx or python3)" else "https://example.com/mcp",
+                            onValueChange = { commandOrUrl = it }
+                        )
+                        if (transport == "stdio") {
+                            SheetTextInput(value = argsText, placeholder = "Args (space-separated)", onValueChange = { argsText = it })
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = c.chip,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clickable { showForm = false }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("Cancel", color = c.textPrimary, fontSize = 13.5.sp)
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = c.ctaFill,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clickable(enabled = editingName.isNotBlank() && commandOrUrl.isNotBlank()) {
+                                        val entry = McpServerEntry(
+                                            name = editingName.trim(),
+                                            command = commandOrUrl.trim(),
+                                            enabled = true,
+                                            configPath = mcpConfigPath.ifBlank { "/root/.agy/mcp.json" },
+                                            transport = transport,
+                                            args = argsText.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                                        )
+                                        onAddOrUpdateMcpServer(entry)
+                                        editingName = ""
+                                        commandOrUrl = ""
+                                        argsText = ""
+                                        showForm = false
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("Save", color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
                     }
                 }
             } else {
-                Text(
-                    text = if (mcpConfigPath.isNotBlank()) "Config: $mcpConfigPath" else "No local MCP JSON config detected in scoped vault paths.",
-                    color = c.textMuted,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace
+                SapphirePillButton(
+                    text = "Add MCP Server",
+                    leadingIcon = R.drawable.ic_plus,
+                    onClick = {
+                        editingName = ""
+                        commandOrUrl = ""
+                        argsText = ""
+                        transport = "stdio"
+                        showForm = true
+                    },
+                    height = 44.dp
                 )
-                if (mcpServers.isEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = c.card,
-                        border = BorderStroke(1.dp, c.border),
-                        modifier = Modifier.fillMaxWidth()
+            }
+
+            if (mcpServers.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.card,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "No MCP servers configured yet. Tap Add MCP Server to configure real stdio or HTTP/SSE tools.",
+                        color = c.textMuted,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.card,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState())
                     ) {
-                        Text(
-                            text = "No local MCP servers configured yet. Add local servers to your CLI config inside /root/.claude or /root/.config. GitHub MCP is intentionally excluded.",
-                            color = c.textMuted,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = c.card,
-                        border = BorderStroke(1.dp, c.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 300.dp)
-                                .verticalScroll(rememberScrollState())
-                        ) {
-                            mcpServers.forEachIndexed { idx, server ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                        mcpServers.forEachIndexed { idx, server ->
+                            val probeStatus = mcpProbeStatuses[server.name]
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(server.name, color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                         Text(
-                                            server.command.ifBlank { "local server" },
+                                            text = "${server.transport} · ${server.command}${if (server.args.isNotEmpty()) " " + server.args.joinToString(" ") else ""}",
                                             color = c.textMuted,
                                             fontSize = 11.5.sp,
                                             fontFamily = FontFamily.Monospace,
@@ -528,9 +526,48 @@ fun McpAgentsBottomSheet(
                                         onCheckedChange = { checked -> onToggleMcpServer(server, checked) }
                                     )
                                 }
-                                if (idx < mcpServers.lastIndex) {
-                                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Test / List Tools",
+                                        color = c.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.clickable { onTestMcpServer(server) }
+                                    )
+                                    Text(
+                                        "Edit",
+                                        color = c.textPrimary,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.clickable {
+                                            editingName = server.name
+                                            commandOrUrl = server.command
+                                            transport = server.transport
+                                            argsText = server.args.joinToString(" ")
+                                            showForm = true
+                                        }
+                                    )
+                                    Text(
+                                        "Delete",
+                                        color = c.danger,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.clickable { onDeleteMcpServer(server) }
+                                    )
                                 }
+                                if (!probeStatus.isNullOrBlank()) {
+                                    Text(
+                                        text = probeStatus,
+                                        color = if (probeStatus.startsWith("Error")) c.danger else c.success,
+                                        fontSize = 11.5.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                            if (idx < mcpServers.lastIndex) {
+                                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
                             }
                         }
                     }

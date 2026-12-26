@@ -58,6 +58,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -154,7 +156,9 @@ fun ChatScreen(
     onSendPrompt: (String) -> Unit,
     onStop: () -> Unit,
     onUndo: (ChatMessage) -> Unit,
-    onDismissToast: () -> Unit
+    onDismissToast: () -> Unit,
+    onSelectAgent: (AgentId) -> Unit = {},
+    liveContextPercent: Int = 0
 ) {
     val c = CodeGramThemeTokens.colors
     val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
@@ -166,11 +170,14 @@ fun ChatScreen(
     var showActionsSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showProjectPillPopup by remember { mutableStateOf(false) }
+    var showProviderMenu by remember { mutableStateOf(false) }
+    var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var overflowExpanded by remember { mutableStateOf(false) }
     var userScrolledUp by remember { mutableStateOf(false) }
     val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
 
-    val contextPercent = remember(messages) { ContextEstimator.estimatePercent(messages) }
+    val estimatedCtx = remember(messages) { ContextEstimator.estimatePercent(messages) }
+    val contextPercent = maxOf(estimatedCtx, liveContextPercent).coerceIn(0, 100)
     val contextWarning = ContextEstimator.shouldShowCompactWarning(contextPercent)
     val totalChangedFilesCount = remember(messages) { messages.flatMap { it.diffs }.map { it.file }.distinct().size }
     val checklistItems = remember(messages.lastOrNull()?.content) {
@@ -208,7 +215,7 @@ fun ChatScreen(
                     .navigationBarsPadding()
                     .imePadding()
             ) {
-                // Clean Top App Bar (ZERO fake "CG" badge, ZERO truncation)
+                // Clean Top App Bar (ZERO fake "CG" badge, interactive Provider Switcher)
                 if (!isActiveConversation) {
                     Row(
                         modifier = Modifier
@@ -220,20 +227,80 @@ fun ChatScreen(
                             CodeGramSvgIcon(R.drawable.ic_menu, "Open menu", size = 24.dp, tint = c.textPrimary)
                         }
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = buildAnnotatedString {
-                                withStyle(SpanStyle(color = c.textPrimary, fontWeight = FontWeight.SemiBold)) {
-                                    append("CodeGram  ")
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "CodeGram",
+                                color = c.textPrimary,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = c.chip,
+                                    border = BorderStroke(1.dp, c.border),
+                                    modifier = Modifier
+                                        .pressScaleAnimation(pressedScale = 0.95f)
+                                        .clickable { showProviderMenu = true }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = activeAgentId.shortHeader,
+                                            color = c.textPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_chevron_down,
+                                            contentDescription = "Switch provider",
+                                            size = 13.dp,
+                                            tint = c.textMuted
+                                        )
+                                    }
                                 }
-                                withStyle(SpanStyle(color = c.textMuted, fontWeight = FontWeight.Normal)) {
-                                    append(activeAgentId.shortHeader)
+                                DropdownMenu(
+                                    expanded = showProviderMenu,
+                                    onDismissRequest = { showProviderMenu = false },
+                                    containerColor = if (c.isDark) Color(0xFF181A20) else c.card
+                                ) {
+                                    AgentId.entries.forEach { agent ->
+                                        val selected = agent == activeAgentId
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = agent.displayName,
+                                                        color = if (selected) c.accent else c.textPrimary,
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        fontSize = 14.sp
+                                                    )
+                                                    if (selected) {
+                                                        CodeGramSvgIcon(R.drawable.ic_check, null, size = 15.dp, tint = c.accent)
+                                                    }
+                                                }
+                                            },
+                                            onClick = {
+                                                showProviderMenu = false
+                                                onSelectAgent(agent)
+                                            }
+                                        )
+                                    }
                                 }
-                            },
-                            fontSize = 18.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
+                            }
+                        }
                         IconButton(onClick = onNewChat) {
                             CodeGramSvgIcon(R.drawable.ic_new_chat, "New chat", size = 22.dp, tint = c.textPrimary)
                         }
@@ -245,8 +312,9 @@ fun ChatScreen(
                             .padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = onOpenDrawer) {
-                            CodeGramSvgIcon(R.drawable.ic_back, "Conversations", size = 22.dp, tint = c.textPrimary)
+                        // Back arrow navigates straight to Home / New Chat (never opens Drawer).
+                        IconButton(onClick = onNewChat) {
+                            CodeGramSvgIcon(R.drawable.ic_back, "Back to Home", size = 22.dp, tint = c.textPrimary)
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -379,7 +447,7 @@ fun ChatScreen(
                     )
                 }
 
-                // Removable attachment preview chips
+                // Removable attachment preview strip (real image thumbnail + file chip + tap-to-preview)
                 if (attachments.isNotEmpty()) {
                     Row(
                         modifier = Modifier
@@ -389,36 +457,76 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         attachments.forEach { att ->
+                            val thumbBmp = remember(att.hostPath) {
+                                if (att.isImage && att.hostPath.isNotBlank()) {
+                                    runCatching {
+                                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
+                                        android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
+                                    }.getOrNull()
+                                } else null
+                            }
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = c.card,
-                                border = BorderStroke(1.dp, c.borderStrong)
+                                border = BorderStroke(1.dp, c.borderStrong),
+                                modifier = Modifier.clickable {
+                                    if (att.isImage) previewImageAttachment = att else onOpenFilePreview(att.guestPath)
+                                }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                                    modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    CodeGramSvgIcon(
-                                        resId = if (att.isImage) R.drawable.ic_image_attach else R.drawable.ic_file_code,
-                                        contentDescription = null,
-                                        size = 14.dp,
-                                        tint = c.accent
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = att.displayName,
-                                        color = c.textPrimary,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    if (thumbBmp != null) {
+                                        Image(
+                                            bitmap = thumbBmp,
+                                            contentDescription = att.displayName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(c.chip),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CodeGramSvgIcon(
+                                                resId = if (att.isImage) R.drawable.ic_photo else R.drawable.ic_file_code,
+                                                contentDescription = null,
+                                                size = 16.dp,
+                                                tint = c.accent
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column {
+                                        Text(
+                                            text = att.displayName,
+                                            color = c.textPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 130.dp)
+                                        )
+                                        val sizeTxt = att.formattedSize()
+                                        if (sizeTxt.isNotBlank()) {
+                                            Text(text = sizeTxt, color = c.textMuted, fontSize = 10.sp)
+                                        }
+                                    }
                                     Spacer(modifier = Modifier.width(6.dp))
                                     CodeGramSvgIcon(
                                         resId = R.drawable.ic_close,
                                         contentDescription = "Remove attachment",
-                                        size = 14.dp,
+                                        size = 15.dp,
                                         tint = c.textMuted,
-                                        modifier = Modifier.clickable { onRemoveAttachment(att.id) }
+                                        modifier = Modifier
+                                            .clickable { onRemoveAttachment(att.id) }
+                                            .padding(2.dp)
                                     )
                                 }
                             }
@@ -603,17 +711,27 @@ fun ChatScreen(
 
                             Spacer(modifier = Modifier.width(6.dp))
 
-                            // Circular Send -> Stop animated morph button
+                            // Circular Send -> Stop animated morph button (muted when composer empty)
+                            val canSend = draftText.isNotBlank() || attachments.isNotEmpty()
+                            val sendBg = when {
+                                isGenerating -> c.danger
+                                canSend -> c.ctaFill
+                                else -> c.chip
+                            }
+                            val sendTint = when {
+                                isGenerating || canSend -> Color.White
+                                else -> c.textMuted
+                            }
                             Box(
                                 modifier = Modifier
                                     .size(36.dp)
-                                    .pressScaleAnimation()
+                                    .pressScaleAnimation(enabled = isGenerating || canSend)
                                     .clip(CircleShape)
-                                    .background(if (isGenerating) c.danger else c.ctaFill)
-                                    .clickable {
+                                    .background(sendBg)
+                                    .clickable(enabled = isGenerating || canSend) {
                                         if (isGenerating) {
                                             onStop()
-                                        } else if (draftText.isNotBlank() || attachments.isNotEmpty()) {
+                                        } else if (canSend) {
                                             val toSend = draftText
                                             onDraftChange("")
                                             onSendPrompt(toSend)
@@ -630,7 +748,7 @@ fun ChatScreen(
                                         resId = if (running) R.drawable.ic_stop_square else R.drawable.ic_send_up,
                                         contentDescription = if (running) "Stop" else "Send",
                                         size = 18.dp,
-                                        tint = Color.White
+                                        tint = sendTint
                                     )
                                 }
                             }
@@ -664,6 +782,39 @@ fun ChatScreen(
                 onAttachUrl = onAttachBrowserUrl,
                 onDismiss = { showBrowserDialog = false }
             )
+        }
+
+        previewImageAttachment?.let { att ->
+            androidx.compose.ui.window.Dialog(onDismissRequest = { previewImageAttachment = null }) {
+                val fullBmp = remember(att.hostPath) {
+                    runCatching { android.graphics.BitmapFactory.decodeFile(att.hostPath)?.asImageBitmap() }.getOrNull()
+                }
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color.Black,
+                    border = BorderStroke(1.dp, c.borderStrong),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(att.displayName, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { previewImageAttachment = null }) {
+                                CodeGramSvgIcon(R.drawable.ic_close, "Close preview", size = 18.dp, tint = Color.White)
+                            }
+                        }
+                        if (fullBmp != null) {
+                            Image(
+                                bitmap = fullBmp,
+                                contentDescription = att.displayName,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                            )
+                        } else {
+                            Text("Preview unavailable", color = c.textMuted, fontSize = 13.sp, modifier = Modifier.padding(24.dp))
+                        }
+                    }
+                }
+            }
         }
 
         if (showMentionsSheet) {

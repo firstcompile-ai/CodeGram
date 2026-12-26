@@ -283,7 +283,7 @@ fun NavigationDrawerContent(
                     )
                     DrawerToolItem(
                         iconRes = R.drawable.ic_plugin_puzzle,
-                        label = "MCP & AGENTS.md",
+                        label = "MCP Servers",
                         onClick = { onNavigate(AppScreen.MCP_PLUGINS) }
                     )
                     DrawerToolItem(

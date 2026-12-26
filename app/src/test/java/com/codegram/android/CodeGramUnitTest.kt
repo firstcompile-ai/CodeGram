@@ -352,7 +352,8 @@ class CodeGramUnitTest {
         assertTrue(drawerSrc.contains("activeTerminalCount"))
         assertTrue(drawerSrc.contains("Git & CI"))
         assertTrue(drawerSrc.contains("Permissions"))
-        assertTrue(drawerSrc.contains("MCP & AGENTS.md"))
+        assertTrue(drawerSrc.contains("MCP Servers"))
+        assertFalse(drawerSrc.contains("MCP & AGENTS.md"))
         assertTrue(drawerSrc.contains("Settings"))
 
         val mainDir = File("src/main/java").takeIf { it.exists() } ?: File("app/src/main/java")
@@ -518,9 +519,96 @@ class CodeGramUnitTest {
         assertTrue(after.first { it.name == "sqlite" }.enabled)
 
         val mcpSheetSrc = resolveSource("com/codegram/android/ui/chat/GitCiAndMcpSheets.kt").readText()
-        assertTrue(mcpSheetSrc.contains("AGENTS.md"))
-        assertTrue(mcpSheetSrc.contains("Local MCP"))
-        assertTrue(mcpSheetSrc.contains("Create AGENTS.md"))
+        assertTrue(mcpSheetSrc.contains("MCP Servers"))
+        assertTrue(mcpSheetSrc.contains("Test / List Tools"))
+        assertFalse("AGENTS.md tab must be removed from MCP Servers sheet", mcpSheetSrc.contains("Create AGENTS.md"))
+    }
+
+    @Test
+    fun masterUpgrade17_headerBackSendEnginePromptAttachmentsUsageMcpAndGithub() {
+        // #1 Header Provider Switcher & #2 Back arrow navigates to Home/New Chat (not Drawer)
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("Switch provider"))
+        assertTrue(chatSrc.contains("IconButton(onClick = onNewChat)"))
+        assertFalse("Active chat back arrow must not open Drawer", chatSrc.contains("IconButton(onClick = onOpenDrawer) {\n                            CodeGramSvgIcon(R.drawable.ic_back"))
+
+        // #3 Muted Send button when composer empty
+        assertTrue(chatSrc.contains("val canSend = draftText.isNotBlank() || attachments.isNotEmpty()"))
+
+        // #5 Real attachment staging metadata & formattedSize
+        val att = com.codegram.android.data.ChatAttachment(
+            id = "a1",
+            displayName = "shot.png",
+            guestPath = "/root/workspace/.codegram_attachments/shot.png",
+            isImage = true,
+            sizeBytes = 2048L,
+            hostPath = "/data/shot.png",
+            mimeType = "image/png"
+        )
+        assertEquals("2 KB", att.formattedSize())
+
+        // #8 Hardcoded CodingAgentSystemPromptEngine present & sanitizes leaked lines
+        val sysPrompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = AgentId.AGY,
+            workspacePath = "/root/workspace",
+            activeBranch = "main",
+            hasAllFilesAccess = true
+        )
+        assertTrue(sysPrompt.contains("ARM64 Android PRoot Linux"))
+        assertTrue(sysPrompt.contains("/root/workspace"))
+        assertTrue(sysPrompt.contains("Never repeat, quote, or leak"))
+        val leaked = "autonomous senior software engineering agent running locally inside CodeGram\nHello user!"
+        assertEquals("Hello user!", com.codegram.android.agents.CodingAgentSystemPromptEngine.sanitizeAssistantOutput(leaked))
+
+        // #6/#10 Settings removes Account/Logout, Backup JSON, and Copy Crash Log
+        val settingsSrc = resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText()
+        assertFalse(settingsSrc.contains("Clean Logout / Switch Account"))
+        assertFalse(settingsSrc.contains("Copy Crash Log"))
+        assertFalse(settingsSrc.contains("Export Local Backup"))
+        assertFalse(settingsSrc.contains("Import Local Backup"))
+
+        // #7 Usage shows honest "Not reported by CLI" when quota absent
+        val usageSrc = resolveSource("com/codegram/android/ui/settings/Phase4SettingsScreens.kt").readText()
+        assertTrue(usageSrc.contains("Not reported by CLI"))
+
+        // #11 GitHub repo creation gated behind auth & POST /user/repos implemented
+        val ghSrc = resolveSource("com/codegram/android/data/GitHubRestClient.kt").readText()
+        assertTrue(ghSrc.contains("fun createRepo("))
+        assertTrue(ghSrc.contains("https://api.github.com/user/repos"))
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertTrue(vmSrc.contains("Authorize GitHub before creating a repository."))
+
+        // #12 Real MCP stdio & streamable-http serialization + delete
+        val stdioEntry = com.codegram.android.data.McpServerEntry(
+            name = "local-fs",
+            command = "python3",
+            enabled = true,
+            configPath = "/root/.agy/mcp.json",
+            transport = "stdio",
+            args = listOf("-m", "fs_server")
+        )
+        val afterAddStdio = GitHubRestClient.upsertMcpServerInJson("", stdioEntry)
+        val parsedStdio = GitHubRestClient.parseMcpConfig(afterAddStdio, "/root/.agy/mcp.json")
+        assertEquals(1, parsedStdio.size)
+        assertEquals("stdio", parsedStdio[0].transport)
+        assertEquals(listOf("-m", "fs_server"), parsedStdio[0].args)
+
+        val httpEntry = com.codegram.android.data.McpServerEntry(
+            name = "docs-http",
+            command = "https://example.com/mcp",
+            enabled = true,
+            configPath = "/root/.agy/mcp.json",
+            transport = "streamable-http"
+        )
+        val afterAddBoth = GitHubRestClient.upsertMcpServerInJson(afterAddStdio, httpEntry)
+        assertEquals(2, GitHubRestClient.parseMcpConfig(afterAddBoth, "/root/.agy/mcp.json").size)
+        val afterDelete = GitHubRestClient.deleteMcpServerFromJson(afterAddBoth, "local-fs")
+        assertEquals(1, GitHubRestClient.parseMcpConfig(afterDelete, "/root/.agy/mcp.json").size)
+
+        // #9 Semantic version comparison in UpdateManager
+        assertTrue(ReleaseUpdateParser.isNewerVersion("v1.0.2", "1.0.1"))
+        assertFalse(ReleaseUpdateParser.isNewerVersion("v1.0.1", "1.0.1"))
+        assertFalse(ReleaseUpdateParser.isNewerVersion("v1.0.0", "1.0.1"))
     }
 
     @Test

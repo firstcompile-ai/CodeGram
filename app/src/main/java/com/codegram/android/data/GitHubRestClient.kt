@@ -1,8 +1,10 @@
 package com.codegram.android.data
 
 import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -60,7 +62,11 @@ data class McpServerEntry(
     val name: String,
     val command: String,
     val enabled: Boolean,
-    val configPath: String
+    val configPath: String,
+    val transport: String = "stdio",
+    val args: List<String> = emptyList(),
+    val env: Map<String, String> = emptyMap(),
+    val headers: Map<String, String> = emptyMap()
 )
 
 /**
@@ -152,6 +158,53 @@ object GitHubRestClient {
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Failed to list repos (HTTP ${resp.code})")
             parseReposJson(body)
+        }
+    }
+
+    /** Creates a real GitHub repository via REST API (POST /user/repos). */
+    fun createRepo(
+        token: String,
+        name: String,
+        description: String = "",
+        isPrivate: Boolean = true
+    ): Result<GitHubRepo> = runCatching {
+        val cleanToken = token.trim()
+        require(cleanToken.isNotEmpty()) { "Authorize GitHub before creating a repository." }
+        val cleanName = name.trim().replace(Regex("[^A-Za-z0-9._-]"), "-")
+        require(cleanName.isNotEmpty()) { "Enter a valid repository name." }
+
+        val payload = JSONObject()
+            .put("name", cleanName)
+            .put("description", description.trim())
+            .put("private", isPrivate)
+            .put("auto_init", false)
+            .toString()
+
+        val reqBody = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
+        val req = Request.Builder()
+            .url("https://api.github.com/user/repos")
+            .header("Authorization", "Bearer $cleanToken")
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "CodeGram-Android")
+            .post(reqBody)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val msg = runCatching { JSONObject(body).optString("message") }.getOrDefault("")
+                error(msg.ifBlank { "GitHub returned HTTP ${resp.code}" })
+            }
+            val o = JSONObject(body)
+            val fullName = o.optString("full_name")
+            GitHubRepo(
+                id = o.optLong("id", 0L),
+                name = o.optString("name", cleanName),
+                fullName = fullName,
+                defaultBranch = o.optString("default_branch", "main").ifBlank { "main" },
+                isPrivate = o.optBoolean("private", isPrivate),
+                cloneUrl = o.optString("clone_url", "https://github.com/$fullName.git"),
+                updatedAt = o.optString("updated_at", "")
+            )
         }
     }
 
@@ -286,13 +339,80 @@ object GitHubRestClient {
                 val name = keys.next()
                 if (name.lowercase().contains("github")) continue
                 val obj = servers.optJSONObject(name) ?: continue
-                val cmd = obj.optString("command", obj.optString("url", ""))
+                val url = obj.optString("url", "")
+                val cmd = obj.optString("command", url)
+                val transport = obj.optString("type", obj.optString("transport", if (url.isNotBlank()) "streamable-http" else "stdio"))
+                val argsArr = obj.optJSONArray("args")
+                val argsList = if (argsArr != null) List(argsArr.length()) { i -> argsArr.optString(i) }.filter { it.isNotEmpty() } else emptyList()
+                val envObj = obj.optJSONObject("env")
+                val envMap = linkedMapOf<String, String>()
+                if (envObj != null) {
+                    val ek = envObj.keys()
+                    while (ek.hasNext()) {
+                        val k = ek.next()
+                        envMap[k] = envObj.optString(k, "")
+                    }
+                }
+                val headersObj = obj.optJSONObject("headers")
+                val headersMap = linkedMapOf<String, String>()
+                if (headersObj != null) {
+                    val hk = headersObj.keys()
+                    while (hk.hasNext()) {
+                        val k = hk.next()
+                        headersMap[k] = headersObj.optString(k, "")
+                    }
+                }
                 val disabled = obj.optBoolean("disabled", false)
                 val enabled = if (obj.has("enabled")) obj.optBoolean("enabled", true) else !disabled
-                out += McpServerEntry(name = name, command = cmd, enabled = enabled, configPath = configPath)
+                out += McpServerEntry(
+                    name = name,
+                    command = cmd,
+                    enabled = enabled,
+                    configPath = configPath,
+                    transport = transport,
+                    args = argsList,
+                    env = envMap,
+                    headers = headersMap
+                )
             }
             out.sortedBy { it.name.lowercase() }
         }.getOrDefault(emptyList())
+    }
+
+    fun upsertMcpServerInJson(rawJson: String, entry: McpServerEntry): String {
+        val cleanName = entry.name.trim()
+        require(cleanName.isNotEmpty() && !cleanName.lowercase().contains("github")) {
+            "Provide a valid non-GitHub MCP server name."
+        }
+        val root = if (rawJson.isBlank()) JSONObject() else runCatching { JSONObject(rawJson) }.getOrDefault(JSONObject())
+        val containerKey = if (root.has("mcp")) "mcp" else "mcpServers"
+        val servers = root.optJSONObject(containerKey) ?: JSONObject().also { root.put(containerKey, it) }
+        val obj = JSONObject()
+        if (entry.transport == "sse" || entry.transport == "streamable-http" || entry.command.startsWith("http://") || entry.command.startsWith("https://")) {
+            obj.put("type", if (entry.transport == "sse") "sse" else "streamable-http")
+            obj.put("url", entry.command.trim())
+            if (entry.headers.isNotEmpty()) {
+                obj.put("headers", JSONObject(entry.headers))
+            }
+        } else {
+            obj.put("type", "stdio")
+            obj.put("command", entry.command.trim())
+            obj.put("args", JSONArray(entry.args))
+            if (entry.env.isNotEmpty()) {
+                obj.put("env", JSONObject(entry.env))
+            }
+        }
+        obj.put("disabled", !entry.enabled)
+        servers.put(cleanName, obj)
+        return root.toString(2)
+    }
+
+    fun deleteMcpServerFromJson(rawJson: String, serverName: String): String {
+        if (rawJson.isBlank()) return rawJson
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return rawJson
+        val containerKey = if (root.has("mcpServers")) "mcpServers" else if (root.has("mcp")) "mcp" else return rawJson
+        root.optJSONObject(containerKey)?.remove(serverName)
+        return root.toString(2)
     }
 
     fun toggleMcpServerInJson(rawJson: String, serverName: String, enabled: Boolean): String {

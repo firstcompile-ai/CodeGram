@@ -618,7 +618,9 @@ class MainActivity : FragmentActivity() {
                                 onSendPrompt = { viewModel.sendPrompt(it) },
                                 onStop = { viewModel.stopActiveTurn() },
                                 onUndo = { viewModel.undoMessageChanges(it) },
-                                onDismissToast = { viewModel.clearToast() }
+                                onDismissToast = { viewModel.clearToast() },
+                                onSelectAgent = { viewModel.selectActiveAgent(it) },
+                                liveContextPercent = state.liveContextPercent
                             )
                         }
 
@@ -648,6 +650,7 @@ class MainActivity : FragmentActivity() {
                                 onSelectProject = { viewModel.selectProject(it) },
                                 onClearProject = { viewModel.clearActiveProject() },
                                 onCreateEmptyProject = { viewModel.createEmptyProject(it) },
+                                onCreateGitHubRepoProject = { name, desc, priv -> viewModel.createGitHubRepoProject(name, desc, priv) },
                                 onOpenTerminalInProject = { viewModel.openTerminalInWorkspace(it) },
                                 onSaveGitHubPat = { viewModel.saveGitHubPat(it) },
                                 onSignOutGitHub = { viewModel.signOutGitHub() },
@@ -701,9 +704,11 @@ class MainActivity : FragmentActivity() {
                                 agentsMdSavedFlash = state.agentsMdSavedFlash,
                                 mcpServers = state.mcpServers,
                                 mcpConfigPath = state.mcpConfigPath,
-                                onCreateAgentsMd = { viewModel.createAgentsMd() },
-                                onSaveAgentsMd = { viewModel.saveAgentsMd(it) },
+                                mcpProbeStatuses = state.mcpProbeStatuses,
                                 onToggleMcpServer = { srv, enabled -> viewModel.toggleMcpServer(srv, enabled) },
+                                onAddOrUpdateMcpServer = { entry -> viewModel.addOrUpdateMcpServer(entry) },
+                                onDeleteMcpServer = { srv -> viewModel.deleteMcpServer(srv) },
+                                onTestMcpServer = { srv -> viewModel.testMcpServer(srv) },
                                 onDismiss = { viewModel.closeMcpAgentsSheet() }
                             )
                         }

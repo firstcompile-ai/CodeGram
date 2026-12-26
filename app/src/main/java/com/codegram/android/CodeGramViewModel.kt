@@ -157,6 +157,8 @@ data class MainUiState(
     val agentsMdContent: String = "",
     val isSavingAgentsMd: Boolean = false,
     val agentsMdSavedFlash: Boolean = false,
+    val liveContextPercent: Int = 0,
+    val mcpProbeStatuses: Map<String, String> = emptyMap(),
     val mcpServers: List<McpServerEntry> = emptyList(),
     val mcpConfigPath: String = "",
     // Phase 3: Safe Stop, Turn Activity, Review Changes, Full File Viewer, Files, Subagents, Dialogs
@@ -356,8 +358,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 if (pct > 0) {
                     _uiState.update { state ->
                         state.copy(
+                            liveContextPercent = pct,
                             usageMetrics = state.usageMetrics.copy(contextPercent = pct)
                         )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.mcpProbeStatus.collect { pair ->
+                if (pair != null) {
+                    _uiState.update { state ->
+                        state.copy(mcpProbeStatuses = state.mcpProbeStatuses + pair)
                     }
                 }
             }
@@ -602,7 +614,21 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val turns = runCatching { db.countTodayUserTurns(dayStartMs) }.getOrDefault(0)
             val chars = runCatching { db.sumTodayChars(dayStartMs) }.getOrDefault(0L)
             val totalConvs = runCatching { db.countConversations() }.getOrDefault(0)
-            val installed = runCatching { db.listInstalledAgents() }.getOrDefault(emptyList())
+            val installedRaw = runCatching { db.listInstalledAgents() }.getOrDefault(emptyList())
+            // Sync auth status with real persistent Auth Vault & encrypted API keys (single source of truth).
+            val installed = installedRaw.map { entry ->
+                val hasVault = launcher.authVault.hasExistingCredentials(entry.agentId)
+                val hasApiKey = settings.getApiKey(entry.agentId).isNotBlank()
+                val syncedStatus = when {
+                    entry.authStatus == AuthStatus.SIGNED_IN || hasVault -> AuthStatus.SIGNED_IN
+                    entry.authStatus == AuthStatus.API_KEY || hasApiKey -> AuthStatus.API_KEY
+                    else -> AuthStatus.SIGNED_OUT
+                }
+                if (syncedStatus != entry.authStatus) {
+                    runCatching { db.updateAgentAuthStatus(entry.agentId, syncedStatus) }
+                }
+                entry.copy(authStatus = syncedStatus)
+            }
 
             val rollups = mutableMapOf<AgentId, AgentUsageRollup>()
             val sessionsByAgent = mutableMapOf<AgentId, Int>()
@@ -1372,6 +1398,37 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /** Creates a real GitHub repo (POST /user/repos) gated strictly behind GitHub auth, then clones it. */
+    fun createGitHubRepoProject(rawName: String, description: String, isPrivate: Boolean) {
+        val token = settings.githubToken
+        if (token.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    isGitHubAuthorized = false,
+                    githubError = "Authorize GitHub before creating a repository.",
+                    statusToast = "Sign in to GitHub first"
+                )
+            }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(cloningRepoFullName = rawName, githubError = null) }
+            GitHubRestClient.createRepo(token, rawName, description, isPrivate)
+                .onSuccess { repo ->
+                    cloneGitHubRepo(repo)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            cloningRepoFullName = null,
+                            githubError = err.message ?: "Failed to create GitHub repo",
+                            statusToast = err.message ?: "Repo creation failed"
+                        )
+                    }
+                }
+        }
+    }
+
     fun openTerminalInWorkspace(guestPath: String) {
         app.openTerminalInWorkspace(guestPath)
         _uiState.update { it.copy(currentScreen = AppScreen.TERMINAL) }
@@ -1649,6 +1706,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val text = if (exists) runCatching { agentsFile.readText() }.getOrDefault("") else ""
 
             val candidates = listOf(
+                File(launcher.authVault.vaultRoot, "agy/mcp.json") to "/root/.agy/mcp.json",
                 File(launcher.authVault.vaultRoot, "claude/mcp.json") to "/root/.claude/mcp.json",
                 File(launcher.authVault.vaultRoot, "config/opencode/opencode.json") to "/root/.config/opencode/opencode.json",
                 File(launcher.authVault.vaultRoot, "config/antigravity/mcp.json") to "/root/.config/antigravity/mcp.json",
@@ -1708,12 +1766,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleMcpServer(server: McpServerEntry, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            val hostPath = when {
-                server.configPath.startsWith("/root/.claude/") -> File(launcher.authVault.vaultRoot, "claude/" + server.configPath.removePrefix("/root/.claude/"))
-                server.configPath.startsWith("/root/.antigravity/") -> File(launcher.authVault.vaultRoot, "antigravity/" + server.configPath.removePrefix("/root/.antigravity/"))
-                server.configPath.startsWith("/root/.config/") -> File(launcher.authVault.vaultRoot, "config/" + server.configPath.removePrefix("/root/.config/"))
-                else -> return@launch
-            }
+            val hostPath = resolveMcpHostFile(server.configPath) ?: return@launch
             if (!hostPath.exists()) return@launch
             val updated = runCatching {
                 val raw = hostPath.readText()
@@ -1722,6 +1775,59 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             runCatching { hostPath.writeText(updated) }
             loadAgentsMdAndMcp()
         }
+    }
+
+    fun addOrUpdateMcpServer(entry: McpServerEntry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val targetGuest = entry.configPath.ifBlank { "/root/.agy/mcp.json" }
+            val hostPath = resolveMcpHostFile(targetGuest)
+                ?: File(launcher.authVault.vaultRoot, "agy/mcp.json")
+            runCatching {
+                hostPath.parentFile?.mkdirs()
+                val raw = if (hostPath.exists()) hostPath.readText() else ""
+                hostPath.writeText(GitHubRestClient.upsertMcpServerInJson(raw, entry))
+                _uiState.update { it.copy(statusToast = "Saved MCP server: ${entry.name}") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusToast = err.message ?: "Failed to save MCP server") }
+            }
+            loadAgentsMdAndMcp()
+        }
+    }
+
+    fun deleteMcpServer(server: McpServerEntry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val hostPath = resolveMcpHostFile(server.configPath) ?: return@launch
+            if (!hostPath.exists()) return@launch
+            runCatching {
+                val raw = hostPath.readText()
+                hostPath.writeText(GitHubRestClient.deleteMcpServerFromJson(raw, server.name))
+                _uiState.update { it.copy(statusToast = "Deleted MCP server: ${server.name}") }
+            }
+            loadAgentsMdAndMcp()
+        }
+    }
+
+    fun testMcpServer(server: McpServerEntry) {
+        _uiState.update {
+            it.copy(mcpProbeStatuses = it.mcpProbeStatuses + (server.name to "Testing connection..."))
+        }
+        app.stdioAgentBridge.probeMcpServer(
+            requestId = UUID.randomUUID().toString(),
+            name = server.name,
+            transport = server.transport,
+            commandOrUrl = server.command,
+            args = server.args,
+            env = server.env,
+            extraEnv = app.buildAgentEnv()
+        )
+    }
+
+    private fun resolveMcpHostFile(guestPath: String): File? = when {
+        guestPath.startsWith("/root/.claude/") -> File(launcher.authVault.vaultRoot, "claude/" + guestPath.removePrefix("/root/.claude/"))
+        guestPath.startsWith("/root/.agy/") -> File(launcher.authVault.vaultRoot, "agy/" + guestPath.removePrefix("/root/.agy/"))
+        guestPath.startsWith("/root/.antigravity/") -> File(launcher.authVault.vaultRoot, "antigravity/" + guestPath.removePrefix("/root/.antigravity/"))
+        guestPath.startsWith("/root/.config/") -> File(launcher.authVault.vaultRoot, "config/" + guestPath.removePrefix("/root/.config/"))
+        else -> null
     }
 
     fun openFilePreview(path: String) {

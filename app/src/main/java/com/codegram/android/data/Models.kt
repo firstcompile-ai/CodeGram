@@ -761,8 +761,20 @@ data class ChatAttachment(
     val id: String,
     val displayName: String,
     val guestPath: String,
-    val isImage: Boolean
-)
+    val isImage: Boolean,
+    val sizeBytes: Long = 0L,
+    val hostPath: String = "",
+    val mimeType: String = ""
+) {
+    fun formattedSize(): String {
+        if (sizeBytes <= 0L) return ""
+        return when {
+            sizeBytes < 1024L -> "$sizeBytes B"
+            sizeBytes < 1024L * 1024L -> "${sizeBytes / 1024L} KB"
+            else -> String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
+        }
+    }
+}
 
 data class TerminalTabState(
     val id: String,

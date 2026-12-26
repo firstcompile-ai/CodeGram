@@ -250,15 +250,12 @@ private fun ProviderUsageSectionCard(stats: ProviderUsageStats) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (stats.quotaLabel.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            "CLI Quota: ${stats.quotaLabel}",
-                            color = c.accent,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
+                    Text(
+                        "CLI Quota: ${stats.quotaLabel.ifBlank { "Not reported by CLI" }}",
+                        color = if (stats.quotaLabel.isNotBlank()) c.accent else c.textMuted,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
