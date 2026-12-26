@@ -2862,9 +2862,10 @@ class CodeGramUnitTest {
         assertTrue(prootSrc.contains("clean.startsWith(\"/root/.gemini/\")"))
         assertTrue(prootSrc.contains("fun copyToGeneratedImages("))
 
-        // 5. ChatScreen wires Gemini placeholder, Crossfade, MediaStore Q+, legacy Android 8/9 permission, SnackbarHost & compact thinking
+        // 5. ChatScreen uses clean LiveImageStatusLine (no flat placeholder card), Crossfade, MediaStore Q+, legacy Android 8/9 permission, SnackbarHost & compact thinking
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
-        assertTrue(chatSrc.contains("fun GeminiImagePlaceholderCard("))
+        assertFalse(chatSrc.contains("fun GeminiImagePlaceholderCard("))
+        assertTrue(chatSrc.contains("private fun LiveImageStatusLine("))
         assertTrue(chatSrc.contains("Creating image"))
         assertTrue(chatSrc.contains("Crossfade("))
         assertTrue(chatSrc.contains("SnackbarHost("))
@@ -3142,6 +3143,160 @@ class CodeGramUnitTest {
         assertEquals(40, ext.computeViewerBottomClearanceDp(0))
         assertEquals(52, ext.computeViewerBottomClearanceDp(24))
         assertEquals(76, ext.computeViewerBottomClearanceDp(48))
+    }
+
+    @Test
+    fun agyAccountInfo_parsesNonSecretEmailAndNeverExposesToken() {
+        val raw = """{"token":{"access_token":"secret-value-xyz"},"auth_method":"oauth","unified":true,"id_token_email":"dev@example.com"}"""
+        val info = com.codegram.android.data.AgyQuotaParser.parseAccountInfoFromJson(raw)
+        assertNotNull(info)
+        info!!
+        assertTrue(info.isSignedIn)
+        assertEquals("dev@example.com", info.email)
+        assertEquals("dev@example.com", info.displayTitle)
+        assertEquals("D", info.avatarInitial)
+        assertTrue(info.displaySubtitle.contains("Google OAuth"))
+        assertFalse(info.toString().contains("secret-value-xyz"))
+
+        val signedOut = com.codegram.android.data.AgyAccountInfo()
+        assertFalse(signedOut.isSignedIn)
+        assertEquals("Not signed in", signedOut.displayTitle)
+        assertEquals("", signedOut.avatarInitial)
+    }
+
+    @Test
+    fun githubDeviceAuth_parsesDeviceCodeAndPollTransitions() {
+        val mgr = com.codegram.android.data.GitHubDeviceAuthManager
+
+        // Device code JSON parsing
+        val deviceJson = """{"device_code":"dev_123","user_code":"4f8a-9c2e","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"""
+        val challenge = mgr.parseDeviceCodeJson(deviceJson)
+        assertEquals("dev_123", challenge.deviceCode)
+        assertEquals("4F8A-9C2E", challenge.userCode)
+        assertEquals("https://github.com/login/device", challenge.verificationUri)
+        assertEquals(900, challenge.expiresInSec)
+        assertEquals(5, challenge.intervalSec)
+
+        // Poll state transitions: authorization_pending -> slow_down (+5s) -> access_token
+        val p1 = mgr.parsePollResponse("""{"error":"authorization_pending"}""", currentIntervalSec = 5)
+        assertEquals(com.codegram.android.data.GitHubPollResult.Pending, p1)
+
+        val p2 = mgr.parsePollResponse("""{"error":"slow_down"}""", currentIntervalSec = 5)
+        assertTrue(p2 is com.codegram.android.data.GitHubPollResult.SlowDown)
+        assertEquals(10, (p2 as com.codegram.android.data.GitHubPollResult.SlowDown).nextIntervalSec)
+
+        val p2b = mgr.parsePollResponse("""{"error":"slow_down","interval":20}""", currentIntervalSec = 10)
+        assertEquals(20, (p2b as com.codegram.android.data.GitHubPollResult.SlowDown).nextIntervalSec)
+
+        val p3 = mgr.parsePollResponse("""{"access_token":"gho_sample_token","token_type":"bearer","scope":"repo"}""", currentIntervalSec = 10)
+        assertTrue(p3 is com.codegram.android.data.GitHubPollResult.Authorized)
+        assertEquals("gho_sample_token", (p3 as com.codegram.android.data.GitHubPollResult.Authorized).accessToken)
+
+        // Terminal error states
+        assertEquals(
+            com.codegram.android.data.GitHubPollResult.Expired,
+            mgr.parsePollResponse("""{"error":"expired_token"}""", currentIntervalSec = 5)
+        )
+        assertEquals(
+            com.codegram.android.data.GitHubPollResult.Denied,
+            mgr.parsePollResponse("""{"error":"access_denied"}""", currentIntervalSec = 5)
+        )
+        val failed = mgr.parsePollResponse("""{"error":"bad_verification_code","error_description":"Incorrect device code."}""", currentIntervalSec = 5)
+        assertTrue(failed is com.codegram.android.data.GitHubPollResult.Failed)
+        assertEquals("Incorrect device code.", (failed as com.codegram.android.data.GitHubPollResult.Failed).message)
+
+        // Profile parsing + /user/emails fallback + serialization round-trip
+        val userNoEmail = mgr.parseUserProfileJson(
+            """{"login":"octodev","name":"Octo Dev","email":null,"avatar_url":"https://avatars.githubusercontent.com/u/1?v=4"}"""
+        )
+        assertEquals("octodev", userNoEmail.login)
+        assertEquals("Octo Dev", userNoEmail.displayName)
+        assertEquals("@octodev", userNoEmail.handle)
+        assertEquals("", userNoEmail.email)
+
+        val primaryEmail = mgr.parsePrimaryEmailJson(
+            """[{"email":"alt@example.com","primary":false,"verified":true},{"email":"main@example.com","primary":true,"verified":true}]"""
+        )
+        assertEquals("main@example.com", primaryEmail)
+        val hydrated = userNoEmail.copy(email = primaryEmail)
+        val roundTripped = com.codegram.android.data.GitHubProfile.deserialize(hydrated.serialize())
+        assertEquals(hydrated, roundTripped)
+
+        // Countdown formatter
+        assertEquals("15:00", mgr.formatCountdown(900))
+        assertEquals("0:09", mgr.formatCountdown(9))
+        assertEquals("0:00", mgr.formatCountdown(-3))
+    }
+
+    @Test
+    fun githubDeviceAuth_gitCredentialsSyncAndWipe() {
+        val mgr = com.codegram.android.data.GitHubDeviceAuthManager
+        val tmpRoot = java.nio.file.Files.createTempDirectory("cg_gh_sync_test").toFile()
+        try {
+            val rootHome = File(tmpRoot, "root").apply { mkdirs() }
+            val unrelatedFile = File(rootHome, "keep.txt").apply { writeText("keep") }
+            val existingCfg = """
+                [core]
+                	autocrlf = input
+                [user]
+                	name = Old Name
+                	email = old@example.com
+                [alias]
+                	st = status
+            """.trimIndent() + "\n"
+            File(rootHome, ".gitconfig").writeText(existingCfg)
+
+            val profile = com.codegram.android.data.GitHubProfile(
+                login = "coder",
+                name = "Coder Name",
+                email = "coder@example.com"
+            )
+            assertTrue(mgr.syncCredentialsToPRoot(tmpRoot, "gho_test_12345", profile))
+
+            val credsFile = File(rootHome, ".git-credentials")
+            assertTrue(credsFile.isFile)
+            assertEquals("https://x-access-token:gho_test_12345@github.com\n", credsFile.readText())
+
+            val cfgText = File(rootHome, ".gitconfig").readText()
+            assertTrue(cfgText.contains("[core]"))
+            assertTrue(cfgText.contains("[alias]"))
+            assertTrue(cfgText.contains("helper = store"))
+            assertTrue(cfgText.contains("name = Coder Name"))
+            assertTrue(cfgText.contains("email = coder@example.com"))
+            assertFalse(cfgText.contains("Old Name"))
+
+            // Wipe removes ONLY .git-credentials
+            assertTrue(mgr.wipeCredentialsFromPRoot(tmpRoot))
+            assertFalse(credsFile.exists())
+            assertTrue(unrelatedFile.exists())
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun githubDeviceAuth_securityAndConfigWiring() {
+        val gradleFile = File("build.gradle.kts").takeIf { it.exists() } ?: File("app/build.gradle.kts")
+        val gradleSrc = gradleFile.readText()
+        assertTrue(gradleSrc.contains("GITHUB_OAUTH_CLIENT_ID"))
+        assertTrue(gradleSrc.contains("Ov23linfrrBmcK9iivW5"))
+
+        val settingsStoreSrc = resolveSource("com/codegram/android/data/SettingsStore.kt").readText()
+        assertTrue(settingsStoreSrc.contains("TokenCipher.encrypt"))
+        assertTrue(settingsStoreSrc.contains("TokenCipher.decrypt"))
+        assertTrue(settingsStoreSrc.contains("fun clearGitHubAuthOnly()"))
+
+        val gitCiSrc = resolveSource("com/codegram/android/ui/chat/GitCiAndMcpSheets.kt").readText()
+        assertTrue(gitCiSrc.contains("GitHubAuthCard("))
+
+        val settingsScreenSrc = resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText()
+        assertTrue(settingsScreenSrc.contains("GitHubAuthCard("))
+
+        val cardSrc = resolveSource("com/codegram/android/ui/components/GitHubAuthCard.kt").readText()
+        assertTrue(cardSrc.contains("Copy Code & Open GitHub"))
+        assertTrue(cardSrc.contains("Sign in with Personal Access Token"))
+        assertTrue(cardSrc.contains("Disconnect"))
+        assertFalse(cardSrc.contains("android.util.Log"))
     }
 
     private fun resolveSource(relJavaPath: String): File {

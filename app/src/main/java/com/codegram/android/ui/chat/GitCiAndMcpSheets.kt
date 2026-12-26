@@ -46,11 +46,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
+import com.codegram.android.data.GitHubAuthUiState
 import com.codegram.android.data.GitHubRestClient
 import com.codegram.android.data.GitStatusEntry
 import com.codegram.android.data.McpServerEntry
 import com.codegram.android.data.WorkflowRun
 import com.codegram.android.ui.components.CodeGramSvgIcon
+import com.codegram.android.ui.components.GitHubAuthCard
 import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
@@ -71,6 +73,12 @@ fun GitCiBottomSheet(
     ciRuns: List<WorkflowRun>,
     isLoading: Boolean,
     errorMessage: String?,
+    githubAuthState: GitHubAuthUiState = GitHubAuthUiState(),
+    onStartGitHubDeviceFlow: () -> Unit = {},
+    onCancelGitHubDeviceFlow: () -> Unit = {},
+    onOpenGitHubUrl: (String) -> Unit = {},
+    onSaveGitHubPat: (String) -> Unit = {},
+    onDisconnectGitHub: () -> Unit = {},
     onOpenBranchSwitcher: () -> Unit,
     onOpenProjectPicker: () -> Unit,
     onPreviewDiff: (String) -> Unit,
@@ -101,6 +109,15 @@ fun GitCiBottomSheet(
                 title = "Git & CI",
                 subtitle = if (hasProject) projectLabel else "No project selected",
                 onClose = onDismiss
+            )
+
+            GitHubAuthCard(
+                authState = githubAuthState,
+                onStartDeviceFlow = onStartGitHubDeviceFlow,
+                onCancelDeviceFlow = onCancelGitHubDeviceFlow,
+                onOpenVerificationUrl = onOpenGitHubUrl,
+                onSavePat = onSaveGitHubPat,
+                onDisconnect = onDisconnectGitHub
             )
 
             if (!hasProject) {

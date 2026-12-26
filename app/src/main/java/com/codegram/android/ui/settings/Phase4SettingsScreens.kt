@@ -30,11 +30,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.AgyAccountInfo
 import com.codegram.android.data.AgyQuotaBucket
 import com.codegram.android.data.AgyQuotaParser
 import com.codegram.android.data.AgyQuotaSnapshot
@@ -97,12 +100,16 @@ private fun QuotaHealth.toColor(): Color = when (this) {
 fun UsageScreen(
     metrics: RealUsageMetrics,
     agyQuota: AgyQuotaSnapshot?,
+    agyAccount: AgyAccountInfo = AgyAccountInfo(),
     activeModelLabel: String,
     isLoading: Boolean,
     onRefresh: () -> Unit,
+    onLogout: () -> Unit = {},
+    onSignIn: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    var showLogoutConfirm by remember { mutableStateOf(false) }
     val agyStats = metrics.providers.firstOrNull { it.agentId == AgentId.AGY }
     val contextPercent = agyStats?.contextPercent ?: metrics.contextPercent
     val todayTurns = agyStats?.todayTurns ?: metrics.todayTurns
@@ -211,6 +218,162 @@ fun UsageScreen(
 
                 CompactTelemetryRow(contextPercent = contextPercent, todayTurns = todayTurns, inputTokens = inputTokens, outputTokens = outputTokens)
                 RuntimeStorageRow(runtimeSizeBytes = metrics.runtimeSizeBytes)
+                AgyAccountCard(
+                    account = agyAccount,
+                    onLogoutClick = { showLogoutConfirm = true },
+                    onSignInClick = onSignIn
+                )
+            }
+        }
+    }
+
+    if (showLogoutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLogoutConfirm = false },
+            containerColor = if (c.isDark) Color(0xFF141824) else c.card,
+            title = {
+                Text("Switch account?", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "This signs out of your current Antigravity CLI account so you can log in with a different one. All local projects and chats are safely preserved.",
+                    color = c.textMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showLogoutConfirm = false
+                        onLogout()
+                    }
+                ) {
+                    Text("Log out", color = RedLow, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutConfirm = false }) {
+                    Text("Cancel", color = c.textMuted)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AgyAccountCard(
+    account: AgyAccountInfo,
+    onLogoutClick: () -> Unit,
+    onSignInClick: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = c.card,
+        border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (account.isSignedIn) c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f) else c.chip)
+                    .border(
+                        1.dp,
+                        if (account.isSignedIn) c.accent.copy(alpha = 0.42f) else c.border,
+                        CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                when {
+                    account.avatarInitial.isNotEmpty() -> {
+                        Text(
+                            text = account.avatarInitial,
+                            color = c.accent,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    account.isSignedIn -> {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_google_g),
+                            contentDescription = "Google account",
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    else -> {
+                        CodeGramSvgIcon(R.drawable.ic_lock, null, size = 18.dp, tint = c.textMuted)
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = account.displayTitle,
+                    color = c.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = account.displaySubtitle,
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (account.isSignedIn) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = RedLow.copy(alpha = if (c.isDark) 0.14f else 0.10f),
+                    border = BorderStroke(1.dp, RedLow.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .pressScaleAnimation(pressedScale = 0.94f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onLogoutClick)
+                ) {
+                    Text(
+                        text = "Log out",
+                        color = RedLow,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        maxLines = 1
+                    )
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f),
+                    border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .pressScaleAnimation(pressedScale = 0.94f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onSignInClick)
+                ) {
+                    Text(
+                        text = "Sign in",
+                        color = c.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        maxLines = 1
+                    )
+                }
             }
         }
     }

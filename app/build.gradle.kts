@@ -28,6 +28,8 @@ android {
         versionCode = 3
         versionName = "1.0.2"
 
+        buildConfigField("String", "GITHUB_OAUTH_CLIENT_ID", "\"Ov23linfrrBmcK9iivW5\"")
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {

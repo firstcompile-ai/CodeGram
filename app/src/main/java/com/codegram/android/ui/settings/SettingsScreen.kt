@@ -35,8 +35,10 @@ import com.codegram.android.R
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
 import com.codegram.android.data.ApprovalPolicy
+import com.codegram.android.data.GitHubAuthUiState
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.ui.components.CodeGramSvgIcon
+import com.codegram.android.ui.components.GitHubAuthCard
 import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
@@ -61,6 +63,12 @@ fun SettingsScreen(
     approvalPolicy: ApprovalPolicy,
     profileDisplayName: String? = null,
     isGitHubAuthorized: Boolean = false,
+    githubAuthState: GitHubAuthUiState = GitHubAuthUiState(),
+    onStartGitHubDeviceFlow: () -> Unit = {},
+    onCancelGitHubDeviceFlow: () -> Unit = {},
+    onOpenGitHubUrl: (String) -> Unit = {},
+    onSaveGitHubPat: (String) -> Unit = {},
+    onDisconnectGitHub: () -> Unit = {},
     onBack: () -> Unit,
     onToggleTheme: (Boolean) -> Unit,
     onToggleKeepAwake: (Boolean) -> Unit,
@@ -113,6 +121,26 @@ fun SettingsScreen(
                     .padding(horizontal = 18.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
+                // GitHub Zero-Backend OAuth Device Flow Connection Card
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "GITHUB",
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.7.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    GitHubAuthCard(
+                        authState = githubAuthState,
+                        onStartDeviceFlow = onStartGitHubDeviceFlow,
+                        onCancelDeviceFlow = onCancelGitHubDeviceFlow,
+                        onOpenVerificationUrl = onOpenGitHubUrl,
+                        onSavePat = onSaveGitHubPat,
+                        onDisconnect = onDisconnectGitHub
+                    )
+                }
+
                 // Grouped Navigation Cards (Account card removed per user request)
                 SettingsSection(title = "WORKSPACE & PREFERENCES") {
                     SettingsNavRow(R.drawable.ic_sparkle, "Usage", "Real local context, disk & token metrics", onClick = onOpenUsage)

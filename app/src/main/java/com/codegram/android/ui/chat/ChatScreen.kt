@@ -1363,47 +1363,6 @@ private fun LiveImageStatusLine(statusText: String) {
     }
 }
 
-@Composable
-private fun GeminiImagePlaceholderCard(
-    aspectRatio: Float = 1f,
-    modifier: Modifier = Modifier
-) {
-    val c = CodeGramThemeTokens.colors
-    val infinite = rememberInfiniteTransition(label = "geminiImgPlaceholder")
-    val shift by infinite.animateFloat(
-        initialValue = -0.45f,
-        targetValue = 1.45f,
-        animationSpec = infiniteRepeatable(tween(1850, easing = LinearEasing), RepeatMode.Restart),
-        label = "shimmerShift"
-    )
-    val baseBg = if (c.isDark) Color(0xFF0E1320) else Color(0xFFEEF2FA)
-    val midGlow = if (c.isDark) c.accent.copy(alpha = 0.22f) else c.accent.copy(alpha = 0.16f)
-    val indigoGlow = if (c.isDark) Color(0xFF1E3A8A).copy(alpha = 0.34f) else Color(0xFF60A5FA).copy(alpha = 0.20f)
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(aspectRatio.coerceIn(0.65f, 1.9f))
-            .clip(RoundedCornerShape(20.dp))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(baseBg, midGlow, indigoGlow, baseBg),
-                    start = Offset(shift * 680f - 280f, 0f),
-                    end = Offset(shift * 680f + 280f, 560f)
-                )
-            )
-            .border(1.dp, c.accent.copy(alpha = if (c.isDark) 0.24f else 0.18f), RoundedCornerShape(20.dp)),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = "Creating image\u2026",
-            color = c.textMuted.copy(alpha = 0.55f),
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium
-        )
-    }
-}
-
 private data class GallerySaveResult(val ok: Boolean, val message: String)
 
 @Composable
@@ -1457,7 +1416,7 @@ private fun GeneratedImageBubbleCard(
         label = "genImgCrossfade"
     ) { (loaded, exists) ->
         if (!loaded) {
-            GeminiImagePlaceholderCard(aspectRatio = 1f)
+            Spacer(modifier = Modifier.height(0.dp))
         } else if (!exists) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
@@ -1933,16 +1892,13 @@ private fun AssistantTurnBlock(
             )
         }
 
-        // Live status line ABOVE the placeholder (hidden cleanly once final image renders)
+        // Clean live status line ONLY (no ugly rectangle placeholder card; hidden once final image renders)
         AnimatedVisibility(
             visible = showImagePlaceholder,
-            enter = fadeIn(tween(220)),
-            exit = fadeOut(tween(260))
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(220))
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                LiveImageStatusLine(statusText = liveImageState.statusText)
-                GeminiImagePlaceholderCard(aspectRatio = 1f)
-            }
+            LiveImageStatusLine(statusText = liveImageState.statusText)
         }
 
         // Real Error / Cancelled image-generation state with working Retry button

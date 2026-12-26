@@ -154,6 +154,29 @@ class AuthVaultManager(
         }
     }
 
+    /**
+     * Reads ONLY non-secret account metadata (`id_token_email`, `auth_method`) from the
+     * Antigravity Auth Vault (or legacy rootfs `.gemini` if not yet migrated).
+     * Never exposes or logs the OAuth token itself.
+     */
+    fun readAgyAccountInfo(rootfsDir: File? = null): com.codegram.android.data.AgyAccountInfo? {
+        val candidates = buildList {
+            add(File(vaultRoot, "gemini/antigravity-cli/antigravity-oauth-token-unified"))
+            if (rootfsDir != null) {
+                add(File(rootfsDir, "root/.gemini/antigravity-cli/antigravity-oauth-token-unified"))
+            }
+        }
+        for (file in candidates) {
+            if (file.isFile && file.length() > 0L) {
+                val parsed = runCatching {
+                    com.codegram.android.data.AgyQuotaParser.parseAccountInfoFromJson(file.readText(Charsets.UTF_8))
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+        }
+        return null
+    }
+
     fun clearAgentCredentials(agentId: AgentId) {
         val targets = when (agentId) {
             AgentId.AGY -> listOf("gemini", "antigravity", "agy", "config/antigravity", "config/agy")

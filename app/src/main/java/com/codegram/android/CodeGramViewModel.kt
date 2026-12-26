@@ -13,6 +13,7 @@ import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
 import com.codegram.android.data.AgentModelDiscoveryParser
 import com.codegram.android.data.AgentUsageRollup
+import com.codegram.android.data.AgyAccountInfo
 import com.codegram.android.data.AgyQuotaParser
 import com.codegram.android.data.AgyQuotaSnapshot
 import com.codegram.android.data.AgyQuotaSource
@@ -29,6 +30,11 @@ import com.codegram.android.data.ConversationFilter
 import com.codegram.android.data.DeviceAuthChallenge
 import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.GitBranchInfo
+import com.codegram.android.data.GitHubAuthPhase
+import com.codegram.android.data.GitHubAuthUiState
+import com.codegram.android.data.GitHubDeviceAuthManager
+import com.codegram.android.data.GitHubPollResult
+import com.codegram.android.data.GitHubProfile
 import com.codegram.android.data.GitHubRepo
 import com.codegram.android.data.GitHubRestClient
 import com.codegram.android.data.GitStatusEntry
@@ -146,6 +152,7 @@ data class MainUiState(
     val checkingOutBranch: String? = null,
     val isGitHubAuthorized: Boolean = false,
     val githubOAuthClientId: String = "",
+    val githubAuthState: GitHubAuthUiState = GitHubAuthUiState(),
     val githubRepos: List<GitHubRepo> = emptyList(),
     val isLoadingRepos: Boolean = false,
     val cloningRepoFullName: String? = null,
@@ -183,6 +190,7 @@ data class MainUiState(
     val showSectionTabs: Boolean = false,
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
     val agyQuota: AgyQuotaSnapshot? = null,
+    val agyAccount: AgyAccountInfo = AgyAccountInfo(),
     val isLoadingUsage: Boolean = false,
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
     val isLoadingPlugins: Boolean = false,
@@ -253,6 +261,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private val launcher get() = app.prootLauncher
 
     private var devicePollJob: Job? = null
+    private var deviceCountdownJob: Job? = null
     private var liveQuotaFetchJob: Job? = null
     private var pendingDeepLinkTarget: String? = null
     private var hasPendingDeepLink: Boolean = false
@@ -494,8 +503,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val activeBranch = settings.activeBranch
                         val hasAllFiles = launcher.hasAllFilesAccess()
                         val hasGhToken = settings.githubToken.isNotBlank()
-                        val oauthClientId = settings.githubOAuthClientId
-                        val profileName = settings.profileDisplayName.takeIf { it.isNotBlank() }
+                        val oauthClientId = settings.githubOAuthClientId.ifBlank { BuildConfig.GITHUB_OAUTH_CLIENT_ID }
+                        val savedGhProfile = if (hasGhToken) GitHubProfile.deserialize(settings.githubProfileJson) else null
+                        val initialGhAuthState = if (hasGhToken) {
+                            GitHubAuthUiState(phase = GitHubAuthPhase.CONNECTED, profile = savedGhProfile)
+                        } else {
+                            GitHubAuthUiState(phase = GitHubAuthPhase.DISCONNECTED)
+                        }
+                        val profileName = savedGhProfile?.displayName?.takeIf { it.isNotBlank() }
+                            ?: settings.profileDisplayName.takeIf { it.isNotBlank() }
                         val effort = settings.selectedEffortLevel
                         val rawCached = AgentModelDiscoveryParser.deserializeModels(settings.getCachedModels(activeAgent))
                         val cachedModels = AgentModelDiscoveryParser.buildModelOptions(rawCached)
@@ -568,7 +584,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             activeBranch = activeBranch,
                             hasAllFilesAccess = hasAllFiles,
                             isGitHubAuthorized = hasGhToken,
-                            githubOAuthClientId = oauthClientId
+                            githubOAuthClientId = oauthClientId,
+                            githubAuthState = initialGhAuthState
                         )
                     }.getOrNull()
                 }
@@ -576,6 +593,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
             if (loaded != null) {
                 _uiState.value = loaded
+                if (loaded.isGitHubAuthorized) {
+                    syncAndRefreshGitHubSessionOnStartup()
+                }
             } else {
                 _uiState.value = MainUiState(
                     isBootstrapping = false,
@@ -1100,11 +1120,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun refreshUsageMetrics(fetchLiveQuota: Boolean = _uiState.value.currentScreen == AppScreen.SETTINGS_USAGE) {
         viewModelScope.launch(Dispatchers.IO) {
             val cachedQuota = AgyQuotaParser.deserialize(settings.agyQuotaCacheJson)
+            val vaultAccount = launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
+            val hasApiKeyAgy = settings.getApiKey(AgentId.AGY).isNotBlank()
+            val resolvedAccount = when {
+                vaultAccount != null -> vaultAccount
+                hasApiKeyAgy -> AgyAccountInfo(email = "", authMethod = "api_key", isSignedIn = true)
+                else -> AgyAccountInfo(isSignedIn = false)
+            }
             if (fetchLiveQuota) {
                 _uiState.update { state ->
                     state.copy(
                         isLoadingUsage = true,
-                        agyQuota = state.agyQuota ?: cachedQuota
+                        agyQuota = state.agyQuota ?: cachedQuota,
+                        agyAccount = resolvedAccount
                     )
                 }
             }
@@ -1178,6 +1206,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     usageMetrics = effectiveMetrics,
                     baseRuntimeSizeBytes = runtimeBytes,
                     agyQuota = state.agyQuota ?: cachedQuota,
+                    agyAccount = resolvedAccount,
                     isLoadingUsage = if (fetchLiveQuota) state.isLoadingUsage else false
                 )
             }
@@ -1230,6 +1259,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         _uiState.update {
                             it.copy(
                                 isLoadingUsage = false,
+                                agyAccount = AgyAccountInfo(isSignedIn = false),
                                 agyQuota = AgyQuotaSnapshot(
                                     source = AgyQuotaSource.SIGNED_OUT,
                                     errorMessage = friendlyError
@@ -1293,18 +1323,25 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     /** Clean Logout: clears ONLY auth tokens/keys; preserves projects, cloned repos & chat history. */
     fun cleanLogoutAndSwitchAccount() {
-        val agentId = _uiState.value.activeAgentId
+        devicePollJob?.cancel()
+        deviceCountdownJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             AgentId.entries.forEach { id ->
                 launcher.authVault.clearAgentCredentials(id)
                 db.updateAgentAuthStatus(id, AuthStatus.SIGNED_OUT)
             }
+            GitHubDeviceAuthManager.wipeCredentialsFromPRoot(launcher.rootfsDir)
             settings.clearAllAuthTokensOnly()
             _uiState.update {
                 it.copy(
                     isGitHubAuthorized = false,
+                    githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.DISCONNECTED),
+                    deviceAuthChallenge = null,
+                    deviceAuthBusy = false,
                     githubRepos = emptyList(),
                     profileDisplayName = null,
+                    agyQuota = null,
+                    agyAccount = AgyAccountInfo(isSignedIn = false),
                     installedAgents = db.listInstalledAgents(),
                     currentScreen = AppScreen.ONBOARDING_SIGN_IN,
                     authStatusMessage = "Signed out safely. All projects and chats were preserved."
@@ -2089,50 +2126,181 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun saveGitHubPat(token: String) {
-        val clean = token.trim()
-        if (clean.isEmpty()) return
-        settings.githubToken = clean
-        _uiState.update { it.copy(isGitHubAuthorized = true, githubError = null) }
+    private fun syncAndRefreshGitHubSessionOnStartup() {
         viewModelScope.launch(Dispatchers.IO) {
-            GitHubRestClient.fetchAuthenticatedLogin(clean).onSuccess { name ->
-                if (name.isNotBlank()) {
-                    settings.profileDisplayName = name
-                    _uiState.update { it.copy(profileDisplayName = name) }
+            val token = settings.githubToken
+            if (token.isBlank()) return@launch
+            val cachedProfile = GitHubProfile.deserialize(settings.githubProfileJson)
+            if (launcher.isRootfsReady()) {
+                GitHubDeviceAuthManager.syncCredentialsToPRoot(launcher.rootfsDir, token, cachedProfile)
+            }
+            GitHubDeviceAuthManager.fetchUserProfile(token).onSuccess { freshProfile ->
+                // Guard against race if user signed out while request was in flight
+                if (settings.githubToken != token) return@onSuccess
+                settings.githubProfileJson = freshProfile.serialize()
+                settings.profileDisplayName = freshProfile.displayName
+                if (launcher.isRootfsReady()) {
+                    GitHubDeviceAuthManager.syncCredentialsToPRoot(launcher.rootfsDir, token, freshProfile)
+                }
+                _uiState.update {
+                    it.copy(
+                        isGitHubAuthorized = true,
+                        profileDisplayName = freshProfile.displayName,
+                        githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.CONNECTED, profile = freshProfile)
+                    )
                 }
             }
         }
+    }
+
+    private fun completeGitHubSignIn(token: String) {
+        val clean = token.trim()
+        if (clean.isEmpty()) return
+        deviceCountdownJob?.cancel()
+        settings.githubToken = clean
+        _uiState.update {
+            it.copy(
+                isGitHubAuthorized = true,
+                deviceAuthChallenge = null,
+                deviceAuthBusy = false,
+                githubError = null,
+                githubAuthState = GitHubAuthUiState(
+                    phase = GitHubAuthPhase.CONNECTED,
+                    profile = it.githubAuthState.profile
+                )
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val profile = GitHubDeviceAuthManager.fetchUserProfile(clean).getOrNull()
+            if (settings.githubToken != clean) return@launch
+            if (profile != null) {
+                settings.githubProfileJson = profile.serialize()
+                settings.profileDisplayName = profile.displayName
+            }
+            if (launcher.isRootfsReady()) {
+                GitHubDeviceAuthManager.syncCredentialsToPRoot(launcher.rootfsDir, clean, profile)
+            }
+            _uiState.update {
+                it.copy(
+                    isGitHubAuthorized = true,
+                    profileDisplayName = profile?.displayName ?: it.profileDisplayName,
+                    githubAuthState = GitHubAuthUiState(
+                        phase = GitHubAuthPhase.CONNECTED,
+                        profile = profile ?: it.githubAuthState.profile
+                    ),
+                    statusToast = if (profile != null) "Connected as @${profile.login}" else "GitHub connected"
+                )
+            }
+        }
         loadGitHubRepos()
+        if (_uiState.value.showGitCiSheet) {
+            refreshGitCi()
+        }
+    }
+
+    fun saveGitHubPat(token: String) {
+        val clean = token.trim()
+        if (clean.isEmpty()) return
+        devicePollJob?.cancel()
+        deviceCountdownJob?.cancel()
+        completeGitHubSignIn(clean)
     }
 
     fun signOutGitHub() {
         devicePollJob?.cancel()
-        settings.githubToken = ""
+        deviceCountdownJob?.cancel()
+        settings.clearGitHubAuthOnly()
+        viewModelScope.launch(Dispatchers.IO) {
+            GitHubDeviceAuthManager.wipeCredentialsFromPRoot(launcher.rootfsDir)
+        }
         _uiState.update {
             it.copy(
                 isGitHubAuthorized = false,
+                githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.DISCONNECTED),
                 githubRepos = emptyList(),
                 deviceAuthChallenge = null,
+                deviceAuthBusy = false,
                 githubError = null,
-                statusToast = "Signed out of GitHub"
+                statusToast = "Disconnected from GitHub"
             )
         }
     }
 
-    fun startGitHubDeviceOAuth(clientId: String) {
-        val cleanId = clientId.trim()
-        if (cleanId.isEmpty()) return
+    fun cancelGitHubDeviceOAuth() {
+        devicePollJob?.cancel()
+        deviceCountdownJob?.cancel()
+        _uiState.update {
+            it.copy(
+                deviceAuthChallenge = null,
+                deviceAuthBusy = false,
+                githubError = null,
+                githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.DISCONNECTED)
+            )
+        }
+    }
+
+    fun startGitHubDeviceOAuth(clientId: String = BuildConfig.GITHUB_OAUTH_CLIENT_ID) {
+        val cleanId = clientId.trim().ifBlank {
+            BuildConfig.GITHUB_OAUTH_CLIENT_ID.ifBlank { GitHubDeviceAuthManager.DEFAULT_CLIENT_ID }
+        }
         settings.githubOAuthClientId = cleanId
         devicePollJob?.cancel()
-        _uiState.update { it.copy(deviceAuthBusy = true, githubError = null, githubOAuthClientId = cleanId) }
+        deviceCountdownJob?.cancel()
+        _uiState.update {
+            it.copy(
+                deviceAuthBusy = true,
+                deviceAuthChallenge = null,
+                githubError = null,
+                githubOAuthClientId = cleanId,
+                githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.REQUESTING)
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val res = GitHubRestClient.requestDeviceCode(cleanId)
+            val res = GitHubDeviceAuthManager.requestDeviceCode(cleanId)
             res.onSuccess { challenge ->
-                _uiState.update { it.copy(deviceAuthChallenge = challenge, deviceAuthBusy = false) }
+                _uiState.update {
+                    it.copy(
+                        deviceAuthChallenge = challenge,
+                        deviceAuthBusy = false,
+                        githubAuthState = GitHubAuthUiState(
+                            phase = GitHubAuthPhase.WAITING_FOR_USER,
+                            challenge = challenge,
+                            secondsRemaining = challenge.expiresInSec,
+                            statusMessage = GitHubDeviceAuthManager.MSG_WAITING
+                        )
+                    )
+                }
+                startDeviceCountdownLoop(challenge.expiresInSec)
                 pollDeviceTokenLoop(cleanId, challenge)
             }.onFailure { err ->
+                val msg = err.message ?: "Device OAuth failed"
                 _uiState.update {
-                    it.copy(deviceAuthBusy = false, githubError = err.message ?: "Device OAuth failed")
+                    it.copy(
+                        deviceAuthBusy = false,
+                        githubError = msg,
+                        githubAuthState = GitHubAuthUiState(
+                            phase = GitHubAuthPhase.ERROR,
+                            errorMessage = msg
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startDeviceCountdownLoop(expiresInSec: Int) {
+        deviceCountdownJob?.cancel()
+        deviceCountdownJob = viewModelScope.launch {
+            var remaining = expiresInSec.coerceAtLeast(0)
+            while (remaining > 0) {
+                delay(1_000L)
+                remaining -= 1
+                _uiState.update { st ->
+                    if (st.githubAuthState.phase == GitHubAuthPhase.WAITING_FOR_USER) {
+                        st.copy(githubAuthState = st.githubAuthState.copy(secondsRemaining = remaining))
+                    } else {
+                        st
+                    }
                 }
             }
         }
@@ -2141,24 +2309,74 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private fun pollDeviceTokenLoop(clientId: String, challenge: DeviceAuthChallenge) {
         devicePollJob?.cancel()
         devicePollJob = viewModelScope.launch(Dispatchers.IO) {
+            var intervalSec = challenge.intervalSec.coerceAtLeast(5)
             val deadlineMs = System.currentTimeMillis() + challenge.expiresInSec * 1000L
             while (System.currentTimeMillis() < deadlineMs) {
-                delay(challenge.intervalSec * 1000L)
-                val poll = GitHubRestClient.pollDeviceToken(clientId, challenge.deviceCode)
-                if (poll.isFailure) {
-                    _uiState.update {
-                        it.copy(deviceAuthChallenge = null, githubError = poll.exceptionOrNull()?.message)
+                delay(intervalSec * 1000L)
+                when (val poll = GitHubDeviceAuthManager.pollAccessToken(clientId, challenge.deviceCode, intervalSec)) {
+                    GitHubPollResult.Pending -> Unit
+                    is GitHubPollResult.SlowDown -> {
+                        intervalSec = poll.nextIntervalSec
                     }
-                    return@launch
-                }
-                val token = poll.getOrNull()
-                if (!token.isNullOrBlank()) {
-                    _uiState.update { it.copy(deviceAuthChallenge = null) }
-                    saveGitHubPat(token)
-                    return@launch
+                    GitHubPollResult.Expired -> {
+                        deviceCountdownJob?.cancel()
+                        _uiState.update {
+                            it.copy(
+                                deviceAuthChallenge = null,
+                                githubError = GitHubDeviceAuthManager.MSG_EXPIRED,
+                                githubAuthState = GitHubAuthUiState(
+                                    phase = GitHubAuthPhase.ERROR,
+                                    errorMessage = GitHubDeviceAuthManager.MSG_EXPIRED
+                                )
+                            )
+                        }
+                        return@launch
+                    }
+                    GitHubPollResult.Denied -> {
+                        deviceCountdownJob?.cancel()
+                        _uiState.update {
+                            it.copy(
+                                deviceAuthChallenge = null,
+                                githubError = GitHubDeviceAuthManager.MSG_DENIED,
+                                githubAuthState = GitHubAuthUiState(
+                                    phase = GitHubAuthPhase.ERROR,
+                                    errorMessage = GitHubDeviceAuthManager.MSG_DENIED
+                                )
+                            )
+                        }
+                        return@launch
+                    }
+                    is GitHubPollResult.Failed -> {
+                        deviceCountdownJob?.cancel()
+                        _uiState.update {
+                            it.copy(
+                                deviceAuthChallenge = null,
+                                githubError = poll.message,
+                                githubAuthState = GitHubAuthUiState(
+                                    phase = GitHubAuthPhase.ERROR,
+                                    errorMessage = poll.message
+                                )
+                            )
+                        }
+                        return@launch
+                    }
+                    is GitHubPollResult.Authorized -> {
+                        completeGitHubSignIn(poll.accessToken)
+                        return@launch
+                    }
                 }
             }
-            _uiState.update { it.copy(deviceAuthChallenge = null, githubError = "Device code expired.") }
+            deviceCountdownJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    deviceAuthChallenge = null,
+                    githubError = GitHubDeviceAuthManager.MSG_EXPIRED,
+                    githubAuthState = GitHubAuthUiState(
+                        phase = GitHubAuthPhase.ERROR,
+                        errorMessage = GitHubDeviceAuthManager.MSG_EXPIRED
+                    )
+                )
+            }
         }
     }
 

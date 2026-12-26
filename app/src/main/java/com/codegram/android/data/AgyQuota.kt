@@ -68,11 +68,51 @@ data class FormattedResetTime(
     val combined: String
 )
 
+data class AgyAccountInfo(
+    val email: String = "",
+    val authMethod: String = "",
+    val isSignedIn: Boolean = false
+) {
+    val displayTitle: String
+        get() = email.ifBlank { if (isSignedIn) "Antigravity account" else "Not signed in" }
+
+    val displaySubtitle: String
+        get() = when {
+            !isSignedIn -> "Sign in to sync live quota"
+            authMethod.contains("oauth", ignoreCase = true) || authMethod.contains("google", ignoreCase = true) ->
+                "Antigravity CLI \u00B7 Google OAuth"
+            authMethod.contains("api", ignoreCase = true) ->
+                "Antigravity CLI \u00B7 API key"
+            else -> "Antigravity CLI \u00B7 Signed in"
+        }
+
+    val avatarInitial: String
+        get() = email.trim().firstOrNull()?.uppercaseChar()?.toString().orEmpty()
+}
+
 /**
  * Pure JVM parser & formatter for `agy usage --json`.
  * Zero Android dependencies so every branch is 100% unit-testable on the JVM.
  */
 object AgyQuotaParser {
+    /**
+     * Reads ONLY non-secret account metadata (`id_token_email`, `auth_method`) from
+     * `antigravity-oauth-token-unified`. NEVER reads, returns, or logs any token value.
+     */
+    fun parseAccountInfoFromJson(rawJson: String): AgyAccountInfo? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            val email = obj.optString("id_token_email", "").trim()
+            val method = obj.optString("auth_method", "").trim()
+            if (email.isBlank() && method.isBlank() && !obj.has("token")) return@runCatching null
+            AgyAccountInfo(
+                email = email,
+                authMethod = method,
+                isSignedIn = true
+            )
+        }.getOrNull()
+    }
     private val ANSI_REGEX = Regex("\\u001B\\[[0-9;]*[A-Za-z]")
     private val TIME_FMT = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
     private val DATE_TIME_FMT = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.US)

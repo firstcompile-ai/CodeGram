@@ -314,7 +314,9 @@ fun ProjectBottomSheet(
     var newRepoDesc by remember { mutableStateOf("") }
     var newRepoPrivate by remember { mutableStateOf(true) }
     var patInput by remember { mutableStateOf("") }
-    var clientIdInput by remember(githubOAuthClientId) { mutableStateOf(githubOAuthClientId) }
+    var clientIdInput by remember(githubOAuthClientId) {
+        mutableStateOf(githubOAuthClientId.ifBlank { com.codegram.android.data.GitHubDeviceAuthManager.DEFAULT_CLIENT_ID })
+    }
 
     val filteredProjects = remember(projects, search) {
         val q = search.trim().lowercase()

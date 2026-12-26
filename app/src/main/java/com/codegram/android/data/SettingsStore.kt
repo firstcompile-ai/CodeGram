@@ -71,8 +71,23 @@ class SettingsStore(context: Context) {
         }
 
     var githubOAuthClientId: String
-        get() = prefs.getString(KEY_GITHUB_OAUTH_CLIENT_ID, "") ?: ""
+        get() = prefs.getString(KEY_GITHUB_OAUTH_CLIENT_ID, "")?.takeIf { it.isNotBlank() }
+            ?: GitHubDeviceAuthManager.DEFAULT_CLIENT_ID
         set(value) = prefs.edit().putString(KEY_GITHUB_OAUTH_CLIENT_ID, value.trim()).apply()
+
+    var githubProfileJson: String
+        get() {
+            val enc = prefs.getString(KEY_GITHUB_PROFILE_ENC, "") ?: ""
+            return TokenCipher.decrypt(enc)
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) {
+                prefs.edit().remove(KEY_GITHUB_PROFILE_ENC).apply()
+            } else {
+                prefs.edit().putString(KEY_GITHUB_PROFILE_ENC, TokenCipher.encrypt(clean)).apply()
+            }
+        }
 
     var githubToken: String
         get() {
@@ -172,10 +187,19 @@ class SettingsStore(context: Context) {
     fun getApiKeyEnvName(agentId: AgentId): String =
         prefs.getString("api_key_env_${agentId.id}", "") ?: ""
 
+    fun clearGitHubAuthOnly() {
+        prefs.edit()
+            .remove(KEY_GITHUB_TOKEN_ENC)
+            .remove(KEY_GITHUB_PROFILE_ENC)
+            .remove(KEY_PROFILE_NAME)
+            .apply()
+    }
+
     /** Clears ONLY auth tokens & credentials; preserves chats, projects, and preferences. */
     fun clearAllAuthTokensOnly() {
         val editor = prefs.edit()
             .remove(KEY_GITHUB_TOKEN_ENC)
+            .remove(KEY_GITHUB_PROFILE_ENC)
             .remove(KEY_PROFILE_NAME)
             .remove(KEY_AGY_QUOTA_CACHE)
         AgentId.entries.forEach { agent ->
@@ -202,6 +226,7 @@ class SettingsStore(context: Context) {
         private const val KEY_ACTIVE_BRANCH = "active_branch"
         private const val KEY_GITHUB_OAUTH_CLIENT_ID = "github_oauth_client_id"
         private const val KEY_GITHUB_TOKEN_ENC = "github_token_enc"
+        private const val KEY_GITHUB_PROFILE_ENC = "github_profile_enc"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
         private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
         private const val KEY_PROFILE_NAME = "profile_display_name"

@@ -836,6 +836,12 @@ class MainActivity : FragmentActivity() {
                                 ciRuns = state.ciWorkflowRuns,
                                 isLoading = state.isLoadingGitCi,
                                 errorMessage = state.gitCiError,
+                                githubAuthState = state.githubAuthState,
+                                onStartGitHubDeviceFlow = { viewModel.startGitHubDeviceOAuth() },
+                                onCancelGitHubDeviceFlow = { viewModel.cancelGitHubDeviceOAuth() },
+                                onOpenGitHubUrl = { openExternalUrl(it) },
+                                onSaveGitHubPat = { viewModel.saveGitHubPat(it) },
+                                onDisconnectGitHub = { viewModel.signOutGitHub() },
                                 onOpenBranchSwitcher = { viewModel.openBranchSheet() },
                                 onOpenProjectPicker = { viewModel.openProjectSheet() },
                                 onPreviewDiff = { viewModel.previewGitDiff(it) },
@@ -1105,6 +1111,12 @@ class MainActivity : FragmentActivity() {
                             approvalPolicy = state.approvalPolicy,
                             profileDisplayName = state.profileDisplayName,
                             isGitHubAuthorized = state.isGitHubAuthorized,
+                            githubAuthState = state.githubAuthState,
+                            onStartGitHubDeviceFlow = { viewModel.startGitHubDeviceOAuth() },
+                            onCancelGitHubDeviceFlow = { viewModel.cancelGitHubDeviceOAuth() },
+                            onOpenGitHubUrl = { openExternalUrl(it) },
+                            onSaveGitHubPat = { viewModel.saveGitHubPat(it) },
+                            onDisconnectGitHub = { viewModel.signOutGitHub() },
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
                             onToggleTheme = { viewModel.toggleTheme(it) },
                             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
@@ -1148,9 +1160,12 @@ class MainActivity : FragmentActivity() {
                         UsageScreen(
                             metrics = state.usageMetrics,
                             agyQuota = state.agyQuota,
+                            agyAccount = state.agyAccount,
                             activeModelLabel = agyModelLabel,
                             isLoading = state.isLoadingUsage,
                             onRefresh = { viewModel.refreshUsageMetrics(fetchLiveQuota = true) },
+                            onLogout = { viewModel.cleanLogoutAndSwitchAccount() },
+                            onSignIn = { viewModel.navigateTo(AppScreen.ONBOARDING_SIGN_IN) },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
                     }
