@@ -16,6 +16,7 @@ import os
 import pty
 import select
 import shlex
+import shutil
 import signal
 import struct
 import sys
@@ -39,11 +40,19 @@ def set_winsize(fd: int, rows: int, cols: int) -> None:
 
 
 def resolve_shell() -> list[str]:
-    for candidate in ("/bin/bash", "/usr/bin/bash", "/bin/sh"):
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            if candidate.endswith("bash"):
-                return [candidate, "-l"]
-            return [candidate]
+    candidates = [
+        "/bin/bash",
+        "/usr/bin/bash",
+        shutil.which("bash") or "",
+        "/bin/sh",
+        "/usr/bin/sh",
+        shutil.which("sh") or "",
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            if os.path.basename(candidate) == "bash":
+                return [candidate, "--norc", "--noprofile", "-i"]
+            return [candidate, "-i"]
     return ["/bin/sh"]
 
 
@@ -144,39 +153,73 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int:
-    os.makedirs(cwd, exist_ok=True)
-    _register_unmapped_android_gids()
+    cols = max(10, min(cols or 80, 500))
+    rows = max(4, min(rows or 24, 500))
+    try:
+        os.makedirs(cwd, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        _register_unmapped_android_gids()
+    except Exception:
+        pass
     master_fd, slave_fd = pty.openpty()
-    set_winsize(slave_fd, rows, cols)
+    try:
+        set_winsize(slave_fd, rows, cols)
+    except Exception:
+        pass
 
     env = os.environ.copy()
     env.setdefault("TERM", "xterm-256color")
     env.setdefault("COLORTERM", "truecolor")
-    env.setdefault("HOME", "/root")
+    env.setdefault("HOME", "/root" if os.path.isdir("/root") else os.getcwd())
     env.setdefault("LANG", "C.UTF-8")
-    env.setdefault("PS1", r"\[\033[01;32m\]root@codegram\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]# ")
+    # Force crisp green Termux-style prompt so /etc/profile or bashrc never blanks it out.
+    env["PS1"] = r"\[\033[0;32m\]\w\[\033[0m\] $ "
     env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    _detect_java_and_android_env(env)
+    try:
+        _detect_java_and_android_env(env)
+    except Exception:
+        pass
+
+    is_shell_mode = any(arg in ("-i", "--norc") for arg in cmd) or (
+        len(cmd) == 1 and os.path.basename(cmd[0]) in ("bash", "sh")
+    )
 
     pid = os.fork()
     if pid == 0:
         try:
             os.close(master_fd)
             os.setsid()
-            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            try:
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            except Exception:
+                pass
             os.dup2(slave_fd, 0)
             os.dup2(slave_fd, 1)
             os.dup2(slave_fd, 2)
             if slave_fd > 2:
                 os.close(slave_fd)
-            os.chdir(cwd)
+            try:
+                os.chdir(cwd)
+            except Exception:
+                try:
+                    os.chdir(env.get("HOME", "/"))
+                except Exception:
+                    try:
+                        os.chdir("/")
+                    except Exception:
+                        pass
             os.execvpe(cmd[0], cmd, env)
         except Exception as exc:
             sys.stderr.write(f"pty exec failed: {exc}\n")
             os._exit(127)
 
     os.close(slave_fd)
-    set_winsize(master_fd, rows, cols)
+    try:
+        set_winsize(master_fd, rows, cols)
+    except Exception:
+        pass
 
     def _terminate_child(_signum=None, _frame=None) -> None:
         try:
@@ -203,6 +246,13 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
 
     if framed:
         emit({"type": "ready", "pid": pid})
+        if is_shell_mode:
+            banner = (
+                "\033[1;34mWelcome to CodeGram Terminal!\033[0m\r\n"
+                "ARM64 Linux shell · Direct PTY\r\n"
+                "Type commands below or run \033[0;32magy\033[0m\r\n"
+            )
+            emit({"type": "output", "data": banner})
 
     stdin_fd = sys.stdin.fileno()
     old_tty = None

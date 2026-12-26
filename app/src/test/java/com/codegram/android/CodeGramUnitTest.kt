@@ -2554,6 +2554,28 @@ class CodeGramUnitTest {
         assertTrue(screenSrc.contains("toggleSoftKeyboard()"))
     }
 
+    @Test
+    fun ptyShellStartupSafety_andNonBlankRenderContract() {
+        val ptyFile = File("src/main/assets/runtime/pty_shell.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/pty_shell.py")
+        val ptySrc = ptyFile.readText()
+        assertTrue(ptySrc.contains("--norc"))
+        assertTrue(ptySrc.contains("--noprofile"))
+        assertTrue(ptySrc.contains("Welcome to CodeGram Terminal!"))
+        assertTrue(ptySrc.contains("PS1"))
+        assertTrue(ptySrc.contains("os.chdir(\"/\")"))
+
+        val viewSrc = resolveSource("com/codegram/android/ui/terminal/NativeTermuxView.kt").readText()
+        assertTrue(viewSrc.contains("Starting CodeGram Terminal..."))
+        assertTrue(viewSrc.contains("postInvalidate()"))
+        assertTrue(viewSrc.contains("safeFg"))
+
+        val screenSrc = resolveSource("com/codegram/android/ui/terminal/FullTerminalScreen.kt").readText()
+        assertTrue(screenSrc.contains("onEnsureActiveSession()"))
+        assertTrue(screenSrc.contains("Restart Session"))
+        assertTrue(screenSrc.contains("revision = liveRev"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

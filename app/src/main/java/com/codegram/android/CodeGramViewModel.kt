@@ -1643,6 +1643,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     // --- Multi-Tab PTY Terminal ---
 
     fun openNewTerminalTab() = app.openNewTerminalTab()
+    fun ensureTerminalSessionRunning() = app.ensureTerminalTabExists()
     fun selectTerminalTab(tabId: String) = app.selectTerminalTab(tabId)
     fun closeTerminalTab(tabId: String) = app.closeTerminalTab(tabId)
     fun renameTerminalTab(tabId: String, newName: String) = app.renameTerminalTab(tabId, newName)

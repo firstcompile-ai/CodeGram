@@ -62,6 +62,7 @@ class NativeTermuxView(context: Context) : View(context) {
     private var snapshot: TerminalScreenSnapshot? = null
     private var fontSizeSp: Float = 13f
     private var isDark: Boolean = true
+    private var lastRenderedRevision: Int = -1
     private var scrollOffsetRows: Int = 0
     private var scrollRemainderPx: Float = 0f
     private var selection: TerminalSelectionState = TerminalSelectionState()
@@ -366,16 +367,19 @@ class NativeTermuxView(context: Context) : View(context) {
         newSnapshot: TerminalScreenSnapshot?,
         newFontSizeSp: Float,
         darkTheme: Boolean,
-        requestedScrollOffset: Int
+        requestedScrollOffset: Int,
+        revision: Int = 0
     ) {
+        val themeChanged = isDark != darkTheme
         snapshot = newSnapshot
         isDark = darkTheme
-        if (abs(newFontSizeSp - fontSizeSp) >= 0.05f) {
+        lastRenderedRevision = revision
+        if (abs(newFontSizeSp - fontSizeSp) >= 0.05f || themeChanged) {
             applyFontSizeSp(newFontSizeSp, notify = false)
         }
         val maxScroll = newSnapshot?.activeTranscriptRows ?: 0
         scrollOffsetRows = requestedScrollOffset.coerceIn(0, maxScroll)
-        invalidate()
+        postInvalidate()
     }
 
     fun currentScrollOffsetRows(): Int = scrollOffsetRows
@@ -559,17 +563,35 @@ class NativeTermuxView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         val defaultBg = if (isDark) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-        bgPaint.color = snapshot?.defaultBgArgb ?: defaultBg
+        val defaultFg = if (isDark) 0xFFE6EDF3.toInt() else 0xFF111827.toInt()
+        val defaultCursor = if (isDark) 0xFF60A5FA.toInt() else 0xFF1D4ED8.toInt()
+
+        val snap = snapshot
+        val bgDefault = snap?.defaultBgArgb?.takeIf { it != 0 } ?: defaultBg
+        bgPaint.color = bgDefault
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
-        val snap = snapshot ?: return
-        val bgDefault = snap.defaultBgArgb
+        // Never leave a pure blank screen while PTY is initializing
+        if (snap == null) {
+            textPaint.typeface = Typeface.MONOSPACE
+            textPaint.color = defaultFg
+            textPaint.isUnderlineText = false
+            textPaint.isStrikeThruText = false
+            canvas.drawText("Starting CodeGram Terminal...", padHPx, padVPx + baselineOffsetPx, textPaint)
+            if (cursorVisiblePhase) {
+                cursorPaint.color = (defaultCursor and 0x00FFFFFF) or (0xCC shl 24)
+                val cy = padVPx + cellHeightPx
+                canvas.drawRect(padHPx, cy, padHPx + cellWidthPx.coerceAtLeast(8f), cy + cellHeightPx, cursorPaint)
+            }
+            return
+        }
         for (rowIdx in snap.lines.indices) {
             val topY = padVPx + rowIdx * cellHeightPx
             val baselineY = topY + baselineOffsetPx
             for (run in snap.lines[rowIdx]) {
                 val startX = padHPx + run.startCol * cellWidthPx
                 val wPx = run.colSpan * cellWidthPx
+                val safeFg = if (run.fgArgb == bgDefault) defaultFg else run.fgArgb
                 if (run.bgArgb != bgDefault) {
                     textPaint.color = run.bgArgb
                     canvas.drawRect(startX, topY, startX + wPx, topY + cellHeightPx, textPaint)
@@ -581,7 +603,7 @@ class NativeTermuxView(context: Context) : View(context) {
                     else -> Typeface.NORMAL
                 }
                 textPaint.typeface = Typeface.create(Typeface.MONOSPACE, tfStyle)
-                textPaint.color = if (run.dim) (run.fgArgb and 0x00FFFFFF) or (0x99 shl 24) else run.fgArgb
+                textPaint.color = if (run.dim) (safeFg and 0x00FFFFFF) or (0x99 shl 24) else safeFg
                 textPaint.isUnderlineText = run.underline
                 textPaint.isStrikeThruText = run.strikethrough
                 canvas.drawText(run.text, startX, baselineY, textPaint)

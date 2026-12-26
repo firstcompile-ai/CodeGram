@@ -1034,6 +1034,7 @@ class MainActivity : FragmentActivity() {
                             onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
                             agentToolSteps = state.messages.flatMap { it.toolSteps },
                             onNewTab = { viewModel.openNewTerminalTab() },
+                            onEnsureActiveSession = { viewModel.ensureTerminalSessionRunning() },
                             onSelectTab = { viewModel.selectTerminalTab(it) },
                             onCloseTab = { viewModel.closeTerminalTab(it) },
                             onRenameTab = { tabId, name -> viewModel.renameTerminalTab(tabId, name) },

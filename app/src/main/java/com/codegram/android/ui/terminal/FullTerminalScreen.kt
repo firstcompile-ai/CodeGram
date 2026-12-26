@@ -111,6 +111,7 @@ fun FullTerminalScreen(
     },
     agentToolSteps: List<ToolStep> = emptyList(),
     onNewTab: () -> Unit,
+    onEnsureActiveSession: () -> Unit = onReconnect,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onRenameTab: (tabId: String, newName: String) -> Unit = { _, _ -> },
@@ -166,8 +167,9 @@ fun FullTerminalScreen(
         scope.launch { drawerState.close() }
     }
 
-    // Ensure Gboard opens reliably when entering Terminal screen
+    // Always auto-start an active PTY session and open Gboard reliably when entering Terminal
     LaunchedEffect(Unit) {
+        onEnsureActiveSession()
         kotlinx.coroutines.delay(180L)
         nativeViewRef?.focusAndShowKeyboard()
     }
@@ -445,16 +447,45 @@ fun FullTerminalScreen(
                         view.onSelectionChanged = { st -> selectionState = st }
                         view.getCtrlState = { ctrlState }
                         view.getAltState = { altState }
+                        val liveRev = revision
+                        val liveSnap = if (tabId.isNotEmpty()) {
+                            getSnapshot(tabId, view.currentScrollOffsetRows(), c.isDark)
+                        } else null
                         view.updateState(
-                            newSnapshot = if (tabId.isNotEmpty()) {
-                                getSnapshot(tabId, view.currentScrollOffsetRows(), c.isDark)
-                            } else null,
+                            newSnapshot = liveSnap,
                             newFontSizeSp = fontSizeSp,
                             darkTheme = c.isDark,
-                            requestedScrollOffset = view.currentScrollOffsetRows()
+                            requestedScrollOffset = view.currentScrollOffsetRows(),
+                            revision = liveRev
                         )
                     }
                 )
+
+                // Never fail silently: show a 1-tap Restart Session pill if the active PTY exited
+                if (activeTab != null && !activeTab.isConnected && activeTab.outputRevision > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (c.isDark) Color(0xEE181E2C) else c.card,
+                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                            .focusProperties { canFocus = false }
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable {
+                                nativeViewRef?.resetScrollToBottom()
+                                onReconnect()
+                            }
+                    ) {
+                        Text(
+                            text = "Restart Session",
+                            color = c.accent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                    }
+                }
 
                 // Subtle 1-tap floating Keyboard toggle backup button (top-right corner, zero header bloat)
                 Surface(
