@@ -242,7 +242,7 @@ class PtyAuthManager(
         val rels = when (agentId) {
             AgentId.AGY -> listOf("antigravity", "agy", "config/antigravity", "config/agy")
             AgentId.CLAUDE -> listOf("claude", "config/claude")
-            AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode")
+            AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode", "opencode_data")
         }
         return rels.map { File(root, it) }
     }
@@ -293,7 +293,7 @@ class PtyAuthManager(
             if (k.isEmpty()) return null
             return when (agentId) {
                 AgentId.AGY -> null
-                AgentId.CLAUDE -> "ANTHROPIC_API_KEY"
+                AgentId.CLAUDE -> if (k.startsWith("sk-ant-oat")) "CLAUDE_CODE_OAUTH_TOKEN" else "ANTHROPIC_API_KEY"
                 AgentId.OPENCODE -> when {
                     k.startsWith("sk-ant-") -> "ANTHROPIC_API_KEY"
                     k.startsWith("sk-or-") -> "OPENROUTER_API_KEY"

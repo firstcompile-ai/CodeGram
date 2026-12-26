@@ -918,6 +918,14 @@ class ClaudeCodeAdapter(BaseAdapter):
                         "duration_ms": duration_ms,
                         "exit_code": 1 if is_err else 0,
                     })
+        elif etype == "stream_event":
+            ev_obj = obj.get("event") or {}
+            if isinstance(ev_obj, dict) and ev_obj.get("type") == "content_block_delta":
+                delta = ev_obj.get("delta") or {}
+                if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                    td = delta.get("text")
+                    if isinstance(td, str) and td:
+                        _emit_token(td, usage_state)
         elif etype == "result":
             result_text = obj.get("result")
             if isinstance(result_text, str) and result_text.strip() and usage_state["output_chars"] == 0:
@@ -995,6 +1003,8 @@ class OpenCodeAdapter(BaseAdapter):
                 "label": mask_secrets(label),
                 "status": status if status in ("running", "done", "error") else "running",
             })
+        elif etype in ("step_start", "step_finish"):
+            return
         elif etype == "error":
             err = obj.get("error") or obj.get("message") or raw
             usage_state["result_error"] = mask_secrets(str(err))
@@ -1249,6 +1259,9 @@ def execute_chat(msg: dict) -> None:
     )
     cmd = _append_native_attachment_flags(binary, cmd, verified_attachments)
     env = build_agent_env()
+    if agent_id == "claude":
+        # PRoot runs as UID 0 (root); Claude Code requires IS_SANDBOX=1 to allow non-interactive bypass permissions.
+        env["IS_SANDBOX"] = "1"
     step_tracker: dict[str, float] = {}
     usage_state = {
         "session_id": session_id,

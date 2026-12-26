@@ -2,13 +2,11 @@ package com.codegram.android.ui.onboarding
 
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -80,7 +77,6 @@ fun AgentSignInScreen(
     val context = LocalContext.current
     val spec = AgentRegistry.specFor(activeAgentId)
     var codeInput by remember(activeAgentId) { mutableStateOf("") }
-    var showAuthLog by remember { mutableStateOf(false) }
     val shakeOffset = remember { Animatable(0f) }
 
     LaunchedEffect(authShakeTrigger) {
@@ -297,38 +293,8 @@ fun AgentSignInScreen(
                                 .padding(vertical = 4.dp)
                         )
                     }
-
-                    if (authLog.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = if (showAuthLog) "Hide auth log" else "Show auth log",
-                            color = c.accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .clickable { showAuthLog = !showAuthLog }
-                                .padding(vertical = 4.dp)
-                        )
-                        AnimatedVisibility(visible = showAuthLog) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 150.dp)
-                                    .background(c.diffBg, RoundedCornerShape(10.dp))
-                                    .border(1.dp, c.border, RoundedCornerShape(10.dp))
-                                    .verticalScroll(rememberScrollState())
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(10.dp)
-                            ) {
-                                Text(
-                                    text = authLog,
-                                    color = c.textMuted,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-                        }
-                    }
+                    @Suppress("UNUSED_EXPRESSION")
+                    authLog
                 }
             }
 

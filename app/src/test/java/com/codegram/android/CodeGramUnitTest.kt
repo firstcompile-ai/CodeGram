@@ -1418,10 +1418,10 @@ class CodeGramUnitTest {
         assertTrue(vmSrc.contains("app.ptyAuthManager.submitCodeAndWait"))
         assertTrue(vmSrc.contains("app.restartAgentBridgeWithFreshEnv()"))
 
-        // Collapsible real auth log viewer on Step 4 sign-in screen
+        // "Show auth log" toggle removed per user request for a cleaner sign-in screen
         val signInSrc = resolveSource("com/codegram/android/ui/onboarding/AgentSignInScreen.kt").readText()
-        assertTrue(signInSrc.contains("Show auth log"))
-        assertTrue(signInSrc.contains("Hide auth log"))
+        assertFalse(signInSrc.contains("Show auth log"))
+        assertFalse(signInSrc.contains("Hide auth log"))
 
         // Permanent regression lock documentation present
         val lockDoc = File("../LOCKED_WORKING_FEATURES.md").takeIf { it.exists() } ?: File("LOCKED_WORKING_FEATURES.md")
@@ -1628,7 +1628,26 @@ class CodeGramUnitTest {
         val signInSrc = resolveSource("com/codegram/android/ui/onboarding/AgentSignInScreen.kt").readText()
         assertTrue(signInSrc.contains("BoxWithConstraints"))
         assertTrue(signInSrc.contains("Open sign-in link in browser"))
-        assertTrue(signInSrc.contains("Show auth log"))
+        assertFalse(signInSrc.contains("Show auth log"))
+
+        // Claude Code & OpenCode real auth & PRoot root execution fixes (agy untouched)
+        val claudeSpec = AgentRegistry.specFor(AgentId.CLAUDE)
+        assertTrue(claudeSpec.loginCommand.contains("claude auth login"))
+        assertTrue(claudeSpec.loginCommand.contains("claude setup-token"))
+        assertEquals("CLAUDE_CODE_OAUTH_TOKEN", PtyAuthManager.inferProviderEnvVar(AgentId.CLAUDE, "sk-ant-oat01-sampletoken"))
+        assertEquals("ANTHROPIC_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.CLAUDE, "sk-ant-api03-samplekey"))
+
+        val ocSpec = AgentRegistry.specFor(AgentId.OPENCODE)
+        assertTrue(ocSpec.loginCommand.contains("opencode auth login"))
+        val vaultSrc = resolveSource("com/codegram/android/runtime/AuthVaultManager.kt").readText()
+        assertTrue(vaultSrc.contains("/root/.local/share/opencode"))
+
+        val runnerSrc = File("src/main/assets/runtime/agent_stdio_runner.py")
+            .takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")
+        val runnerText = runnerSrc.readText()
+        assertTrue(runnerText.contains("IS_SANDBOX"))
+        assertTrue(runnerText.contains("step_start"))
     }
 
     @Test
