@@ -120,6 +120,9 @@ class CodeGramApp : Application() {
     private val _agentDiagnostics = MutableStateFlow<Pair<String, String>?>(null)
     val agentDiagnostics: StateFlow<Pair<String, String>?> = _agentDiagnostics.asStateFlow()
 
+    private val _activePlanItems = MutableStateFlow<List<TaskChecklistItem>>(emptyList())
+    val activePlanItems: StateFlow<List<TaskChecklistItem>> = _activePlanItems.asStateFlow()
+
     @Volatile
     private var pendingPersistJob: Job? = null
 
@@ -393,6 +396,9 @@ class CodeGramApp : Application() {
                     is AgentEvent.Diagnostics -> {
                         _agentDiagnostics.value = event.requestId to event.text
                     }
+                    is AgentEvent.PlanUpdate -> {
+                        _activePlanItems.value = event.items
+                    }
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
                     is AgentEvent.SessionId -> {
                         appScope.launch {
@@ -510,6 +516,7 @@ class CodeGramApp : Application() {
         turnReceivedUsageEvent = false
 
         _activeConversationId.value = convId
+        _activePlanItems.value = emptyList()
         _isGenerating.value = true
         // Append-only state update: never drop or overwrite prior turns in the active thread.
         _activeMessages.update { existingList ->
@@ -679,12 +686,32 @@ class CodeGramApp : Application() {
                 if (msg.id == id) {
                     val mutable = msg.toolSteps.toMutableList()
                     val idx = mutable.indexOfFirst { it.id == step.id }
-                    if (idx >= 0) mutable[idx] = step else mutable += step
-                    val next = msg.copy(toolSteps = mutable)
-                    database.upsertMessage(next)
-                    next
+                    if (idx >= 0) {
+                        val prev = mutable[idx]
+                        // Non-destructive merge by toolCallId so command/cwd/output/diff are never wiped.
+                        mutable[idx] = prev.copy(
+                            label = step.label.ifBlank { prev.label },
+                            status = step.status,
+                            durationMs = if (step.durationMs > 0L) step.durationMs else prev.durationMs,
+                            exitCode = step.exitCode ?: prev.exitCode,
+                            detail = step.detail.ifBlank { prev.detail },
+                            kind = step.kind.ifBlank { prev.kind },
+                            command = step.command.ifBlank { prev.command },
+                            cwd = step.cwd.ifBlank { prev.cwd },
+                            output = step.output.ifBlank { prev.output },
+                            diffText = step.diffText.ifBlank { prev.diffText }
+                        )
+                    } else {
+                        mutable += step
+                    }
+                    msg.copy(toolSteps = mutable)
                 } else msg
             }
+        }
+        if (step.status != StepStatus.RUNNING) {
+            flushAssistantMessageNow(id)
+        } else {
+            scheduleDebouncedMessagePersist(id)
         }
     }
 

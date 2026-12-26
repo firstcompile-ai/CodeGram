@@ -628,6 +628,12 @@ class MainActivity : FragmentActivity() {
                                 onDismissToast = { viewModel.clearToast() },
                                 onSelectAgent = { viewModel.selectActiveAgent(it) },
                                 liveContextPercent = state.liveContextPercent,
+                                approvalPolicy = state.approvalPolicy,
+                                onToggleApprovalPolicy = {
+                                    val next = if (state.approvalPolicy == ApprovalPolicy.ASK) ApprovalPolicy.AUTO else ApprovalPolicy.ASK
+                                    viewModel.setApprovalPolicy(next)
+                                    viewModel.showToast("Mode: ${next.label}")
+                                },
                                 workspaceSwitcherSlot = {
                                     com.codegram.android.ui.components.WorkspaceTabBar(
                                         activeTab = com.codegram.android.ui.components.WorkspaceTab.CHAT,

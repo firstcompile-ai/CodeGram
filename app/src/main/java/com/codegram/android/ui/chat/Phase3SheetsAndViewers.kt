@@ -321,16 +321,38 @@ fun TurnActivityBottomSheet(
                             }
 
                             AnimatedVisibility(visible = isExpanded) {
-                                if (isCommand) {
+                                val fullBody = remember(step) {
+                                    buildString {
+                                        if (step.command.isNotBlank()) {
+                                            appendLine("Command / Target:")
+                                            appendLine(step.command)
+                                        }
+                                        if (step.cwd.isNotBlank()) {
+                                            appendLine("Working dir: ${step.cwd}")
+                                        }
+                                        if (step.exitCode != null) {
+                                            appendLine("Exit code: ${step.exitCode}")
+                                        }
+                                        if (step.output.isNotBlank()) {
+                                            appendLine()
+                                            appendLine("Output:")
+                                            appendLine(step.output)
+                                        }
+                                        if (step.diffText.isNotBlank()) {
+                                            appendLine()
+                                            appendLine("Diff:")
+                                            appendLine(step.diffText)
+                                        }
+                                        if (step.detail.isNotBlank() && step.output.isBlank()) {
+                                            append(step.detail)
+                                        }
+                                    }.trim()
+                                }
+                                if (isCommand || step.command.isNotBlank() || step.output.isNotBlank() || step.diffText.isNotBlank()) {
                                     CommandDetailCard(
                                         title = step.label,
-                                        body = step.detail.ifBlank {
-                                            buildString {
-                                                appendLine(step.label)
-                                                if (step.exitCode != null) append("exit code: ${step.exitCode}")
-                                            }
-                                        },
-                                        onExpand = { onExpandOutput(step.label, step.detail.ifBlank { step.label }) }
+                                        body = fullBody.ifBlank { step.label },
+                                        onExpand = { onExpandOutput(step.label, fullBody.ifBlank { step.label }) }
                                     )
                                 } else if (isThinking || step.detail.isNotBlank()) {
                                     Surface(

@@ -3,11 +3,11 @@
 
 Verified directly against live `agy 1.6.4`:
   - initialize -> agentCapabilities (loadSession, promptCapabilities.image, sessionCapabilities)
-  - session/new -> sessionId, models, modes, configOptions (model, thought_level, mode)
+  - session/new -> sessionId, models, modes (default, accept-edits, plan), configOptions
   - session/load -> resume prior sessionId if advertised
-  - session/set_config_option -> set model / thought_level / mode
+  - session/set_config_option -> enforce strictest `mode` ("default" for ASK), model, thought_level
   - session/prompt -> text + native base64 image blocks (ZERO [Internal System Engine] wrapper)
-  - session/update -> agent_message_chunk, tool_call, tool_call_update, usage_update
+  - session/update -> agent_message_chunk, agent_thought_chunk, plan, tool_call, tool_call_update, usage_update
   - session/request_permission -> server-provided options (allow_once / reject_once)
   - session/cancel -> cancel active turn cleanly
 
@@ -118,7 +118,6 @@ def decide_permission_policy(
 
     paths = _extract_paths(args if isinstance(args, dict) else {})
     if not paths:
-        # Without explicit verifiable target paths, require user approval.
         return ("ask", None)
     if all(is_path_inside_workspace(p, workspace) for p in paths):
         allow_id = pick_option_id(options, want_allow=True)
@@ -136,6 +135,49 @@ def format_permission_preview(tool_call: dict, workspace: str) -> str:
                 return val.strip()
     title = str(tool_call.get("title") or tool_call.get("name") or "Tool action").strip()
     return title or f"Action in {workspace}"
+
+
+def _extract_tool_output_text(update: dict) -> tuple[str, int | None]:
+    raw_out = update.get("rawOutput")
+    exit_code: int | None = None
+    output_text = ""
+    if isinstance(raw_out, dict):
+        if "exit_code" in raw_out and raw_out.get("exit_code") is not None:
+            try:
+                exit_code = int(raw_out.get("exit_code"))
+            except Exception:
+                exit_code = None
+        output_text = str(raw_out.get("output") or raw_out.get("result") or raw_out.get("error") or "")
+    elif isinstance(raw_out, str):
+        output_text = raw_out
+    if not output_text:
+        content_list = update.get("content")
+        if isinstance(content_list, list):
+            parts = []
+            for item in content_list:
+                if isinstance(item, dict):
+                    inner = item.get("content")
+                    if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                        parts.append(inner["text"])
+                    elif isinstance(item.get("text"), str):
+                        parts.append(item["text"])
+            output_text = "\n".join(parts)
+    return output_text[:8000], exit_code
+
+
+def _extract_diff_text(update: dict) -> str:
+    content_list = update.get("content")
+    if isinstance(content_list, list):
+        diffs = []
+        for item in content_list:
+            if isinstance(item, dict) and item.get("type") == "diff":
+                old_t = str(item.get("oldText") or "")
+                new_t = str(item.get("newText") or "")
+                path = str(item.get("path") or "")
+                diffs.append(f"--- {path}\n+++ {path}\n- {old_t[:600]}\n+ {new_t[:600]}")
+        if diffs:
+            return "\n".join(diffs)[:4000]
+    return ""
 
 
 def _split_model_and_effort(model_id: str, fallback_effort: str) -> tuple[str, str]:
@@ -161,6 +203,29 @@ def build_image_block(path: str, mime_type: str = "") -> dict | None:
     return {"type": "image", "mimeType": mime, "data": encoded}
 
 
+def _read_agy_settings_permissions() -> dict:
+    """Reads ONLY non-secret permission/mode keys from ~/.gemini/antigravity-cli/settings.json."""
+    home = os.environ.get("HOME", "/root")
+    candidates = [
+        os.path.join(home, ".gemini", "antigravity-cli", "settings.json"),
+        "/root/.gemini/antigravity-cli/settings.json",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                data = json.load(open(path, "r", encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {
+                        "path": path,
+                        "mode": data.get("mode"),
+                        "permissions": data.get("permissions"),
+                        "trustedWorkspaces": data.get("trustedWorkspaces"),
+                    }
+            except Exception as exc:
+                return {"path": path, "error": str(exc)}
+    return {"path": None, "note": "settings.json not present"}
+
+
 class AgyAcpClient:
     def __init__(
         self,
@@ -180,6 +245,7 @@ class AgyAcpClient:
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=80)
+        self._permission_log: collections.deque[dict] = collections.deque(maxlen=40)
 
         self._next_id = 1
         self._pending_rpcs: dict[int, queue.Queue] = {}
@@ -189,7 +255,8 @@ class AgyAcpClient:
         self.load_session = False
         self.supports_image = False
         self._sessions_by_conv: dict[str, str] = {}
-        self._session_configs: dict[str, dict] = {}
+        self._session_configs: dict[str, list] = {}
+        self._active_acp_mode: str = ""
         self._active_turn_lock = threading.Lock()
         self._active_conv_id: str | None = None
         self._active_acp_sid: str | None = None
@@ -199,6 +266,12 @@ class AgyAcpClient:
         self._active_denied_count = 0
         self._active_permission_waiters: dict[str, queue.Queue] = {}
         self._perm_lock = threading.Lock()
+
+        # Live thinking & tool step tracking matched strictly by ID
+        self._active_thinking_id: str | None = None
+        self._active_thinking_text: str = ""
+        self._active_thinking_start: float = 0.0
+        self._tool_states: dict[str, dict] = {}
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -224,6 +297,10 @@ class AgyAcpClient:
             "agent_id": "agy",
             "version": self.mask(ver),
             "acp_alive": self.is_alive(),
+            "active_policy": self._active_policy,
+            "active_acp_mode": self._active_acp_mode,
+            "agy_settings_permissions": _read_agy_settings_permissions(),
+            "permission_events": list(self._permission_log),
             "initialize": json.loads(self.mask(json.dumps(self.init_result))) if self.init_result else None,
             "last_stderr": self.get_stderr_tail(),
         }
@@ -349,7 +426,6 @@ class AgyAcpClient:
                         continue
                     self._dispatch_incoming(obj)
         finally:
-            # Unblock all waiting RPCs & permission prompts if the ACP process dies.
             with self._pending_lock:
                 for q in self._pending_rpcs.values():
                     q.put(None)
@@ -371,7 +447,6 @@ class AgyAcpClient:
                 daemon=True,
             ).start()
             return
-        # RPC response
         if "id" in obj and ("result" in obj or "error" in obj):
             rid = obj.get("id")
             with self._pending_lock:
@@ -379,12 +454,56 @@ class AgyAcpClient:
             if q:
                 q.put(obj)
 
+    def _finalize_active_thinking(self) -> None:
+        tid = self._active_thinking_id
+        if not tid:
+            return
+        elapsed_ms = int((time.monotonic() - self._active_thinking_start) * 1000)
+        text = self._active_thinking_text.strip()
+        self._active_thinking_id = None
+        self._active_thinking_text = ""
+        self.emit({
+            "type": "tool_step",
+            "id": tid,
+            "kind": "thinking",
+            "label": "Thinking",
+            "detail": self.mask(text[:4000]),
+            "status": "done",
+            "duration_ms": max(500, elapsed_ms),
+        })
+
     def _handle_session_update(self, params: dict) -> None:
         update = params.get("update")
         if not isinstance(update, dict):
             return
         kind = update.get("sessionUpdate", "")
+
+        if kind == "agent_thought_chunk":
+            content = update.get("content") or {}
+            text = content.get("text") if isinstance(content, dict) else ""
+            if isinstance(text, str) and text:
+                msg_id = str(update.get("messageId") or "thought")
+                tid = f"think-{msg_id}"
+                if self._active_thinking_id != tid:
+                    self._finalize_active_thinking()
+                    self._active_thinking_id = tid
+                    self._active_thinking_text = ""
+                    self._active_thinking_start = time.monotonic()
+                self._active_thinking_text += self.mask(text)
+                elapsed_ms = int((time.monotonic() - self._active_thinking_start) * 1000)
+                self.emit({
+                    "type": "tool_step",
+                    "id": tid,
+                    "kind": "thinking",
+                    "label": "Thinking",
+                    "detail": self._active_thinking_text.strip()[:4000],
+                    "status": "running",
+                    "duration_ms": elapsed_ms,
+                })
+            return
+
         if kind == "agent_message_chunk":
+            self._finalize_active_thinking()
             content = update.get("content") or {}
             text = content.get("text") if isinstance(content, dict) else ""
             if isinstance(text, str) and text:
@@ -393,23 +512,79 @@ class AgyAcpClient:
                 self.emit({"type": "token", "text": cleaned})
             return
 
+        if kind == "plan":
+            entries = update.get("entries")
+            if isinstance(entries, list):
+                cleaned_entries = [
+                    {
+                        "label": self.mask(str(e.get("content") or e.get("title") or "").strip()),
+                        "status": str(e.get("status") or "pending").lower(),
+                    }
+                    for e in entries
+                    if isinstance(e, dict) and str(e.get("content") or e.get("title") or "").strip()
+                ]
+                self.emit({"type": "plan", "entries": cleaned_entries})
+            return
+
         if kind in ("tool_call", "tool_call_update"):
+            self._finalize_active_thinking()
             tid = str(update.get("toolCallId") or update.get("id") or "")
-            name = str(update.get("name") or "")
-            title = str(update.get("title") or name or "Tool").strip()
+            if not tid:
+                tid = f"tool-{len(self._tool_states) + 1}"
+            st = self._tool_states.get(tid)
+            if st is None:
+                st = {
+                    "id": tid,
+                    "name": "",
+                    "kind": "",
+                    "title": "",
+                    "command": "",
+                    "cwd": self._active_workspace,
+                    "output": "",
+                    "diff_text": "",
+                    "exit_code": None,
+                    "started_at": time.monotonic(),
+                    "status": "running",
+                }
+                self._tool_states[tid] = st
+
+            if update.get("name"):
+                st["name"] = str(update["name"])
+            if update.get("kind"):
+                st["kind"] = str(update["kind"]).lower()
+            if update.get("title"):
+                st["title"] = str(update["title"]).strip()
+            preview = format_permission_preview(update, self._active_workspace)
+            if preview and not st["command"]:
+                st["command"] = self.mask(preview)
+            out_txt, exit_code = _extract_tool_output_text(update)
+            if out_txt:
+                st["output"] = self.mask(out_txt)
+            if exit_code is not None:
+                st["exit_code"] = exit_code
+            diff_txt = _extract_diff_text(update)
+            if diff_txt:
+                st["diff_text"] = self.mask(diff_txt)
+
             status_raw = str(update.get("status") or "").lower()
-            status = when_status(status_raw)
-            raw_out = update.get("rawOutput")
-            exit_code = None
-            if isinstance(raw_out, dict) and "exit_code" in raw_out:
-                exit_code = raw_out.get("exit_code")
+            if status_raw:
+                st["status"] = when_status(status_raw)
+            elapsed_ms = int((time.monotonic() - st["started_at"]) * 1000)
+            name = st["name"]
+            title = st["title"] or name or "Tool"
             label = f"{name}: {title}" if name and name.lower() not in title.lower() else title
             self.emit({
                 "type": "tool_step",
-                "id": tid or title[:32],
-                "label": self.mask(label[:96]),
-                "status": status,
-                "exit_code": exit_code,
+                "id": tid,
+                "kind": st["kind"] or "other",
+                "label": self.mask(label[:110]),
+                "command": st["command"][:1000],
+                "cwd": st["cwd"],
+                "output": st["output"][:8000],
+                "diff_text": st["diff_text"][:4000],
+                "status": st["status"],
+                "duration_ms": elapsed_ms,
+                "exit_code": st["exit_code"],
             })
             return
 
@@ -435,14 +610,28 @@ class AgyAcpClient:
             self._active_usage["output_tokens"] = out
             self._active_usage["total_tokens"] = tot
 
+    def _log_permission_event(self, tool_name: str, preview: str, decision: str, option_id: str | None) -> None:
+        self._permission_log.append({
+            "ts": int(time.time()),
+            "policy": self._active_policy,
+            "acp_mode": self._active_acp_mode,
+            "tool": tool_name,
+            "preview": self.mask(preview[:180]),
+            "decision": decision,
+            "option_id": option_id,
+        })
+
     def _handle_permission_request(self, rpc_id, params: dict) -> None:
         tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         options = params.get("options") if isinstance(params.get("options"), list) else []
         workspace = self._active_workspace
+        tool_name = str(tool_call.get("name") or "")
+        preview = self.mask(format_permission_preview(tool_call, workspace))
         decision_mode, auto_opt_id = decide_permission_policy(
             tool_call, options, workspace, self._active_policy
         )
         if decision_mode == "auto_allow" and auto_opt_id:
+            self._log_permission_event(tool_name, preview, f"auto_allow({self._active_policy})", auto_opt_id)
             self._send({
                 "jsonrpc": "2.0",
                 "id": rpc_id,
@@ -455,13 +644,12 @@ class AgyAcpClient:
         with self._perm_lock:
             self._active_permission_waiters[req_id] = q
 
-        preview = self.mask(format_permission_preview(tool_call, workspace))
         self.emit({
             "type": "approval_request",
             "request_id": req_id,
             "command": preview,
             "cwd": workspace,
-            "tool_name": str(tool_call.get("name") or ""),
+            "tool_name": tool_name,
             "options": [
                 {
                     "option_id": str(o.get("optionId", "")),
@@ -482,10 +670,10 @@ class AgyAcpClient:
 
         if answer == "__cancelled__" or not answer:
             self._active_denied_count += 1
+            self._log_permission_event(tool_name, preview, "cancelled_or_timeout", None)
             self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "cancelled"}}})
             return
 
-        # Support direct optionId OR legacy "allow_once"/"allow_session"/"deny".
         chosen: str | None = None
         valid_ids = {str(o.get("optionId", "")) for o in options if isinstance(o, dict)}
         if answer in valid_ids:
@@ -497,6 +685,7 @@ class AgyAcpClient:
 
         if not chosen:
             self._active_denied_count += 1
+            self._log_permission_event(tool_name, preview, "invalid_option_cancelled", None)
             self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "cancelled"}}})
             return
 
@@ -504,8 +693,10 @@ class AgyAcpClient:
             (str(o.get("kind", "")).lower() for o in options if isinstance(o, dict) and str(o.get("optionId", "")) == chosen),
             "",
         )
-        if chosen_kind.startswith("reject") or chosen_kind.startswith("deny") or chosen.lower() in ("deny", "reject"):
+        is_deny = chosen_kind.startswith("reject") or chosen_kind.startswith("deny") or chosen.lower() in ("deny", "reject")
+        if is_deny:
             self._active_denied_count += 1
+        self._log_permission_event(tool_name, preview, "user_deny" if is_deny else "user_allow", chosen)
 
         self._send({
             "jsonrpc": "2.0",
@@ -525,6 +716,7 @@ class AgyAcpClient:
         with self._perm_lock:
             for q in self._active_permission_waiters.values():
                 q.put("__cancelled__")
+        self._finalize_active_thinking()
         sid = self._active_acp_sid
         if sid and self.is_alive():
             self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
@@ -535,7 +727,6 @@ class AgyAcpClient:
         existing = self._sessions_by_conv.get(conv_id)
         if existing:
             return existing, ""
-        # Try session/load if advertised and caller supplied a prior CLI session ID
         if resume_cli_sid and self.load_session:
             resp, err = self._rpc(
                 "session/load",
@@ -565,6 +756,9 @@ class AgyAcpClient:
             return None, "agy acp session/new returned no sessionId"
         self._sessions_by_conv[conv_id] = sid
         self._session_configs[sid] = result.get("configOptions") or []
+        modes_obj = result.get("modes") or {}
+        if isinstance(modes_obj, dict) and modes_obj.get("currentModeId"):
+            self._active_acp_mode = str(modes_obj["currentModeId"])
         self.emit({
             "type": "session_id",
             "session_id": conv_id,
@@ -573,7 +767,7 @@ class AgyAcpClient:
         })
         return sid, ""
 
-    def _apply_config(self, acp_sid: str, model_id: str, effort: str) -> None:
+    def _apply_config(self, acp_sid: str, model_id: str, effort: str, approval_policy: str) -> None:
         configs = self._session_configs.get(acp_sid) or []
         if not isinstance(configs, list):
             return
@@ -587,8 +781,17 @@ class AgyAcpClient:
             valid_vals = {str(o.get("value")) for o in opts if isinstance(o, dict)}
             if cid == "model" and base_model and base_model != "default" and base_model in valid_vals and base_model != current:
                 self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "model", "value": base_model}, timeout=15.0)
+                cfg["currentValue"] = base_model
             elif cid == "thought_level" and eff_val and eff_val in valid_vals and eff_val != current:
                 self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "thought_level", "value": eff_val}, timeout=15.0)
+                cfg["currentValue"] = eff_val
+            elif cid == "mode":
+                # Strictest suitable mode in ASK: always force "default" so commands & outside paths ask!
+                target_mode = "default" if approval_policy == "ask" else "default"
+                if target_mode in valid_vals and current != target_mode:
+                    self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "mode", "value": target_mode}, timeout=15.0)
+                    cfg["currentValue"] = target_mode
+                self._active_acp_mode = str(cfg.get("currentValue") or target_mode)
 
     def run_turn(
         self,
@@ -602,6 +805,8 @@ class AgyAcpClient:
         resume_cli_sid: str,
     ) -> dict:
         with self._active_turn_lock:
+            self._active_policy = approval_policy
+            self._active_workspace = workspace
             ok, err = self.ensure_started(workspace)
             if not ok:
                 return {"ok": False, "error": err, "usage": {}}
@@ -610,13 +815,14 @@ class AgyAcpClient:
             if not acp_sid:
                 return {"ok": False, "error": serr, "usage": {}}
 
-            self._apply_config(acp_sid, model_id, effort)
+            self._apply_config(acp_sid, model_id, effort, approval_policy)
 
             self._active_conv_id = conv_id
             self._active_acp_sid = acp_sid
-            self._active_policy = approval_policy
-            self._active_workspace = workspace
             self._active_denied_count = 0
+            self._active_thinking_id = None
+            self._active_thinking_text = ""
+            self._tool_states.clear()
             self._active_usage = {
                 "reported": False,
                 "reported_context": False,
@@ -641,7 +847,6 @@ class AgyAcpClient:
                     if img_block:
                         blocks.append(img_block)
                         continue
-                # Non-image file or image fallback when server does not advertise image blocks
                 name = str(att.get("display_name") or os.path.basename(gp))
                 text_for_cli = f"[Attached file on disk: {gp} ({name})]\n{text_for_cli}"
 
@@ -654,6 +859,7 @@ class AgyAcpClient:
                     timeout=600.0,
                 )
             finally:
+                self._finalize_active_thinking()
                 self._active_conv_id = None
                 self._active_acp_sid = None
 

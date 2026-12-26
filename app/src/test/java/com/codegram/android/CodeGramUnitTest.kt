@@ -954,6 +954,43 @@ class CodeGramUnitTest {
     }
 
     @Test
+    fun part1_strictAskModeLiveThinkingPlanAndRichToolStepPersistence() {
+        // 1. ACP client enforces mode="default", logs permission events & agy settings, handles
+        //    real agent_thought_chunk, plan, rawOutput dict/string, and diff content
+        val acpSrc = (File("src/main/assets/runtime/agy_acp_client.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agy_acp_client.py")).readText()
+        assertTrue(acpSrc.contains("def _read_agy_settings_permissions("))
+        assertTrue(acpSrc.contains("\"permission_events\": list(self._permission_log)"))
+        assertTrue(acpSrc.contains("\"active_acp_mode\": self._active_acp_mode"))
+        assertTrue(acpSrc.contains("agent_thought_chunk"))
+        assertTrue(acpSrc.contains("if kind == \"plan\":"))
+        assertTrue(acpSrc.contains("def _extract_tool_output_text("))
+        assertTrue(acpSrc.contains("def _extract_diff_text("))
+        assertTrue(acpSrc.contains("target_mode = \"default\""))
+
+        // 2. Database encodes and decodes extended ToolStep fields (detail/kind/command/cwd/output/diff_text)
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("put(\"detail\", s.detail)"))
+        assertTrue(dbSrc.contains("put(\"kind\", s.kind)"))
+        assertTrue(dbSrc.contains("put(\"command\", s.command)"))
+        assertTrue(dbSrc.contains("put(\"cwd\", s.cwd)"))
+        assertTrue(dbSrc.contains("put(\"output\", s.output)"))
+        assertTrue(dbSrc.contains("put(\"diff_text\", s.diffText)"))
+
+        // 3. StdioAgentBridge parses PlanUpdate and extended ToolStep fields
+        val bridgeSrc = resolveSource("com/codegram/android/pty/StdioAgentBridge.kt").readText()
+        assertTrue(bridgeSrc.contains("data class PlanUpdate("))
+        assertTrue(bridgeSrc.contains("\"plan\" ->"))
+        assertTrue(bridgeSrc.contains("diffText = obj.optString(\"diff_text\", \"\")"))
+
+        // 4. ChatScreen shows Ask/Turbo chip OUTSIDE composer + collapsible live Thinking block
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("if (isTurbo) \"Turbo\" else \"Ask\""))
+        assertTrue(chatSrc.contains("Thought for \${thinkSecs}s"))
+        assertTrue(chatSrc.contains("Thinking..."))
+    }
+
+    @Test
     fun phase3_taskChecklistTurnActivityUnifiedDiffScrollCompactAndSafeStop() {
         // Task Checklist parser
         val planMd = """

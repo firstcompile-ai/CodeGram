@@ -527,7 +527,12 @@ data class ToolStep(
     val exitCode: Int? = null,
     val added: Int = 0,
     val removed: Int = 0,
-    val detail: String = ""
+    val detail: String = "",
+    val kind: String = "",
+    val command: String = "",
+    val cwd: String = "",
+    val output: String = "",
+    val diffText: String = ""
 )
 
 data class TaskChecklistItem(

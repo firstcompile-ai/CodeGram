@@ -35,6 +35,7 @@ sealed interface AgentEvent {
         val options: List<ApprovalOption> = emptyList()
     ) : AgentEvent
     data class Diagnostics(val requestId: String, val text: String) : AgentEvent
+    data class PlanUpdate(val items: List<com.codegram.android.data.TaskChecklistItem>) : AgentEvent
     data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
     data class SessionId(val sessionId: String, val cliSessionId: String, val agentId: AgentId) : AgentEvent
     data class Stopped(val sessionId: String, val killed: Boolean) : AgentEvent
@@ -167,6 +168,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 val status = when (obj.optString("status")) {
                     "running" -> StepStatus.RUNNING
                     "error" -> StepStatus.ERROR
+                    "stopped" -> StepStatus.STOPPED
                     else -> StepStatus.DONE
                 }
                 val step = ToolStep(
@@ -174,9 +176,37 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     label = obj.optString("label"),
                     status = status,
                     durationMs = obj.optLong("duration_ms", 0L),
-                    exitCode = if (obj.has("exit_code") && !obj.isNull("exit_code")) obj.optInt("exit_code") else null
+                    exitCode = if (obj.has("exit_code") && !obj.isNull("exit_code")) obj.optInt("exit_code") else null,
+                    detail = obj.optString("detail", ""),
+                    kind = obj.optString("kind", ""),
+                    command = obj.optString("command", ""),
+                    cwd = obj.optString("cwd", ""),
+                    output = obj.optString("output", ""),
+                    diffText = obj.optString("diff_text", "")
                 )
                 _events.emit(AgentEvent.Step(step))
+            }
+            "plan" -> {
+                val arr = obj.optJSONArray("entries")
+                if (arr != null) {
+                    val items = buildList {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val lbl = o.optString("label").trim()
+                            if (lbl.isEmpty()) continue
+                            val st = o.optString("status", "pending").lowercase()
+                            add(
+                                com.codegram.android.data.TaskChecklistItem(
+                                    id = "acp-plan-$i",
+                                    label = lbl,
+                                    done = st == "completed" || st == "done",
+                                    active = st == "in_progress" || st == "running"
+                                )
+                            )
+                        }
+                    }
+                    _events.emit(AgentEvent.PlanUpdate(items))
+                }
             }
             "diff" -> {
                 _events.emit(

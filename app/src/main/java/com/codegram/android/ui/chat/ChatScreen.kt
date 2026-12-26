@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.ContextEstimator
@@ -174,6 +175,8 @@ fun ChatScreen(
     onDismissToast: () -> Unit,
     onSelectAgent: (AgentId) -> Unit = {},
     liveContextPercent: Int = 0,
+    approvalPolicy: ApprovalPolicy = ApprovalPolicy.ASK,
+    onToggleApprovalPolicy: () -> Unit = {},
     workspaceSwitcherSlot: @Composable () -> Unit = {},
     pendingApprovalSlot: @Composable () -> Unit = {}
 ) {
@@ -604,18 +607,20 @@ fun ChatScreen(
                 // Inline ACP permission card (survives screen changes, uses exact server options)
                 pendingApprovalSlot()
 
-                // Floating Project Pill directly above composer on the left
+                // Floating Project Pill + compact Ask/Turbo chip directly above composer (NOT inside composer)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.Start
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = if (c.isDark) Color(0xFF141720) else c.chip,
                         border = BorderStroke(1.dp, if (c.isDark) Color(0xFF262B38) else c.border),
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .pressScaleAnimation(pressedScale = 0.96f)
                             .clickable {
                                 if (hasProject) showProjectPillPopup = true else onOpenFolderPicker()
@@ -650,6 +655,32 @@ fun ChatScreen(
                                 contentDescription = null,
                                 size = 14.dp,
                                 tint = c.textMuted
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    val isTurbo = approvalPolicy == ApprovalPolicy.AUTO
+                    val modeColor = if (isTurbo) Color(0xFFF59E0B) else c.accent
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = modeColor.copy(alpha = if (c.isDark) 0.14f else 0.12f),
+                        border = BorderStroke(1.dp, modeColor.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.95f)
+                            .clickable(onClick = onToggleApprovalPolicy)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isTurbo) "Turbo" else "Ask",
+                                color = modeColor,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
                     }
@@ -1195,6 +1226,63 @@ private fun AssistantTurnBlock(
             .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Live collapsible Thinking block (ONLY shown when real ACP thought chunks were received)
+        val thinkingSteps = remember(message.toolSteps) {
+            message.toolSteps.filter { it.kind == "thinking" || it.label.equals("Thinking", true) }
+        }
+        if (thinkingSteps.isNotEmpty()) {
+            val latestThought = thinkingSteps.last()
+            val isThinkingNow = latestThought.status == StepStatus.RUNNING && isStreaming
+            val totalThinkMs = thinkingSteps.sumOf { it.durationMs }
+            val thinkSecs = (totalThinkMs / 1000L).coerceAtLeast(1L)
+            var thoughtExpanded by remember(message.id, isThinkingNow) { mutableStateOf(isThinkingNow) }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (c.isDark) Color(0xFF0E121C) else c.cardAlt,
+                border = BorderStroke(1.dp, c.border.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { thoughtExpanded = !thoughtExpanded }
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isThinkingNow) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                color = c.accent,
+                                strokeWidth = 1.8.dp
+                            )
+                        } else {
+                            CodeGramSvgIcon(R.drawable.ic_sparkle, null, size = 12.dp, tint = c.textMuted)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isThinkingNow) "Thinking..." else "Thought for ${thinkSecs}s",
+                            color = if (isThinkingNow) c.accent else c.textMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        CodeGramSvgIcon(
+                            resId = if (thoughtExpanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+                            contentDescription = "Toggle thinking",
+                            size = 14.dp,
+                            tint = c.textMuted
+                        )
+                    }
+                    AnimatedVisibility(visible = thoughtExpanded && latestThought.detail.isNotBlank()) {
+                        Text(
+                            text = latestThought.detail,
+                            color = c.textMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         // Inline compact Turn Activity trigger (hidden on plain conversational replies)
         if (showActivity) {
             val activeStep = message.toolSteps.lastOrNull { it.status == StepStatus.RUNNING }

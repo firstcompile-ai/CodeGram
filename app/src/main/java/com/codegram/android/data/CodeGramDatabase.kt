@@ -666,6 +666,12 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     if (s.exitCode != null) put("exit_code", s.exitCode)
                     put("added", s.added)
                     put("removed", s.removed)
+                    if (s.detail.isNotEmpty()) put("detail", s.detail)
+                    if (s.kind.isNotEmpty()) put("kind", s.kind)
+                    if (s.command.isNotEmpty()) put("command", s.command)
+                    if (s.cwd.isNotEmpty()) put("cwd", s.cwd)
+                    if (s.output.isNotEmpty()) put("output", s.output)
+                    if (s.diffText.isNotEmpty()) put("diff_text", s.diffText)
                 }
             )
         }
@@ -686,7 +692,13 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     durationMs = obj.optLong("duration_ms", 0L),
                     exitCode = if (obj.has("exit_code") && !obj.isNull("exit_code")) obj.optInt("exit_code") else null,
                     added = obj.optInt("added", 0),
-                    removed = obj.optInt("removed", 0)
+                    removed = obj.optInt("removed", 0),
+                    detail = obj.optString("detail", ""),
+                    kind = obj.optString("kind", ""),
+                    command = obj.optString("command", ""),
+                    cwd = obj.optString("cwd", ""),
+                    output = obj.optString("output", ""),
+                    diffText = obj.optString("diff_text", "")
                 )
             }
         } catch (_: Exception) {
