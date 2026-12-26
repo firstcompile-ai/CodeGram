@@ -127,9 +127,9 @@ object GitHubCiAutomation {
         return "$repoName-$cleanType-$safeNum.apk"
     }
 
-    fun buildDownloadsRelativePath(): String = "Download/$DOWNLOADS_SUBDIR"
+    fun buildDownloadsRelativePath(): String = "Download/$DOWNLOADS_SUBDIR/apks"
 
-    fun buildDownloadsDisplayPath(fileName: String): String = "Downloads/$DOWNLOADS_SUBDIR/$fileName"
+    fun buildDownloadsDisplayPath(fileName: String): String = "Downloads/$DOWNLOADS_SUBDIR/apks/$fileName"
 
     fun formatFileSize(bytes: Long): String {
         val safe = bytes.coerceAtLeast(0L)

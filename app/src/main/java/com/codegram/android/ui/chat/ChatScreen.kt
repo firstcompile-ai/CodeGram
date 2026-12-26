@@ -31,7 +31,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.core.content.ContextCompat
+import com.codegram.android.data.DeliverableFile
+import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
+import com.codegram.android.data.InterviewParser
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -197,6 +200,10 @@ fun ChatScreen(
     onConversationMenuAction: (String) -> Unit,
     onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
     onOpenReviewChanges: () -> Unit = {},
+    onOpenDeliverable: (DeliverableFile) -> Unit = {},
+    onDownloadDeliverable: (DeliverableFile) -> Unit = {},
+    onOpenHtmlPreview: (String) -> Unit = {},
+    resolveHostFile: (String) -> java.io.File? = { null },
     onOpenFilesSheet: () -> Unit = {},
     onOpenSubagentsSheet: () -> Unit = {},
     onReconnectStream: () -> Unit = {},
@@ -477,13 +484,17 @@ fun ChatScreen(
                                     }
                                 ) {
                                     if (msg.role == "user") {
-                                        UserBubble(
-                                            text = msg.content,
-                                            attachments = msg.attachments,
-                                            onOpenImage = { att -> previewImageAttachment = att },
-                                            onOpenFile = onOpenFilePreview,
-                                            onLongPress = { onMessageLongPress(msg) }
-                                        )
+                                        if (msg.content.trimStart().startsWith(InterviewParser.LOCKED_CARD_MARKER)) {
+                                            LockedRequirementsCard(rawContent = msg.content)
+                                        } else {
+                                            UserBubble(
+                                                text = msg.content,
+                                                attachments = msg.attachments,
+                                                onOpenImage = { att -> previewImageAttachment = att },
+                                                onOpenFile = onOpenFilePreview,
+                                                onLongPress = { onMessageLongPress(msg) }
+                                            )
+                                        }
                                     } else {
                                         val userPrompt = remember(messages, msg.id) {
                                             GeneratedImageExtractor.findPromptForRegenerate(messages, msg)
@@ -503,6 +514,10 @@ fun ChatScreen(
                                             },
                                             onOpenTurnActivity = onOpenTurnActivity,
                                             onOpenReviewChanges = onOpenReviewChanges,
+                                            onOpenDeliverable = onOpenDeliverable,
+                                            onDownloadDeliverable = onDownloadDeliverable,
+                                            onOpenHtmlPreview = onOpenHtmlPreview,
+                                            resolveHostFile = resolveHostFile,
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
                                     }
@@ -2144,6 +2159,10 @@ private fun AssistantTurnBlock(
     onNotify: (String) -> Unit = {},
     onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
     onOpenReviewChanges: () -> Unit = {},
+    onOpenDeliverable: (DeliverableFile) -> Unit = {},
+    onDownloadDeliverable: (DeliverableFile) -> Unit = {},
+    onOpenHtmlPreview: (String) -> Unit = {},
+    resolveHostFile: (String) -> java.io.File? = { null },
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -2286,6 +2305,38 @@ private fun AssistantTurnBlock(
             RichMarkdownView(text = cleanDisplayContent, isStreaming = isStreaming)
         } else if (isStreaming && !showUnifiedCard && !showImagePlaceholder && message.attachments.none { it.isImage }) {
             ThinkingPill()
+        }
+
+        // Deduplicated multi-format real deliverable CardViews (PDF, MD, TXT, HTML, JSON, CSV, ZIP, APK)
+        if (!isStreaming && cleanDisplayContent.isNotBlank()) {
+            val deliverables = remember(message.id, cleanDisplayContent) {
+                val paths = DeliverableManager.extractDeliverablePaths(cleanDisplayContent)
+                val built = paths.mapNotNull { guestPath ->
+                    val hostFile = resolveHostFile(guestPath) ?: return@mapNotNull null
+                    if (!hostFile.isFile || hostFile.length() <= 0L) return@mapNotNull null
+                    DeliverableManager.buildDeliverable(
+                        id = "${message.id}-${guestPath.hashCode()}",
+                        guestPath = guestPath,
+                        hostFile = hostFile,
+                        hintText = cleanDisplayContent
+                    )
+                }
+                DeliverableManager.deduplicateDeliverables(built)
+            }
+            if (deliverables.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    deliverables.forEach { item ->
+                        DeliverableFileCardView(
+                            deliverable = item,
+                            onOpen = { onOpenDeliverable(item) },
+                            onDownload = { onDownloadDeliverable(item) },
+                            onOpenLivePreview = if (item.isHtmlPreviewable) {
+                                { onOpenHtmlPreview(item.guestPath) }
+                            } else null
+                        )
+                    }
+                }
+            }
         }
 
         // Real generated image cards rendered directly inside the assistant chat bubble (deduplicated above)

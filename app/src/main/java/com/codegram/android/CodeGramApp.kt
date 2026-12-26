@@ -15,9 +15,12 @@ import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.CodeGramDatabase
 import com.codegram.android.data.Conversation
+import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.InterviewParser
+import com.codegram.android.data.InterviewWizardState
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.SettingsStore
 import com.codegram.android.data.SetupProgress
@@ -157,6 +160,9 @@ class CodeGramApp : Application() {
                         )
                         promptForCli = "$ctxBlock\n\n$promptForCli"
                     }
+                    if (InterviewParser.shouldInjectInterviewGuidance(request.promptText)) {
+                        promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(request.promptText)}\n\n$promptForCli"
+                    }
                     runSingleBridgeTurn(
                         handle = handle,
                         workspace = effectiveWorkspace,
@@ -239,6 +245,57 @@ class CodeGramApp : Application() {
 
     private val _activeCiStatus = MutableStateFlow("")
     val activeCiStatus: StateFlow<String> = _activeCiStatus.asStateFlow()
+
+    private val _activeInterview = MutableStateFlow<InterviewWizardState?>(null)
+    val activeInterview: StateFlow<InterviewWizardState?> = _activeInterview.asStateFlow()
+
+    fun dismissInterview() {
+        _activeInterview.value = null
+    }
+
+    fun submitInterviewAnswer(selectedOptions: List<String>, customText: String) {
+        val current = _activeInterview.value ?: return
+        val next = current.submitCurrentAnswer(selectedOptions, customText)
+        if (next.completed) {
+            finalizeInterviewAndStartBuild(next)
+        } else {
+            _activeInterview.value = next
+        }
+    }
+
+    fun skipInterviewAndBuildNow() {
+        val current = _activeInterview.value ?: return
+        finalizeInterviewAndStartBuild(current.skipAndBuildNow())
+    }
+
+    private fun finalizeInterviewAndStartBuild(state: InterviewWizardState) {
+        _activeInterview.value = null
+        val convId = _activeConversationId.value ?: UUID.randomUUID().toString()
+        val lockedMd = InterviewParser.buildLockedRequirementsMarkdown(
+            spec = state.spec,
+            answers = state.answers,
+            skipped = state.skipped
+        )
+        val lockedMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            conversationId = convId,
+            role = "user",
+            content = lockedMd,
+            createdAt = System.currentTimeMillis()
+        )
+        _activeConversationId.value = convId
+        _activeMessages.update { it + lockedMsg }
+        appScope.launch {
+            runCatching { database.upsertMessage(lockedMsg) }
+        }
+        val kickoff = InterviewParser.buildKickoffPrompt(
+            originalRequest = state.originalPrompt,
+            spec = state.spec,
+            answers = state.answers,
+            skipped = state.skipped
+        )
+        sendCodingPrompt(kickoff, emptyList(), settings.activeAgentId)
+    }
 
     private val _baseSetupProgress = MutableStateFlow(SetupProgress())
     val baseSetupProgress: StateFlow<SetupProgress> = _baseSetupProgress.asStateFlow()
@@ -858,9 +915,41 @@ class CodeGramApp : Application() {
                         handle.currentAssistantMsgId?.let { id ->
                             val raw = handle.messages.value.firstOrNull { it.id == id }
                             if (raw != null) {
-                                val repaired = repairAssistantImageRefs(raw)
+                                // 1. Detect adaptive interview JSON block cleanly (only when emitted by real agy)
+                                val (interviewSpec, withoutFence) = InterviewParser.extractInterviewBlock(raw.content)
+                                val updatedRaw = if (interviewSpec != null) {
+                                    _activeInterview.value = InterviewWizardState(
+                                        spec = interviewSpec,
+                                        originalPrompt = promptText.substringAfterLast("\n\n")
+                                    )
+                                    raw.copy(content = withoutFence.ifBlank { "Ready to tailor this for you — answer a few quick questions below or tap Skip & Build Now." })
+                                } else raw
+
+                                // 2. Auto-save any newly produced real deliverable files into Downloads/CodeGram/{apks,prompts,docs}/
+                                val delivPaths = DeliverableManager.extractDeliverablePaths(updatedRaw.content)
+                                if (delivPaths.isNotEmpty()) {
+                                    appScope.launch {
+                                        delivPaths.forEach { guestPath ->
+                                            val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@forEach
+                                            if (hostFile.isFile && hostFile.length() > 0L) {
+                                                val cat = DeliverableManager.classifyCategory(hostFile.name, updatedRaw.content)
+                                                runCatching {
+                                                    DeliverableManager.saveFileToDownloads(
+                                                        context = this@CodeGramApp,
+                                                        sourceFile = hostFile,
+                                                        category = cat
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 3. Repair & deduplicate any generated image references
+                                val repaired = repairAssistantImageRefs(updatedRaw)
                                 if (repaired != raw) {
                                     handle.messages.update { list -> list.map { if (it.id == id) repaired else it } }
+                                    runCatching { database.upsertMessage(repaired) }
                                 }
                             }
                         }

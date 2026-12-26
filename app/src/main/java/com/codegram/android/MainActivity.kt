@@ -681,6 +681,10 @@ class MainActivity : FragmentActivity() {
                                 },
                                 onOpenTurnActivity = { viewModel.openTurnActivity(it) },
                                 onOpenReviewChanges = { viewModel.openReviewChanges() },
+                                onOpenDeliverable = { viewModel.openDeliverableFile(it, this@MainActivity) },
+                                onDownloadDeliverable = { viewModel.downloadDeliverableFile(it) },
+                                onOpenHtmlPreview = { viewModel.openHtmlInPreview(it) },
+                                resolveHostFile = { viewModel.resolveHostFile(it) },
                                 onOpenFilesSheet = { viewModel.openConversationFilesSheet() },
                                 onOpenSubagentsSheet = { viewModel.openSubagentsSheet() },
                                 onReconnectStream = { viewModel.reconnectStream() },
@@ -946,6 +950,15 @@ class MainActivity : FragmentActivity() {
                                 steps = steps,
                                 onExpandOutput = { title, body -> viewModel.openRawTextViewer(title, body) },
                                 onDismiss = { viewModel.closeTurnActivity() }
+                            )
+                        }
+
+                        state.activeInterview?.let { wizard ->
+                            com.codegram.android.ui.chat.AdaptiveInterviewBottomSheet(
+                                wizardState = wizard,
+                                onSubmitAnswer = { opts, custom -> viewModel.submitInterviewAnswer(opts, custom) },
+                                onSkipAndBuildNow = { viewModel.skipInterviewAndBuildNow() },
+                                onDismiss = { viewModel.dismissInterview() }
                             )
                         }
 

@@ -3629,8 +3629,8 @@ class CodeGramUnitTest {
         val ci = com.codegram.android.data.GitHubCiAutomation
         assertEquals("CodeGram-debug-42.apk", ci.buildApkFileName("firstcompile-ai/CodeGram", "debug", 42))
         assertEquals("My-App-release-7.apk", ci.buildApkFileName("user/My-App.git", "release", 7))
-        assertEquals("Download/CodeGram", ci.buildDownloadsRelativePath())
-        assertEquals("Downloads/CodeGram/CodeGram-debug-42.apk", ci.buildDownloadsDisplayPath("CodeGram-debug-42.apk"))
+        assertEquals("Download/CodeGram/apks", ci.buildDownloadsRelativePath())
+        assertEquals("Downloads/CodeGram/apks/CodeGram-debug-42.apk", ci.buildDownloadsDisplayPath("CodeGram-debug-42.apk"))
         assertEquals("14.3 MB", ci.formatFileSize(14_994_637L))
 
         val artifacts = listOf(
@@ -3689,7 +3689,7 @@ class CodeGramUnitTest {
         val green = outcome as com.codegram.android.data.CiLoopOutcome.Green
         assertEquals(3, green.attempts)
         assertEquals(1, downloadedCount)
-        assertEquals("Downloads/CodeGram/CodeGram-debug-3.apk", green.downloadedApk?.relativePath)
+        assertEquals("Downloads/CodeGram/apks/CodeGram-debug-3.apk", green.downloadedApk?.relativePath)
         assertEquals(2, fixPrompts.size)
         assertTrue(fixPrompts[0].contains("compiler error in run 101"))
 
@@ -3803,6 +3803,110 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("private fun LiveThoughtPreviewCard("))
         assertTrue(chatSrc.contains("heightIn(max = 36.dp)"))
         assertTrue(chatSrc.contains("Brush.verticalGradient("))
+    }
+
+    @Test
+    fun interviewEngine_parseWizardProgressionSkipAndLockedCard() {
+        val parser = com.codegram.android.data.InterviewParser
+        val rawAssistant = """
+            Let me gather a few quick details first.
+            ```codegram-interview
+            {
+              "project_type": "android_app",
+              "title": "Expense Tracker App",
+              "language": "hinglish",
+              "questions": [
+                {"id": "q1", "text": "Kaunsa theme pasand hai?", "options": ["OLED Dark", "Light", "Both"], "multi_select": false},
+                {"id": "q2", "text": "Kaunsa theme pasand hai?", "options": ["Duplicate"], "multi_select": false},
+                {"id": "q3", "text": "Kaunse features chahiye?", "options": ["Charts", "CSV Export", "Budget Alert"], "multi_select": true}
+              ]
+            }
+            ```
+        """.trimIndent()
+
+        val (spec, cleaned) = parser.extractInterviewBlock(rawAssistant)
+        assertNotNull(spec)
+        spec!!
+        assertFalse(cleaned.contains("codegram-interview"))
+        assertEquals("android_app", spec.projectType)
+        assertEquals("hinglish", spec.language)
+        // Duplicate question removed automatically
+        assertEquals(2, spec.questions.size)
+
+        // Adaptive wizard forward progression (no Back button)
+        var wizard = com.codegram.android.data.InterviewWizardState(spec = spec, originalPrompt = "expense app banao")
+        assertEquals("1 / 2", wizard.progressLabel)
+        assertFalse(wizard.completed)
+        wizard = wizard.submitCurrentAnswer(listOf("OLED Dark"), "")
+        assertEquals("2 / 2", wizard.progressLabel)
+        assertTrue(wizard.isLastQuestion)
+        wizard = wizard.submitCurrentAnswer(listOf("Charts", "CSV Export"), "Monthly reminder")
+        assertTrue(wizard.completed)
+        assertFalse(wizard.skipped)
+
+        // Locked Requirements Card + kickoff prompt with checklist instructions
+        val lockedMd = parser.buildLockedRequirementsMarkdown(spec, wizard.answers, wizard.skipped)
+        assertTrue(lockedMd.startsWith(parser.LOCKED_CARD_MARKER))
+        assertTrue(lockedMd.contains("OLED Dark"))
+        assertTrue(lockedMd.contains("Charts, CSV Export, Monthly reminder"))
+
+        val kickoff = parser.buildKickoffPrompt("expense app banao", spec, wizard.answers, wizard.skipped)
+        assertTrue(kickoff.contains("Do NOT emit another `codegram-interview` block"))
+        assertTrue(kickoff.contains("Downloads/CodeGram/apks/"))
+        assertTrue(kickoff.contains("| Test | Steps | Expected PASS |"))
+
+        // Skip & Build Now completes immediately
+        val skipped = com.codegram.android.data.InterviewWizardState(spec = spec).skipAndBuildNow()
+        assertTrue(skipped.completed)
+        assertTrue(skipped.skipped)
+
+        // Auto-trigger skips simple greetings and fires on complex app/doc requests
+        assertFalse(parser.shouldInjectInterviewGuidance("hi"))
+        assertTrue(parser.shouldInjectInterviewGuidance("create an Android app for habit tracking"))
+        assertTrue(parser.shouldInjectInterviewGuidance("ek master prompt likho YouTube script ke liye"))
+    }
+
+    @Test
+    fun deliverableManager_routingExtractionDedupAndStickyService() {
+        val dm = com.codegram.android.data.DeliverableManager
+        val catApk = dm.classifyCategory("HabitTracker-debug-12.apk")
+        val catPrompt = dm.classifyCategory("youtube_master_prompt.md")
+        val catPdf = dm.classifyCategory("business_report.pdf")
+        val catHtml = dm.classifyCategory("index.html")
+        val catZip = dm.classifyCategory("source_bundle.zip")
+
+        assertEquals(com.codegram.android.data.DeliverableCategory.APKS, catApk)
+        assertEquals(com.codegram.android.data.DeliverableCategory.PROMPTS, catPrompt)
+        assertEquals(com.codegram.android.data.DeliverableCategory.DOCS, catPdf)
+        assertEquals(com.codegram.android.data.DeliverableCategory.DOCS, catHtml)
+        assertEquals(com.codegram.android.data.DeliverableCategory.DOCS, catZip)
+
+        assertEquals("Downloads/CodeGram/apks/HabitTracker-debug-12.apk", dm.resolveDownloadsDisplayPath("HabitTracker-debug-12.apk", catApk))
+        assertEquals("Downloads/CodeGram/prompts/youtube_master_prompt.md", dm.resolveDownloadsDisplayPath("youtube_master_prompt.md", catPrompt))
+        assertEquals("Downloads/CodeGram/docs/business_report.pdf", dm.resolveDownloadsDisplayPath("business_report.pdf", catPdf))
+
+        val paths = dm.extractDeliverablePaths(
+            "Saved /root/workspace/business_report.pdf and /root/workspace/index.html and /root/workspace/.codegram_shadow/ignored.txt"
+        )
+        assertEquals(listOf("/root/workspace/business_report.pdf", "/root/workspace/index.html"), paths)
+
+        // Strict deduplication: same file emitted twice -> 1 CardView
+        val d1 = com.codegram.android.data.DeliverableFile("1", "report.pdf", "/root/report.pdf", "/h/report.pdf", 2048L, catPdf, "pdf", "Downloads/CodeGram/docs/report.pdf")
+        val d2 = com.codegram.android.data.DeliverableFile("2", "report.pdf", "/tmp/report.pdf", "/h/other/report.pdf", 2048L, catPdf, "pdf", "Downloads/CodeGram/docs/report.pdf")
+        val d3 = com.codegram.android.data.DeliverableFile("3", "index.html", "/root/index.html", "/h/index.html", 512L, catHtml, "html", "Downloads/CodeGram/docs/index.html", isHtmlPreviewable = true)
+        assertEquals(2, dm.deduplicateDeliverables(listOf(d1, d2, d3)).size)
+
+        // App-close-safe START_STICKY lifecycle invariant
+        val svcSrc = resolveSource("com/codegram/android/pty/CodeGramWorkspaceService.kt").readText()
+        assertTrue(svcSrc.contains("return START_STICKY"))
+        assertTrue(svcSrc.contains("IMPORTANCE_MIN"))
+        assertTrue(svcSrc.contains("override fun onTaskRemoved("))
+        assertTrue(svcSrc.contains("hasActiveWorkspaceWork()"))
+
+        val uiSrc = resolveSource("com/codegram/android/ui/chat/InterviewAndDeliverableUi.kt").readText()
+        assertTrue(uiSrc.contains("Skip & Build Now"))
+        assertTrue(uiSrc.contains("Open Live Preview"))
+        assertTrue(uiSrc.contains("fun DeliverableFileCardView("))
     }
 
     private fun resolveSource(relJavaPath: String): File {

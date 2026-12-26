@@ -176,6 +176,7 @@ data class MainUiState(
     // Phase 3: Safe Stop, Turn Activity, Review Changes, Full File Viewer, Files, Subagents, Dialogs
     val isStopping: Boolean = false,
     val turnActivitySteps: List<ToolStep>? = null,
+    val activeInterview: com.codegram.android.data.InterviewWizardState? = null,
     val showReviewChanges: Boolean = false,
     val reviewChangesSummary: UnifiedDiffSummary = UnifiedDiffSummary(emptyList(), 0, 0),
     val fullFileViewerPath: String? = null,
@@ -385,6 +386,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         statusToast = if (status.isNotBlank()) status else it.statusToast
                     )
                 }
+            }
+        }
+        viewModelScope.launch {
+            app.activeInterview.collect { wizard ->
+                _uiState.update { it.copy(activeInterview = wizard) }
             }
         }
         viewModelScope.launch {
@@ -1799,6 +1805,62 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
     fun openTurnActivity(steps: List<ToolStep>) {
         _uiState.update { it.copy(turnActivitySteps = steps) }
+    }
+
+    fun submitInterviewAnswer(selectedOptions: List<String>, customText: String) {
+        app.submitInterviewAnswer(selectedOptions, customText)
+    }
+
+    fun skipInterviewAndBuildNow() {
+        app.skipInterviewAndBuildNow()
+    }
+
+    fun dismissInterview() {
+        app.dismissInterview()
+    }
+
+    fun downloadDeliverableFile(deliverable: com.codegram.android.data.DeliverableFile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = java.io.File(deliverable.hostPath)
+            val res = com.codegram.android.data.DeliverableManager.saveFileToDownloads(
+                context = app,
+                sourceFile = file,
+                category = deliverable.category,
+                targetFileName = deliverable.fileName
+            )
+            _uiState.update {
+                it.copy(
+                    statusToast = res.fold(
+                        onSuccess = { saved -> "Saved to $saved" },
+                        onFailure = { err -> err.message ?: "Download failed" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun openDeliverableFile(deliverable: com.codegram.android.data.DeliverableFile, context: Context) {
+        if (deliverable.extension in setOf("md", "txt", "html", "htm", "json", "csv")) {
+            openFullFileViewer(deliverable.guestPath)
+            return
+        }
+        // Binary deliverable (PDF / ZIP / APK) -> open via system FileProvider viewer
+        runCatching {
+            val file = java.io.File(deliverable.hostPath)
+            if (!file.isFile || file.length() <= 0L) {
+                showToast("File not found")
+                return
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val mime = com.codegram.android.data.DeliverableManager.mimeTypeForExtension(deliverable.extension)
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            showToast("No app found to open .${deliverable.extension} file")
+        }
     }
     fun closeTurnActivity() {
         _uiState.update { it.copy(turnActivitySteps = null) }
