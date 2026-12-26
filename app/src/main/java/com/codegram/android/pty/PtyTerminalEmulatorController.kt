@@ -100,6 +100,8 @@ class PtyTerminalEmulatorController(
     fun clear() {
         synchronized(lock) {
             emulator.reset()
+            val seq = "\u001B[2J\u001B[3J\u001B[H".toByteArray(StandardCharsets.UTF_8)
+            emulator.append(seq, seq.size)
             emulator.screen.clearTranscript()
         }
     }
