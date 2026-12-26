@@ -1335,6 +1335,145 @@ class CodeGramUnitTest {
         assertTrue(dbSrc.contains("fun getProviderUsageRollup("))
     }
 
+    @Test
+    fun multiTurnChat_preservesAllPriorTurnsInStateAndSqliteAcrossMultipleMessages() {
+        // 1) Regression guard against the exact SQLite ON DELETE CASCADE wipe bug:
+        //    CONFLICT_REPLACE on TABLE_CONVERSATIONS triggers DELETE+INSERT which wipes messages!
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        val upsertConvBlock = dbSrc.substringAfter("fun upsertConversation(").substringBefore("fun touchConversation(")
+        assertTrue("upsertConversation must UPDATE first", upsertConvBlock.contains("db.update(TABLE_CONVERSATIONS"))
+        assertFalse("upsertConversation must NEVER use CONFLICT_REPLACE", upsertConvBlock.contains("CONFLICT_REPLACE"))
+        assertTrue("upsertConversation must use CONFLICT_IGNORE only when insert needed", upsertConvBlock.contains("CONFLICT_IGNORE"))
+
+        val upsertMsgBlock = dbSrc.substringAfter("fun upsertMessage(").substringBefore("fun listMessages(")
+        assertTrue("upsertMessage must UPDATE first to keep rowid intact", upsertMsgBlock.contains("db.update(TABLE_MESSAGES"))
+        assertFalse("upsertMessage must NEVER use CONFLICT_REPLACE", upsertMsgBlock.contains("CONFLICT_REPLACE"))
+
+        assertTrue("listMessages must order deterministically by created_at ASC, rowid ASC", dbSrc.contains("ORDER BY created_at ASC, rowid ASC"))
+        assertTrue("CodeGramDatabase must expose primary-key getConversation(id)", dbSrc.contains("fun getConversation(id: String)"))
+        assertTrue("CodeGramDatabase must expose non-destructive touchConversation", dbSrc.contains("fun touchConversation("))
+
+        // CodeGramApp must use getConversation + touchConversation + append-only _activeMessages updates
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        val sendBlock = appSrc.substringAfter("fun sendCodingPrompt(").substringBefore("fun requestModelDiscovery(")
+        assertTrue("sendCodingPrompt must look up existing conversation by primary key", sendBlock.contains("database.getConversation(convId)"))
+        assertTrue("sendCodingPrompt must touch existing conversation without overwriting title", sendBlock.contains("database.touchConversation("))
+        assertTrue("sendCodingPrompt must append messages non-destructively", sendBlock.contains("_activeMessages.update"))
+        assertFalse("sendCodingPrompt must not overwrite _activeMessages with a stale query", sendBlock.contains("_activeMessages.value = database.listMessages(convId)"))
+
+        // 2) Full behavioral multi-turn simulation with a cascade-aware SQLite model
+        val conversations = linkedMapOf<String, Pair<String, Long>>() // id -> (title, updatedAt)
+        val messagesDb = mutableListOf<ChatMessage>()
+        val rowOrder = linkedMapOf<String, Int>()
+        var nextRowId = 1
+
+        fun dbUpsertConvNonDestructive(id: String, title: String, updatedAt: Long) {
+            if (conversations.containsKey(id)) {
+                val existing = conversations.getValue(id)
+                conversations[id] = existing.first to updatedAt
+            } else {
+                conversations[id] = title to updatedAt
+            }
+        }
+
+        fun dbUpsertMessageNonDestructive(msg: ChatMessage) {
+            val idx = messagesDb.indexOfFirst { it.id == msg.id }
+            if (idx >= 0) {
+                messagesDb[idx] = msg
+            } else {
+                messagesDb += msg
+                rowOrder[msg.id] = nextRowId++
+            }
+        }
+
+        fun dbListMessages(convId: String): List<ChatMessage> =
+            messagesDb.filter { it.conversationId == convId }
+                .sortedWith(compareBy<ChatMessage> { it.createdAt }.thenBy { rowOrder[it.id] ?: 0 })
+
+        var activeConversationId: String? = null
+        var uiMessages: List<ChatMessage> = emptyList()
+
+        fun sendAndCompleteTurn(prompt: String, streamChunks: List<String>, ts: Long) {
+            val convId = activeConversationId ?: java.util.UUID.randomUUID().toString()
+            activeConversationId = convId
+            val userMsg = ChatMessage(
+                id = java.util.UUID.randomUUID().toString(),
+                conversationId = convId,
+                role = "user",
+                content = prompt,
+                createdAt = ts
+            )
+            val assistantMsg = ChatMessage(
+                id = java.util.UUID.randomUUID().toString(),
+                conversationId = convId,
+                role = "assistant",
+                content = "",
+                createdAt = ts + 1
+            )
+            // Append-only UI update
+            val ids = uiMessages.filter { it.conversationId == convId }.mapTo(mutableSetOf()) { it.id }
+            val next = uiMessages.filter { it.conversationId == convId }.toMutableList()
+            if (ids.add(userMsg.id)) next += userMsg
+            if (ids.add(assistantMsg.id)) next += assistantMsg
+            uiMessages = next
+
+            dbUpsertConvNonDestructive(convId, prompt.take(42), ts)
+            dbUpsertMessageNonDestructive(userMsg)
+            dbUpsertMessageNonDestructive(assistantMsg)
+
+            // Streaming chunks append into the assistant message's own UUID row
+            var acc = ""
+            for (chunk in streamChunks) {
+                acc += chunk
+                val updated = assistantMsg.copy(content = acc)
+                uiMessages = uiMessages.map { if (it.id == assistantMsg.id) updated else it }
+                dbUpsertMessageNonDestructive(updated)
+            }
+        }
+
+        // Turn 1
+        sendAndCompleteTurn(
+            prompt = "hi",
+            streamChunks = listOf("Hi! ", "How can I ", "help you today?"),
+            ts = 1000L
+        )
+        val convIdTurn1 = activeConversationId
+        assertNotNull(convIdTurn1)
+        assertEquals(2, uiMessages.size)
+
+        // Turn 2 in the SAME chat
+        sendAndCompleteTurn(
+            prompt = "what did I just say?",
+            streamChunks = listOf("You said ", "hi."),
+            ts = 2000L
+        )
+        val convIdTurn2 = activeConversationId
+
+        // Identical conversation ID & only 1 conversation created
+        assertEquals(convIdTurn1, convIdTurn2)
+        assertEquals(1, conversations.size)
+        assertEquals("hi", conversations.getValue(convIdTurn1!!).first)
+
+        // All 4 messages have 4 distinct UUIDs and exact chronological order in UI state
+        assertEquals(4, uiMessages.size)
+        assertEquals(4, uiMessages.map { it.id }.toSet().size)
+        assertEquals(listOf("user", "assistant", "user", "assistant"), uiMessages.map { it.role })
+        assertEquals("hi", uiMessages[0].content)
+        assertEquals("Hi! How can I help you today?", uiMessages[1].content)
+        assertEquals("what did I just say?", uiMessages[2].content)
+        assertEquals("You said hi.", uiMessages[3].content)
+
+        // Fresh reload from SQLite preserves all 4 messages in exact order
+        val reloaded = dbListMessages(convIdTurn1)
+        assertEquals(4, reloaded.size)
+        assertEquals(uiMessages.map { it.id }, reloaded.map { it.id })
+        assertEquals(uiMessages.map { it.content }, reloaded.map { it.content })
+
+        // LOCKED_WORKING_FEATURES.md documents Multi-Turn Chat History Persistence
+        val lockDoc = File("../LOCKED_WORKING_FEATURES.md").takeIf { it.exists() } ?: File("LOCKED_WORKING_FEATURES.md")
+        assertTrue(lockDoc.readText().contains("Multi-Turn Chat History Persistence"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

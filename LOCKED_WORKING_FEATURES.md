@@ -9,6 +9,7 @@
 - [x] **Live Application-scoped PTY OAuth & API-key auth** — `Antigravity CLI` (`agy`), `Claude Code` (`claude`), and `OpenCode` (`opencode`) using persistent `CodeGramApp.ptyAuthManager`, synchronous CRLF flush, 45s verify poll, `TokenCipher` AES-256-GCM encryption, and collapsible auth log.
 - [x] **Real dynamic CLI model discovery & per-provider real usage** — `discover_models` in `agent_stdio_runner.py`, `--model` forwarding, circular Refresh button, short model label in composer pill, and `DB_VERSION = 2` SQLite `agent_usage` table backing dedicated `Antigravity` / `Claude` / `OpenCode` Usage tabs.
 - [x] **Clean flagship Chat Shell & Drawer** — 2-row composer (zero permission/shield icon), flush full-width `+` `ModalBottomSheet`, zero fake `CG` badge, zero dummy suggestion chips, and clean Navigation Drawer without the inline `AGENTS` block (featuring polished `PINNED` & `RECENT` OLED conversation cards).
+- [x] **Multi-Turn Chat History Persistence (Turn 1..N never wiped on follow-up)** — `upsertConversation` & `upsertMessage` perform non-destructive `UPDATE`-then-`INSERT` (NEVER `CONFLICT_REPLACE`, preventing SQLite `FOREIGN KEY ON DELETE CASCADE` from deleting Turn 1 messages), `touchConversation` preserves original title/`created_at`, `listMessages` orders by `created_at ASC, rowid ASC`, and `sendCodingPrompt` uses append-only UUID state updates sharing one persistent `activeConversationId`.
 
 ## 1. Stage 3 PRoot `apt-get` Pipeline (Zero `stdbuf`, ForceIPv4, 2-Batch Install)
 - **Files:** `BaseLinuxInstaller.kt`, `SoftRepairManager.kt`, `PRootLauncher.kt`
@@ -48,12 +49,15 @@
   - `SelectModelBottomSheet` exposes a circular Refresh button and displays real short model labels in the composer pill.
   - `CodeGramDatabase` (`DB_VERSION = 2`) persists per-agent usage rows in `agent_usage` powering isolated `Antigravity` / `Claude` / `OpenCode` tabs on `UsageScreen` (ZERO fake `60%` quotas).
 
-## 5. Clean Chat Shell & Navigation Drawer
-- **Files:** `ChatScreen.kt`, `ComposerSheets.kt`, `NavigationDrawerContent.kt`
+## 5. Clean Chat Shell, Navigation Drawer & Multi-Turn Persistence
+- **Files:** `ChatScreen.kt`, `ComposerSheets.kt`, `NavigationDrawerContent.kt`, `CodeGramDatabase.kt`, `CodeGramApp.kt`
 - **Locked Invariants:**
   - 2-row composer with ZERO permission/shield icon and flush full-width `+` `ModalBottomSheet`.
   - ZERO fake `CG` monogram badge and ZERO dummy suggestion chips anywhere.
   - Clean Navigation Drawer without the inline `AGENTS` block; features `PINNED` & `RECENT` tactile OLED cards (`#141B2D`/`#263B6B` selected, `#101218`/`#1A1E2A` inactive) with agent badge, repo folder metadata, pin SVG, timestamp, and long-press actions.
+  - `CodeGramDatabase.upsertConversation` and `upsertMessage` MUST use `UPDATE`-first non-destructive writes (NEVER `CONFLICT_REPLACE` on `conversations` — SQLite `REPLACE` triggers `ON DELETE CASCADE` and wipes all messages!).
+  - `listMessages` and `listMessagesPage` MUST order by `ORDER BY created_at ASC, rowid ASC`.
+  - `CodeGramApp.sendCodingPrompt` reuses `activeConversationId`, assigns unique UUIDs to every user & assistant message, uses `getConversation(convId)` + `touchConversation(...)` (preserving original title), and appends new turns without overwriting prior messages.
 
 ## 6. Zero-Backend, Zero-Firebase, Zero-Port Direct PTY / Stdio Architecture
 - **Locked Invariants:**

@@ -414,9 +414,14 @@ class CodeGramApp : Application() {
     }
 
     fun openConversation(conv: Conversation) {
-        _activeConversationId.value = conv.id
+        val targetId = conv.id
+        _activeConversationId.value = targetId
         appScope.launch {
-            _activeMessages.value = database.listMessages(conv.id)
+            val loaded = database.listMessages(targetId)
+            // Guard against stale async reload overwriting a newer active chat or in-flight stream.
+            if (_activeConversationId.value == targetId && !_isGenerating.value) {
+                _activeMessages.value = loaded
+            }
         }
     }
 
@@ -438,9 +443,25 @@ class CodeGramApp : Application() {
 
         val now = System.currentTimeMillis()
         val workspace = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
+        // Reuse the exact activeConversationId across Turn 1, Turn 2, ... Turn N.
         val convId = _activeConversationId.value ?: UUID.randomUUID().toString()
         val turnId = UUID.randomUUID().toString()
+        val userMsgId = UUID.randomUUID().toString()
         val assistantId = UUID.randomUUID().toString()
+        val userMsg = ChatMessage(
+            id = userMsgId,
+            conversationId = convId,
+            role = "user",
+            content = fullPrompt,
+            createdAt = now
+        )
+        val assistantMsg = ChatMessage(
+            id = assistantId,
+            conversationId = convId,
+            role = "assistant",
+            content = "",
+            createdAt = now + 1
+        )
         currentAssistantMsgId = assistantId
 
         val selectedModel = settings.getSelectedModelId(agentId)
@@ -452,43 +473,42 @@ class CodeGramApp : Application() {
 
         _activeConversationId.value = convId
         _isGenerating.value = true
+        // Append-only state update: never drop or overwrite prior turns in the active thread.
+        _activeMessages.update { existingList ->
+            val base = existingList.filter { it.conversationId == convId }
+            val ids = base.mapTo(mutableSetOf()) { it.id }
+            val next = base.toMutableList()
+            if (ids.add(userMsg.id)) next += userMsg
+            if (ids.add(assistantMsg.id)) next += assistantMsg
+            next
+        }
 
         appScope.launch {
-            val existing = database.listConversations("").firstOrNull { it.id == convId }
-            val conv = existing?.copy(updatedAt = now, agentId = agentId) ?: Conversation(
-                id = convId,
-                title = (trimmed.ifBlank { attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42),
-                agentId = agentId,
-                workspacePath = workspace,
-                pinned = false,
-                createdAt = now,
-                updatedAt = now
-            )
-            database.upsertConversation(conv)
-            database.upsertMessage(
-                ChatMessage(
-                    id = UUID.randomUUID().toString(),
-                    conversationId = convId,
-                    role = "user",
-                    content = fullPrompt,
-                    createdAt = now
+            val existing = database.getConversation(convId)
+            val convTitle = existing?.title ?: (trimmed.ifBlank { attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42)
+            if (existing == null) {
+                database.upsertConversation(
+                    Conversation(
+                        id = convId,
+                        title = convTitle,
+                        agentId = agentId,
+                        workspacePath = workspace,
+                        pinned = false,
+                        createdAt = now,
+                        updatedAt = now
+                    )
                 )
-            )
-            database.upsertMessage(
-                ChatMessage(
-                    id = assistantId,
-                    conversationId = convId,
-                    role = "assistant",
-                    content = "",
-                    createdAt = now + 1
-                )
-            )
-            _activeMessages.value = database.listMessages(convId)
+            } else {
+                // Non-destructive metadata touch: preserves title, createdAt, and all child messages.
+                database.touchConversation(id = convId, agentId = agentId, updatedAt = now)
+            }
+            database.upsertMessage(userMsg)
+            database.upsertMessage(assistantMsg)
 
             ForegroundRuntimeService.updateProgress(
                 context = this@CodeGramApp,
                 title = "${agentId.displayName} working",
-                body = conv.title,
+                body = convTitle,
                 percent = 0
             )
             stdioAgentBridge.sendChat(

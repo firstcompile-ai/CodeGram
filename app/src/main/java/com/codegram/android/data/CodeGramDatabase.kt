@@ -144,6 +144,31 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 
     // --- Conversations ---
 
+    fun getConversation(id: String): Conversation? {
+        readableDatabase.rawQuery(
+            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at " +
+                "FROM $TABLE_CONVERSATIONS WHERE id = ? LIMIT 1",
+            arrayOf(id)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return Conversation(
+                id = c.getString(0),
+                title = c.getString(1),
+                agentId = AgentId.fromId(c.getString(2)),
+                workspacePath = c.getString(3),
+                pinned = c.getInt(4) == 1,
+                archived = c.getInt(5) == 1,
+                createdAt = c.getLong(6),
+                updatedAt = c.getLong(7)
+            )
+        }
+    }
+
+    /**
+     * Non-destructive upsert: executes UPDATE first and only INSERTs when the row does not exist.
+     * NEVER uses CONFLICT_REPLACE because SQLite implements REPLACE as DELETE + INSERT, which
+     * triggers FOREIGN KEY ON DELETE CASCADE and wipes all messages in the conversation!
+     */
     fun upsertConversation(conv: Conversation) {
         val values = ContentValues().apply {
             put("id", conv.id)
@@ -155,12 +180,19 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("created_at", conv.createdAt)
             put("updated_at", conv.updatedAt)
         }
-        writableDatabase.insertWithOnConflict(
-            TABLE_CONVERSATIONS,
-            null,
-            values,
-            SQLiteDatabase.CONFLICT_REPLACE
-        )
+        val db = writableDatabase
+        val updated = db.update(TABLE_CONVERSATIONS, values, "id = ?", arrayOf(conv.id))
+        if (updated == 0) {
+            db.insertWithOnConflict(TABLE_CONVERSATIONS, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    fun touchConversation(id: String, agentId: AgentId, updatedAt: Long) {
+        val values = ContentValues().apply {
+            put("agent_id", agentId.id)
+            put("updated_at", updatedAt)
+        }
+        writableDatabase.update(TABLE_CONVERSATIONS, values, "id = ?", arrayOf(id))
     }
 
     fun renameConversation(id: String, newTitle: String) {
@@ -277,7 +309,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
             "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at " +
-                "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+                "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             arrayOf(conversationId, limit.toString(), offset.toString())
         ).use { c ->
             while (c.moveToNext()) {
@@ -406,19 +438,18 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("shadow_git_ref", msg.shadowGitRef)
             put("created_at", msg.createdAt)
         }
-        writableDatabase.insertWithOnConflict(
-            TABLE_MESSAGES,
-            null,
-            values,
-            SQLiteDatabase.CONFLICT_REPLACE
-        )
+        val db = writableDatabase
+        val updated = db.update(TABLE_MESSAGES, values, "id = ?", arrayOf(msg.id))
+        if (updated == 0) {
+            db.insertWithOnConflict(TABLE_MESSAGES, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        }
     }
 
     fun listMessages(conversationId: String): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
             "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at " +
-                "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC",
+                "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
             arrayOf(conversationId)
         ).use { c ->
             while (c.moveToNext()) {
