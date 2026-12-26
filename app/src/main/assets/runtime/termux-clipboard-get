@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Termux-compatible clipboard getter bridged via PTY OSC 52 query (zero localhost HTTP ports).
+# Termux-compatible clipboard getter bridged via PTY OSC 52 query (direct stdio IPC).
 set -euo pipefail
 
 if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then

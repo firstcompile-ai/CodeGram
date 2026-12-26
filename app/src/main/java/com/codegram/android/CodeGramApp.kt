@@ -132,6 +132,13 @@ class CodeGramApp : Application() {
     private val _detectedBuiltApks = MutableStateFlow<List<BuiltApkInfo>>(emptyList())
     val detectedBuiltApks: StateFlow<List<BuiltApkInfo>> = _detectedBuiltApks.asStateFlow()
 
+    private val _pendingOpenUrl = MutableStateFlow<String?>(null)
+    val pendingOpenUrl: StateFlow<String?> = _pendingOpenUrl.asStateFlow()
+
+    fun consumePendingOpenUrl() {
+        _pendingOpenUrl.value = null
+    }
+
     @Volatile
     private var isWorkspaceBuildRunning: Boolean = false
 
@@ -1200,17 +1207,7 @@ class CodeGramApp : Application() {
                     }
                 },
                 onOpenUrl = { url ->
-                    appScope.launch(Dispatchers.Main) {
-                        runCatching {
-                            val intent = android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                Uri.parse(url)
-                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            startActivity(intent)
-                        }.onFailure {
-                            _runtimeToast.value = "Could not open URL"
-                        }
-                    }
+                    _pendingOpenUrl.value = url
                 }
             )
         }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Termux-compatible clipboard setter bridged via PTY OSC 52 (zero localhost HTTP ports).
+# Termux-compatible clipboard setter bridged via PTY OSC 52 (direct stdio IPC).
 set -euo pipefail
 
 if [ "$#" -gt 0 ]; then

@@ -388,6 +388,15 @@ class MainActivity : FragmentActivity() {
             LaunchedEffect(Unit) {
                 updateMgr.checkForUpdates(manual = false)
             }
+            val appInstance = application as CodeGramApp
+            val pendingOpenUrl by appInstance.pendingOpenUrl.collectAsState()
+            LaunchedEffect(pendingOpenUrl) {
+                val url = pendingOpenUrl
+                if (!url.isNullOrBlank()) {
+                    appInstance.consumePendingOpenUrl()
+                    openExternalUrl(url)
+                }
+            }
             val effectiveDark = when (state.themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Termux-compatible URL opener bridged via PTY OSC 777 (zero localhost HTTP ports).
+# Termux-compatible URL opener bridged via PTY OSC 777 (direct stdio IPC).
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
