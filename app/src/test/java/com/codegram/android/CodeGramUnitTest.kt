@@ -2432,7 +2432,7 @@ class CodeGramUnitTest {
         // 2. Bold heading extraction from real thought text
         assertEquals(
             "Inspecting layout constraints",
-            ThoughtHeadingParser.extractLatestHeading("First step.\n**Inspecting layout constraints**\nChecking padding.")
+            com.codegram.android.data.ThoughtHeadingParser.extractLatestHeading("First step.\n**Inspecting layout constraints**\nChecking padding.")
         )
 
         // 3. Single unified card contract (never renders duplicate Thinking + Activity cards)
