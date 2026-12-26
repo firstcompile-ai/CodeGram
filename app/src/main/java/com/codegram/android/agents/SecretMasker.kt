@@ -51,7 +51,7 @@ object SecretMasker {
      * Extracts the first Google/OAuth URL printed by an interactive PTY login flow.
      */
     fun extractAuthUrl(output: String): String? {
-        val regex = Regex("https://(?:accounts\\.google\\.com|claude\\.ai|console\\.anthropic\\.com|auth\\.[a-z0-9.-]+)/[^\\s'\"<>\\x1b]+")
+        val regex = Regex("https://(?:accounts\\.google\\.com|claude\\.ai|console\\.anthropic\\.com|openrouter\\.ai|platform\\.openai\\.com|api\\.openai\\.com|aistudio\\.google\\.com|auth\\.[a-z0-9.-]+)/[^\\s'\"<>\\x1b]+")
         return regex.find(output)?.value?.trimEnd('.', ',', ')', ']')
     }
 }

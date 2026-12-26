@@ -32,9 +32,20 @@ import com.codegram.android.data.UnifiedLineKind
 import com.codegram.android.data.UsageCalculator
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.pty.ForegroundRuntimeService
+import com.codegram.android.pty.PtyEvent
+import com.codegram.android.pty.PtySessionHandle
+import com.codegram.android.runtime.AuthVerifyOutcome
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.StoragePermissionHelper
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
 import com.codegram.android.update.ReleaseUpdateParser
 import com.codegram.android.update.UpdateState
 import com.codegram.android.ui.chat.ChatDisplayGuards
@@ -937,6 +948,206 @@ class CodeGramUnitTest {
         val lockText = lockDoc.readText()
         assertTrue(lockText.contains("PtyAuthManager"))
         assertTrue(lockText.contains("stdbuf"))
+    }
+
+    private class FakePtySessionHandle(
+        private val stdinStream: ByteArrayOutputStream = ByteArrayOutputStream(),
+        var flushSucceeds: Boolean = true,
+        @Volatile var alive: Boolean = true,
+        @Volatile var starting: Boolean = false
+    ) : PtySessionHandle {
+        private val _events = MutableSharedFlow<PtyEvent>(extraBufferCapacity = 64)
+        override val events: SharedFlow<PtyEvent> = _events.asSharedFlow()
+        override val isRunning: Boolean get() = alive
+        override val isStarting: Boolean get() = starting
+        var lastWritten: String = ""
+            private set
+
+        override fun start(cols: Int, rows: Int) {
+            _events.tryEmit(PtyEvent.Ready(1234))
+        }
+
+        override fun sendInputAndFlush(data: String): Boolean {
+            if (!alive || !flushSucceeds) return false
+            lastWritten = data
+            stdinStream.write(data.toByteArray(Charsets.UTF_8))
+            stdinStream.flush()
+            return true
+        }
+
+        override fun sendInput(data: String) {
+            sendInputAndFlush(data)
+        }
+
+        override fun resize(cols: Int, rows: Int) {}
+        override fun sendSignal(sig: Int) {}
+        override fun close() {
+            alive = false
+        }
+
+        fun emitOutput(text: String) {
+            _events.tryEmit(PtyEvent.Output(text))
+        }
+
+        fun emitExit(code: Int) {
+            alive = false
+            _events.tryEmit(PtyEvent.Exited(code))
+        }
+
+        fun capturedBytesUtf8(): String = stdinStream.toString(Charsets.UTF_8.name())
+    }
+
+    @Test
+    fun ptyAuthManager_behavior_crlfFlushDeadPtyRealErrorAndVaultVerification() = runBlocking {
+        val tempVault = Files.createTempDirectory("codegram_vault_test").toFile()
+        try {
+            // 1) Dead PTY before Verify must NEVER return fake "Invalid or expired code"
+            val deadFake = FakePtySessionHandle(alive = true)
+            val deadMgr = PtyAuthManager(
+                vaultRootProvider = { tempVault },
+                ensureResolvConfFn = {},
+                sessionFactory = { _, _, _ -> deadFake },
+                probeAuthFn = { false }
+            )
+            deadMgr.startOAuthSession(AgentId.AGY, "/root/workspace", onUrlDetected = {})
+            delay(40L)
+            deadFake.emitExit(1)
+            delay(40L)
+            val deadOutcome = deadMgr.submitCodeAndWait(AgentId.AGY, "4/0TESTCODE", timeoutMs = 1_000L, pollIntervalMs = 20L)
+            assertTrue("Dead PTY must fail", deadOutcome is AuthVerifyOutcome.Failed)
+            val deadMsg = (deadOutcome as AuthVerifyOutcome.Failed).message
+            assertTrue("Expected closed session message, got: $deadMsg", deadMsg.contains("Auth session closed"))
+            assertFalse("Dead PTY must never claim invalid/expired code", deadMsg.contains("Invalid or expired code"))
+
+            // 2) Broken pipe during synchronous flush must fail immediately with closed-session message
+            val brokenFake = FakePtySessionHandle(alive = true, flushSucceeds = false)
+            val brokenMgr = PtyAuthManager(
+                vaultRootProvider = { tempVault },
+                ensureResolvConfFn = {},
+                sessionFactory = { _, _, _ -> brokenFake },
+                probeAuthFn = { false }
+            )
+            brokenMgr.startOAuthSession(AgentId.AGY, "/root/workspace", onUrlDetected = {})
+            delay(40L)
+            val brokenStart = System.currentTimeMillis()
+            val brokenOutcome = brokenMgr.submitCodeAndWait(AgentId.AGY, "4/0TESTCODE", timeoutMs = 10_000L, pollIntervalMs = 20L)
+            val elapsedMs = System.currentTimeMillis() - brokenStart
+            assertTrue(brokenOutcome is AuthVerifyOutcome.Failed)
+            assertTrue("Broken pipe must fail fast (was ${elapsedMs}ms)", elapsedMs < 2_000L)
+            assertTrue((brokenOutcome as AuthVerifyOutcome.Failed).message.contains("Auth session closed"))
+
+            // 3) Full redirect URL extracts ?code=... and flushes CRLF, propagates REAL CLI error twice
+            val errFake = FakePtySessionHandle(alive = true)
+            var seenUrl = ""
+            val errMgr = PtyAuthManager(
+                vaultRootProvider = { tempVault },
+                ensureResolvConfFn = {},
+                sessionFactory = { _, _, _ -> errFake },
+                probeAuthFn = { false }
+            )
+            errMgr.startOAuthSession(
+                agentId = AgentId.AGY,
+                cwd = "/root/workspace",
+                onUrlDetected = { seenUrl = it }
+            )
+            delay(40L)
+            errFake.emitOutput("Open: https://accounts.google.com/o/oauth2/auth?client_id=abc\n")
+            delay(40L)
+            assertTrue("Should capture real OAuth URL", seenUrl.startsWith("https://accounts.google.com/"))
+
+            val verifyJob1 = launch {
+                delay(50L)
+                errFake.emitOutput("Error: invalid_grant: Code was already redeemed.\n")
+            }
+            val errOutcome1 = errMgr.submitCodeAndWait(
+                AgentId.AGY,
+                "http://localhost:8085/cb?code=4/0REALCODE123&scope=email\n",
+                timeoutMs = 2_000L,
+                pollIntervalMs = 20L
+            )
+            verifyJob1.join()
+            assertEquals("4/0REALCODE123\r\n", errFake.capturedBytesUtf8())
+            assertTrue(errOutcome1 is AuthVerifyOutcome.Failed)
+            val err1 = errOutcome1 as AuthVerifyOutcome.Failed
+            assertTrue("Must propagate real CLI error", err1.message.contains("invalid_grant"))
+            assertTrue("Must preserve real auth log", err1.authLog.contains("Code was already redeemed"))
+
+            // Identical repeated error line must still be caught after clear
+            val verifyJob2 = launch {
+                delay(50L)
+                errFake.emitOutput("Error: invalid_grant: Code was already redeemed.\n")
+            }
+            val errOutcome2 = errMgr.submitCodeAndWait(
+                AgentId.AGY,
+                "4/0REALCODE456",
+                timeoutMs = 2_000L,
+                pollIntervalMs = 20L
+            )
+            verifyJob2.join()
+            assertTrue(errOutcome2 is AuthVerifyOutcome.Failed)
+            assertTrue((errOutcome2 as AuthVerifyOutcome.Failed).message.contains("invalid_grant"))
+
+            // 4) Real Auth Vault credential file verifies; tiny .lock/.tmp/.log/.pid do NOT falsely verify
+            val agyDir = File(tempVault, "agy").apply { mkdirs() }
+            val okFake = FakePtySessionHandle(alive = true)
+            val okMgr = PtyAuthManager(
+                vaultRootProvider = { tempVault },
+                ensureResolvConfFn = {},
+                sessionFactory = { _, _, _ -> okFake },
+                probeAuthFn = { false }
+            )
+            okMgr.startOAuthSession(AgentId.AGY, "/root/workspace", onUrlDetected = {})
+            delay(40L)
+            val writeJob = launch {
+                delay(40L)
+                File(agyDir, "session.lock").writeText("1234567890123456789012345")
+                File(agyDir, "debug.log").writeText("1234567890123456789012345")
+                delay(80L)
+                File(agyDir, "credentials.json").writeText("{\"refresh_token\":\"valid_test_token_value\"}")
+            }
+            val okOutcome = okMgr.submitCodeAndWait(
+                AgentId.AGY,
+                "4/0GOODCODE\r\n",
+                timeoutMs = 2_000L,
+                pollIntervalMs = 20L
+            )
+            writeJob.join()
+            assertTrue("Valid vault credential must verify", okOutcome is AuthVerifyOutcome.Verified)
+            assertEquals("4/0GOODCODE\r\n", okFake.capturedBytesUtf8())
+        } finally {
+            tempVault.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun authEnvInjectionAndBridgeRestart_encryptedKeysAndOAuthUrls() {
+        // OpenCode & Claude auth URL extraction includes provider domains
+        val openRouterUrl = SecretMasker.extractAuthUrl("Visit https://openrouter.ai/auth?callback=1 to continue")
+        assertNotNull(openRouterUrl)
+        assertTrue(openRouterUrl!!.startsWith("https://openrouter.ai/auth"))
+
+        // SettingsStore encrypts API keys via TokenCipher (never plaintext) and stores env var name
+        val settingsSrc = resolveSource("com/codegram/android/data/SettingsStore.kt").readText()
+        assertTrue(settingsSrc.contains("TokenCipher.encrypt(clean)"))
+        assertTrue(settingsSrc.contains("TokenCipher.decrypt(enc)"))
+        assertTrue(settingsSrc.contains("api_key_env_"))
+
+        // StdioAgentBridge restarts atomically when extraEnv changes and guards stale finally blocks
+        val bridgeSrc = resolveSource("com/codegram/android/pty/StdioAgentBridge.kt").readText()
+        assertTrue(bridgeSrc.contains("fun restart(extraEnv: Map<String, String>)"))
+        assertTrue(bridgeSrc.contains("lastEnv != extraEnv"))
+        assertTrue(bridgeSrc.contains("myGen == generation"))
+
+        // DirectPtySession synchronously flushes input and checks process.isAlive
+        val ptySrc = resolveSource("com/codegram/android/pty/DirectPtySession.kt").readText()
+        assertTrue(ptySrc.contains("override fun sendInputAndFlush(data: String): Boolean"))
+        assertTrue(ptySrc.contains("process?.isAlive == true"))
+
+        // AgentSignInScreen scrolls safely via BoxWithConstraints and offers clickable browser fallback
+        val signInSrc = resolveSource("com/codegram/android/ui/onboarding/AgentSignInScreen.kt").readText()
+        assertTrue(signInSrc.contains("BoxWithConstraints"))
+        assertTrue(signInSrc.contains("Open sign-in link in browser"))
+        assertTrue(signInSrc.contains("Show auth log"))
     }
 
     private fun resolveSource(relJavaPath: String): File {

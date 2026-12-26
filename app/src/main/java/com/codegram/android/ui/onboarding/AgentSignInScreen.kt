@@ -1,5 +1,7 @@
 package com.codegram.android.ui.onboarding
 
+import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.BorderStroke
@@ -9,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -65,6 +68,7 @@ fun AgentSignInScreen(
     verifyError: String?,
     authShakeTrigger: Int,
     oauthLaunching: Boolean,
+    oauthUrlDetected: String? = null,
     authLog: String = "",
     onStartOAuth: (android.content.Context) -> Unit,
     onVerifyCode: (String) -> Unit,
@@ -87,32 +91,38 @@ fun AgentSignInScreen(
     }
 
     AmbientGlowBackground {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .imePadding(),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .imePadding()
         ) {
-            OnboardingProgressHeader(
-                step = 4,
-                totalSteps = 4,
-                showBack = true,
-                onBack = onBack
-            )
-
-            Spacer(modifier = Modifier.weight(1f))
-
-            // Exact centered card layout matching screen-04.png
-            Surface(
+            val minScreenHeight = maxHeight
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 22.dp),
-                shape = RoundedCornerShape(22.dp),
-                color = c.card,
-                border = BorderStroke(1.dp, c.border)
+                    .heightIn(min = minScreenHeight)
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
+                OnboardingProgressHeader(
+                    step = 4,
+                    totalSteps = 4,
+                    showBack = true,
+                    onBack = onBack
+                )
+
+                // Exact centered card layout matching screen-04.png
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 16.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    color = c.card,
+                    border = BorderStroke(1.dp, c.border)
+                ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -270,6 +280,24 @@ fun AgentSignInScreen(
                         )
                     }
 
+                    if (!oauthUrlDetected.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Open sign-in link in browser",
+                            color = c.accent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            textDecoration = TextDecoration.Underline,
+                            modifier = Modifier
+                                .clickable {
+                                    runCatching {
+                                        CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(oauthUrlDetected))
+                                    }
+                                }
+                                .padding(vertical = 4.dp)
+                        )
+                    }
+
                     if (authLog.isNotBlank()) {
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
@@ -304,8 +332,6 @@ fun AgentSignInScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
-
             Text(
                 text = "Switch agent",
                 color = c.textMuted,
@@ -314,10 +340,9 @@ fun AgentSignInScreen(
                 modifier = Modifier
                     .pressScaleAnimation()
                     .clickable(onClick = onSwitchAgent)
-                    .padding(8.dp)
+                    .padding(top = 12.dp, bottom = 24.dp, start = 8.dp, end = 8.dp)
             )
-
-            Spacer(modifier = Modifier.weight(1.1f))
+            }
         }
     }
 }

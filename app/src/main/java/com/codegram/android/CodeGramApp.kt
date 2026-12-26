@@ -780,11 +780,7 @@ class CodeGramApp : Application() {
     }
 
     fun restartAgentBridgeWithFreshEnv() {
-        stdioAgentBridge.shutdown()
-        appScope.launch {
-            kotlinx.coroutines.delay(250L)
-            stdioAgentBridge.ensureStarted(buildAgentEnv())
-        }
+        stdioAgentBridge.restart(buildAgentEnv())
     }
 
     fun buildAgentEnv(): Map<String, String> {

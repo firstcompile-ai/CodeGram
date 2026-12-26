@@ -19,6 +19,18 @@ sealed interface PtyEvent {
     data class Error(val message: String) : PtyEvent
 }
 
+interface PtySessionHandle {
+    val events: SharedFlow<PtyEvent>
+    val isRunning: Boolean
+    val isStarting: Boolean
+    fun start(cols: Int = 80, rows: Int = 24)
+    fun sendInputAndFlush(data: String): Boolean
+    fun sendInput(data: String)
+    fun resize(cols: Int, rows: Int)
+    fun sendSignal(sig: Int)
+    fun close()
+}
+
 /**
  * Direct interactive PTY bridge via pty_shell.py (--framed NDJSON).
  * Runs directly over ProcessBuilder stdin/stdout OS pipes (zero TCP ports).
@@ -29,21 +41,36 @@ class DirectPtySession(
     private val command: String = "",
     private val cwd: String = "/root/workspace",
     private val extraEnv: Map<String, String> = emptyMap()
-) {
+) : PtySessionHandle {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var process: Process? = null
-    private var writer: BufferedWriter? = null
-
-    private val _events = MutableSharedFlow<PtyEvent>(extraBufferCapacity = 256)
-    val events: SharedFlow<PtyEvent> = _events.asSharedFlow()
+    private val writeLock = Any()
 
     @Volatile
-    var isRunning: Boolean = false
-        private set
+    private var process: Process? = null
 
-    fun start(cols: Int = 80, rows: Int = 24) {
-        if (isRunning) return
+    @Volatile
+    private var writer: BufferedWriter? = null
+
+    @Volatile
+    private var _runningFlag: Boolean = false
+
+    @Volatile
+    private var _starting: Boolean = false
+
+    private val _events = MutableSharedFlow<PtyEvent>(extraBufferCapacity = 256)
+    override val events: SharedFlow<PtyEvent> = _events.asSharedFlow()
+
+    override val isStarting: Boolean
+        get() = _starting
+
+    override val isRunning: Boolean
+        get() = _runningFlag && (process?.isAlive == true)
+
+    override fun start(cols: Int, rows: Int) {
+        if (isRunning || _starting) return
+        _starting = true
         scope.launch {
+            var localProc: Process? = null
             try {
                 val guestCmd = mutableListOf(
                     "python3",
@@ -65,9 +92,13 @@ class DirectPtySession(
                     mergeStderr = true
                 )
                 val proc = pb.start()
-                process = proc
-                writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
-                isRunning = true
+                localProc = proc
+                synchronized(writeLock) {
+                    process = proc
+                    writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                    _runningFlag = proc.isAlive
+                    _starting = false
+                }
 
                 proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                     var line = reader.readLine()
@@ -77,10 +108,20 @@ class DirectPtySession(
                     }
                 }
                 val code = proc.waitFor()
-                isRunning = false
+                synchronized(writeLock) {
+                    if (process === proc) {
+                        _runningFlag = false
+                        _starting = false
+                    }
+                }
                 _events.emit(PtyEvent.Exited(code))
             } catch (e: Exception) {
-                isRunning = false
+                synchronized(writeLock) {
+                    if (localProc == null || process === localProc) {
+                        _runningFlag = false
+                        _starting = false
+                    }
+                }
                 _events.emit(PtyEvent.Error(e.message ?: "PTY session failed to start"))
             }
         }
@@ -102,41 +143,62 @@ class DirectPtySession(
         }
     }
 
-    fun sendInput(data: String) {
-        sendJson(JSONObject().put("type", "input").put("data", data))
+    override fun sendInputAndFlush(data: String): Boolean {
+        val payload = JSONObject().put("type", "input").put("data", data)
+        return writeJsonSync(payload)
     }
 
-    fun resize(cols: Int, rows: Int) {
-        sendJson(JSONObject().put("type", "resize").put("cols", cols).put("rows", rows))
+    override fun sendInput(data: String) {
+        val payload = JSONObject().put("type", "input").put("data", data)
+        scope.launch { writeJsonSync(payload) }
     }
 
-    fun sendSignal(sig: Int) {
-        sendJson(JSONObject().put("type", "signal").put("sig", sig))
+    override fun resize(cols: Int, rows: Int) {
+        val payload = JSONObject().put("type", "resize").put("cols", cols).put("rows", rows)
+        scope.launch { writeJsonSync(payload) }
     }
 
-    fun close() {
-        if (!isRunning && process == null) return
-        sendJson(JSONObject().put("type", "close"))
-        scope.launch {
+    override fun sendSignal(sig: Int) {
+        val payload = JSONObject().put("type", "signal").put("sig", sig)
+        scope.launch { writeJsonSync(payload) }
+    }
+
+    override fun close() {
+        val oldProc: Process?
+        val oldWriter: BufferedWriter?
+        synchronized(writeLock) {
+            oldProc = process
+            oldWriter = writer
+            if (oldProc == null && oldWriter == null && !_runningFlag && !_starting) return
             runCatching {
-                writer?.close()
-                process?.destroy()
+                oldWriter?.write(JSONObject().put("type", "close").toString())
+                oldWriter?.newLine()
+                oldWriter?.flush()
             }
-            isRunning = false
+            _runningFlag = false
+            _starting = false
             process = null
             writer = null
         }
+        scope.launch {
+            runCatching { oldWriter?.close() }
+            runCatching { oldProc?.destroy() }
+        }
     }
 
-    private fun sendJson(obj: JSONObject) {
-        val w = writer ?: return
-        scope.launch {
-            runCatching {
-                synchronized(this@DirectPtySession) {
+    private fun writeJsonSync(obj: JSONObject): Boolean {
+        return synchronized(writeLock) {
+            val proc = process
+            val w = writer
+            if (proc == null || w == null || !proc.isAlive) {
+                false
+            } else {
+                runCatching {
                     w.write(obj.toString())
                     w.newLine()
                     w.flush()
-                }
+                    true
+                }.getOrDefault(false)
             }
         }
     }

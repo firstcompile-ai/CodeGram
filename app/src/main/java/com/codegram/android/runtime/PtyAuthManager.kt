@@ -5,6 +5,7 @@ import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
 import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.PtyEvent
+import com.codegram.android.pty.PtySessionHandle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,11 +40,38 @@ sealed interface AuthVerifyOutcome {
  * Custom Tabs for Google/Anthropic/OpenCode OAuth NEVER kills or respawns the live
  * PRoot PTY process waiting on stdin.
  */
-class PtyAuthManager(private val launcher: PRootLauncher) {
+class PtyAuthManager(
+    private val vaultRootProvider: () -> File,
+    private val ensureResolvConfFn: () -> Unit,
+    private val sessionFactory: (agentId: AgentId, cwd: String, extraEnv: Map<String, String>) -> PtySessionHandle,
+    private val probeAuthFn: (agentId: AgentId) -> Boolean
+) {
+    constructor(launcher: PRootLauncher) : this(
+        vaultRootProvider = { launcher.authVault.vaultRoot },
+        ensureResolvConfFn = { launcher.ensureResolvConf(forceWrite = true) },
+        sessionFactory = { agentId, cwd, extraEnv ->
+            val spec = AgentRegistry.specFor(agentId)
+            DirectPtySession(
+                launcher = launcher,
+                mode = "exec",
+                command = spec.loginCommand,
+                cwd = cwd,
+                extraEnv = extraEnv
+            )
+        },
+        probeAuthFn = { agentId ->
+            val spec = AgentRegistry.specFor(agentId)
+            val (code, out) = runCatching {
+                launcher.runGuestCommand(spec.verifyCommand, inactivityTimeoutMs = 15_000L)
+            }.getOrDefault(-1 to "")
+            code == 0 && out.isNotBlank()
+        }
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
-    private var liveSession: DirectPtySession? = null
+    private var liveSession: PtySessionHandle? = null
     private val rawBuffer = StringBuilder()
 
     private val _snapshot = MutableStateFlow(PtyAuthSnapshot())
@@ -59,18 +87,11 @@ class PtyAuthManager(private val launcher: PRootLauncher) {
         onAutoCompleted: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
-        val spec = AgentRegistry.specFor(agentId)
         closeSession()
         synchronized(rawBuffer) { rawBuffer.clear() }
-        launcher.ensureResolvConf(forceWrite = true)
+        ensureResolvConfFn()
 
-        val session = DirectPtySession(
-            launcher = launcher,
-            mode = "exec",
-            command = spec.loginCommand,
-            cwd = cwd,
-            extraEnv = extraEnv
-        )
+        val session = sessionFactory(agentId, cwd, extraEnv)
         liveSession = session
         _snapshot.value = PtyAuthSnapshot(
             activeAgentId = agentId,
@@ -141,10 +162,19 @@ class PtyAuthManager(private val launcher: PRootLauncher) {
     suspend fun submitCodeAndWait(
         agentId: AgentId,
         rawInput: String,
-        timeoutMs: Long = VERIFY_TIMEOUT_MS
+        timeoutMs: Long = VERIFY_TIMEOUT_MS,
+        pollIntervalMs: Long = 500L
     ): AuthVerifyOutcome {
         val spec = AgentRegistry.specFor(agentId)
         val session = liveSession
+
+        // Wait briefly only if the PTY process is still in the middle of spawning.
+        var spawnWaitMs = 0L
+        while (session != null && session.isStarting && spawnWaitMs < 3_000L) {
+            delay(50L)
+            spawnWaitMs += 50L
+        }
+
         if (session == null || !session.isRunning) {
             val prevLog = _snapshot.value.authLog
             val message = if (_snapshot.value.sessionStarted) {
@@ -161,15 +191,20 @@ class PtyAuthManager(private val launcher: PRootLauncher) {
         }
 
         val beforeStamp = captureVaultCredentialStamp(agentId)
-        val errorBefore = _snapshot.value.lastErrorLine
         _snapshot.update { it.copy(lastErrorLine = null, completionDetected = false) }
 
-        // Flush cleaned code + CRLF directly into the live PTY stdin.
-        session.sendInput(buildPtyStdinPayload(cleanedCode))
+        // Synchronously flush cleaned code + CRLF directly into the live PTY stdin.
+        val wrote = session.sendInputAndFlush(buildPtyStdinPayload(cleanedCode))
+        if (!wrote) {
+            return AuthVerifyOutcome.Failed(
+                "Auth session closed — tap ${spec.primaryActionLabel} to start a fresh sign-in.",
+                _snapshot.value.authLog
+            )
+        }
 
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            delay(500L)
+            delay(pollIntervalMs)
             val snap = _snapshot.value
             val afterStamp = captureVaultCredentialStamp(agentId)
             val vaultUpdated = afterStamp != beforeStamp && hasRealCredentialFile(agentId)
@@ -178,21 +213,18 @@ class PtyAuthManager(private val launcher: PRootLauncher) {
                 return AuthVerifyOutcome.Verified("Credentials verified in persistent Auth Vault.")
             }
 
-            if (!session.isRunning && snap.exitCode != null) {
-                if (snap.exitCode == 0 && hasRealCredentialFile(agentId)) {
+            if (!session.isRunning) {
+                val exit = snap.exitCode
+                if (exit == 0 && (hasRealCredentialFile(agentId) || (probeAuthFn(agentId) && hasRealCredentialFile(agentId)))) {
                     return AuthVerifyOutcome.Verified("Authenticated successfully.")
-                }
-                // Run one real non-interactive probe if exit was 0 even without stamp change.
-                if (snap.exitCode == 0 && probeAgentAuth(agentId)) {
-                    return AuthVerifyOutcome.Verified("Authenticated via CLI check.")
                 }
                 val realErr = snap.lastErrorLine
                     ?: extractMostUsefulErrorLine(snap.authLog)
-                    ?: "Auth CLI exited with code ${snap.exitCode}."
+                    ?: if (exit != null) "Auth CLI exited with code $exit." else "Auth session closed — tap ${spec.primaryActionLabel} to start a fresh sign-in."
                 return AuthVerifyOutcome.Failed(realErr, snap.authLog)
             }
 
-            if (snap.lastErrorLine != null && snap.lastErrorLine != errorBefore) {
+            if (snap.lastErrorLine != null) {
                 return AuthVerifyOutcome.Failed(snap.lastErrorLine, snap.authLog)
             }
         }
@@ -203,16 +235,8 @@ class PtyAuthManager(private val launcher: PRootLauncher) {
         return AuthVerifyOutcome.Failed(realErr, snap.authLog)
     }
 
-    private fun probeAgentAuth(agentId: AgentId): Boolean {
-        val spec = AgentRegistry.specFor(agentId)
-        val (code, out) = runCatching {
-            launcher.runGuestCommand(spec.verifyCommand, inactivityTimeoutMs = 15_000L)
-        }.getOrDefault(-1 to "")
-        return code == 0 && out.isNotBlank() && hasRealCredentialFile(agentId)
-    }
-
     private fun vaultDirsFor(agentId: AgentId): List<File> {
-        val root = launcher.authVault.vaultRoot
+        val root = vaultRootProvider()
         val rels = when (agentId) {
             AgentId.AGY -> listOf("antigravity", "agy", "config/antigravity", "config/agy")
             AgentId.CLAUDE -> listOf("claude", "config/claude")
@@ -237,7 +261,9 @@ class PtyAuthManager(private val launcher: PRootLauncher) {
             dir.exists() && dir.walkTopDown().maxDepth(4).any { f ->
                 f.isFile && f.length() > 16L &&
                     !f.name.endsWith(".lock") &&
-                    !f.name.endsWith(".tmp")
+                    !f.name.endsWith(".tmp") &&
+                    !f.name.endsWith(".log") &&
+                    !f.name.endsWith(".pid")
             }
         }
     }

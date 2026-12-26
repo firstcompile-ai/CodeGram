@@ -22,9 +22,11 @@
   - `.gitignore` blocks `*.jks`, `*.keystore`, and `keystore.properties` — NEVER commit keystores or passwords.
 
 ## 3. Application-Scoped Live PTY OAuth & API-Key Auth (`agy`, `claude`, `opencode`)
-- **Files:** `PtyAuthManager.kt`, `CodeGramApp.kt`, `CodeGramViewModel.kt`, `AgentSignInScreen.kt`, `SettingsStore.kt`
+- **Files:** `PtyAuthManager.kt`, `DirectPtySession.kt`, `StdioAgentBridge.kt`, `CodeGramApp.kt`, `CodeGramViewModel.kt`, `AgentSignInScreen.kt`, `SettingsStore.kt`
 - **Locked Invariants:**
   - The live OAuth PTY process is owned by `CodeGramApp.ptyAuthManager` (NEVER tied to a Composable or `ViewModel.onCleared()`), surviving browser switches cleanly.
+  - `DirectPtySession.isRunning` checks live `process?.isAlive == true`, and `sendInputAndFlush` flushes `<cleaned_code>\r\n` synchronously under lock (returning `false` immediately on broken pipe).
+  - `StdioAgentBridge.restart(extraEnv)` uses atomic generation guards and auto-restarts whenever `extraEnv` changes so fresh API keys reach `agent_stdio_runner.py` immediately.
   - Authorization codes extract `?code=...` from redirect URLs, trim whitespace/newlines, and flush `<cleaned_code>\r\n` directly into live PTY stdin.
   - `Verify` checks whether the live PTY is still running first (honest `"Auth session closed..."` message if exited) and polls up to `45_000L` for real completion output or real Auth Vault credential changes.
   - API keys (`sk-ant-...`, `AIza...`, `sk-or-...`, `sk-...`, `gsk_...`) are encrypted with Android Keystore AES-256-GCM (`TokenCipher`) and mapped to their real provider env var (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`).

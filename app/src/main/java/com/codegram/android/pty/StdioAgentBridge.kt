@@ -35,8 +35,19 @@ sealed interface AgentEvent {
  */
 class StdioAgentBridge(private val launcher: PRootLauncher) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val bridgeLock = Any()
+
+    @Volatile
     private var process: Process? = null
+
+    @Volatile
     private var writer: BufferedWriter? = null
+
+    @Volatile
+    private var lastEnv: Map<String, String> = emptyMap()
+
+    @Volatile
+    private var generation: Long = 0L
 
     private val _events = MutableSharedFlow<AgentEvent>(extraBufferCapacity = 256)
     val events: SharedFlow<AgentEvent> = _events.asSharedFlow()
@@ -45,9 +56,19 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     private var running = false
 
     fun ensureStarted(extraEnv: Map<String, String> = emptyMap()) {
-        if (running && process?.isAlive == true) return
-        running = true
+        val myGen: Long
+        synchronized(bridgeLock) {
+            if (running && process?.isAlive == true && lastEnv == extraEnv) return
+            if (running && process?.isAlive == true && lastEnv != extraEnv) {
+                shutdownLocked()
+            }
+            running = true
+            lastEnv = extraEnv.toMap()
+            generation += 1L
+            myGen = generation
+        }
         scope.launch {
+            var localProc: Process? = null
             try {
                 val pb = launcher.buildProcessBuilder(
                     guestCommand = listOf("python3", "-u", "/opt/codegram/agent_stdio_runner.py"),
@@ -56,8 +77,15 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     mergeStderr = true
                 )
                 val proc = pb.start()
-                process = proc
-                writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                localProc = proc
+                synchronized(bridgeLock) {
+                    if (myGen != generation) {
+                        runCatching { proc.destroy() }
+                        return@launch
+                    }
+                    process = proc
+                    writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                }
                 proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                     var line = reader.readLine()
                     while (line != null) {
@@ -67,13 +95,26 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 }
                 proc.waitFor()
             } catch (e: Exception) {
-                _events.emit(AgentEvent.Error(e.message ?: "Agent stdio runner failed"))
+                if (myGen == generation) {
+                    _events.emit(AgentEvent.Error(e.message ?: "Agent stdio runner failed"))
+                }
             } finally {
-                running = false
-                process = null
-                writer = null
+                synchronized(bridgeLock) {
+                    if (myGen == generation && (localProc == null || process === localProc)) {
+                        running = false
+                        process = null
+                        writer = null
+                    }
+                }
             }
         }
+    }
+
+    fun restart(extraEnv: Map<String, String>) {
+        synchronized(bridgeLock) {
+            shutdownLocked()
+        }
+        ensureStarted(extraEnv)
     }
 
     private suspend fun parseEvent(line: String) {
@@ -197,14 +238,25 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     }
 
     fun shutdown() {
-        writeJson(JSONObject().put("type", "shutdown"))
-        scope.launch {
-            runCatching {
-                writer?.close()
-                process?.destroy()
-            }
-            running = false
+        synchronized(bridgeLock) {
+            shutdownLocked()
         }
+    }
+
+    private fun shutdownLocked() {
+        val oldWriter = writer
+        val oldProc = process
+        generation += 1L
+        running = false
+        process = null
+        writer = null
+        runCatching {
+            oldWriter?.write(JSONObject().put("type", "shutdown").toString())
+            oldWriter?.newLine()
+            oldWriter?.flush()
+        }
+        runCatching { oldWriter?.close() }
+        runCatching { oldProc?.destroy() }
     }
 
     private fun writeJson(obj: JSONObject) {
