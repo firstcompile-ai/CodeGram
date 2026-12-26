@@ -54,6 +54,7 @@ import com.codegram.android.data.ThemeMode
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ApprovalDialog
+import com.codegram.android.ui.chat.InlinePermissionCard
 import com.codegram.android.ui.chat.ChatScreen
 import com.codegram.android.ui.chat.CodePreviewBottomSheet
 import com.codegram.android.ui.chat.ConversationActionsSheet
