@@ -3299,6 +3299,118 @@ class CodeGramUnitTest {
         assertFalse(cardSrc.contains("android.util.Log"))
     }
 
+    @Test
+    fun doubleBackExitController_windowAndTripleTapEdgeCases() {
+        var nowMs = 1_000L
+        val controller = com.codegram.android.navigation.DoubleBackExitController(
+            windowMs = 2_000L,
+            clock = { nowMs }
+        )
+
+        // 1st press warns
+        assertEquals(
+            com.codegram.android.navigation.BackExitDecision.ShouldWarn,
+            controller.onBackPressed()
+        )
+        // 2nd press within 1999ms exits
+        nowMs = 2_999L
+        assertEquals(
+            com.codegram.android.navigation.BackExitDecision.ShouldExit,
+            controller.onBackPressed()
+        )
+
+        // Exact 2000ms boundary exits
+        nowMs = 5_000L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldWarn, controller.onBackPressed())
+        nowMs = 7_000L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldExit, controller.onBackPressed())
+
+        // 2nd press at 2001ms warns again (window expired and reset)
+        nowMs = 10_000L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldWarn, controller.onBackPressed())
+        nowMs = 12_001L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldWarn, controller.onBackPressed())
+        // Next press within 2000ms of the reset timestamp exits
+        nowMs = 13_500L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldExit, controller.onBackPressed())
+
+        // Rapid triple-tap: Warn -> Exit (resets state) -> Warn
+        nowMs = 20_000L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldWarn, controller.onBackPressed())
+        nowMs = 20_150L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldExit, controller.onBackPressed())
+        nowMs = 20_300L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldWarn, controller.onBackPressed())
+
+        // Explicit reset clears pending press
+        controller.reset()
+        nowMs = 20_400L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldWarn, controller.onBackPressed())
+
+        // Backward clock jump starts fresh
+        nowMs = 1_000L
+        assertEquals(com.codegram.android.navigation.BackExitDecision.ShouldWarn, controller.onBackPressed())
+    }
+
+    @Test
+    fun backNavigationResolver_andPredictiveBackWiring() {
+        val r = com.codegram.android.navigation.BackNavigationResolver
+        // Roots return null (double-back-to-exit)
+        assertNull(r.resolveParentScreen(AppScreen.MAIN_CHAT))
+        assertNull(r.resolveParentScreen(AppScreen.ONBOARDING_WELCOME))
+
+        // Settings children return to SETTINGS
+        listOf(
+            AppScreen.SETTINGS_USAGE,
+            AppScreen.SETTINGS_PLUGINS,
+            AppScreen.SETTINGS_APPEARANCE,
+            AppScreen.SETTINGS_SECURITY,
+            AppScreen.AGENTS_MANAGER,
+            AppScreen.PERMISSIONS
+        ).forEach { screen ->
+            assertEquals("Expected SETTINGS parent for $screen", AppScreen.SETTINGS, r.resolveParentScreen(screen))
+        }
+
+        // Top-level workspace & drawer screens return to MAIN_CHAT
+        listOf(
+            AppScreen.FILES,
+            AppScreen.TERMINAL,
+            AppScreen.GIT,
+            AppScreen.PREVIEW,
+            AppScreen.SETTINGS,
+            AppScreen.GITHUB_BUILDER,
+            AppScreen.MCP_PLUGINS
+        ).forEach { screen ->
+            assertEquals("Expected MAIN_CHAT parent for $screen", AppScreen.MAIN_CHAT, r.resolveParentScreen(screen))
+        }
+
+        // Onboarding chain
+        assertEquals(AppScreen.ONBOARDING_WELCOME, r.resolveParentScreen(AppScreen.ONBOARDING_BASE_SETUP))
+        assertEquals(AppScreen.ONBOARDING_BASE_SETUP, r.resolveParentScreen(AppScreen.ONBOARDING_AGENT_PICKER))
+        assertEquals(AppScreen.ONBOARDING_AGENT_PICKER, r.resolveParentScreen(AppScreen.ONBOARDING_SIGN_IN))
+
+        // Predictive back & BackHandler priority wiring
+        val manifestFile = File("src/main/AndroidManifest.xml").takeIf { it.exists() }
+            ?: File("app/src/main/AndroidManifest.xml")
+        assertTrue(manifestFile.readText().contains("android:enableOnBackInvokedCallback=\"true\""))
+
+        val mainSrc = resolveSource("com/codegram/android/MainActivity.kt").readText()
+        assertTrue(mainSrc.contains("DoubleBackExitController"))
+        assertTrue(mainSrc.contains("BackNavigationResolver"))
+        assertTrue(mainSrc.contains("finish()"))
+        assertFalse(mainSrc.contains("moveTaskToBack("))
+        assertTrue(mainSrc.contains("BackHandler(enabled = isMenuOpen)"))
+        assertTrue(mainSrc.contains("viewModel.closeReviewChanges()"))
+        assertTrue(mainSrc.contains("viewModel.closeFullFileViewer()"))
+
+        val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
+        assertTrue(drawerSrc.contains("BackHandler(enabled = menuState.searchOpen)"))
+
+        val filesSrc = resolveSource("com/codegram/android/ui/workspace/FilesEditorScreen.kt").readText()
+        assertTrue(filesSrc.contains("BackHandler(enabled = openFilePath != null)"))
+        assertTrue(filesSrc.contains("BackHandler(enabled = showSearchPanel && openFilePath == null)"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

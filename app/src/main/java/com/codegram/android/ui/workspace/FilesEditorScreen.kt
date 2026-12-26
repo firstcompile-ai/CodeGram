@@ -1,5 +1,6 @@
 package com.codegram.android.ui.workspace
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -123,6 +124,14 @@ fun FilesEditorScreen(
     var dialogText by remember { mutableStateOf("") }
     var showSearchPanel by remember { mutableStateOf(false) }
     var confirmDiscardClose by remember { mutableStateOf(false) }
+
+    // Priority 1 (inside Files): close open editor or inline search panel before leaving Files.
+    BackHandler(enabled = openFilePath != null) {
+        if (isEditorDirty) confirmDiscardClose = true else onCloseEditor()
+    }
+    BackHandler(enabled = showSearchPanel && openFilePath == null) {
+        showSearchPanel = false
+    }
 
     AmbientGlowBackground {
         Column(

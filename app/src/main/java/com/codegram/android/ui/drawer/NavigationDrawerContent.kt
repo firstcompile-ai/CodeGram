@@ -1,5 +1,6 @@
 package com.codegram.android.ui.drawer
 
+import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -102,6 +103,14 @@ fun NavigationDrawerContent(
 
     var menuState by remember { mutableStateOf(HistoryMenuState()) }
     var filterMenuOpen by remember { mutableStateOf(false) }
+
+    // Priority 1 (inside Menu): close inline search bar & clear query before closing the Menu.
+    BackHandler(enabled = menuState.searchOpen) {
+        menuState = menuState.toggleSearch()
+        if (searchQuery.isNotEmpty()) {
+            onSearchChange("")
+        }
+    }
 
     val filtered = remember(conversations, filter, searchQuery) {
         MenuHistoryLogic.filterConversations(conversations, filter, searchQuery)

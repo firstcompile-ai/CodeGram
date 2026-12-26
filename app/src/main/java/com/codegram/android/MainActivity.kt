@@ -58,6 +58,10 @@ import com.codegram.android.data.AppScreen
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.ThemeMode
+import com.codegram.android.navigation.BackExitDecision
+import com.codegram.android.navigation.BackNavigationResolver
+import com.codegram.android.navigation.DoubleBackExitController
+import com.codegram.android.ui.components.CodeGramFloatingToast
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ApprovalDialog
@@ -389,6 +393,12 @@ class MainActivity : FragmentActivity() {
             val updateMgr = (application as CodeGramApp).updateManager
             val updateState by updateMgr.state.collectAsState()
             var isMenuOpen by remember { mutableStateOf(false) }
+            val doubleBackExit = remember { DoubleBackExitController() }
+            LaunchedEffect(state.currentScreen, isMenuOpen, state.showReviewChanges, state.fullFileViewerPath) {
+                if (state.currentScreen != AppScreen.MAIN_CHAT || isMenuOpen || state.showReviewChanges || state.fullFileViewerPath != null) {
+                    doubleBackExit.reset()
+                }
+            }
 
             LaunchedEffect(Unit) {
                 updateMgr.checkForUpdates(manual = false)
@@ -467,14 +477,32 @@ class MainActivity : FragmentActivity() {
                     return@CodeGramTheme
                 }
 
-                // System Back from any workspace section returns cleanly to Chat without losing state.
+                // Priority 4 (lowest): Root screen Double-Back-to-Exit (2000ms window).
+                // Calls finish() cleanly (NEVER moveTaskToBack) so foreground build services keep running.
+                val parentScreen = BackNavigationResolver.resolveParentScreen(state.currentScreen)
+                BackHandler(enabled = parentScreen == null) {
+                    when (doubleBackExit.onBackPressed()) {
+                        BackExitDecision.ShouldWarn -> {
+                            viewModel.clearToast()
+                            viewModel.showToast(DoubleBackExitController.EXIT_HINT)
+                        }
+                        BackExitDecision.ShouldExit -> {
+                            viewModel.clearToast()
+                            finish()
+                        }
+                    }
+                }
+
+                // Priority 3: Sub-screens & workspace sections navigate cleanly to parent
+                // without killing running background agy/CI sessions.
                 BackHandler(
-                    enabled = state.currentScreen == AppScreen.FILES ||
-                        state.currentScreen == AppScreen.TERMINAL ||
-                        state.currentScreen == AppScreen.GIT ||
-                        state.currentScreen == AppScreen.PREVIEW
+                    enabled = parentScreen != null &&
+                        !(state.openedFromNotificationToDownload &&
+                            (state.currentScreen == AppScreen.ONBOARDING_BASE_SETUP ||
+                                state.currentScreen == AppScreen.ONBOARDING_AGENT_PICKER))
                 ) {
-                    viewModel.navigateTo(AppScreen.MAIN_CHAT)
+                    doubleBackExit.reset()
+                    parentScreen?.let { viewModel.navigateTo(it) }
                 }
 
                 // System Back from notification-opened live download screen returns cleanly to Chat
@@ -484,6 +512,7 @@ class MainActivity : FragmentActivity() {
                         (state.currentScreen == AppScreen.ONBOARDING_BASE_SETUP ||
                             state.currentScreen == AppScreen.ONBOARDING_AGENT_PICKER)
                 ) {
+                    doubleBackExit.reset()
                     viewModel.returnToChatFromDownloadScreen()
                 }
 
@@ -524,7 +553,13 @@ class MainActivity : FragmentActivity() {
                 ) { activeScreen ->
                 when (activeScreen) {
                     AppScreen.ONBOARDING_WELCOME -> {
-                        WelcomeScreen(onGetStarted = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) })
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            WelcomeScreen(onGetStarted = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) })
+                            CodeGramFloatingToast(
+                                message = state.statusToast,
+                                onDismiss = { viewModel.clearToast() }
+                            )
+                        }
                     }
 
                     AppScreen.ONBOARDING_BASE_SETUP -> {
@@ -731,7 +766,11 @@ class MainActivity : FragmentActivity() {
                                 }
                             )
 
-                            BackHandler(enabled = isMenuOpen) { isMenuOpen = false }
+                            // Priority 2: Full-screen History Menu Overlay
+                            BackHandler(enabled = isMenuOpen) {
+                                doubleBackExit.reset()
+                                isMenuOpen = false
+                            }
                             AnimatedVisibility(
                                 visible = isMenuOpen,
                                 enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 4 },
@@ -937,6 +976,7 @@ class MainActivity : FragmentActivity() {
                         }
 
                         if (state.showReviewChanges) {
+                            BackHandler(enabled = true) { viewModel.closeReviewChanges() }
                             ReviewChangesFullScreen(
                                 summary = state.reviewChangesSummary,
                                 onViewFile = { path -> viewModel.openFullFileViewer(path) },
@@ -945,6 +985,7 @@ class MainActivity : FragmentActivity() {
                         }
 
                         if (state.fullFileViewerPath != null && state.fullFileViewerContent != null) {
+                            BackHandler(enabled = true) { viewModel.closeFullFileViewer() }
                             SyntaxFileViewerFullScreen(
                                 filePath = state.fullFileViewerPath!!,
                                 content = state.fullFileViewerContent!!,
