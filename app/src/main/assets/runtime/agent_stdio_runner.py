@@ -5,6 +5,8 @@ Supports:
   - AgyAdapter (Antigravity CLI: `agy`)
   - ClaudeCodeAdapter (Claude Code: `claude`)
   - OpenCodeAdapter (OpenCode: `opencode`)
+  - Live CLI model discovery (`discover_models`) per agent
+  - Per-turn real usage telemetry (`usage`) with honest chars/4 fallback
   - ShadowGit snapshots and 1-tap rollback without polluting user .git
   - SecretMasker redaction before emitting previews or logs
   - PreToolUse approval request/decision over stdin/stdout
@@ -31,7 +33,7 @@ ACTIVE_LOCK = threading.Lock()
 APPROVAL_WAITERS: dict[str, queue.Queue] = {}
 APPROVAL_LOCK = threading.Lock()
 SESSION_ALLOWED: set[str] = set()
-
+HELP_FLAG_CACHE: dict[str, str] = {}
 
 SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"sk-ant-[A-Za-z0-9_\-]{12,}"), "[REDACTED]"),
@@ -47,6 +49,9 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1[REDACTED]",
     ),
 )
+
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]{1,72}$")
+MODEL_KEYS = ("model", "models", "defaultModel", "default_model", "modelId", "model_id", "availableModels")
 
 
 def mask_secrets(text: str) -> str:
@@ -90,6 +95,191 @@ def resolve_binary(candidates: list[str]) -> str | None:
         if os.path.isfile(name) and os.access(name, os.X_OK):
             return name
     return None
+
+
+def get_help_text(binary: str) -> str:
+    if binary in HELP_FLAG_CACHE:
+        return HELP_FLAG_CACHE[binary]
+    try:
+        res = subprocess.run(
+            [binary, "--help"],
+            env=build_agent_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+        txt = res.stdout or ""
+    except Exception:
+        txt = ""
+    HELP_FLAG_CACHE[binary] = txt
+    return txt
+
+
+def cli_supports_flag(binary: str, flag: str) -> bool:
+    help_txt = get_help_text(binary)
+    if not help_txt:
+        return flag == "--model"
+    return flag in help_txt
+
+
+def _add_model(bucket: dict[str, dict], model_id: str, label: str = "", description: str = "") -> None:
+    mid = model_id.strip().strip("`'\",").strip()
+    if not mid or mid.lower() in ("default", "model", "models", "id", "name", "auto", "none", "true", "false"):
+        return
+    if not MODEL_ID_RE.match(mid):
+        return
+    if not any(k in mid.lower() for k in ("gemini", "claude", "gpt", "o1", "o3", "o4", "llama", "deepseek", "qwen", "mistral", "sonnet", "opus", "haiku", "/")):
+        if len(mid) < 4 or not any(ch.isdigit() or ch == "-" for ch in mid):
+            return
+    if mid not in bucket:
+        bucket[mid] = {
+            "id": mid,
+            "label": (label.strip() or mid)[:64],
+            "description": (description.strip() or "Reported by installed CLI")[:120],
+        }
+
+
+def _extract_models_from_text(text: str, bucket: dict[str, dict], source: str) -> None:
+    for raw_line in text.splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw_line).strip()
+        if not line:
+            continue
+        cleaned = re.sub(r"^[-*•>\u2713\u25cf]\s*", "", line).strip()
+        if "\t" in cleaned:
+            parts = [p.strip() for p in cleaned.split("\t") if p.strip()]
+            if parts:
+                _add_model(bucket, parts[0], parts[1] if len(parts) > 1 else parts[0], source)
+                continue
+        parts = re.split(r"\s{2,}|\s+-\s+|\s+\|\s+", cleaned)
+        if parts and MODEL_ID_RE.match(parts[0]):
+            _add_model(bucket, parts[0], parts[1] if len(parts) > 1 else parts[0], source)
+            continue
+        # Match quoted/bare model names inside help/config lines
+        for tok in re.findall(r"(?:gemini|claude|gpt|deepseek|qwen|llama|mistral|o[134])[A-Za-z0-9._\-:/]*", cleaned, re.IGNORECASE):
+            _add_model(bucket, tok, tok, source)
+        for tok in re.findall(r"\b[a-z0-9][a-z0-9._\-]+/[a-z0-9][a-z0-9._:\-]+\b", cleaned, re.IGNORECASE):
+            _add_model(bucket, tok, tok, source)
+
+
+def _walk_json_for_models(obj, bucket: dict[str, dict], source: str, depth: int = 0) -> None:
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        mid = obj.get("id") or obj.get("modelId") or obj.get("model_id")
+        if isinstance(mid, str) and MODEL_ID_RE.match(mid.strip()):
+            label = str(obj.get("displayName") or obj.get("name") or obj.get("label") or mid)
+            desc = str(obj.get("description") or source)
+            _add_model(bucket, mid, label, desc)
+        for k, v in obj.items():
+            if k in MODEL_KEYS and isinstance(v, str):
+                _add_model(bucket, v, v, source)
+            elif isinstance(v, (dict, list)):
+                _walk_json_for_models(v, bucket, source, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:200]:
+            if isinstance(item, str):
+                _add_model(bucket, item, item, source)
+            elif isinstance(item, (dict, list)):
+                _walk_json_for_models(item, bucket, source, depth + 1)
+
+
+def _scan_config_dirs(dirs: list[str], bucket: dict[str, dict]) -> None:
+    for base in dirs:
+        if not os.path.isdir(base):
+            continue
+        for root, subdirs, files in os.walk(base):
+            subdirs[:] = [d for d in subdirs if d not in ("node_modules", "logs", "tmp", ".git")]
+            if root.count(os.sep) - base.count(os.sep) > 3:
+                continue
+            for fn in files:
+                if not fn.endswith((".json", ".yaml", ".yml", ".toml")):
+                    continue
+                fp = os.path.join(root, fn)
+                try:
+                    if os.path.getsize(fp) > 512 * 1024:
+                        continue
+                    with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                        content = fh.read()
+                except Exception:
+                    continue
+                if fn.endswith(".json"):
+                    try:
+                        parsed = json.loads(content)
+                        _walk_json_for_models(parsed, bucket, f"Config ({fn})")
+                        continue
+                    except Exception:
+                        pass
+                _extract_models_from_text(content, bucket, f"Config ({fn})")
+
+
+def _run_probe(cmd: list[str], timeout: int = 12) -> str:
+    try:
+        res = subprocess.run(
+            cmd,
+            env=build_agent_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+        return res.stdout or ""
+    except Exception:
+        return ""
+
+
+def discover_models(agent_id: str) -> None:
+    adapter = ADAPTERS.get(agent_id)
+    if not adapter:
+        emit({"type": "models", "agent_id": agent_id, "models": [], "source": "none", "error": f"Unsupported agent: {agent_id}"})
+        return
+
+    binary = resolve_binary(adapter.binary_candidates)
+    if not binary:
+        emit({"type": "models", "agent_id": agent_id, "models": [], "source": "missing", "error": f"{agent_id} CLI is not installed."})
+        return
+
+    bucket: dict[str, dict] = {}
+    sources: list[str] = []
+
+    if agent_id == "agy":
+        for args in (["models"], ["model", "list"], ["config", "list"], ["--help"]):
+            out = _run_probe([binary] + args)
+            if out.strip():
+                before = len(bucket)
+                _extract_models_from_text(out, bucket, f"agy {' '.join(args)}")
+                if len(bucket) > before:
+                    sources.append(f"agy {' '.join(args)}")
+        _scan_config_dirs(
+            ["/root/.agy", "/root/.antigravity", "/root/.config/agy", "/root/.config/antigravity"],
+            bucket,
+        )
+    elif agent_id == "claude":
+        out = _run_probe([binary, "--help"])
+        if out.strip():
+            before = len(bucket)
+            _extract_models_from_text(out, bucket, "claude --help")
+            if len(bucket) > before:
+                sources.append("claude --help")
+        _scan_config_dirs(["/root/.claude", "/root/.config/claude"], bucket)
+    elif agent_id == "opencode":
+        for args in (["models"], ["--help"]):
+            out = _run_probe([binary] + args)
+            if out.strip():
+                before = len(bucket)
+                _extract_models_from_text(out, bucket, f"opencode {' '.join(args)}")
+                if len(bucket) > before:
+                    sources.append(f"opencode {' '.join(args)}")
+        _scan_config_dirs(["/root/.config/opencode", "/root/.local/state/opencode"], bucket)
+
+    models = list(bucket.values())[:40]
+    emit({
+        "type": "models",
+        "agent_id": agent_id,
+        "models": models,
+        "source": ", ".join(sources) if sources else ("config" if models else "cli_default"),
+        "error": "",
+    })
 
 
 class ShadowGit:
@@ -227,7 +417,6 @@ def kill_process_group(session_id: str) -> bool:
         return False
     try:
         pgid = os.getpgid(proc.pid)
-        # Send clean SIGINT to the child process group first (keeps PRoot alive).
         os.killpg(pgid, signal.SIGINT)
         for _ in range(12):
             if proc.poll() is not None:
@@ -247,22 +436,53 @@ def kill_process_group(session_id: str) -> bool:
 def is_risky_prompt_command(prompt: str) -> str | None:
     lowered = prompt.lower().strip()
     if any(k in lowered for k in ("git push", "rm -rf", "drop table", "publish", "deploy")):
-        # Extract concise command preview if present
         match = re.search(r"`([^`]+)`", prompt)
         return match.group(1) if match else prompt.strip()[:120]
     return None
+
+
+def _update_usage_from_obj(obj: dict, usage_state: dict) -> None:
+    usage = obj.get("usage")
+    if isinstance(usage, dict):
+        inp = usage.get("input_tokens") or usage.get("prompt_tokens") or 0
+        out = usage.get("output_tokens") or usage.get("completion_tokens") or 0
+        tot = usage.get("total_tokens") or 0
+        try:
+            inp_i = int(inp)
+            out_i = int(out)
+            tot_i = int(tot) if tot else (inp_i + out_i)
+            if tot_i > 0:
+                usage_state["input_tokens"] = max(usage_state["input_tokens"], inp_i)
+                usage_state["output_tokens"] = max(usage_state["output_tokens"], out_i)
+                usage_state["total_tokens"] = max(usage_state["total_tokens"], tot_i)
+                usage_state["reported"] = True
+        except Exception:
+            pass
+    for cw_key in ("context_window", "contextWindow", "max_context_tokens"):
+        val = obj.get(cw_key)
+        if isinstance(val, (int, float)) and val > 0:
+            usage_state["context_window"] = int(val)
+    for cp_key in ("context_percent", "contextPercent"):
+        val = obj.get(cp_key)
+        if isinstance(val, (int, float)) and val >= 0:
+            usage_state["context_percent"] = min(100, int(val))
+    for q_key in ("quota", "rate_limit", "quota_remaining"):
+        val = obj.get(q_key)
+        if isinstance(val, (str, int, float)) and str(val).strip():
+            usage_state["quota_label"] = str(val).strip()[:64]
 
 
 class BaseAdapter:
     agent_id = "base"
     binary_candidates: list[str] = []
 
-    def build_command(self, binary: str, prompt: str, workspace: str) -> list[str]:
+    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
         raise NotImplementedError
 
-    def handle_stdout_line(self, line: str, step_tracker: dict) -> None:
+    def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
         cleaned = mask_secrets(line.rstrip("\n"))
         if cleaned:
+            usage_state["output_chars"] += len(cleaned)
             emit({"type": "token", "text": cleaned + "\n"})
 
 
@@ -270,34 +490,61 @@ class AgyAdapter(BaseAdapter):
     agent_id = "agy"
     binary_candidates = ["agy", "/root/.local/bin/agy"]
 
-    def build_command(self, binary: str, prompt: str, workspace: str) -> list[str]:
-        return [binary, "--print", prompt]
+    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
+        cmd = [binary]
+        if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
+            cmd += ["--model", model_id]
+        if effort and cli_supports_flag(binary, "--effort"):
+            cmd += ["--effort", effort]
+        cmd += ["--print", prompt]
+        return cmd
+
+    def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
+        raw = line.strip()
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                obj = json.loads(raw)
+                _update_usage_from_obj(obj, usage_state)
+            except Exception:
+                pass
+        super().handle_stdout_line(line, step_tracker, usage_state)
 
 
 class ClaudeCodeAdapter(BaseAdapter):
     agent_id = "claude"
     binary_candidates = ["claude", "/usr/local/bin/claude", "/root/.local/bin/claude"]
 
-    def build_command(self, binary: str, prompt: str, workspace: str) -> list[str]:
-        return [binary, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
+        cmd = [binary, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+        if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
+            cmd += ["--model", model_id]
+        if effort and cli_supports_flag(binary, "--effort"):
+            cmd += ["--effort", effort]
+        return cmd
 
-    def handle_stdout_line(self, line: str, step_tracker: dict) -> None:
+    def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
         raw = line.strip()
         if not raw:
             return
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
+            usage_state["output_chars"] += len(line)
             emit({"type": "token", "text": mask_secrets(line)})
             return
 
+        _update_usage_from_obj(obj, usage_state)
         etype = obj.get("type", "")
         if etype == "assistant":
             message = obj.get("message", {})
+            if isinstance(message, dict):
+                _update_usage_from_obj(message, usage_state)
             for part in message.get("content", []):
                 ptype = part.get("type")
                 if ptype == "text":
-                    emit({"type": "token", "text": mask_secrets(part.get("text", ""))})
+                    txt = mask_secrets(part.get("text", ""))
+                    usage_state["output_chars"] += len(txt)
+                    emit({"type": "token", "text": txt})
                 elif ptype == "tool_use":
                     tid = str(part.get("id", uuid.uuid4()))
                     name = part.get("name", "tool")
@@ -330,30 +577,40 @@ class ClaudeCodeAdapter(BaseAdapter):
         elif etype == "result":
             result_text = obj.get("result")
             if isinstance(result_text, str) and result_text:
-                emit({"type": "token", "text": "\n" + mask_secrets(result_text)})
+                txt = mask_secrets(result_text)
+                usage_state["output_chars"] += len(txt)
+                emit({"type": "token", "text": "\n" + txt})
 
 
 class OpenCodeAdapter(BaseAdapter):
     agent_id = "opencode"
     binary_candidates = ["opencode", "/root/.opencode/bin/opencode", "/root/.local/bin/opencode"]
 
-    def build_command(self, binary: str, prompt: str, workspace: str) -> list[str]:
-        return [binary, "run", "--format", "json", prompt]
+    def build_command(self, binary: str, prompt: str, workspace: str, model_id: str = "", effort: str = "") -> list[str]:
+        cmd = [binary, "run", "--format", "json"]
+        if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
+            cmd += ["--model", model_id]
+        cmd.append(prompt)
+        return cmd
 
-    def handle_stdout_line(self, line: str, step_tracker: dict) -> None:
+    def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
         raw = line.strip()
         if not raw:
             return
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
+            usage_state["output_chars"] += len(line)
             emit({"type": "token", "text": mask_secrets(line)})
             return
+        _update_usage_from_obj(obj, usage_state)
         etype = obj.get("type", "")
         if etype in ("text", "assistant", "message"):
             text = obj.get("text") or obj.get("content") or ""
             if isinstance(text, str) and text:
-                emit({"type": "token", "text": mask_secrets(text)})
+                txt = mask_secrets(text)
+                usage_state["output_chars"] += len(txt)
+                emit({"type": "token", "text": txt})
         elif etype in ("tool", "tool_call", "tool_use"):
             tid = str(obj.get("id", uuid.uuid4()))
             label = str(obj.get("title") or obj.get("name") or "Running tool")
@@ -378,6 +635,8 @@ def execute_chat(msg: dict) -> None:
     agent_id = str(msg.get("agent_id", "agy"))
     workspace = str(msg.get("workspace", "/root/workspace"))
     prompt = str(msg.get("prompt", ""))
+    model_id = str(msg.get("model_id", "")).strip()
+    effort = str(msg.get("effort", "")).strip()
     approval_policy = str(msg.get("approval_policy", "ask"))
     turn_id = str(msg.get("turn_id", uuid.uuid4()))
 
@@ -406,9 +665,19 @@ def execute_chat(msg: dict) -> None:
     base_ref = shadow.snapshot(turn_id)
 
     started_at = time.monotonic()
-    cmd = adapter.build_command(binary, prompt, workspace)
+    cmd = adapter.build_command(binary, prompt, workspace, model_id=model_id, effort=effort)
     env = build_agent_env()
     step_tracker: dict[str, float] = {}
+    usage_state = {
+        "reported": False,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "output_chars": 0,
+        "context_window": 128000,
+        "context_percent": -1,
+        "quota_label": "",
+    }
 
     try:
         proc = subprocess.Popen(
@@ -443,7 +712,7 @@ def execute_chat(msg: dict) -> None:
     try:
         if proc.stdout:
             for line in proc.stdout:
-                adapter.handle_stdout_line(line, step_tracker)
+                adapter.handle_stdout_line(line, step_tracker, usage_state)
         rc = proc.wait()
     finally:
         with ACTIVE_LOCK:
@@ -456,6 +725,37 @@ def execute_chat(msg: dict) -> None:
         diffs = shadow.compute_diffs(base_ref)
         for diff in diffs:
             emit({"type": "diff", **diff})
+
+    # Always emit honest usage telemetry per completed turn
+    if usage_state["reported"]:
+        inp_tok = usage_state["input_tokens"]
+        out_tok = usage_state["output_tokens"]
+        tot_tok = usage_state["total_tokens"] or (inp_tok + out_tok)
+        estimated = False
+    else:
+        inp_tok = max(1, len(prompt) // 4) if prompt else 0
+        out_tok = max(0, usage_state["output_chars"] // 4)
+        tot_tok = inp_tok + out_tok
+        estimated = True
+
+    if usage_state["context_percent"] >= 0:
+        ctx_pct = usage_state["context_percent"]
+    else:
+        ctx_pct = min(100, max(0, int((tot_tok / max(1, usage_state["context_window"])) * 100)))
+        if tot_tok > 0 and ctx_pct == 0:
+            ctx_pct = 1
+
+    emit({
+        "type": "usage",
+        "agent_id": agent_id,
+        "model_id": model_id or "default",
+        "input_tokens": inp_tok,
+        "output_tokens": out_tok,
+        "total_tokens": tot_tok,
+        "context_percent": ctx_pct,
+        "quota_label": usage_state["quota_label"],
+        "estimated": estimated,
+    })
 
     if rc != 0:
         err_text = "".join(stderr_chunks).strip()
@@ -486,6 +786,10 @@ def main() -> int:
         mtype = msg.get("type")
         if mtype == "chat":
             t = threading.Thread(target=execute_chat, args=(msg,), daemon=True)
+            t.start()
+        elif mtype == "discover_models":
+            agent_id = str(msg.get("agent_id", "agy"))
+            t = threading.Thread(target=discover_models, args=(agent_id,), daemon=True)
             t.start()
         elif mtype == "approval_decision":
             req_id = str(msg.get("request_id", ""))

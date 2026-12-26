@@ -1,8 +1,10 @@
 package com.codegram.android.pty
 
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.AgentModelDiscoveryParser
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.FileDiff
+import com.codegram.android.data.ModelOption
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.ToolStep
 import com.codegram.android.runtime.PRootLauncher
@@ -26,6 +28,22 @@ sealed interface AgentEvent {
     data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
     data class Stopped(val sessionId: String, val killed: Boolean) : AgentEvent
     data class UndoResult(val ok: Boolean, val message: String) : AgentEvent
+    data class ModelsDiscovered(
+        val agentId: AgentId,
+        val models: List<ModelOption>,
+        val source: String,
+        val error: String
+    ) : AgentEvent
+    data class Usage(
+        val agentId: AgentId,
+        val modelId: String,
+        val inputTokens: Int,
+        val outputTokens: Int,
+        val totalTokens: Int,
+        val contextPercent: Int,
+        val quotaLabel: String,
+        val estimated: Boolean
+    ) : AgentEvent
     data class Error(val message: String) : AgentEvent
 }
 
@@ -184,6 +202,34 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     )
                 )
             }
+            "models" -> {
+                val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
+                val arr = obj.optJSONArray("models")
+                val parsed = if (arr != null) AgentModelDiscoveryParser.parseModelsFromJsonArray(arr) else emptyList()
+                _events.emit(
+                    AgentEvent.ModelsDiscovered(
+                        agentId = aid,
+                        models = parsed,
+                        source = obj.optString("source", ""),
+                        error = obj.optString("error", "")
+                    )
+                )
+            }
+            "usage" -> {
+                val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
+                _events.emit(
+                    AgentEvent.Usage(
+                        agentId = aid,
+                        modelId = obj.optString("model_id", "default"),
+                        inputTokens = obj.optInt("input_tokens", 0),
+                        outputTokens = obj.optInt("output_tokens", 0),
+                        totalTokens = obj.optInt("total_tokens", 0),
+                        contextPercent = obj.optInt("context_percent", 0),
+                        quotaLabel = obj.optString("quota_label", ""),
+                        estimated = obj.optBoolean("estimated", true)
+                    )
+                )
+            }
             "error" -> {
                 _events.emit(AgentEvent.Error(obj.optString("message", "Unknown agent error")))
             }
@@ -197,6 +243,8 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         prompt: String,
         turnId: String,
         policy: ApprovalPolicy,
+        modelId: String = "",
+        effort: String = "",
         extraEnv: Map<String, String> = emptyMap()
     ) {
         ensureStarted(extraEnv)
@@ -208,7 +256,18 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("prompt", prompt)
             .put("turn_id", turnId)
             .put("approval_policy", policy.value)
+            .put("model_id", modelId)
+            .put("effort", effort)
         writeJson(payload)
+    }
+
+    fun discoverModels(agentId: AgentId, extraEnv: Map<String, String> = emptyMap()) {
+        ensureStarted(extraEnv)
+        writeJson(
+            JSONObject()
+                .put("type", "discover_models")
+                .put("agent_id", agentId.id)
+        )
     }
 
     fun sendApprovalDecision(requestId: String, decision: String) {

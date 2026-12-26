@@ -6,6 +6,7 @@ import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
+import com.codegram.android.data.AgentModelDiscoveryParser
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.data.AuthStatus
@@ -15,6 +16,7 @@ import com.codegram.android.data.CodeGramDatabase
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.ModelOption
 import com.codegram.android.data.SettingsStore
 import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.TelemetryMode
@@ -100,6 +102,24 @@ class CodeGramApp : Application() {
 
     private val _runtimeToast = MutableStateFlow<String?>(null)
     val runtimeToast: StateFlow<String?> = _runtimeToast.asStateFlow()
+
+    private val _discoveredModels = MutableStateFlow<Pair<AgentId, List<ModelOption>>?>(null)
+    val discoveredModels: StateFlow<Pair<AgentId, List<ModelOption>>?> = _discoveredModels.asStateFlow()
+
+    private val _liveContextPercent = MutableStateFlow<Int>(0)
+    val liveContextPercent: StateFlow<Int> = _liveContextPercent.asStateFlow()
+
+    private val _usageUpdatedTick = MutableStateFlow(0L)
+    val usageUpdatedTick: StateFlow<Long> = _usageUpdatedTick.asStateFlow()
+
+    @Volatile
+    private var turnReceivedUsageEvent: Boolean = false
+
+    @Volatile
+    private var currentTurnPromptChars: Int = 0
+
+    @Volatile
+    private var currentTurnModelId: String = "default"
 
     // Single source-of-truth workspace path shared across Chat, ShadowGit, Git & CI, AGENTS.md, and PTY Terminal.
     private val _activeWorkspacePath = MutableStateFlow("/root/workspace")
@@ -357,6 +377,31 @@ class CodeGramApp : Application() {
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
                     is AgentEvent.Stopped -> finalizeAssistantTurn("", "User cancelled agent execution.", wasStopped = true)
                     is AgentEvent.UndoResult -> _runtimeToast.value = event.message
+                    is AgentEvent.ModelsDiscovered -> {
+                        if (event.models.isNotEmpty()) {
+                            settings.setCachedModels(event.agentId, AgentModelDiscoveryParser.serializeModels(event.models))
+                        }
+                        _discoveredModels.value = event.agentId to event.models
+                    }
+                    is AgentEvent.Usage -> {
+                        turnReceivedUsageEvent = true
+                        _liveContextPercent.value = event.contextPercent.coerceIn(0, 100)
+                        val cid = _activeConversationId.value.orEmpty()
+                        runCatching {
+                            database.recordAgentUsage(
+                                agentId = event.agentId,
+                                modelId = event.modelId,
+                                conversationId = cid,
+                                inputTokens = event.inputTokens,
+                                outputTokens = event.outputTokens,
+                                totalTokens = event.totalTokens,
+                                contextPercent = event.contextPercent,
+                                quotaLabel = event.quotaLabel,
+                                isEstimated = event.estimated
+                            )
+                        }
+                        _usageUpdatedTick.value = System.currentTimeMillis()
+                    }
                     is AgentEvent.Error -> finalizeAssistantTurn("", event.message)
                 }
             }
@@ -397,6 +442,13 @@ class CodeGramApp : Application() {
         val turnId = UUID.randomUUID().toString()
         val assistantId = UUID.randomUUID().toString()
         currentAssistantMsgId = assistantId
+
+        val selectedModel = settings.getSelectedModelId(agentId)
+        val selectedEffort = settings.selectedEffortLevel
+        currentCodingAgentId = agentId
+        currentTurnModelId = selectedModel
+        currentTurnPromptChars = fullPrompt.length
+        turnReceivedUsageEvent = false
 
         _activeConversationId.value = convId
         _isGenerating.value = true
@@ -446,9 +498,16 @@ class CodeGramApp : Application() {
                 prompt = fullPrompt,
                 turnId = turnId,
                 policy = settings.approvalPolicy,
+                modelId = selectedModel,
+                effort = selectedEffort.name.lowercase(),
                 extraEnv = buildAgentEnv()
             )
         }
+    }
+
+    fun requestModelDiscovery(agentId: AgentId) {
+        ensureAgentBridgeObserver()
+        stdioAgentBridge.discoverModels(agentId, buildAgentEnv())
     }
 
     fun stopActiveTurn() {
@@ -534,6 +593,7 @@ class CodeGramApp : Application() {
 
     private fun finalizeAssistantTurn(shadowRef: String, errorText: String?, wasStopped: Boolean = false) {
         val id = currentAssistantMsgId
+        var finalAssistantChars = 0
         if (id != null) {
             _activeMessages.update { list ->
                 list.map { msg ->
@@ -543,6 +603,7 @@ class CodeGramApp : Application() {
                             !errorText.isNullOrBlank() -> msg.content + "\n\n" + errorText
                             else -> msg.content
                         }
+                        finalAssistantChars = content.length
                         val updatedSteps = if (wasStopped) {
                             msg.toolSteps.map { step ->
                                 if (step.status == com.codegram.android.data.StepStatus.RUNNING) {
@@ -556,6 +617,29 @@ class CodeGramApp : Application() {
                     } else msg
                 }
             }
+        }
+        if (!turnReceivedUsageEvent && !wasStopped) {
+            val inpTok = (currentTurnPromptChars / 4).coerceAtLeast(1)
+            val outTok = (finalAssistantChars / 4).coerceAtLeast(0)
+            val totTok = inpTok + outTok
+            val estCtx = com.codegram.android.data.ContextEstimator.estimatePercent(_activeMessages.value)
+                .coerceAtLeast(if (totTok > 0) 1 else 0)
+            _liveContextPercent.value = estCtx
+            val cid = _activeConversationId.value.orEmpty()
+            runCatching {
+                database.recordAgentUsage(
+                    agentId = currentCodingAgentId,
+                    modelId = currentTurnModelId,
+                    conversationId = cid,
+                    inputTokens = inpTok,
+                    outputTokens = outTok,
+                    totalTokens = totTok,
+                    contextPercent = estCtx,
+                    quotaLabel = "",
+                    isEstimated = true
+                )
+            }
+            _usageUpdatedTick.value = System.currentTimeMillis()
         }
         currentAssistantMsgId = null
         _isStopping.value = false

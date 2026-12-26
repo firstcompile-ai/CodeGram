@@ -3,9 +3,13 @@ package com.codegram.android
 import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.AgentModelDiscoveryParser
+import com.codegram.android.data.AgentUsageRollup
 import com.codegram.android.data.AppScreen
 import com.codegram.android.data.ApprovalPolicy
+import com.codegram.android.data.AuthStatus
 import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.ContextEstimator
 import com.codegram.android.data.ConversationFilter
 import com.codegram.android.data.EffortLevel
@@ -1148,6 +1152,133 @@ class CodeGramUnitTest {
         assertTrue(signInSrc.contains("BoxWithConstraints"))
         assertTrue(signInSrc.contains("Open sign-in link in browser"))
         assertTrue(signInSrc.contains("Show auth log"))
+    }
+
+    @Test
+    fun modelDiscovery_parsesRealCliModelsFormatsShortLabelAndPassesModelFlag() {
+        val jsonArr = org.json.JSONArray()
+            .put(org.json.JSONObject().put("id", "gemini-2.5-pro").put("label", "Gemini 2.5 Pro").put("description", "agy models"))
+            .put(org.json.JSONObject().put("id", "anthropic/claude-sonnet-4-5").put("label", "anthropic/claude-sonnet-4-5").put("description", "opencode models"))
+        val fromJson = AgentModelDiscoveryParser.parseModelsFromJsonArray(jsonArr)
+        assertEquals(2, fromJson.size)
+
+        val options = AgentModelDiscoveryParser.buildModelOptions(fromJson)
+        assertEquals("default", options.first().id)
+        assertEquals("gemini-2.5-pro", options[1].id)
+        assertEquals("Gemini 2.5 Pro", AgentModelDiscoveryParser.shortModelDisplayName("gemini-2.5-pro", options))
+        assertEquals("Claude Sonnet 4 5", AgentModelDiscoveryParser.shortModelDisplayName("anthropic/claude-sonnet-4-5", options))
+        assertEquals("CLI Default", AgentModelDiscoveryParser.shortModelDisplayName("default", options))
+
+        // Cache serialization round-trip preserves id, label, and description
+        val roundTrip = AgentModelDiscoveryParser.deserializeModels(
+            AgentModelDiscoveryParser.serializeModels(options)
+        )
+        assertEquals(2, roundTrip.size)
+        assertEquals("Gemini 2.5 Pro", roundTrip[0].label)
+
+        // Plain CLI text parser handles tabs, bullets, and deduplicates
+        val cliOut = """
+            - gemini-2.5-pro	Gemini 2.5 Pro
+            * claude-sonnet-4-5  Claude Sonnet 4.5
+            - gemini-2.5-pro	Duplicate
+        """.trimIndent()
+        val fromText = AgentModelDiscoveryParser.parseCliModelsText(cliOut)
+        assertEquals(2, fromText.size)
+        assertEquals("gemini-2.5-pro", fromText[0].id)
+        assertEquals("claude-sonnet-4-5", fromText[1].id)
+
+        // Runner supports discover_models, --model forwarding, and emits usage telemetry
+        val runnerFile = File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")
+        val runnerSrc = runnerFile.readText()
+        assertTrue(runnerSrc.contains("def discover_models(agent_id: str)"))
+        assertTrue(runnerSrc.contains("mtype == \"discover_models\""))
+        assertTrue(runnerSrc.contains("cli_supports_flag(binary, \"--model\")"))
+        assertTrue(runnerSrc.contains("\"type\": \"usage\""))
+        assertTrue(runnerSrc.contains("\"type\": \"models\""))
+
+        // SelectModelBottomSheet exposes circular Refresh button in header
+        val sheetSrc = resolveSource("com/codegram/android/ui/chat/ComposerSheets.kt").readText()
+        assertTrue(sheetSrc.contains("contentDescription = \"Refresh models\"") || sheetSrc.contains("\"Refresh models\""))
+    }
+
+    @Test
+    fun usagePerProvider_isolatesAgyClaudeOpenCodeAndHasZeroFakeQuotas() {
+        val installed = listOf(
+            InstalledAgent(AgentId.AGY, "1.2.3", isActive = true, authStatus = AuthStatus.SIGNED_IN, installedAt = 1L),
+            InstalledAgent(AgentId.CLAUDE, "2.0.0", isActive = false, authStatus = AuthStatus.API_KEY, installedAt = 2L)
+        )
+        val rollups = mapOf(
+            AgentId.AGY to AgentUsageRollup(
+                todayTurns = 4,
+                inputTokens = 1200L,
+                outputTokens = 800L,
+                totalTokens = 2000L,
+                lastContextPercent = 12,
+                quotaLabel = "80% left",
+                isEstimated = false
+            ),
+            AgentId.CLAUDE to AgentUsageRollup(
+                todayTurns = 2,
+                inputTokens = 500L,
+                outputTokens = 300L,
+                totalTokens = 800L,
+                lastContextPercent = 5,
+                quotaLabel = "",
+                isEstimated = true
+            )
+        )
+        val sessions = mapOf(AgentId.AGY to 3, AgentId.CLAUDE to 1, AgentId.OPENCODE to 0)
+        val labels = mapOf(AgentId.AGY to "Gemini 2.5 Pro", AgentId.CLAUDE to "Claude Sonnet 4.5", AgentId.OPENCODE to "CLI Default")
+        val perProvider = UsageCalculator.computePerProvider(
+            installedAgents = installed,
+            rollups = rollups,
+            sessionsByAgent = sessions,
+            activeModelLabels = labels,
+            activeAgentId = AgentId.AGY,
+            activeConversationMessages = emptyList()
+        )
+        assertEquals(3, perProvider.size)
+
+        val agy = perProvider.first { it.agentId == AgentId.AGY }
+        val claude = perProvider.first { it.agentId == AgentId.CLAUDE }
+        val opencode = perProvider.first { it.agentId == AgentId.OPENCODE }
+
+        assertTrue(agy.isInstalled)
+        assertEquals(4, agy.todayTurns)
+        assertEquals(1200L, agy.inputTokens)
+        assertEquals(800L, agy.outputTokens)
+        assertEquals(12, agy.contextPercent)
+        assertEquals("80% left", agy.quotaLabel)
+        assertFalse(agy.isEstimated)
+
+        assertTrue(claude.isInstalled)
+        assertEquals(2, claude.todayTurns)
+        assertEquals(500L, claude.inputTokens)
+        assertEquals(5, claude.contextPercent)
+        assertTrue(claude.isEstimated)
+
+        // Uninstalled agent reports honest 0s and never mixes with agy/claude
+        assertFalse(opencode.isInstalled)
+        assertEquals(0, opencode.todayTurns)
+        assertEquals(0L, opencode.totalTokens)
+        assertEquals(0, opencode.contextPercent)
+        assertEquals(0, opencode.totalSessions)
+
+        // UsageScreen has dedicated tabs per provider and zero fake hardcoded 60% quotas
+        val usageSrc = resolveSource("com/codegram/android/ui/settings/Phase4SettingsScreens.kt").readText()
+        assertTrue(usageSrc.contains("Antigravity"))
+        assertTrue(usageSrc.contains("Claude"))
+        assertTrue(usageSrc.contains("OpenCode"))
+        assertTrue(usageSrc.contains("Shared Linux Runtime Storage"))
+        assertTrue(usageSrc.contains("Not installed"))
+        assertFalse(usageSrc.contains("60%"))
+
+        // CodeGramDatabase persists per-agent usage rows
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("TABLE_AGENT_USAGE"))
+        assertTrue(dbSrc.contains("fun recordAgentUsage("))
+        assertTrue(dbSrc.contains("fun getProviderUsageRollup("))
     }
 
     private fun resolveSource(relJavaPath: String): File {

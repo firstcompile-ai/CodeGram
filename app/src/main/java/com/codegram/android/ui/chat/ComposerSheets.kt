@@ -455,23 +455,50 @@ fun SelectModelBottomSheet(
                         Text("Reasoning Effort", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     }
                 } else {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Select model", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         Text(agentDisplayName, color = c.textMuted, fontSize = 12.sp)
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .pressScaleAnimation(pressedScale = 0.9f)
-                        .clip(CircleShape)
-                        .background(c.chip)
-                        .border(1.dp, c.border, CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CodeGramSvgIcon(R.drawable.ic_close, "Close", size = 15.dp, tint = c.textPrimary)
+                    if (!showingEffort) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .pressScaleAnimation(enabled = !isRefreshingModels, pressedScale = 0.9f)
+                                .clip(CircleShape)
+                                .background(c.chip)
+                                .border(1.dp, c.border, CircleShape)
+                                .clickable(enabled = !isRefreshingModels, onClick = onRefreshModels),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isRefreshingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    color = c.accent,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                CodeGramSvgIcon(R.drawable.ic_refresh, "Refresh models", size = 15.dp, tint = c.accent)
+                            }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .pressScaleAnimation(pressedScale = 0.9f)
+                            .clip(CircleShape)
+                            .background(c.chip)
+                            .border(1.dp, c.border, CircleShape)
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CodeGramSvgIcon(R.drawable.ic_close, "Close", size = 15.dp, tint = c.textPrimary)
+                    }
                 }
             }
 
@@ -506,31 +533,39 @@ fun SelectModelBottomSheet(
                     }
                 }
             } else {
-                models.forEach { option ->
-                    val active = option.id == selectedModelId
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (active) c.ctaFill.copy(alpha = 0.25f) else c.card,
-                        border = BorderStroke(1.dp, if (active) c.accent else c.border),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .pressScaleAnimation(pressedScale = 0.98f)
-                            .clickable {
-                                onSelectModel(option.id)
-                                onDismiss()
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    models.forEach { option ->
+                        val active = option.id == selectedModelId
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (active) c.ctaFill.copy(alpha = 0.25f) else c.card,
+                            border = BorderStroke(1.dp, if (active) c.accent else c.border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pressScaleAnimation(pressedScale = 0.98f)
+                                .clickable {
+                                    onSelectModel(option.id)
+                                    onDismiss()
+                                }
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(option.label, color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                                Text(option.description, color = c.textMuted, fontSize = 12.sp)
-                            }
-                            if (active) {
-                                CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = c.accent)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(option.label, color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(option.description, color = c.textMuted, fontSize = 12.sp)
+                                }
+                                if (active) {
+                                    CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = c.accent)
+                                }
                             }
                         }
                     }

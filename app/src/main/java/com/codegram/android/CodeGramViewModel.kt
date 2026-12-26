@@ -11,6 +11,8 @@ import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
+import com.codegram.android.data.AgentModelDiscoveryParser
+import com.codegram.android.data.AgentUsageRollup
 import com.codegram.android.data.AppScreen
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ApprovalRequest
@@ -336,6 +338,38 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
+            app.discoveredModels.collect { pair ->
+                if (pair != null && pair.first == _uiState.value.activeAgentId) {
+                    val options = AgentModelDiscoveryParser.buildModelOptions(pair.second)
+                    _uiState.update {
+                        it.copy(
+                            isRefreshingModels = false,
+                            availableModels = options,
+                            statusToast = if (pair.second.isNotEmpty()) "Loaded ${pair.second.size} CLI models" else "Using CLI default model"
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.liveContextPercent.collect { pct ->
+                if (pct > 0) {
+                    _uiState.update { state ->
+                        state.copy(
+                            usageMetrics = state.usageMetrics.copy(contextPercent = pct)
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.usageUpdatedTick.collect { tick ->
+                if (tick > 0L) {
+                    refreshUsageMetrics()
+                }
+            }
+        }
+        viewModelScope.launch {
             app.activeWorkspacePath.collect { path ->
                 _uiState.update { it.copy(workspacePath = path) }
             }
@@ -568,12 +602,34 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val turns = runCatching { db.countTodayUserTurns(dayStartMs) }.getOrDefault(0)
             val chars = runCatching { db.sumTodayChars(dayStartMs) }.getOrDefault(0L)
             val totalConvs = runCatching { db.countConversations() }.getOrDefault(0)
+            val installed = runCatching { db.listInstalledAgents() }.getOrDefault(emptyList())
+
+            val rollups = mutableMapOf<AgentId, AgentUsageRollup>()
+            val sessionsByAgent = mutableMapOf<AgentId, Int>()
+            val modelLabels = mutableMapOf<AgentId, String>()
+            AgentId.entries.forEach { agent ->
+                rollups[agent] = runCatching { db.getProviderUsageRollup(agent, dayStartMs) }.getOrDefault(AgentUsageRollup())
+                sessionsByAgent[agent] = runCatching { db.countConversationsForAgent(agent) }.getOrDefault(0)
+                val cached = AgentModelDiscoveryParser.deserializeModels(settings.getCachedModels(agent))
+                val opts = AgentModelDiscoveryParser.buildModelOptions(cached)
+                modelLabels[agent] = AgentModelDiscoveryParser.shortModelDisplayName(settings.getSelectedModelId(agent), opts)
+            }
+
+            val providers = UsageCalculator.computePerProvider(
+                installedAgents = installed,
+                rollups = rollups,
+                sessionsByAgent = sessionsByAgent,
+                activeModelLabels = modelLabels,
+                activeAgentId = _uiState.value.activeAgentId,
+                activeConversationMessages = _uiState.value.messages
+            )
             val metrics = UsageCalculator.compute(
                 messages = _uiState.value.messages,
                 runtimeSizeBytes = runtimeBytes,
                 todayTurns = turns,
                 todayChars = chars,
-                totalConversations = totalConvs
+                totalConversations = totalConvs,
+                providers = providers
             )
             _uiState.update {
                 it.copy(
@@ -931,6 +987,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     currentScreen = AppScreen.MAIN_CHAT
                 )
             }
+            // Auto-discover real supported models immediately after successful auth.
+            refreshModelsFromCli()
         }
     }
 
@@ -1796,55 +1854,54 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(selectedEffort = level) }
     }
 
-    /** Queries real models dynamically from the active installed CLI inside PRoot. */
+    /** Queries real models dynamically from the active installed CLI via discover_models. */
     fun refreshModelsFromCli() {
         val agentId = _uiState.value.activeAgentId
         if (_uiState.value.isRefreshingModels) return
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isRefreshingModels = true) }
-            val cmd = when (agentId) {
-                AgentId.AGY -> "export PATH=\"/root/.local/bin:/usr/local/bin:\$PATH\" && agy models 2>/dev/null || agy --help 2>/dev/null | grep -i 'model' || true"
-                AgentId.CLAUDE -> "export PATH=\"/usr/local/bin:/root/.local/bin:\$PATH\" && claude --help 2>/dev/null | grep -i 'model' || true"
-                AgentId.OPENCODE -> "export PATH=\"/root/.opencode/bin:/root/.local/bin:/usr/local/bin:\$PATH\" && opencode models 2>/dev/null || true"
+            // Primary path: live discover_models action inside agent_stdio_runner.py
+            runCatching { app.requestModelDiscovery(agentId) }
+
+            // Safety timeout fallback in case bridge is still booting right after auth
+            val waitStart = System.currentTimeMillis()
+            while (_uiState.value.isRefreshingModels && System.currentTimeMillis() - waitStart < 12_000L) {
+                delay(300L)
             }
-            val (_, out) = runCatching { launcher.runGuestCommand(cmd, inactivityTimeoutMs = 15_000L) }
-                .getOrDefault(-1 to "")
-            val parsed = out.lines()
-                .map { it.trim().removePrefix("- ").removePrefix("* ").trim() }
-                .filter { it.matches(Regex("^[a-z0-9][a-z0-9._:/-]{2,48}$")) }
-                .distinct()
-                .take(20)
-            if (parsed.isNotEmpty()) {
-                settings.setCachedModels(agentId, parsed)
-                _uiState.update {
-                    it.copy(
-                        isRefreshingModels = false,
-                        availableModels = buildModelOptions(parsed),
-                        statusToast = "Loaded ${parsed.size} CLI models"
-                    )
+            if (_uiState.value.isRefreshingModels) {
+                val cmd = when (agentId) {
+                    AgentId.AGY -> "export PATH=\"/root/.local/bin:/usr/local/bin:\$PATH\" && (agy models 2>/dev/null; agy --help 2>/dev/null | grep -i 'model' || true)"
+                    AgentId.CLAUDE -> "export PATH=\"/usr/local/bin:/root/.local/bin:\$PATH\" && claude --help 2>/dev/null | grep -i 'model' || true"
+                    AgentId.OPENCODE -> "export PATH=\"/root/.opencode/bin:/root/.local/bin:/usr/local/bin:\$PATH\" && opencode models 2>/dev/null || true"
                 }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        isRefreshingModels = false,
-                        availableModels = buildModelOptions(emptyList()),
-                        statusToast = "Using CLI default model"
-                    )
+                val (_, out) = runCatching { launcher.runGuestCommand(cmd, inactivityTimeoutMs = 12_000L) }
+                    .getOrDefault(-1 to "")
+                val parsed = AgentModelDiscoveryParser.parseCliModelsText(out)
+                if (parsed.isNotEmpty()) {
+                    settings.setCachedModels(agentId, AgentModelDiscoveryParser.serializeModels(parsed))
+                    _uiState.update {
+                        it.copy(
+                            isRefreshingModels = false,
+                            availableModels = AgentModelDiscoveryParser.buildModelOptions(parsed),
+                            statusToast = "Loaded ${parsed.size} CLI models"
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isRefreshingModels = false,
+                            availableModels = buildModelOptions(settings.getCachedModels(agentId)),
+                            statusToast = "Using CLI default model"
+                        )
+                    }
                 }
             }
         }
     }
 
-    private fun buildModelOptions(cliModels: List<String>): List<ModelOption> {
-        val list = mutableListOf(
-            ModelOption("default", "CLI Default", "Uses the installed agent's configured default model")
-        )
-        cliModels.forEach { m ->
-            if (!m.equals("default", ignoreCase = true)) {
-                list += ModelOption(m, m, "Reported by installed CLI")
-            }
-        }
-        return list
+    private fun buildModelOptions(cachedLines: List<String>): List<ModelOption> {
+        val entries = AgentModelDiscoveryParser.deserializeModels(cachedLines)
+        return AgentModelDiscoveryParser.buildModelOptions(entries)
     }
 
     fun loadWorkspaceFilesForMentions() {

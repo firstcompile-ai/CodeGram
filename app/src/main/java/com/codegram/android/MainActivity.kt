@@ -514,8 +514,8 @@ class MainActivity : FragmentActivity() {
 
                     AppScreen.MAIN_CHAT -> {
                         val activeConv = state.conversations.firstOrNull { it.id == state.activeConversationId }
-                        val selectedModelLabel = state.availableModels
-                            .firstOrNull { it.id == state.selectedModelId }?.label ?: "CLI Default"
+                        val selectedModelLabel = com.codegram.android.data.AgentModelDiscoveryParser
+                            .shortModelDisplayName(state.selectedModelId, state.availableModels)
 
                         ModalNavigationDrawer(
                             drawerState = drawerState,

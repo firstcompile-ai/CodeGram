@@ -51,8 +51,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
+import com.codegram.android.data.AgentId
+import com.codegram.android.data.AuthStatus
 import com.codegram.android.data.LogoStyle
 import com.codegram.android.data.PluginToolItem
+import com.codegram.android.data.ProviderUsageStats
 import com.codegram.android.data.RealUsageMetrics
 import com.codegram.android.data.SmartErrorKind
 import com.codegram.android.data.SmartErrorState
@@ -68,8 +71,9 @@ private val EmeraldRing = Color(0xFF10B981)
 private val AmberWarn = Color(0xFFF59E0B)
 
 /**
- * Real Local Usage Screen (ZERO fake 60% quotas).
- * Circular emerald progress rings show real measurable local metrics.
+ * Real Per-Provider Usage Screen (ZERO fake 60% quotas).
+ * Separate dedicated sections for Antigravity CLI, Claude Code, and OpenCode
+ * plus a Shared Linux Runtime Storage card at the bottom.
  */
 @Composable
 fun UsageScreen(
@@ -79,6 +83,12 @@ fun UsageScreen(
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val providerList = metrics.providers.ifEmpty {
+        AgentId.entries.map { ProviderUsageStats(agentId = it) }
+    }
+    val activeProvider = providerList.getOrElse(selectedTab) { providerList.first() }
+
     AmbientGlowBackground {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             Row(
@@ -110,22 +120,62 @@ fun UsageScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
-                    "100% real local device & session metrics computed on Dispatchers.IO.",
+                    "Real per-provider telemetry persisted locally in SQLite. Zero hardcoded quotas.",
                     color = c.textMuted,
                     fontSize = 13.sp
                 )
+
+                // Dedicated per-provider segmented switcher
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(c.chip, RoundedCornerShape(22.dp))
+                        .border(1.dp, c.border, RoundedCornerShape(22.dp))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    providerList.forEachIndexed { idx, prov ->
+                        val active = idx == selectedTab
+                        val shortLabel = when (prov.agentId) {
+                            AgentId.AGY -> "Antigravity"
+                            AgentId.CLAUDE -> "Claude"
+                            AgentId.OPENCODE -> "OpenCode"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (active) c.ctaFill.copy(alpha = 0.55f) else Color.Transparent,
+                            border = if (active) BorderStroke(1.dp, c.accent) else null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .pressScaleAnimation(pressedScale = 0.96f)
+                                .clickable { selectedTab = idx }
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    shortLabel,
+                                    color = if (active) c.textPrimary else c.textMuted,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Selected provider dedicated section
+                ProviderUsageSectionCard(stats = activeProvider)
+
+                // Shared Linux Runtime Storage card
                 UsageRingCard(
-                    title = "Active Session Context",
-                    subtitle = "Estimated context window usage in current chat",
-                    percent = metrics.contextPercent,
-                    valueLabel = "${metrics.contextPercent}%"
-                )
-                UsageRingCard(
-                    title = "Linux Runtime Disk Usage",
+                    title = "Shared Linux Runtime Storage",
                     subtitle = "${formatMb(metrics.runtimeSizeBytes)} of 1.0 GB local budget",
                     percent = metrics.runtimeDiskPercent,
                     valueLabel = formatMb(metrics.runtimeSizeBytes)
                 )
+
+                // Overall quick summary
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = c.card,
@@ -137,24 +187,139 @@ fun UsageScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Today's Turns", color = c.textMuted, fontSize = 12.sp)
+                            Text("All Turns Today", color = c.textMuted, fontSize = 12.sp)
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text("${metrics.todayTurns}", color = c.textPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text("${metrics.todayTurns}", color = c.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Est. Tokens", color = c.textMuted, fontSize = 12.sp)
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text("${metrics.todayEstimatedTokens}", color = EmeraldRing, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text("${metrics.todayEstimatedTokens}", color = EmeraldRing, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Total Chats", color = c.textMuted, fontSize = 12.sp)
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text("${metrics.totalConversations}", color = c.textPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text("${metrics.totalConversations}", color = c.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ProviderUsageSectionCard(stats: ProviderUsageStats) {
+    val c = CodeGramThemeTokens.colors
+    val statusText = when {
+        !stats.isInstalled -> "Not installed"
+        stats.authStatus == AuthStatus.SIGNED_IN -> "Signed in"
+        stats.authStatus == AuthStatus.API_KEY -> "API key active"
+        else -> "Sign-in required"
+    }
+    val statusColor = when {
+        !stats.isInstalled -> c.textMuted
+        stats.authStatus == AuthStatus.SIGNED_IN || stats.authStatus == AuthStatus.API_KEY -> EmeraldRing
+        else -> AmberWarn
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = c.card,
+            border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        stats.agentId.displayName,
+                        color = c.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        "Model: ${stats.activeModelLabel}",
+                        color = c.textMuted,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (stats.quotaLabel.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "CLI Quota: ${stats.quotaLabel}",
+                            color = c.accent,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = statusColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        statusText,
+                        color = statusColor,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
+        UsageRingCard(
+            title = "Active Context Usage",
+            subtitle = if (stats.isEstimated) "Estimated from session text (chars / 4)" else "Reported directly by ${stats.agentId.displayName} CLI",
+            percent = stats.contextPercent,
+            valueLabel = "${stats.contextPercent}%"
+        )
+
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = c.card,
+            border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricTile(label = "Today's Turns", value = "${stats.todayTurns}", valueColor = c.textPrimary, modifier = Modifier.weight(1f))
+                    MetricTile(label = "Sessions", value = "${stats.totalSessions}", valueColor = c.textPrimary, modifier = Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricTile(label = "Input Tokens", value = "${stats.inputTokens}", valueColor = EmeraldRing, modifier = Modifier.weight(1f))
+                    MetricTile(label = "Output Tokens", value = "${stats.outputTokens}", valueColor = c.accent, modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricTile(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    Column(
+        modifier = modifier
+            .background(c.diffBg, RoundedCornerShape(12.dp))
+            .border(1.dp, c.border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Text(label, color = c.textMuted, fontSize = 11.5.sp)
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(value, color = valueColor, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
     }
 }
 

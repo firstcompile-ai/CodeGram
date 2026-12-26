@@ -15,12 +15,13 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         const val DB_NAME = "codegram.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
 
         private const val TABLE_CONVERSATIONS = "conversations"
         private const val TABLE_MESSAGES = "messages"
         private const val TABLE_INSTALLED_AGENTS = "installed_agents"
         private const val TABLE_APPROVAL_RULES = "approval_rules"
+        private const val TABLE_AGENT_USAGE = "agent_usage"
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -80,21 +81,64 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_AGENT_USAGE (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                context_percent INTEGER NOT NULL DEFAULT 0,
+                quota_label TEXT NOT NULL DEFAULT '',
+                is_estimated INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_conv ON $TABLE_MESSAGES(conversation_id, created_at)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_convs_updated ON $TABLE_CONVERSATIONS(pinned DESC, updated_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_agent_time ON $TABLE_AGENT_USAGE(agent_id, created_at DESC)")
     }
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
-        // Non-destructive column upgrade for existing installs.
+        // Non-destructive column/table upgrade for existing installs.
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
         }
+        ensureUsageTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        }
+        ensureUsageTable(db)
+    }
+
+    private fun ensureUsageTable(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS $TABLE_AGENT_USAGE (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    context_percent INTEGER NOT NULL DEFAULT 0,
+                    quota_label TEXT NOT NULL DEFAULT '',
+                    is_estimated INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_agent_time ON $TABLE_AGENT_USAGE(agent_id, created_at DESC)")
         }
     }
 
@@ -268,6 +312,85 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ).use { c ->
             return if (c.moveToFirst()) c.getLong(0) else 0L
         }
+    }
+
+    fun countConversationsForAgent(agentId: AgentId): Int {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM $TABLE_CONVERSATIONS WHERE agent_id = ?",
+            arrayOf(agentId.id)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun recordAgentUsage(
+        agentId: AgentId,
+        modelId: String,
+        conversationId: String,
+        inputTokens: Int,
+        outputTokens: Int,
+        totalTokens: Int,
+        contextPercent: Int,
+        quotaLabel: String,
+        isEstimated: Boolean,
+        timestampMs: Long = System.currentTimeMillis()
+    ) {
+        val values = ContentValues().apply {
+            put("agent_id", agentId.id)
+            put("model_id", modelId.ifBlank { "default" })
+            put("conversation_id", conversationId)
+            put("input_tokens", inputTokens.coerceAtLeast(0))
+            put("output_tokens", outputTokens.coerceAtLeast(0))
+            put("total_tokens", totalTokens.coerceAtLeast(0))
+            put("context_percent", contextPercent.coerceIn(0, 100))
+            put("quota_label", quotaLabel.take(64))
+            put("is_estimated", if (isEstimated) 1 else 0)
+            put("created_at", timestampMs)
+        }
+        writableDatabase.insert(TABLE_AGENT_USAGE, null, values)
+    }
+
+    fun getProviderUsageRollup(agentId: AgentId, dayStartMs: Long): AgentUsageRollup {
+        var turns = 0
+        var inp = 0L
+        var out = 0L
+        var tot = 0L
+        var ctx = 0
+        var quota = ""
+        var estimated = true
+
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(total_tokens), 0) " +
+                "FROM $TABLE_AGENT_USAGE WHERE agent_id = ? AND created_at >= ?",
+            arrayOf(agentId.id, dayStartMs.toString())
+        ).use { c ->
+            if (c.moveToFirst()) {
+                turns = c.getInt(0)
+                inp = c.getLong(1)
+                out = c.getLong(2)
+                tot = c.getLong(3)
+            }
+        }
+        readableDatabase.rawQuery(
+            "SELECT context_percent, quota_label, is_estimated FROM $TABLE_AGENT_USAGE " +
+                "WHERE agent_id = ? ORDER BY created_at DESC LIMIT 1",
+            arrayOf(agentId.id)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                ctx = c.getInt(0)
+                quota = c.getString(1) ?: ""
+                estimated = c.getInt(2) == 1
+            }
+        }
+        return AgentUsageRollup(
+            todayTurns = turns,
+            inputTokens = inp,
+            outputTokens = out,
+            totalTokens = tot,
+            lastContextPercent = ctx,
+            quotaLabel = quota,
+            isEstimated = estimated
+        )
     }
 
     // --- Messages ---

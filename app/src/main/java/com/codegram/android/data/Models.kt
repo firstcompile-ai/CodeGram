@@ -52,16 +52,130 @@ enum class LogoStyle(val id: String, val label: String) {
     }
 }
 
+data class AgentUsageRollup(
+    val todayTurns: Int = 0,
+    val inputTokens: Long = 0L,
+    val outputTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val lastContextPercent: Int = 0,
+    val quotaLabel: String = "",
+    val isEstimated: Boolean = true
+)
+
+data class ProviderUsageStats(
+    val agentId: AgentId,
+    val isInstalled: Boolean = false,
+    val authStatus: AuthStatus = AuthStatus.SIGNED_OUT,
+    val activeModelLabel: String = "CLI Default",
+    val contextPercent: Int = 0,
+    val todayTurns: Int = 0,
+    val inputTokens: Long = 0L,
+    val outputTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val totalSessions: Int = 0,
+    val quotaLabel: String = "",
+    val isEstimated: Boolean = true
+)
+
 data class RealUsageMetrics(
     val contextPercent: Int = 0,
     val runtimeSizeBytes: Long = 0L,
     val runtimeBudgetBytes: Long = 1024L * 1024L * 1024L,
     val todayTurns: Int = 0,
     val todayEstimatedTokens: Int = 0,
-    val totalConversations: Int = 0
+    val totalConversations: Int = 0,
+    val providers: List<ProviderUsageStats> = AgentId.entries.map { ProviderUsageStats(agentId = it) }
 ) {
     val runtimeDiskPercent: Int
         get() = if (runtimeBudgetBytes <= 0L) 0 else ((runtimeSizeBytes.toDouble() / runtimeBudgetBytes) * 100.0).toInt().coerceIn(0, 100)
+}
+
+object AgentModelDiscoveryParser {
+    fun buildModelOptions(rawEntries: List<ModelOption>): List<ModelOption> {
+        val list = mutableListOf(
+            ModelOption("default", "CLI Default", "Uses the installed agent's configured default model")
+        )
+        val seen = mutableSetOf("default")
+        rawEntries.forEach { m ->
+            val cleanId = m.id.trim()
+            if (cleanId.isNotEmpty() && seen.add(cleanId.lowercase())) {
+                list += m.copy(
+                    id = cleanId,
+                    label = m.label.ifBlank { cleanId },
+                    description = m.description.ifBlank { "Reported by installed CLI" }
+                )
+            }
+        }
+        return list
+    }
+
+    fun parseModelsFromJsonArray(arr: org.json.JSONArray): List<ModelOption> {
+        val list = mutableListOf<ModelOption>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id").trim()
+            if (id.isEmpty()) continue
+            val label = obj.optString("label").ifBlank { id }
+            val desc = obj.optString("description").ifBlank { "Reported by installed CLI" }
+            list += ModelOption(id, label, desc)
+        }
+        return list
+    }
+
+    fun serializeModels(models: List<ModelOption>): List<String> =
+        models.filter { it.id != "default" }.map {
+            "${it.id}\t${it.label.replace("\t", " ")}\t${it.description.replace("\t", " ")}"
+        }
+
+    fun deserializeModels(lines: List<String>): List<ModelOption> {
+        return lines.mapNotNull { line ->
+            val t = line.trim()
+            if (t.isEmpty()) return@mapNotNull null
+            val parts = t.split("\t")
+            val id = parts[0].trim()
+            if (id.isEmpty()) return@mapNotNull null
+            val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { id }
+            val desc = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "Reported by installed CLI" }
+            ModelOption(id, label, desc)
+        }
+    }
+
+    fun parseCliModelsText(output: String): List<ModelOption> {
+        val idRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._:/-]{1,72}$")
+        val seen = mutableSetOf<String>()
+        val result = mutableListOf<ModelOption>()
+        output.lines().forEach { raw ->
+            val clean = raw.replace(Regex("\\u001B\\[[0-9;]*[A-Za-z]"), "")
+                .trim()
+                .removePrefix("- ")
+                .removePrefix("* ")
+                .trim()
+            if (clean.isEmpty()) return@forEach
+            val parts = if (clean.contains("\t")) clean.split("\t") else clean.split(Regex("\\s{2,}"))
+            val id = parts.firstOrNull()?.trim().orEmpty()
+            if (id.matches(idRegex) && !id.equals("default", true) && seen.add(id.lowercase())) {
+                val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { id }
+                result += ModelOption(id, label, "Reported by installed CLI")
+            }
+        }
+        return result.take(40)
+    }
+
+    fun shortModelDisplayName(modelId: String, options: List<ModelOption>): String {
+        if (modelId.isBlank() || modelId == "default") return "CLI Default"
+        val raw = options.firstOrNull { it.id == modelId }?.label ?: modelId
+        val withoutProvider = raw.substringAfterLast('/')
+        val pretty = withoutProvider
+            .replace('-', ' ')
+            .replace('_', ' ')
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .joinToString(" ") { tok ->
+                if (tok.any { it.isDigit() }) tok.uppercase()
+                else tok.replaceFirstChar { it.uppercaseChar() }
+            }
+        return pretty.take(22)
+    }
 }
 
 object UsageCalculator {
@@ -70,7 +184,8 @@ object UsageCalculator {
         runtimeSizeBytes: Long,
         todayTurns: Int,
         todayChars: Long,
-        totalConversations: Int
+        totalConversations: Int,
+        providers: List<ProviderUsageStats> = AgentId.entries.map { ProviderUsageStats(agentId = it) }
     ): RealUsageMetrics {
         val ctxPct = ContextEstimator.estimatePercent(messages)
         val estTokens = (todayChars / 4L).toInt().coerceAtLeast(0)
@@ -79,8 +194,43 @@ object UsageCalculator {
             runtimeSizeBytes = runtimeSizeBytes.coerceAtLeast(0L),
             todayTurns = todayTurns.coerceAtLeast(0),
             todayEstimatedTokens = estTokens,
-            totalConversations = totalConversations.coerceAtLeast(0)
+            totalConversations = totalConversations.coerceAtLeast(0),
+            providers = providers
         )
+    }
+
+    fun computePerProvider(
+        installedAgents: List<InstalledAgent>,
+        rollups: Map<AgentId, AgentUsageRollup>,
+        sessionsByAgent: Map<AgentId, Int>,
+        activeModelLabels: Map<AgentId, String>,
+        activeAgentId: AgentId,
+        activeConversationMessages: List<ChatMessage>
+    ): List<ProviderUsageStats> {
+        val activeCtx = ContextEstimator.estimatePercent(activeConversationMessages)
+        return AgentId.entries.map { agent ->
+            val installed = installedAgents.firstOrNull { it.agentId == agent }
+            val rollup = rollups[agent] ?: AgentUsageRollup()
+            val ctx = if (agent == activeAgentId && activeConversationMessages.isNotEmpty()) {
+                maxOf(activeCtx, rollup.lastContextPercent)
+            } else {
+                rollup.lastContextPercent
+            }
+            ProviderUsageStats(
+                agentId = agent,
+                isInstalled = installed != null,
+                authStatus = installed?.authStatus ?: AuthStatus.SIGNED_OUT,
+                activeModelLabel = activeModelLabels[agent].orEmpty().ifBlank { "CLI Default" },
+                contextPercent = ctx.coerceIn(0, 100),
+                todayTurns = rollup.todayTurns.coerceAtLeast(0),
+                inputTokens = rollup.inputTokens.coerceAtLeast(0L),
+                outputTokens = rollup.outputTokens.coerceAtLeast(0L),
+                totalTokens = rollup.totalTokens.coerceAtLeast(0L),
+                totalSessions = (sessionsByAgent[agent] ?: 0).coerceAtLeast(0),
+                quotaLabel = rollup.quotaLabel,
+                isEstimated = rollup.isEstimated
+            )
+        }
     }
 }
 
