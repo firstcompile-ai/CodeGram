@@ -299,12 +299,6 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         ) {
-                            val bannerState = BackgroundBannerState.compute(
-                                isBaseSetupRunning = state.isBaseSetupRunning,
-                                setupProgress = state.setupProgress,
-                                agentInstalls = state.agentInstalls,
-                                showReadyFlash = state.showBannerReadyFlash
-                            )
                             ChatScreen(
                                 activeAgentId = state.activeAgentId,
                                 installedAgents = state.installedAgents,
@@ -314,13 +308,7 @@ class MainActivity : ComponentActivity() {
                                 statusToast = state.statusToast,
                                 workspacePath = state.workspacePath,
                                 prefillPrompt = state.prefillPrompt,
-                                bannerState = bannerState,
-                                setupProgress = state.setupProgress,
-                                bannerExpanded = state.bannerExpanded,
                                 onPrefillConsumed = { viewModel.clearPrefillPrompt() },
-                                onToggleBanner = { viewModel.toggleBannerExpanded() },
-                                onOpenSetupDetails = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) },
-                                onRetrySetup = { viewModel.startBaseLinuxSetup(resetFirst = false) },
                                 onOpenFolderPicker = { viewModel.openFolderPicker() },
                                 onOpenFilePreview = { viewModel.openFilePreview(it) },
                                 onMessageLongPress = { viewModel.openMessageMenu(it) },

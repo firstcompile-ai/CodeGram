@@ -353,7 +353,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             it.copy(
                 currentScreen = AppScreen.MAIN_CHAT,
                 bannerExpanded = false,
-                statusToast = "Downloading in background — progress shown above"
+                statusToast = "Downloading in background — check notification bar"
             )
         }
     }

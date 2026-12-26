@@ -5,27 +5,57 @@ import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.StageStatus
 import com.codegram.android.data.TelemetryMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 import java.util.ArrayDeque
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class BaseLinuxInstaller(private val launcher: PRootLauncher) {
 
     companion object {
+        const val IO_BUFFER_BYTES = 256 * 1024 // 256 KB buffered streams
+        const val PROGRESS_THROTTLE_MS = 250L
+        const val PROGRESS_THROTTLE_BYTES = 1024L * 1024L // 1 MB delta
+
+        const val FAST_APT_FLAGS =
+            "-o APT::Sandbox::User=root " +
+                "-o Acquire::Languages=none " +
+                "-o Acquire::GzipIndexes=true " +
+                "-o Acquire::Queue-Mode=access " +
+                "-o Acquire::Retries=3 " +
+                "-o Acquire::http::Timeout=25 " +
+                "-o Acquire::https::Timeout=25 " +
+                "-o APT::Install-Recommends=false " +
+                "-o APT::Install-Suggests=false " +
+                "-o Dpkg::Options::=\"--force-confdef\" " +
+                "-o Dpkg::Options::=\"--force-confold\" " +
+                "-o Dpkg::Options::=\"--force-unsafe-io\""
+
+        const val DPKG_NODOC_CONFIG =
+            "path-exclude /usr/share/doc/*\n" +
+                "path-exclude /usr/share/man/*\n" +
+                "path-exclude /usr/share/info/*\n" +
+                "path-exclude /usr/share/locale/*\n" +
+                "path-include /usr/share/locale/en*\n"
+
         /**
          * Skips bloat paths directly during tar extraction for 3x faster setup and smaller footprint:
          *   - usr/share/doc/ *
@@ -40,34 +70,32 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             if (cleanName.startsWith("usr/share/locale/")) {
                 val remainder = cleanName.removePrefix("usr/share/locale/")
                 val localeDir = remainder.substringBefore('/')
-                // Keep top-level files (e.g. locale.alias) and en* locale directories only.
                 if (remainder.contains('/') && !localeDir.startsWith("en")) {
                     return true
                 }
             }
             return false
         }
-    }
 
-    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
-        @Volatile
-        var bytesRead: Long = 0L
-            private set
-
-        override fun read(): Int {
-            val b = super.read()
-            if (b >= 0) bytesRead++
-            return b
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            val n = super.read(b, off, len)
-            if (n > 0) bytesRead += n
-            return n
+        /** Writes /etc/dpkg/dpkg.cfg.d/01_nodoc inside rootfs to cut PRoot ptrace syscalls. */
+        fun writeDpkgNoDocConfig(rootfsDir: File) {
+            runCatching {
+                val cfgDir = File(rootfsDir, "etc/dpkg/dpkg.cfg.d")
+                cfgDir.mkdirs()
+                File(cfgDir, "01_nodoc").writeText(DPKG_NODOC_CONFIG)
+            }
         }
     }
 
     private data class RootfsMirror(val name: String, val url: String, val sha256Url: String)
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
 
     private val mirrors = listOf(
         RootfsMirror(
@@ -89,14 +117,23 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
 
     private val nodeDistBase = "https://nodejs.org/dist/latest-v22.x"
 
-    private val aptFlags =
-        "-o APT::Sandbox::User=root " +
-            "-o Acquire::Retries=3 " +
-            "-o Acquire::http::Timeout=25 " +
-            "-o Acquire::https::Timeout=25 " +
-            "-o Dpkg::Options::=\"--force-confdef\" " +
-            "-o Dpkg::Options::=\"--force-confold\" " +
-            "-o Dpkg::Options::=\"--force-unsafe-io\""
+    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+        @Volatile
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) bytesRead += n
+            return n
+        }
+    }
 
     fun install(resetFirst: Boolean = false): Flow<SetupProgress> = callbackFlow {
         val stages = SetupProgress.defaultBaseStages().toMutableList()
@@ -112,7 +149,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             trySend(progress)
         }
 
-        // Safe crash recovery: clean up orphaned PRoot processes & stale apt/dpkg locks first
+        // Safe crash recovery
         if (resetFirst) {
             launcher.resetBaseRuntime()
         } else {
@@ -152,12 +189,15 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         launcher.ensureVersionedLibSymlinks()
         markStage(1, StageStatus.DONE)
 
-        // Stage 2: Reuse existing valid RootFS on crash-resume (run dpkg --configure -a), else download (~30 MB) + extract
+        // Stage 2: Parallel HTTP/2 downloads (Ubuntu RootFS + Node.js 22 LTS arm64) & 256 KB buffered extraction
         markStage(2, StageStatus.RUNNING)
-        val archiveFile = File(launcher.runtimeRoot, "rootfs_download.tar.gz")
         launcher.runtimeRoot.mkdirs()
+        val rootfsArchive = File(launcher.runtimeRoot, "rootfs_download.tar.gz")
+        val nodeArchive = File(launcher.runtimeRoot, "node_arm64.tar.xz")
 
         val reusingExistingRootfs = !resetFirst && launcher.hasExtractedRootfsWithDpkg()
+        var nodeDownloadedParallel = false
+
         if (reusingExistingRootfs) {
             publish(
                 SetupProgress(
@@ -170,6 +210,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                 )
             )
             launcher.ensureRuntimeLayout()
+            writeDpkgNoDocConfig(launcher.rootfsDir)
             launcher.removeStaleAptLocks()
             val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
             launcher.runGuestCommand(
@@ -178,82 +219,106 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             )
             markStage(2, StageStatus.DONE)
         } else {
-            var downloadSucceeded = false
-            var lastError = "All Ubuntu ARM64 mirrors failed."
+            val rootfsBytes = AtomicLong(0L)
+            val rootfsTotal = AtomicLong(30L * 1024L * 1024L)
+            val nodeBytes = AtomicLong(0L)
+            val nodeTotal = AtomicLong(30L * 1024L * 1024L)
+            val speedWindow = ArrayDeque<Pair<Long, Long>>()
+            val lastEmitMs = AtomicLong(0L)
+            val lastEmitBytes = AtomicLong(0L)
+            val emitLock = Any()
 
-            for (mirror in mirrors) {
-                try {
+            fun publishParallelProgress(activeLabel: String) {
+                val nowMs = System.currentTimeMillis()
+                val combinedRead = rootfsBytes.get() + nodeBytes.get()
+                val combinedTotal = (rootfsTotal.get() + nodeTotal.get()).coerceAtLeast(1L)
+                synchronized(emitLock) {
+                    val dt = nowMs - lastEmitMs.get()
+                    val db = combinedRead - lastEmitBytes.get()
+                    if (dt < PROGRESS_THROTTLE_MS && db < PROGRESS_THROTTLE_BYTES) return
+                    lastEmitMs.set(nowMs)
+                    lastEmitBytes.set(combinedRead)
+                    speedWindow.addLast(nowMs to combinedRead)
+                    while (speedWindow.size > 2 && nowMs - speedWindow.first().first > 1_000L) {
+                        speedWindow.removeFirst()
+                    }
+                    val oldest = speedWindow.first()
+                    val dtSec = ((nowMs - oldest.first) / 1000.0).coerceAtLeast(0.1)
+                    val speed = ((combinedRead - oldest.second).coerceAtLeast(0L) / dtSec).toLong()
+                    val clampedRead = combinedRead.coerceAtMost(combinedTotal)
+                    val pct = (6 + (clampedRead.toDouble() / combinedTotal * 28.0)).toInt().coerceIn(6, 34)
                     publish(
                         SetupProgress(
                             stageIndex = 2,
-                            stageTitle = "Stage 2 of 4 — Downloading RootFS",
-                            activeFile = mirror.name,
-                            percent = 6,
-                            telemetryMode = TelemetryMode.VERIFYING,
+                            stageTitle = "Stage 2 of 4 — Parallel HTTP/2 download",
+                            activeFile = activeLabel,
+                            downloadedBytes = clampedRead,
+                            totalBytes = combinedTotal,
+                            bytesPerSec = speed,
+                            percent = pct,
+                            telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
                             stages = stages.toList()
                         )
                     )
-
-                    val expectedSha = fetchSha256ForFile(mirror.sha256Url, mirror.name)
-                    downloadFileWithProgress(
-                        url = mirror.url,
-                        destination = archiveFile,
-                        expectedSha256 = expectedSha
-                    ) { readBytes, totalBytes, rollingSpeed ->
-                        val clampedRead = readBytes.coerceAtMost(totalBytes)
-                        val pct = (6 + (clampedRead.toDouble() / totalBytes * 24.0)).toInt().coerceIn(6, 30)
-                        publish(
-                            SetupProgress(
-                                stageIndex = 2,
-                                stageTitle = "Stage 2 of 4 — Downloading RootFS",
-                                activeFile = mirror.name,
-                                downloadedBytes = clampedRead,
-                                totalBytes = totalBytes,
-                                bytesPerSec = rollingSpeed,
-                                percent = pct,
-                                telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
-                                stages = stages.toList()
-                            )
-                        )
-                    }
-                    downloadSucceeded = true
-                    break
-                } catch (e: Exception) {
-                    lastError = e.message ?: e.javaClass.simpleName
-                    archiveFile.delete()
                 }
             }
 
-            if (!downloadSucceeded) {
+            try {
+                // Download RootFS tarball AND Node.js 22 LTS arm64 CONCURRENTLY to saturate Wi-Fi/5G
+                coroutineScope {
+                    val rootfsDeferred = async(Dispatchers.IO) {
+                        downloadRootfsWithFallback(rootfsArchive) { read, total ->
+                            rootfsBytes.set(read)
+                            rootfsTotal.set(total)
+                            publishParallelProgress("RootFS + Node.js 22 LTS (parallel)")
+                        }
+                    }
+                    val nodeDeferred = async(Dispatchers.IO) {
+                        val (nodeFileName, nodeExpectedSha) = resolveLatestNode22Arm64()
+                        downloadWithOkHttp(
+                            url = "$nodeDistBase/$nodeFileName",
+                            destination = nodeArchive,
+                            expectedSha256 = nodeExpectedSha
+                        ) { read, total ->
+                            nodeBytes.set(read)
+                            nodeTotal.set(total)
+                            publishParallelProgress("RootFS + $nodeFileName")
+                        }
+                        true
+                    }
+                    rootfsDeferred.await()
+                    nodeDownloadedParallel = nodeDeferred.await()
+                }
+            } catch (e: Exception) {
+                rootfsArchive.delete()
+                nodeArchive.delete()
                 markStage(2, StageStatus.ERROR)
                 publish(
                     SetupProgress(
                         stageIndex = 2,
                         stageTitle = "Stage 2 of 4 — Download failed",
-                        activeFile = "rootfs_download.tar.gz",
+                        activeFile = "parallel download",
                         telemetryMode = TelemetryMode.VERIFYING,
                         stages = stages.toList(),
-                        error = lastError
+                        error = e.message ?: "Download failed"
                     )
                 )
                 close()
                 return@callbackFlow
             }
 
-            // Extract RootFS tarball skipping doc/man/info/non-en locales with O(1) live MB & real %
+            // Fast 256 KB buffered extraction skipping doc/man/info/non-en locales
             try {
                 launcher.rootfsDir.mkdirs()
                 extractTarArchive(
-                    archiveFile = archiveFile,
+                    archiveFile = rootfsArchive,
                     destinationDir = launcher.rootfsDir,
                     isXz = false,
                     stripTopComponents = 0,
                     skipBloat = true
                 ) { archiveRead, archiveTotal, extractedBytes, cleanName ->
-                    val fraction = if (archiveTotal > 0L) {
-                        (archiveRead.toDouble() / archiveTotal.toDouble()).coerceIn(0.0, 1.0)
-                    } else 0.0
-                    val pct = (30 + (fraction * 15.0)).toInt().coerceIn(30, 45)
+                    val fraction = (archiveRead.toDouble() / archiveTotal.coerceAtLeast(1L)).coerceIn(0.0, 1.0)
+                    val pct = (34 + (fraction * 14.0)).toInt().coerceIn(34, 48)
                     publish(
                         SetupProgress(
                             stageIndex = 2,
@@ -266,8 +331,9 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                         )
                     )
                 }
-                archiveFile.delete()
+                rootfsArchive.delete()
                 launcher.ensureRuntimeLayout()
+                writeDpkgNoDocConfig(launcher.rootfsDir)
                 markStage(2, StageStatus.DONE)
             } catch (e: Exception) {
                 markStage(2, StageStatus.ERROR)
@@ -286,108 +352,34 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             }
         }
 
-        // Stage 3a: Install complete essential Linux developer toolchain with hang-proof PRoot flags
+        // Stage 3a: Extract pre-downloaded Node.js 22 LTS into /usr/local (256 KB buffered)
         markStage(3, StageStatus.RUNNING)
-        val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
-        val essentialPackages =
-            "ca-certificates curl git python3 python3-pip xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
-        val aptCommands = listOf(
-            "Updating package lists" to "$envPrefix apt-get $aptFlags update -qq",
-            "Installing developer toolchain" to "$envPrefix apt-get $aptFlags install -y --no-install-recommends $essentialPackages"
-        )
-
-        var lastLineEmitMs = 0L
-        var activePct = 46
-        for ((stepLabel, cmd) in aptCommands) {
-            publish(
-                SetupProgress(
-                    stageIndex = 3,
-                    stageTitle = "Stage 3 of 4 — Core tools",
-                    activeFile = stepLabel,
-                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
-                    percent = activePct,
-                    telemetryMode = TelemetryMode.DISK_INSTALL,
-                    stages = stages.toList()
-                )
-            )
-
-            var stepLines = 0
-            val (code, output) = launcher.runGuestCommand(
-                shellCommand = cmd,
-                inactivityTimeoutMs = 90_000L,
-                onLine = { rawLine ->
-                    val parsed = summarizeAptLine(rawLine)
-                    if (parsed != null) {
-                        stepLines++
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastLineEmitMs > 300L) {
-                            lastLineEmitMs = nowMs
-                            val delta = (stepLines / 4).coerceAtMost(14)
-                            publish(
-                                SetupProgress(
-                                    stageIndex = 3,
-                                    stageTitle = "Stage 3 of 4 — Core tools",
-                                    activeFile = parsed,
-                                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
-                                    percent = (activePct + delta).coerceIn(46, 68),
-                                    telemetryMode = TelemetryMode.DISK_INSTALL,
-                                    stages = stages.toList()
-                                )
-                            )
-                        }
-                    }
-                }
-            )
-            if (code != 0) {
-                markStage(3, StageStatus.ERROR)
-                publish(
-                    SetupProgress(
-                        stageIndex = 3,
-                        stageTitle = "Stage 3 of 4 — Install failed",
-                        activeFile = stepLabel,
-                        diskSizeBytes = launcher.computeRuntimeSizeBytes(),
-                        telemetryMode = TelemetryMode.DISK_INSTALL,
-                        stages = stages.toList(),
-                        error = output.lines().takeLast(3).joinToString(" ").ifBlank { "Exit code $code" }
-                    )
-                )
-                close()
-                return@callbackFlow
-            }
-            activePct += 10
-        }
-
-        // Stage 3b: Download official Node.js 22 LTS linux-arm64.tar.xz (~30 MB) via Kotlin HTTP
-        val nodeArchive = File(launcher.runtimeRoot, "node_arm64.tar.xz")
         try {
-            val (nodeFileName, nodeExpectedSha) = resolveLatestNode22Arm64()
-            val nodeUrl = "$nodeDistBase/$nodeFileName"
-
-            downloadFileWithProgress(
-                url = nodeUrl,
-                destination = nodeArchive,
-                expectedSha256 = nodeExpectedSha
-            ) { readBytes, totalBytes, rollingSpeed ->
-                val clampedRead = readBytes.coerceAtMost(totalBytes)
-                val pct = (68 + (clampedRead.toDouble() / totalBytes * 18.0)).toInt().coerceIn(68, 86)
-                publish(
-                    SetupProgress(
-                        stageIndex = 3,
-                        stageTitle = "Stage 3 of 4 — Node.js 22 LTS",
-                        activeFile = nodeFileName,
-                        downloadedBytes = clampedRead,
-                        totalBytes = totalBytes,
-                        bytesPerSec = rollingSpeed,
-                        percent = pct,
-                        telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
-                        stages = stages.toList()
+            if (!nodeDownloadedParallel || !nodeArchive.exists() || nodeArchive.length() == 0L) {
+                val (nodeFileName, nodeExpectedSha) = resolveLatestNode22Arm64()
+                downloadWithOkHttp(
+                    url = "$nodeDistBase/$nodeFileName",
+                    destination = nodeArchive,
+                    expectedSha256 = nodeExpectedSha
+                ) { read, total ->
+                    val clamped = read.coerceAtMost(total)
+                    val pct = (48 + (clamped.toDouble() / total * 8.0)).toInt().coerceIn(48, 56)
+                    publish(
+                        SetupProgress(
+                            stageIndex = 3,
+                            stageTitle = "Stage 3 of 4 — Node.js 22 LTS",
+                            activeFile = nodeFileName,
+                            downloadedBytes = clamped,
+                            totalBytes = total,
+                            percent = pct,
+                            telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
+                            stages = stages.toList()
+                        )
                     )
-                )
+                }
             }
 
-            // Extract directly into /usr/local inside rootfs (strip leading node-v22.x-linux-arm64/)
-            val usrLocalDir = File(launcher.rootfsDir, "usr/local")
-            usrLocalDir.mkdirs()
+            val usrLocalDir = File(launcher.rootfsDir, "usr/local").apply { mkdirs() }
             extractTarArchive(
                 archiveFile = nodeArchive,
                 destinationDir = usrLocalDir,
@@ -395,10 +387,8 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                 stripTopComponents = 1,
                 skipBloat = true
             ) { archiveRead, archiveTotal, extractedBytes, cleanName ->
-                val fraction = if (archiveTotal > 0L) {
-                    (archiveRead.toDouble() / archiveTotal.toDouble()).coerceIn(0.0, 1.0)
-                } else 0.0
-                val pct = (86 + (fraction * 6.0)).toInt().coerceIn(86, 92)
+                val fraction = (archiveRead.toDouble() / archiveTotal.coerceAtLeast(1L)).coerceIn(0.0, 1.0)
+                val pct = (56 + (fraction * 8.0)).toInt().coerceIn(56, 64)
                 publish(
                     SetupProgress(
                         stageIndex = 3,
@@ -420,32 +410,79 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                     stageIndex = 3,
                     stageTitle = "Stage 3 of 4 — Node.js failed",
                     activeFile = "node-v22-linux-arm64.tar.xz",
-                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
                     telemetryMode = TelemetryMode.DISK_INSTALL,
                     stages = stages.toList(),
-                    error = e.message ?: "Failed to download Node.js 22 LTS ARM64."
+                    error = e.message ?: "Node.js extraction failed."
                 )
             )
             close()
             return@callbackFlow
         }
 
-        // Stage 3c: Clean downloaded .deb caches & apt lists (keeps useful developer tools intact)
+        // Stage 3b: Single batched high-speed PRoot APT install (01_nodoc + Languages=none + unsafe-io + Queue-Mode=access)
+        writeDpkgNoDocConfig(launcher.rootfsDir)
+        val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
+        val essentialPackages =
+            "ca-certificates curl git python3 python3-pip xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
+        val batchedAptCmd =
+            "$envPrefix apt-get $FAST_APT_FLAGS update -qq && " +
+                "$envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $essentialPackages && " +
+                "apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*"
+
+        var lastLineEmitMs = 0L
+        var stepLines = 0
         publish(
             SetupProgress(
                 stageIndex = 3,
-                stageTitle = "Stage 3 of 4 — Cleaning cache",
-                activeFile = "Removing apt .deb archives",
-                diskSizeBytes = launcher.computeRuntimeSizeBytes(),
-                percent = 93,
+                stageTitle = "Stage 3 of 4 — Developer toolchain",
+                activeFile = "apt-get install (high-speed mode)",
+                percent = 66,
                 telemetryMode = TelemetryMode.DISK_INSTALL,
                 stages = stages.toList()
             )
         )
-        launcher.runGuestCommand(
-            shellCommand = "rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*",
-            inactivityTimeoutMs = 45_000L
+
+        val (aptCode, aptOutput) = launcher.runGuestCommand(
+            shellCommand = batchedAptCmd,
+            inactivityTimeoutMs = 120_000L,
+            onLine = { rawLine ->
+                val parsed = summarizeAptLine(rawLine)
+                if (parsed != null) {
+                    stepLines++
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastLineEmitMs >= PROGRESS_THROTTLE_MS) {
+                        lastLineEmitMs = nowMs
+                        val delta = (stepLines / 3).coerceAtMost(26)
+                        publish(
+                            SetupProgress(
+                                stageIndex = 3,
+                                stageTitle = "Stage 3 of 4 — Developer toolchain",
+                                activeFile = parsed,
+                                percent = (66 + delta).coerceIn(66, 92),
+                                telemetryMode = TelemetryMode.DISK_INSTALL,
+                                stages = stages.toList()
+                            )
+                        )
+                    }
+                }
+            }
         )
+        if (aptCode != 0) {
+            markStage(3, StageStatus.ERROR)
+            publish(
+                SetupProgress(
+                    stageIndex = 3,
+                    stageTitle = "Stage 3 of 4 — Install failed",
+                    activeFile = "apt-get",
+                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                    telemetryMode = TelemetryMode.DISK_INSTALL,
+                    stages = stages.toList(),
+                    error = aptOutput.lines().takeLast(3).joinToString(" ").ifBlank { "Exit code $aptCode" }
+                )
+            )
+            close()
+            return@callbackFlow
+        }
         markStage(3, StageStatus.DONE)
 
         // Stage 4: Verify complete developer toolchain
@@ -455,7 +492,6 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                 stageIndex = 4,
                 stageTitle = "Stage 4 of 4 — Verifying tools",
                 activeFile = "node, npm, python3, git, rg, curl",
-                diskSizeBytes = launcher.computeRuntimeSizeBytes(),
                 percent = 96,
                 telemetryMode = TelemetryMode.VERIFYING,
                 stages = stages.toList()
@@ -501,56 +537,56 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         awaitClose {}
     }.flowOn(Dispatchers.IO)
 
-    private fun downloadFileWithProgress(
+    private fun downloadRootfsWithFallback(
+        destination: File,
+        onBytes: (read: Long, total: Long) -> Unit
+    ) {
+        var lastError: Exception = IllegalStateException("All Ubuntu ARM64 mirrors failed.")
+        for (mirror in mirrors) {
+            try {
+                val expectedSha = fetchSha256ForFile(mirror.sha256Url, mirror.name)
+                downloadWithOkHttp(mirror.url, destination, expectedSha, onBytes)
+                return
+            } catch (e: Exception) {
+                lastError = e
+                destination.delete()
+            }
+        }
+        throw lastError
+    }
+
+    private fun downloadWithOkHttp(
         url: String,
         destination: File,
         expectedSha256: String?,
-        onProgress: (readBytes: Long, totalBytes: Long, rollingBytesPerSec: Long) -> Unit
+        onBytes: (readBytes: Long, totalBytes: Long) -> Unit
     ) {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 25_000
-            instanceFollowRedirects = true
-        }
-        try {
-            conn.connect()
-            if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("HTTP ${conn.responseCode} from $url")
+        val req = Request.Builder().url(url).build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code} from $url")
             }
-            val contentLength = conn.contentLengthLong
+            val body = resp.body ?: throw IllegalStateException("Empty response body from $url")
+            val contentLength = body.contentLength()
             if (contentLength <= 0L) {
                 throw IllegalStateException("Server did not return Content-Length for $url")
             }
 
             val digest = MessageDigest.getInstance("SHA-256")
-            val window = ArrayDeque<Pair<Long, Long>>()
+            val buffer = ByteArray(IO_BUFFER_BYTES)
             var readTotal = 0L
-            var lastEmitMs = 0L
 
-            conn.inputStream.use { input ->
-                FileOutputStream(destination).use { output ->
-                    val buffer = ByteArray(32 * 1024)
+            body.byteStream().use { input ->
+                BufferedOutputStream(FileOutputStream(destination), IO_BUFFER_BYTES).use { output ->
                     while (true) {
                         val n = input.read(buffer)
                         if (n <= 0) break
                         output.write(buffer, 0, n)
                         digest.update(buffer, 0, n)
                         readTotal += n
-
-                        val nowMs = System.currentTimeMillis()
-                        window.addLast(nowMs to readTotal)
-                        while (window.size > 2 && nowMs - window.first().first > 1_000L) {
-                            window.removeFirst()
-                        }
-                        if (nowMs - lastEmitMs > 180L) {
-                            lastEmitMs = nowMs
-                            val oldest = window.first()
-                            val dtSec = ((nowMs - oldest.first) / 1000.0).coerceAtLeast(0.1)
-                            val dBytes = (readTotal - oldest.second).coerceAtLeast(0L)
-                            val rollingSpeed = (dBytes / dtSec).toLong()
-                            onProgress(readTotal.coerceAtMost(contentLength), contentLength, rollingSpeed)
-                        }
+                        onBytes(readTotal.coerceAtMost(contentLength), contentLength)
                     }
+                    output.flush()
                 }
             }
 
@@ -561,8 +597,6 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                     throw SecurityException("SHA-256 mismatch for ${destination.name}")
                 }
             }
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -575,11 +609,12 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         onProgress: (archiveReadBytes: Long, archiveTotalBytes: Long, extractedBytes: Long, cleanName: String) -> Unit
     ) {
         val archiveTotal = archiveFile.length().coerceAtLeast(1L)
-        val counting = CountingInputStream(BufferedInputStream(archiveFile.inputStream(), 64 * 1024))
+        val counting = CountingInputStream(BufferedInputStream(archiveFile.inputStream(), IO_BUFFER_BYTES))
         val decompressed = if (isXz) XZCompressorInputStream(counting) else GzipCompressorInputStream(counting)
         var extractedBytes = 0L
         var lastEmitMs = 0L
-        val copyBuffer = ByteArray(64 * 1024)
+        var lastEmitBytes = 0L
+        val copyBuffer = ByteArray(IO_BUFFER_BYTES)
 
         TarArchiveInputStream(decompressed).use { tar ->
             var entry: TarArchiveEntry? = tar.nextEntry
@@ -619,7 +654,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                         }
                         else -> {
                             target.parentFile?.mkdirs()
-                            FileOutputStream(target).use { out ->
+                            BufferedOutputStream(FileOutputStream(target), IO_BUFFER_BYTES).use { out ->
                                 var n = tar.read(copyBuffer)
                                 while (n > 0) {
                                     out.write(copyBuffer, 0, n)
@@ -631,15 +666,15 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                         }
                     }
                     val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastEmitMs >= 250L) {
+                    if (nowMs - lastEmitMs >= PROGRESS_THROTTLE_MS || extractedBytes - lastEmitBytes >= PROGRESS_THROTTLE_BYTES) {
                         lastEmitMs = nowMs
+                        lastEmitBytes = extractedBytes
                         onProgress(counting.bytesRead.coerceAtMost(archiveTotal), archiveTotal, extractedBytes, cleanName)
                     }
                 }
                 entry = tar.nextEntry
             }
         }
-        // Emit final 100% snapshot for this archive extraction phase
         onProgress(archiveTotal, archiveTotal, extractedBytes, "complete")
     }
 
@@ -651,36 +686,28 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
     }
 
     private fun resolveLatestNode22Arm64(): Pair<String, String> {
-        val conn = (URL("$nodeDistBase/SHASUMS256.txt").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 15_000
-        }
-        try {
-            val match = conn.inputStream.bufferedReader().useLines { lines ->
-                lines.firstOrNull { it.trim().endsWith("linux-arm64.tar.xz") }?.trim()
-            } ?: throw IllegalStateException("Could not find Node.js 22 ARM64 tarball in SHASUMS256.txt")
+        val req = Request.Builder().url("$nodeDistBase/SHASUMS256.txt").build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: throw IllegalStateException("Empty SHASUMS256.txt")
+            val match = text.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.endsWith("linux-arm64.tar.xz") }
+                ?: throw IllegalStateException("Could not find Node.js 22 ARM64 tarball in SHASUMS256.txt")
             val parts = match.split(Regex("\\s+"))
-            if (parts.size < 2) {
-                throw IllegalStateException("Malformed SHASUMS256.txt entry: $match")
-            }
+            if (parts.size < 2) throw IllegalStateException("Malformed SHASUMS256.txt entry: $match")
             return parts[1] to parts[0]
-        } finally {
-            conn.disconnect()
         }
     }
 
     private fun fetchSha256ForFile(shaUrl: String, fileName: String): String? {
         return runCatching {
-            val conn = (URL(shaUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 10_000
-            }
-            try {
-                conn.inputStream.bufferedReader().useLines { lines ->
-                    lines.firstOrNull { it.trim().endsWith(fileName) }?.trim()?.substringBefore(' ')
-                }
-            } finally {
-                conn.disconnect()
+            val req = Request.Builder().url(shaUrl).build()
+            httpClient.newCall(req).execute().use { resp ->
+                val text = resp.body?.string() ?: return null
+                text.lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { it.endsWith(fileName) }
+                    ?.substringBefore(' ')
             }
         }.getOrNull()
     }

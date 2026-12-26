@@ -258,16 +258,63 @@ class CodeGramUnitTest {
     }
 
     @Test
-    fun chatScreen_removesTogglePillAndDrawerContainsTerminal() {
+    fun chatScreen_isCleanAndUsesAttachmentCardSheet() {
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertFalse(
             "ChatScreen must not render ChatTerminalTogglePill",
             chatSrc.contains("ChatTerminalTogglePill")
         )
+        assertFalse(
+            "ChatScreen must not render InAppDownloadBanner",
+            chatSrc.contains("InAppDownloadBanner")
+        )
+        assertFalse(
+            "ChatScreen must not contain dummy Explain codebase chip",
+            chatSrc.contains("Explain codebase")
+        )
+        assertFalse(
+            "ChatScreen must not contain dummy Fix error chip",
+            chatSrc.contains("Fix error")
+        )
+        assertFalse(
+            "ChatScreen must not contain dummy Run tests chip",
+            chatSrc.contains("Run tests")
+        )
+        assertFalse(
+            "ChatScreen top bar must not crowd title with workspace folder pill",
+            chatSrc.contains("widthIn(max = 88.dp)")
+        )
+        assertTrue(
+            "ChatScreen must use AttachmentCardSheet",
+            chatSrc.contains("AttachmentCardSheet")
+        )
+
+        val sheetSrc = resolveSource("com/codegram/android/ui/chat/AttachmentSheet.kt").readText()
+        assertTrue(sheetSrc.contains("Photo / Screenshot"))
+        assertTrue(sheetSrc.contains("Attach File"))
+        assertTrue(sheetSrc.contains("Project Folder"))
+
         val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
         assertTrue(drawerSrc.contains("AppScreen.TERMINAL"))
         assertTrue(drawerSrc.contains("activeTerminalCount"))
         assertTrue(drawerSrc.contains("Project Folder"))
+    }
+
+    @Test
+    fun baseLinuxInstaller_usesHighSpeedAptFlagsNoDocAndParallelBuffers() {
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::Languages=none"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::GzipIndexes=true"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::Queue-Mode=access"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("--force-unsafe-io"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("APT::Install-Recommends=false"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("APT::Install-Suggests=false"))
+        assertTrue(BaseLinuxInstaller.DPKG_NODOC_CONFIG.contains("path-exclude /usr/share/doc/*"))
+        assertTrue(BaseLinuxInstaller.DPKG_NODOC_CONFIG.contains("path-exclude /usr/share/man/*"))
+        assertTrue(BaseLinuxInstaller.DPKG_NODOC_CONFIG.contains("path-exclude /usr/share/locale/*"))
+        assertTrue(BaseLinuxInstaller.IO_BUFFER_BYTES >= 256 * 1024)
+
+        val installerSrc = resolveSource("com/codegram/android/runtime/BaseLinuxInstaller.kt").readText()
+        assertTrue("Installer must run parallel OkHttp downloads via coroutineScope/async", installerSrc.contains("coroutineScope") && installerSrc.contains("async("))
     }
 
     private fun resolveSource(relJavaPath: String): File {

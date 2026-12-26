@@ -67,10 +67,8 @@ import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.InstalledAgent
-import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.ToolStep
-import com.codegram.android.ui.components.BackgroundBannerState
 import com.codegram.android.ui.components.CgMonogramBadge
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatDurationSec
@@ -89,13 +87,7 @@ fun ChatScreen(
     statusToast: String?,
     workspacePath: String = "/root/workspace",
     prefillPrompt: String? = null,
-    bannerState: BackgroundBannerState = BackgroundBannerState(),
-    setupProgress: SetupProgress = SetupProgress(),
-    bannerExpanded: Boolean = false,
     onPrefillConsumed: () -> Unit = {},
-    onToggleBanner: () -> Unit = {},
-    onOpenSetupDetails: () -> Unit = {},
-    onRetrySetup: () -> Unit = {},
     onOpenFolderPicker: () -> Unit = {},
     onOpenFilePreview: (String) -> Unit = {},
     onMessageLongPress: (ChatMessage) -> Unit = {},
@@ -115,7 +107,7 @@ fun ChatScreen(
     val c = CodeGramThemeTokens.colors
     var promptText by remember { mutableStateOf("") }
     var agentMenuExpanded by remember { mutableStateOf(false) }
-    var attachMenuExpanded by remember { mutableStateOf(false) }
+    var showAttachmentSheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val folderName = remember(workspacePath) {
         workspacePath.trimEnd('/').substringAfterLast('/').ifBlank { "workspace" }
@@ -220,28 +212,6 @@ fun ChatScreen(
                     }
                 }
 
-                // 1-tap project folder switcher chip
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = c.chip,
-                    border = BorderStroke(1.dp, c.border),
-                    modifier = Modifier
-                        .pressScaleAnimation(pressedScale = 0.95f)
-                        .clickable(onClick = onOpenFolderPicker)
-                ) {
-                    Text(
-                        text = folderName,
-                        color = c.textMuted,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .widthIn(max = 88.dp)
-                            .padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
-                }
-
                 IconButton(onClick = onNewChat) {
                     CodeGramSvgIcon(
                         resId = R.drawable.ic_new_chat,
@@ -254,31 +224,20 @@ fun ChatScreen(
                 Spacer(modifier = Modifier.width(6.dp))
             }
 
-            // Slim live In-App Download Progress Banner below top bar
-            InAppDownloadBanner(
-                banner = bannerState,
-                setupProgress = setupProgress,
-                expanded = bannerExpanded,
-                onToggleExpand = onToggleBanner,
-                onOpenDetails = onOpenSetupDetails,
-                onRetry = onRetrySetup
-            )
-
             if (messages.isEmpty()) {
-                // Clean OLED Gemini-style CodeGram empty state + Quick Coding Chips
+                // Pure, ultra-clean flagship Gemini OLED empty state
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .padding(horizontal = 26.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
                 ) {
-                    Spacer(modifier = Modifier.weight(1.05f))
-
                     Image(
                         painter = painterResource(id = R.drawable.ic_codegram_mark),
                         contentDescription = "CodeGram emblem",
-                        modifier = Modifier.size(92.dp)
+                        modifier = Modifier.size(96.dp)
                     )
 
                     Spacer(modifier = Modifier.height(22.dp))
@@ -291,33 +250,6 @@ fun ChatScreen(
                         fontWeight = FontWeight.Normal,
                         textAlign = TextAlign.Center
                     )
-
-                    Spacer(modifier = Modifier.weight(0.75f))
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        QuickCodingChip(
-                            iconRes = R.drawable.ic_browser_code,
-                            label = "Explain codebase",
-                            onClick = { onSendPrompt("Explain this codebase architecture and entry points") }
-                        )
-                        QuickCodingChip(
-                            iconRes = R.drawable.ic_wrench,
-                            label = "Fix error",
-                            onClick = { onSendPrompt("Help me diagnose and fix the latest build error") }
-                        )
-                        QuickCodingChip(
-                            iconRes = R.drawable.ic_git_branch,
-                            label = "Run tests",
-                            onClick = { onSendPrompt("Run the project tests and summarize any failures") }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(18.dp))
                 }
             } else {
                 // Active Coding Chat with rich Markdown, syntax highlighting, strict Undo guard & file chips
@@ -430,38 +362,18 @@ fun ChatScreen(
                     .padding(start = 10.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box {
-                    IconButton(
-                        onClick = { attachMenuExpanded = true },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        CodeGramSvgIcon(
-                            resId = R.drawable.ic_plus,
-                            contentDescription = "Attach file or screenshot",
-                            size = 22.dp,
-                            tint = c.textMuted
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = attachMenuExpanded,
-                        onDismissRequest = { attachMenuExpanded = false },
-                        modifier = Modifier.background(c.card)
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Attach Photo / Screenshot", color = c.textPrimary, fontSize = 14.sp) },
-                            onClick = {
-                                attachMenuExpanded = false
-                                onAttachImage()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Attach File", color = c.textPrimary, fontSize = 14.sp) },
-                            onClick = {
-                                attachMenuExpanded = false
-                                onAttachFile()
-                            }
-                        )
-                    }
+                IconButton(
+                    onClick = { showAttachmentSheet = true },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .pressScaleAnimation(pressedScale = 0.90f)
+                ) {
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_plus,
+                        contentDescription = "Attach file or screenshot",
+                        size = 22.dp,
+                        tint = c.textMuted
+                    )
                 }
                 Spacer(modifier = Modifier.width(6.dp))
                 Box(modifier = Modifier.weight(1f)) {
@@ -508,40 +420,14 @@ fun ChatScreen(
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun QuickCodingChip(
-    iconRes: Int,
-    label: String,
-    onClick: () -> Unit
-) {
-    val c = CodeGramThemeTokens.colors
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = c.card,
-        border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.75f)),
-        modifier = Modifier
-            .pressScaleAnimation(pressedScale = 0.95f)
-            .clickable(onClick = onClick)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            CodeGramSvgIcon(
-                resId = iconRes,
-                contentDescription = null,
-                size = 16.dp,
-                tint = c.accent
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = label,
-                color = c.textPrimary,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium
+        if (showAttachmentSheet) {
+            AttachmentCardSheet(
+                activeFolderName = folderName,
+                onAttachImage = onAttachImage,
+                onAttachFile = onAttachFile,
+                onSelectFolder = onOpenFolderPicker,
+                onDismiss = { showAttachmentSheet = false }
             )
         }
     }
