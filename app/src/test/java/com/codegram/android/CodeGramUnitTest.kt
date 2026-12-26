@@ -3106,6 +3106,44 @@ class CodeGramUnitTest {
         assertEquals("", ext.findPromptForRegenerate(listOf(errMsg), errMsg))
     }
 
+    @Test
+    fun geminiImageIntent_englishHinglishZeroMsPlaceholderAndViewerInsets() {
+        val ext = com.codegram.android.data.GeneratedImageExtractor
+
+        // English + Hindi/Hinglish image generation intent detection
+        assertTrue(ext.isImageGenerationIntent("create an image of a futuristic city"))
+        assertTrue(ext.isImageGenerationIntent("Generate a portrait of a mountain climber"))
+        assertTrue(ext.isImageGenerationIntent("draw a minimal logo for CodeGram"))
+        assertTrue(ext.isImageGenerationIntent("make a dark AMOLED wallpaper"))
+        assertTrue(ext.isImageGenerationIntent("image generate karo coastal sports car ka"))
+        assertTrue(ext.isImageGenerationIntent("ek mast photo banao sunset beach ki"))
+        assertTrue(ext.isImageGenerationIntent("tasveer bana do pahad ke upar"))
+        assertTrue(ext.isImageGenerationIntent("banao ek cool wallpaper"))
+
+        // Coding prompts must NOT falsely trigger the image placeholder
+        assertFalse(ext.isImageGenerationIntent("create an image loader class in Kotlin"))
+        assertFalse(ext.isImageGenerationIntent("fix ImageView logo bug in MainActivity"))
+        assertFalse(ext.isImageGenerationIntent("generate image url endpoint in python"))
+        assertFalse(ext.isImageGenerationIntent("hello how are you"))
+
+        // 0ms instant placeholder BEFORE any tool_use event arrives
+        val emptyAssistant = ChatMessage("a0", "c1", "assistant", "")
+        val instant = ext.resolveLiveImageState(emptyAssistant, isStreaming = true, userPrompt = "photo banao sunset ki")
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.PREPARING, instant.phase)
+        assertTrue(instant.showPlaceholder)
+
+        // Clean text-only fallback: if CLI replies with prose instead of generating an image, hide placeholder smoothly
+        val textOnly = emptyAssistant.copy(content = "Sure! Here is a description instead.")
+        val fallback = ext.resolveLiveImageState(textOnly, isStreaming = true, userPrompt = "photo banao sunset ki")
+        assertEquals(com.codegram.android.data.GeneratedImageExtractor.ImageGenLifecyclePhase.IDLE, fallback.phase)
+        assertFalse(fallback.showPlaceholder)
+
+        // Full-screen viewer bottom clearance: 40dp minimum when Dialog reports 0dp, otherwise inset + 28dp
+        assertEquals(40, ext.computeViewerBottomClearanceDp(0))
+        assertEquals(52, ext.computeViewerBottomClearanceDp(24))
+        assertEquals(76, ext.computeViewerBottomClearanceDp(48))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

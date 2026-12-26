@@ -16,7 +16,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.platform.LocalDensity
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -470,8 +477,12 @@ fun ChatScreen(
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
                                     } else {
+                                        val userPrompt = remember(messages, msg.id) {
+                                            GeneratedImageExtractor.findPromptForRegenerate(messages, msg)
+                                        }
                                         AssistantTurnBlock(
                                             message = msg,
+                                            userPrompt = userPrompt,
                                             isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
                                             onUndo = { onUndo(msg) },
                                             onOpenFile = onOpenFilePreview,
@@ -1010,91 +1021,29 @@ fun ChatScreen(
             }
             androidx.compose.ui.window.Dialog(
                 onDismissRequest = { previewImageAttachment = null },
-                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+                properties = androidx.compose.ui.window.DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    decorFitsSystemWindows = false
+                )
             ) {
-                Box(
+                val density = LocalDensity.current
+                val reportedNavBottomPx = WindowInsets.navigationBars.getBottom(density)
+                val reportedNavBottomDp = with(density) { reportedNavBottomPx.toDp().value.toInt() }
+                val safeBottomClearance = GeneratedImageExtractor
+                    .computeViewerBottomClearanceDp(reportedNavBottomDp)
+                    .dp
+
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color.Black)
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
                 ) {
-                    if (fullBmp != null) {
-                        Image(
-                            bitmap = fullBmp!!,
-                            contentDescription = att.displayName,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(att.id) {
-                                    detectTapGestures(
-                                        onDoubleTap = {
-                                            if (zoom > 1.2f) {
-                                                zoom = 1f; panX = 0f; panY = 0f
-                                            } else {
-                                                zoom = 2.5f
-                                            }
-                                        }
-                                    )
-                                }
-                                .pointerInput(att.id) {
-                                    detectTransformGestures { _, pan, gestureZoom, _ ->
-                                        val nextZoom = (zoom * gestureZoom).coerceIn(1f, 5f)
-                                        zoom = nextZoom
-                                        if (nextZoom > 1f) {
-                                            panX += pan.x
-                                            panY += pan.y
-                                        } else {
-                                            panX = 0f; panY = 0f
-                                        }
-                                    }
-                                }
-                                .graphicsLayer {
-                                    scaleX = zoom
-                                    scaleY = zoom
-                                    translationX = panX
-                                    translationY = panY
-                                }
-                        )
-                    } else {
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CodeGramSvgIcon(
-                                R.drawable.ic_warning,
-                                "Missing image",
-                                size = 32.dp,
-                                tint = Color.White.copy(alpha = 0.72f)
-                            )
-                            Text(
-                                "Image file not found",
-                                color = Color.White.copy(alpha = 0.85f),
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                "The image may have been moved or deleted.",
-                                color = Color.White.copy(alpha = 0.55f),
-                                fontSize = 12.5.sp,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
-                    // Top bar: Top-left circular Close (X) SVG button + subtle filename caption
+                    // Top bar: WindowInsets.statusBars + 12.dp, top-left circular Close (X) SVG button
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
-                                )
-                            )
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                            .align(Alignment.TopCenter),
+                            .windowInsetsPadding(WindowInsets.statusBars)
+                            .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
@@ -1116,17 +1065,83 @@ fun ChatScreen(
                         }
                     }
 
-                    // Bottom action bar: 3 real pill buttons — Share, Copy, Save
+                    // Center pinch-to-zoom image canvas (weight(1f) so never overlapped by bars)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (fullBmp != null) {
+                            Image(
+                                bitmap = fullBmp!!,
+                                contentDescription = att.displayName,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(att.id) {
+                                        detectTapGestures(
+                                            onDoubleTap = {
+                                                if (zoom > 1.2f) {
+                                                    zoom = 1f; panX = 0f; panY = 0f
+                                                } else {
+                                                    zoom = 2.5f
+                                                }
+                                            }
+                                        )
+                                    }
+                                    .pointerInput(att.id) {
+                                        detectTransformGestures { _, pan, gestureZoom, _ ->
+                                            val nextZoom = (zoom * gestureZoom).coerceIn(1f, 5f)
+                                            zoom = nextZoom
+                                            if (nextZoom > 1f) {
+                                                panX += pan.x
+                                                panY += pan.y
+                                            } else {
+                                                panX = 0f; panY = 0f
+                                            }
+                                        }
+                                    }
+                                    .graphicsLayer {
+                                        scaleX = zoom
+                                        scaleY = zoom
+                                        translationX = panX
+                                        translationY = panY
+                                    }
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_warning,
+                                    "Missing image",
+                                    size = 32.dp,
+                                    tint = Color.White.copy(alpha = 0.72f)
+                                )
+                                Text(
+                                    "Image file not found",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    "The image may have been moved or deleted.",
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    fontSize = 12.5.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+
+                    // Bottom action bar: ONLY Share, Copy, Save with safe nav-bar + 28dp (min 40dp) clearance
                     Column(
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
-                                )
-                            )
-                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                            .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = safeBottomClearance),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -1403,42 +1418,47 @@ private fun GeneratedImageBubbleCard(
     onNotify: (String) -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
+    val ctx = LocalContext.current
     var moreMenuOpen by remember { mutableStateOf(false) }
-    val loadResult by produceState<Pair<Boolean, androidx.compose.ui.graphics.ImageBitmap?>>(
-        initialValue = false to null,
+    val fileMeta by produceState<Triple<Boolean, Boolean, Float>>(
+        initialValue = Triple(false, false, 1f),
         key1 = attachment.hostPath
     ) {
         value = withContext(Dispatchers.IO) {
             val f = java.io.File(attachment.hostPath)
             if (!f.isFile || f.length() <= 0L) {
-                true to null
+                Triple(true, false, 1f)
             } else {
-                val bmp = runCatching {
-                    android.graphics.BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap()
-                }.getOrNull()
-                true to bmp
+                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(f.absolutePath, opts)
+                val ratio = if (opts.outWidth > 0 && opts.outHeight > 0) {
+                    (opts.outWidth.toFloat() / opts.outHeight.toFloat()).coerceIn(0.65f, 1.9f)
+                } else {
+                    1f
+                }
+                Triple(true, true, ratio)
             }
         }
     }
-    val finishedLoading = loadResult.first
-    val bmp = loadResult.second
-    val imgRatio = remember(bmp) {
-        val b = bmp
-        if (b != null && b.width > 0 && b.height > 0) {
-            (b.width.toFloat() / b.height.toFloat()).coerceIn(0.65f, 1.9f)
-        } else {
-            1f
-        }
+    val metaLoaded = fileMeta.first
+    val fileExists = fileMeta.second
+    val imgRatio = fileMeta.third
+    val coilRequest = remember(attachment.hostPath) {
+        ImageRequest.Builder(ctx)
+            .data(java.io.File(attachment.hostPath))
+            .crossfade(220)
+            .dispatcher(Dispatchers.IO)
+            .build()
     }
 
     Crossfade(
-        targetState = Pair(finishedLoading, bmp),
-        animationSpec = tween(durationMillis = 340),
+        targetState = Pair(metaLoaded, fileExists),
+        animationSpec = tween(durationMillis = 260),
         label = "genImgCrossfade"
-    ) { (done, bitmap) ->
-        if (!done) {
+    ) { (loaded, exists) ->
+        if (!loaded) {
             GeminiImagePlaceholderCard(aspectRatio = 1f)
-        } else if (bitmap == null) {
+        } else if (!exists) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = if (c.isDark) Color(0xFF141824) else c.cardAlt,
@@ -1470,8 +1490,8 @@ private fun GeneratedImageBubbleCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Box(modifier = Modifier.fillMaxWidth()) {
-                        Image(
-                            bitmap = bitmap,
+                        AsyncImage(
+                            model = coilRequest,
                             contentDescription = attachment.displayName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -1848,6 +1868,7 @@ private fun UnifiedReasoningActivityCard(
 @Composable
 private fun AssistantTurnBlock(
     message: ChatMessage,
+    userPrompt: String = "",
     isStreaming: Boolean,
     onUndo: () -> Unit,
     onOpenFile: (String) -> Unit,
@@ -1865,8 +1886,8 @@ private fun AssistantTurnBlock(
     val showUnifiedCard = remember(message.thoughtsText, message.toolSteps, message.content, isStreaming) {
         ChatDisplayGuards.shouldShowUnifiedReasoningCard(message, isStreaming)
     }
-    val liveImageState = remember(message.toolSteps, message.attachments, message.currentThoughtHeading, isStreaming) {
-        GeneratedImageExtractor.resolveLiveImageState(message, isStreaming)
+    val liveImageState = remember(message.toolSteps, message.attachments, message.currentThoughtHeading, message.content, userPrompt, isStreaming) {
+        GeneratedImageExtractor.resolveLiveImageState(message, isStreaming, userPrompt)
     }
     val showImagePlaceholder = liveImageState.showPlaceholder
     val cleanDisplayContent = remember(message.content) {

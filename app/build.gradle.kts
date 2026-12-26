@@ -121,6 +121,7 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("io.coil-kt:coil-compose:2.7.0")
     // Official Termux VT100/xterm-256color/truecolor emulator (Apache 2.0, MIT-compatible).
     implementation("com.github.termux.termux-app:terminal-emulator:v0.118.3")
 

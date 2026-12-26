@@ -1006,6 +1006,13 @@ class AgyAcpClient:
                 })
             if st["status"] in ("done", "error", "stopped") and (not st["ended_emitted"] or out_txt or diff_txt):
                 st["ended_emitted"] = True
+                # Fast in-place reveal: scan immediately when an image-gen tool completes
+                # instead of waiting for trailing prose or CLI turn exit.
+                if st["status"] == "done" and any(
+                    k in f"{st['name']} {st['title']} {st['summary']}".lower()
+                    for k in ("generate_image", "create_image", "image_gen", "imagen", "draw_image", "render_image")
+                ):
+                    self._scan_workspace_new_images(self._active_workspace)
                 self.emit({
                     "type": "tool_end",
                     "call_id": tid,

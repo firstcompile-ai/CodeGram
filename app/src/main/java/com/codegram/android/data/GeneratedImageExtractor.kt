@@ -320,19 +320,58 @@ object GeneratedImageExtractor {
             get() = phase == ImageGenLifecyclePhase.ERROR || phase == ImageGenLifecyclePhase.CANCELLED
     }
 
+    private val IMAGE_GEN_INTENT_EN_RE = Regex(
+        """\b(?:create|generate|make|draw|paint|render|design|sketch|produce|show\s+me)\b.{0,32}\b(?:image|photo|picture|pic|portrait|logo|wallpaper|illustration|artwork|avatar|poster|banner|drawing)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val IMAGE_GEN_INTENT_HINGLISH_RE = Regex(
+        """(?:\b(?:image|photo|picture|pic|portrait|logo|wallpaper|tasveer|tasvir|chitra)\b.{0,24}\b(?:generate|banao|bana\s*do|bana\s*de|banaye|create|draw)\b|\b(?:banao|bana\s*do|bana\s*de)\b.{0,20}\b(?:image|photo|picture|pic|portrait|logo|wallpaper|tasveer|tasvir|chitra)\b)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val IMAGE_CODE_EXCLUDE_RE = Regex(
+        """\b(?:class|function|component|composable|endpoint|api|loader|url|uploader|picker|viewer|cache|gradle|kotlin|python|script|bug|fix|error|test|imageview)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Instant 0ms intent detector for English & Hindi/Hinglish image-generation prompts.
+     * Excludes coding/refactoring prompts (e.g. "create an image loader class").
+     */
+    fun isImageGenerationIntent(prompt: String): Boolean {
+        val clean = prompt.trim()
+        if (clean.isEmpty()) return false
+        if (IMAGE_CODE_EXCLUDE_RE.containsMatchIn(clean)) return false
+        return IMAGE_GEN_INTENT_EN_RE.containsMatchIn(clean) ||
+            IMAGE_GEN_INTENT_HINGLISH_RE.containsMatchIn(clean)
+    }
+
+    /**
+     * Computes safe bottom padding (dp) for the full-screen image viewer action bar.
+     * Uses `reportedInsetDp + 28` when system reports nav bar insets, or at least `40.dp`
+     * fallback when Compose `Dialog` reports `0dp` inset.
+     */
+    fun computeViewerBottomClearanceDp(reportedInsetDp: Int): Int {
+        val safeInset = reportedInsetDp.coerceAtLeast(0)
+        return if (safeInset > 0) safeInset + 28 else 40
+    }
+
     /**
      * Resolves truthful live image-generation lifecycle state strictly from real CLI
-     * thought headers and tool steps — ZERO fake timers or simulated progress steps.
+     * thought headers and tool steps — plus instant 0ms placeholder on image-gen intent
+     * before any tool_use arrives. ZERO fake timers or simulated progress steps.
      */
-    fun resolveLiveImageState(message: ChatMessage, isStreaming: Boolean): ImageGenLiveState {
+    fun resolveLiveImageState(
+        message: ChatMessage,
+        isStreaming: Boolean,
+        userPrompt: String = ""
+    ): ImageGenLiveState {
         val hasRealImage = message.attachments.any { it.isImage && it.hostPath.isNotBlank() }
         if (hasRealImage) {
             return ImageGenLiveState(phase = ImageGenLifecyclePhase.READY)
         }
         val imageSteps = message.toolSteps.filter { isImageGenerationTool(it) }
-        if (imageSteps.isEmpty()) {
-            return ImageGenLiveState(phase = ImageGenLifecyclePhase.IDLE)
-        }
+        val matchesIntent = isImageGenerationIntent(userPrompt)
+
         if (!isStreaming) {
             val failed = imageSteps.lastOrNull { it.status == StepStatus.ERROR }
             if (failed != null) {
@@ -352,6 +391,21 @@ object GeneratedImageExtractor {
                 )
             }
             return ImageGenLiveState(phase = ImageGenLifecyclePhase.IDLE)
+        }
+
+        // Instant 0ms placeholder: before any tool_use arrives and before text-only prose starts
+        if (imageSteps.isEmpty()) {
+            val isTextOnlyReply = message.content.isNotBlank()
+            return if (matchesIntent && !isTextOnlyReply) {
+                val status = message.currentThoughtHeading.trim().takeIf { it.isNotEmpty() }?.take(72)
+                    ?: "Preparing request\u2026"
+                ImageGenLiveState(
+                    phase = ImageGenLifecyclePhase.PREPARING,
+                    statusText = status
+                )
+            } else {
+                ImageGenLiveState(phase = ImageGenLifecyclePhase.IDLE)
+            }
         }
 
         val running = imageSteps.lastOrNull { it.status == StepStatus.RUNNING }

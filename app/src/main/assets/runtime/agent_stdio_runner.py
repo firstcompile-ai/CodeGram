@@ -1329,6 +1329,25 @@ def execute_chat(msg: dict) -> None:
     })
 
 
+_IMAGE_GEN_INTENT_RE = re.compile(
+    r"(?i)("
+    r"\b(?:create|generate|make|draw|paint|render|design|sketch|produce|show\s+me)\b.{0,28}\b(?:image|photo|picture|pic|portrait|logo|wallpaper|illustration|artwork|avatar|poster|banner|drawing)\b"
+    r"|\b(?:image|photo|picture|pic|portrait|logo|wallpaper|tasveer|tasvir|chitra)\b.{0,24}\b(?:generate|banao|bana\s*do|bana\s*de|banaye|create|draw)\b"
+    r"|\b(?:banao|bana\s*do|bana\s*de)\b.{0,20}\b(?:image|photo|picture|pic|portrait|logo|wallpaper|tasveer|tasvir|chitra)\b"
+    r")"
+)
+_IMAGE_CODE_EXCLUDE_RE = re.compile(
+    r"(?i)\b(?:class|function|component|composable|endpoint|api|loader|url|uploader|picker|viewer|cache|gradle|kotlin|python|script|bug|fix|error|test)\b"
+)
+
+
+def is_image_gen_intent(prompt: str) -> bool:
+    txt = (prompt or "").strip()
+    if not txt or _IMAGE_CODE_EXCLUDE_RE.search(txt):
+        return False
+    return bool(_IMAGE_GEN_INTENT_RE.search(txt))
+
+
 def _execute_agy_acp_turn(
     session_id: str,
     workspace: str,
@@ -1346,8 +1365,9 @@ def _execute_agy_acp_turn(
         emit({"type": "error", "message": "Agent binary 'agy' is not installed in the Linux runtime."})
         return
 
-    shadow = ShadowGit(workspace)
-    base_ref = shadow.snapshot(turn_id)
+    skip_shadow = is_image_gen_intent(prompt)
+    shadow = ShadowGit(workspace) if not skip_shadow else None
+    base_ref = shadow.snapshot(turn_id) if shadow else None
     verified_attachments, _ = prepare_attachments(raw_attachments, workspace)
 
     outcome = client.run_turn(
@@ -1361,7 +1381,7 @@ def _execute_agy_acp_turn(
         resume_cli_sid=cli_session_id,
     )
 
-    if base_ref:
+    if shadow and base_ref:
         for diff in shadow.compute_diffs(base_ref):
             emit({"type": "diff", **diff})
 
