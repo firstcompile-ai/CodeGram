@@ -111,7 +111,7 @@ fun FullTerminalScreen(
     },
     agentToolSteps: List<ToolStep> = emptyList(),
     onNewTab: () -> Unit,
-    onEnsureActiveSession: () -> Unit = onReconnect,
+    onEnsureActiveSession: () -> Unit = {},
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onRenameTab: (tabId: String, newName: String) -> Unit = { _, _ -> },
