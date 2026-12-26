@@ -1342,10 +1342,11 @@ class CodeGramUnitTest {
         assertTrue(prootSrc.contains("PROOT_NO_SECCOMP"))
         assertTrue(prootSrc.contains("Configuring packages..."))
 
-        // SoftRepairManager shares buildStage3AptCommand and never pulls python3-pip
+        // SoftRepairManager is strictly 100% zero-download (never runs apt-get or pulls python3-pip)
         val repairSrc = resolveSource("com/codegram/android/runtime/SoftRepairManager.kt").readText()
         assertTrue(repairSrc.contains("ensureResolvConf(forceWrite = true)"))
-        assertTrue(repairSrc.contains("buildStage3AptCommand"))
+        assertTrue(repairSrc.contains("syncOfflineRuntimeScripts()"))
+        assertFalse(repairSrc.contains("buildStage3AptCommand"))
         assertFalse(repairSrc.contains("python3-pip"))
     }
 
