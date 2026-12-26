@@ -122,12 +122,12 @@ data class MainUiState(
     val actionMenuConversation: Conversation? = null,
     val draftText: String = "",
     val profileDisplayName: String? = null,
-    val selectedModelId: String = "default",
+    val selectedModelId: String = "",
     val selectedEffort: EffortLevel = EffortLevel.HIGH,
-    val availableModels: List<ModelOption> = listOf(
-        ModelOption("default", "CLI Default", "Uses the installed agent's configured default model")
-    ),
+    val availableModels: List<ModelOption> = emptyList(),
+    val rawModels: List<ModelOption> = emptyList(),
     val isRefreshingModels: Boolean = false,
+    val modelDiscoveryError: String? = null,
     val workspaceFiles: List<String> = emptyList(),
     val isListeningVoice: Boolean = false,
     // Phase 2: Project/Branch Sheets, MANAGE_EXTERNAL_STORAGE, Git & CI, MCP & AGENTS.md
@@ -375,12 +375,39 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.discoveredModels.collect { pair ->
                 if (pair != null && pair.first == _uiState.value.activeAgentId) {
-                    val options = AgentModelDiscoveryParser.buildModelOptions(pair.second)
+                    val raw = pair.second
+                    val options = AgentModelDiscoveryParser.buildModelOptions(raw)
+                    val err = if (raw.isEmpty()) {
+                        app.modelDiscoveryError.value ?: "Antigravity CLI returned no models."
+                    } else null
+                    val currentSel = _uiState.value.selectedModelId
+                    val nextSel = when {
+                        options.isEmpty() -> currentSel
+                        currentSel.isBlank() || currentSel == "default" ||
+                            !AgentModelDiscoveryParser.isValidRealModelId(currentSel) ||
+                            raw.none {
+                                AgentModelDiscoveryParser.baseModelKey(it.id) == AgentModelDiscoveryParser.baseModelKey(currentSel) ||
+                                    AgentModelDiscoveryParser.baseModelKey(it.label) == AgentModelDiscoveryParser.baseModelKey(currentSel)
+                            } -> {
+                            AgentModelDiscoveryParser.resolveExactCliModelId(
+                                options.first().id,
+                                _uiState.value.selectedEffort,
+                                raw
+                            )
+                        }
+                        else -> currentSel
+                    }
+                    if (nextSel != currentSel && nextSel.isNotBlank() && nextSel != "default") {
+                        settings.setSelectedModelId(pair.first, nextSel)
+                    }
                     _uiState.update {
                         it.copy(
                             isRefreshingModels = false,
+                            rawModels = raw,
                             availableModels = options,
-                            statusToast = if (pair.second.isNotEmpty()) "Loaded ${pair.second.size} CLI models" else "Using CLI default model"
+                            selectedModelId = nextSel,
+                            modelDiscoveryError = err,
+                            statusToast = if (options.isNotEmpty()) "Loaded ${options.size} models" else err
                         )
                     }
                 }
@@ -465,8 +492,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val oauthClientId = settings.githubOAuthClientId
                         val profileName = settings.profileDisplayName.takeIf { it.isNotBlank() }
                         val effort = settings.selectedEffortLevel
-                        val selectedModel = settings.getSelectedModelId(activeAgent)
-                        val cachedModels = buildModelOptions(settings.getCachedModels(activeAgent))
+                        val rawCached = AgentModelDiscoveryParser.deserializeModels(settings.getCachedModels(activeAgent))
+                        val cachedModels = AgentModelDiscoveryParser.buildModelOptions(rawCached)
+                        val storedModel = settings.getSelectedModelId(activeAgent)
+                        val selectedModel = when {
+                            storedModel.isNotBlank() && storedModel != "default" && AgentModelDiscoveryParser.isValidRealModelId(storedModel) -> storedModel
+                            cachedModels.isNotEmpty() -> AgentModelDiscoveryParser.resolveExactCliModelId(cachedModels.first().id, effort, rawCached)
+                            else -> ""
+                        }
+                        if (selectedModel != storedModel && selectedModel.isNotBlank()) {
+                            settings.setSelectedModelId(activeAgent, selectedModel)
+                        }
                         val newChatDraft = settings.getDraft("new")
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
@@ -513,6 +549,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             selectedModelId = selectedModel,
                             selectedEffort = effort,
                             availableModels = cachedModels,
+                            rawModels = rawCached,
                             approvalRules = rules,
                             workspacePath = workspace,
                             conversations = convs,
@@ -2480,37 +2517,59 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         val agentId = _uiState.value.activeAgentId
         if (_uiState.value.isRefreshingModels) return
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isRefreshingModels = true) }
-            // Primary path: live discover_models action inside agent_stdio_runner.py
+            _uiState.update { it.copy(isRefreshingModels = true, modelDiscoveryError = null) }
+            // Primary path: live discover_models action inside agent_stdio_runner.py (`agy models` ONLY)
             runCatching { app.requestModelDiscovery(agentId) }
 
             // Safety timeout fallback in case bridge is still booting right after auth
             val waitStart = System.currentTimeMillis()
-            while (_uiState.value.isRefreshingModels && System.currentTimeMillis() - waitStart < 12_000L) {
+            while (_uiState.value.isRefreshingModels && System.currentTimeMillis() - waitStart < 14_000L) {
                 delay(300L)
             }
             if (_uiState.value.isRefreshingModels) {
-                val cmd = when (agentId) {
-                    AgentId.AGY -> "export PATH=\"/root/.local/bin:/usr/local/bin:\$PATH\" && (agy models 2>/dev/null; agy --help 2>/dev/null | grep -i 'model' || true)"
-                }
-                val (_, out) = runCatching { launcher.runGuestCommand(cmd, inactivityTimeoutMs = 12_000L) }
+                // Strictly run ONLY `agy models` (never `--help`!)
+                val cmd = "export PATH=\"/root/.local/bin:/usr/local/bin:\$PATH\"; command -v agy >/dev/null 2>&1 || { echo '__CODEGRAM_AGY_MISSING__'; exit 127; }; agy models"
+                val (rc, out) = runCatching { launcher.runGuestCommand(cmd, inactivityTimeoutMs = 20_000L) }
                     .getOrDefault(-1 to "")
                 val parsed = AgentModelDiscoveryParser.parseCliModelsText(out)
                 if (parsed.isNotEmpty()) {
                     settings.setCachedModels(agentId, AgentModelDiscoveryParser.serializeModels(parsed))
+                    val built = AgentModelDiscoveryParser.buildModelOptions(parsed)
+                    val curSel = _uiState.value.selectedModelId
+                    val nextSel = if (curSel.isBlank() || curSel == "default" || !AgentModelDiscoveryParser.isValidRealModelId(curSel)) {
+                        AgentModelDiscoveryParser.resolveExactCliModelId(built.first().id, _uiState.value.selectedEffort, parsed).also {
+                            settings.setSelectedModelId(agentId, it)
+                        }
+                    } else curSel
                     _uiState.update {
                         it.copy(
                             isRefreshingModels = false,
-                            availableModels = AgentModelDiscoveryParser.buildModelOptions(parsed),
-                            statusToast = "Loaded ${parsed.size} CLI models"
+                            rawModels = parsed,
+                            availableModels = built,
+                            selectedModelId = nextSel,
+                            modelDiscoveryError = null,
+                            statusToast = "Loaded ${built.size} models"
                         )
                     }
                 } else {
+                    val lower = out.lowercase()
+                    val errMsg = when {
+                        out.contains("__CODEGRAM_AGY_MISSING__") -> "Antigravity CLI (agy) is not installed."
+                        lower.contains("not logged in") || lower.contains("sign in") || lower.contains("login") || lower.contains("unauthenticated") || lower.contains("credentials") ->
+                            "Not signed in to Antigravity CLI. Sign in and retry."
+                        lower.contains("timeout") || lower.contains("timed out") || lower.contains("network") || lower.contains("unreachable") || lower.contains("connection") ->
+                            "Could not reach Antigravity servers. Check your internet connection and retry."
+                        rc != 0 -> "Failed to fetch models from agy (exit $rc). Tap Retry to try again."
+                        else -> "Antigravity CLI returned no models."
+                    }
+                    val cachedRaw = AgentModelDiscoveryParser.deserializeModels(settings.getCachedModels(agentId))
                     _uiState.update {
                         it.copy(
                             isRefreshingModels = false,
-                            availableModels = buildModelOptions(settings.getCachedModels(agentId)),
-                            statusToast = "Using CLI default model"
+                            rawModels = cachedRaw,
+                            availableModels = AgentModelDiscoveryParser.buildModelOptions(cachedRaw),
+                            modelDiscoveryError = errMsg,
+                            statusToast = errMsg
                         )
                     }
                 }

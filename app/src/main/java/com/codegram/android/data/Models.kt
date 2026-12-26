@@ -220,21 +220,51 @@ object AgentModelDiscoveryParser {
     }
 
     fun buildModelOptions(rawEntries: List<ModelOption>): List<ModelOption> {
-        val list = mutableListOf(
-            ModelOption("default", "CLI Default", "")
-        )
-        val seenKeys = mutableSetOf("default")
+        val grouped = linkedMapOf<String, MutableList<ModelOption>>()
         rawEntries.forEach { m ->
             val rawId = m.id.trim()
             if (rawId.isEmpty() || rawId.equals("default", ignoreCase = true)) return@forEach
-            val baseLbl = cleanBaseLabel(m.label.ifBlank { rawId })
             val key = baseModelKey(m.label.ifBlank { rawId }).ifBlank { baseModelKey(rawId) }
-            if (key.isNotEmpty() && seenKeys.add(key)) {
-                val baseId = extractEffort(rawId).first.ifBlank { rawId }
-                list += ModelOption(id = baseId, label = baseLbl, description = "")
+            if (key.isNotEmpty()) {
+                grouped.getOrPut(key) { mutableListOf() }.add(m)
             }
         }
-        return list
+        return grouped.values.map { variants ->
+            val first = variants.first()
+            val baseLbl = cleanBaseLabel(first.label.ifBlank { first.id })
+            val baseId = extractEffort(first.id).first.ifBlank { first.id }
+            val levels = variants.mapNotNull { entry ->
+                extractEffort(entry.label.ifBlank { entry.id }).second
+                    ?: extractEffort(entry.id).second
+            }.distinct().sortedBy { it.ordinal }
+            val levelsLabel = if (levels.isNotEmpty()) levels.joinToString(" · ") { it.label } else ""
+            ModelOption(id = baseId, label = baseLbl, description = levelsLabel)
+        }
+    }
+
+    /**
+     * Returns ONLY the real EffortLevels reported by `agy models` for the selected model.
+     * Returns emptyList() when `agy` provides no capability level (never guesses).
+     */
+    fun supportedEffortsForModel(
+        selectedModelOrVariant: String,
+        rawEntries: List<ModelOption>
+    ): List<EffortLevel> {
+        if (selectedModelOrVariant.isBlank() || selectedModelOrVariant == "default" || rawEntries.isEmpty()) {
+            return emptyList()
+        }
+        val targetKey = baseModelKey(selectedModelOrVariant)
+        return rawEntries
+            .filter { entry ->
+                baseModelKey(entry.label.ifBlank { entry.id }) == targetKey ||
+                    baseModelKey(entry.id) == targetKey
+            }
+            .mapNotNull { entry ->
+                extractEffort(entry.label.ifBlank { entry.id }).second
+                    ?: extractEffort(entry.id).second
+            }
+            .distinct()
+            .sortedBy { it.ordinal }
     }
 
     /**
@@ -291,34 +321,59 @@ object AgentModelDiscoveryParser {
             "${it.id}\t${it.label.replace("\t", " ")}\t${it.description.replace("\t", " ")}"
         }
 
+    private val IGNORED_CLI_WORDS = setOf(
+        "default", "model", "models", "id", "name", "flags", "usage", "available",
+        "acp", "agent", "agents", "agentview", "changelog", "conversations", "help",
+        "install", "login", "logout", "mcp", "mic-serve", "plugin", "plugins",
+        "remote-control", "server", "update"
+    )
+
+    fun isValidRealModelId(rawId: String): Boolean {
+        val id = rawId.trim()
+        if (id.isEmpty()) return false
+        if (id.lowercase() in IGNORED_CLI_WORDS) return false
+        if (id.contains(' ')) return false
+        return Regex("^[a-z0-9][a-z0-9._:/-]+$", RegexOption.IGNORE_CASE).matches(id)
+    }
+
     fun deserializeModels(lines: List<String>): List<ModelOption> {
         return lines.mapNotNull { line ->
             val t = line.trim()
             if (t.isEmpty()) return@mapNotNull null
             val parts = t.split("\t")
             val id = parts[0].trim()
-            if (id.isEmpty()) return@mapNotNull null
+            if (!isValidRealModelId(id)) return@mapNotNull null
             val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { id }
             val desc = parts.getOrNull(2)?.trim().orEmpty()
+            // Drop any legacy cached --help descriptions that slipped in before the strict parser fix
+            val lowerLbl = label.lowercase()
+            if (lowerLbl.contains("serve this machine") ||
+                lowerLbl.contains("remote control (start") ||
+                lowerLbl.contains("manage mcp servers") ||
+                lowerLbl.contains("show changelog")
+            ) {
+                return@mapNotNull null
+            }
             ModelOption(id, label, desc)
         }
     }
 
     fun parseCliModelsText(output: String): List<ModelOption> {
-        val idRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._:/()-]{1,72}$")
+        // Strict two-column parser matching `agy models` stdout only.
+        // Never matches --help descriptions, subcommands (mic-serve, remote-control), or free text.
+        val rowRegex = Regex("^([a-z0-9][a-z0-9._-]+)(?:\\t+|\\s{2,})(.+)$", RegexOption.IGNORE_CASE)
         val seen = mutableSetOf<String>()
         val result = mutableListOf<ModelOption>()
         output.lines().forEach { raw ->
-            val clean = raw.replace(Regex("\\u001B\\[[0-9;]*[A-Za-z]"), "")
-                .trim()
-                .removePrefix("- ")
-                .removePrefix("* ")
-                .trim()
-            if (clean.isEmpty()) return@forEach
-            val parts = if (clean.contains("\t")) clean.split("\t") else clean.split(Regex("\\s{2,}"))
-            val id = parts.firstOrNull()?.trim().orEmpty()
-            if (id.matches(idRegex) && !id.equals("default", true) && seen.add(id.lowercase())) {
-                val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { id }
+            val afterSpinner = if (raw.contains('\r')) raw.split('\r').lastOrNull { it.isNotBlank() }.orEmpty() else raw
+            val clean = afterSpinner.replace(Regex("\\u001B\\[[0-9;?]*[A-Za-z]"), "").trim()
+            if (clean.isEmpty() || clean.startsWith("ERROR: logging before") || clean.contains("Fetching available models")) {
+                return@forEach
+            }
+            val match = rowRegex.matchEntire(clean) ?: return@forEach
+            val id = match.groupValues[1].trim()
+            val label = match.groupValues[2].trim()
+            if (isValidRealModelId(id) && seen.add(id.lowercase())) {
                 result += ModelOption(id, label, "")
             }
         }
@@ -326,7 +381,7 @@ object AgentModelDiscoveryParser {
     }
 
     fun shortModelDisplayName(modelId: String, options: List<ModelOption>): String {
-        if (modelId.isBlank() || modelId == "default") return "CLI Default"
+        if (modelId.isBlank() || modelId == "default") return "Select model"
         val key = baseModelKey(modelId)
         val matched = options.firstOrNull {
             it.id == modelId || baseModelKey(it.id) == key || baseModelKey(it.label) == key
@@ -534,7 +589,7 @@ enum class EffortLevel(val id: String, val label: String, val description: Strin
     LOW("low", "Low", "Fast responses with concise reasoning"),
     MEDIUM("medium", "Medium", "Balanced speed and depth"),
     HIGH("high", "High", "Deep multi-step coding reasoning"),
-    EXTRA("extra", "Extra", "Maximum rigor for complex architecture")
+    EXTRA("xhigh", "XHigh", "Maximum rigor for complex architecture")
 }
 
 data class ModelOption(

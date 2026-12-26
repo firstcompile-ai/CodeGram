@@ -435,17 +435,20 @@ private fun QuickActionRow(
 }
 
 /**
- * Select model Bottom Sheet with Effort sub-sheet drill-down.
- * Lists ONLY real CLI-supported models dynamically fetched for the active agent.
+ * Select model Bottom Sheet with real inline Effort selector.
+ * Lists ONLY real CLI-supported models dynamically fetched from `agy models`.
+ * ZERO fake/placeholder/CLI Default entries; shows clear Error + Retry when unavailable.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SelectModelBottomSheet(
     agentDisplayName: String,
     models: List<ModelOption>,
+    rawModels: List<ModelOption> = emptyList(),
     selectedModelId: String,
     selectedEffort: EffortLevel,
     isRefreshingModels: Boolean,
+    modelDiscoveryError: String? = null,
     contextPercent: Int = 0,
     onCompactContext: () -> Unit = {},
     onSelectModel: (String) -> Unit,
@@ -456,6 +459,16 @@ fun SelectModelBottomSheet(
     val c = CodeGramThemeTokens.colors
     var showingEffort by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    // Refresh real models from `agy models` automatically whenever sheet opens.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        onRefreshModels()
+    }
+
+    val supportedEfforts = remember(selectedModelId, rawModels) {
+        val exact = AgentModelDiscoveryParser.supportedEffortsForModel(selectedModelId, rawModels)
+        if (exact.isNotEmpty()) exact else EffortLevel.entries
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -470,7 +483,7 @@ fun SelectModelBottomSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -502,7 +515,7 @@ fun SelectModelBottomSheet(
                     if (!showingEffort) {
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(34.dp)
                                 .pressScaleAnimation(enabled = !isRefreshingModels, pressedScale = 0.9f)
                                 .clip(CircleShape)
                                 .background(c.chip)
@@ -523,7 +536,7 @@ fun SelectModelBottomSheet(
                     }
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(34.dp)
                             .pressScaleAnimation(pressedScale = 0.9f)
                             .clip(CircleShape)
                             .background(c.chip)
@@ -537,7 +550,7 @@ fun SelectModelBottomSheet(
             }
 
             if (showingEffort) {
-                EffortLevel.entries.forEach { level ->
+                supportedEfforts.forEach { level ->
                     val active = level == selectedEffort
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -568,70 +581,157 @@ fun SelectModelBottomSheet(
                 }
             } else {
                 val selectedBaseKey = AgentModelDiscoveryParser.baseModelKey(selectedModelId)
-                if (isRefreshingModels && models.size <= 1) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        repeat(3) { SapphireSkeletonRow(showLeadingIcon = false) }
+                when {
+                    isRefreshingModels && models.isEmpty() -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            repeat(3) { SapphireSkeletonRow(showLeadingIcon = false) }
+                        }
                     }
-                } else {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = c.card,
-                    border = BorderStroke(1.dp, c.border),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .sapphireCardShimmer(cornerRadius = 16.dp)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 320.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        models.forEachIndexed { idx, option ->
-                            val active = if (selectedModelId == "default") {
-                                option.id == "default"
-                            } else {
-                                option.id != "default" && (
-                                    AgentModelDiscoveryParser.baseModelKey(option.id) == selectedBaseKey ||
-                                        AgentModelDiscoveryParser.baseModelKey(option.label) == selectedBaseKey
-                                    )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (active) c.ctaFill.copy(alpha = 0.22f) else Color.Transparent)
-                                    .pressScaleAnimation(pressedScale = 0.985f)
-                                    .clickable {
-                                        onSelectModel(option.id)
-                                        onDismiss()
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                    models.isEmpty() || (modelDiscoveryError != null && models.isEmpty()) -> {
+                        // Clear error / empty state with Retry button (ZERO fake entries)
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (c.isDark) Color(0xFF161A26) else c.cardAlt,
+                            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
+                                CodeGramSvgIcon(R.drawable.ic_warning, "Error", size = 24.dp, tint = Color(0xFFF59E0B))
                                 Text(
-                                    text = option.label,
+                                    text = modelDiscoveryError ?: "No models returned by Antigravity CLI.",
                                     color = c.textPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                    modifier = Modifier.weight(1f)
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
                                 )
-                                if (active) {
-                                    CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = c.accent)
-                                }
-                            }
-                            if (idx < models.lastIndex) {
-                                Box(
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = c.ctaFill,
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp)
-                                        .height(0.7.dp)
-                                        .background(c.border.copy(alpha = 0.8f))
-                                )
+                                        .pressScaleAnimation()
+                                        .clickable(enabled = !isRefreshingModels, onClick = onRefreshModels)
+                                ) {
+                                    Text(
+                                        text = if (isRefreshingModels) "Retrying…" else "Retry",
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp)
+                                    )
+                                }
                             }
                         }
                     }
-                }
+                    else -> {
+                        if (!modelDiscoveryError.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFFF59E0B).copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.4f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CodeGramSvgIcon(R.drawable.ic_warning, "Refresh warning", size = 15.dp, tint = Color(0xFFF59E0B))
+                                    Text(
+                                        text = modelDiscoveryError,
+                                        color = c.textPrimary,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "Retry",
+                                        color = c.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.clickable(enabled = !isRefreshingModels, onClick = onRefreshModels)
+                                    )
+                                }
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = c.card,
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .sapphireCardShimmer(cornerRadius = 16.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 320.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                models.forEachIndexed { idx, option ->
+                                    val active = selectedModelId.isNotBlank() && (
+                                        AgentModelDiscoveryParser.baseModelKey(option.id) == selectedBaseKey ||
+                                            AgentModelDiscoveryParser.baseModelKey(option.label) == selectedBaseKey
+                                        )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (active) c.ctaFill.copy(alpha = 0.22f) else Color.Transparent)
+                                            .pressScaleAnimation(pressedScale = 0.985f)
+                                            .clickable {
+                                                onSelectModel(option.id)
+                                                onDismiss()
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = option.label,
+                                                color = c.textPrimary,
+                                                fontSize = 15.sp,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                            )
+                                            Text(
+                                                text = option.id,
+                                                color = c.textMuted,
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (option.description.isNotBlank()) {
+                                                Text(
+                                                    text = option.description,
+                                                    color = c.accent.copy(alpha = 0.85f),
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                        if (active) {
+                                            CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = c.accent)
+                                        }
+                                    }
+                                    if (idx < models.lastIndex) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp)
+                                                .height(0.7.dp)
+                                                .background(c.border.copy(alpha = 0.8f))
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Context >= 80% Compact warning
@@ -673,27 +773,60 @@ fun SelectModelBottomSheet(
                     }
                 }
 
-                // Effort -> High > drill-down row
+                // Working inline Effort selector (1-tap chips + full drill-down row)
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = c.card,
                     border = BorderStroke(1.dp, c.border),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .sapphireCardShimmer(cornerRadius = 14.dp)
-                        .pressScaleAnimation(pressedScale = 0.98f)
-                        .clickable { showingEffort = true }
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("Effort", color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(selectedEffort.label, color = c.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Spacer(modifier = Modifier.width(4.dp))
-                            CodeGramSvgIcon(R.drawable.ic_chevron_right, null, size = 16.dp, tint = c.textMuted)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showingEffort = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Effort", color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(selectedEffort.label, color = c.accent, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(modifier = Modifier.width(4.dp))
+                                CodeGramSvgIcon(R.drawable.ic_chevron_right, "Choose effort", size = 16.dp, tint = c.textMuted)
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            supportedEfforts.forEach { level ->
+                                val active = level == selectedEffort
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (active) c.ctaFill else c.chip,
+                                    border = BorderStroke(1.dp, if (active) c.accent else c.border),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .pressScaleAnimation(pressedScale = 0.95f)
+                                        .clickable { onSelectEffort(level) }
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = level.label,
+                                            color = if (active) Color.White else c.textPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

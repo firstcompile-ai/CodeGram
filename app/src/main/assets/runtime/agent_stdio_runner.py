@@ -292,6 +292,82 @@ def _run_probe(cmd: list[str], timeout: int = 12) -> str:
         return ""
 
 
+STRICT_MODEL_ROW_RE = re.compile(
+    r"^([a-z0-9][a-z0-9._-]+)(?:\t+|\s{2,})(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_ansi_and_spinners(text: str) -> list[str]:
+    out: list[str] = []
+    for raw_line in text.splitlines():
+        # Spinner frames use '\r' overwrites; take the last non-empty segment on each line.
+        if "\r" in raw_line:
+            segs = [s for s in raw_line.split("\r") if s.strip()]
+            raw_line = segs[-1] if segs else ""
+        line = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw_line).strip()
+        if not line:
+            continue
+        if line.startswith("ERROR: logging before") or "Fetching available models" in line:
+            continue
+        out.append(line)
+    return out
+
+
+IGNORED_CLI_WORDS = frozenset({
+    "default", "model", "models", "id", "name", "flags", "usage", "available",
+    "acp", "agent", "agents", "agentview", "changelog", "conversations", "help",
+    "install", "login", "logout", "mcp", "mic-serve", "plugin", "plugins",
+    "remote-control", "server", "update",
+})
+
+
+def _parse_agy_models_stdout(stdout_text: str) -> list[dict]:
+    """Strictly parse ONLY structured two-column rows from `agy models` stdout.
+    NEVER parses --help, subcommand descriptions, or free-text menus.
+    """
+    bucket: dict[str, dict] = {}
+    for line in _strip_ansi_and_spinners(stdout_text):
+        m = STRICT_MODEL_ROW_RE.match(line)
+        if not m:
+            continue
+        mid = m.group(1).strip()
+        label = m.group(2).strip()
+        if mid.lower() in IGNORED_CLI_WORDS:
+            continue
+        base_name, effort = _split_effort(label)
+        if not effort:
+            _, effort = _split_effort(mid)
+        if effort == "extra":
+            effort = "xhigh"
+        if mid not in bucket:
+            bucket[mid] = {
+                "id": mid,
+                "label": label[:80],
+                "base_name": base_name,
+                "effort": effort,
+                "description": "",
+            }
+    return list(bucket.values())[:60]
+
+
+def _run_probe_split(cmd: list[str], timeout: int = 18) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            env=build_agent_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except subprocess.TimeoutExpired:
+        return -1, "", "Timed out fetching models from agy CLI."
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
 def discover_models(agent_id: str) -> None:
     adapter = ADAPTERS.get(agent_id)
     if not adapter:
@@ -300,32 +376,52 @@ def discover_models(agent_id: str) -> None:
 
     binary = resolve_binary(adapter.binary_candidates)
     if not binary:
-        emit({"type": "models", "agent_id": agent_id, "models": [], "source": "missing", "error": f"{agent_id} CLI is not installed."})
+        emit({
+            "type": "models",
+            "agent_id": agent_id,
+            "models": [],
+            "source": "missing",
+            "error": "Antigravity CLI (agy) is not installed.",
+        })
         return
 
-    bucket: dict[str, dict] = {}
-    sources: list[str] = []
-
     if agent_id == "agy":
-        for args in (["models"], ["model", "list"], ["config", "list"], ["--help"]):
-            out = _run_probe([binary] + args)
-            if out.strip():
-                before = len(bucket)
-                _extract_models_from_text(out, bucket, f"agy {' '.join(args)}")
-                if len(bucket) > before:
-                    sources.append(f"agy {' '.join(args)}")
-        _scan_config_dirs(
-            ["/root/.agy", "/root/.antigravity", "/root/.config/agy", "/root/.config/antigravity"],
-            bucket,
-        )
+        rc, out, err = _run_probe_split([binary, "models"], timeout=20)
+        models = _parse_agy_models_stdout(out)
+        if models:
+            emit({
+                "type": "models",
+                "agent_id": agent_id,
+                "models": models,
+                "source": "agy models",
+                "error": "",
+            })
+            return
+        combined_err = (err + "\n" + out).strip()
+        lower = combined_err.lower()
+        if any(k in lower for k in ("not logged in", "sign in", "login", "unauthenticated", "credentials", "unauthorized")):
+            msg = "Not signed in to Antigravity CLI. Sign in and retry."
+        elif any(k in lower for k in ("timeout", "timed out", "network", "unreachable", "connection", "dial tcp", "no such host")):
+            msg = "Could not reach Antigravity servers. Check your internet connection and retry."
+        elif rc != 0:
+            msg = f"agy models failed (exit {rc}). Check sign-in and network, then retry."
+        else:
+            msg = "Antigravity CLI returned no models."
+        emit({
+            "type": "models",
+            "agent_id": agent_id,
+            "models": [],
+            "source": "agy models",
+            "error": msg,
+        })
+        return
 
-    models = list(bucket.values())[:40]
     emit({
         "type": "models",
         "agent_id": agent_id,
-        "models": models,
-        "source": ", ".join(sources) if sources else ("config" if models else "cli_default"),
-        "error": "",
+        "models": [],
+        "source": "none",
+        "error": f"Unsupported agent: {agent_id}",
     })
 
 

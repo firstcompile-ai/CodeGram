@@ -1669,11 +1669,11 @@ class CodeGramUnitTest {
         assertEquals(2, fromJson.size)
 
         val options = AgentModelDiscoveryParser.buildModelOptions(fromJson)
-        assertEquals("default", options.first().id)
-        assertEquals("gemini-2.5-pro", options[1].id)
+        assertEquals(2, options.size)
+        assertEquals("gemini-2.5-pro", options[0].id)
         assertEquals("Gemini 2.5 Pro", AgentModelDiscoveryParser.shortModelDisplayName("gemini-2.5-pro", options))
         assertEquals("Gemini 2.5 Flash", AgentModelDiscoveryParser.shortModelDisplayName("google/gemini-2.5-flash", options))
-        assertEquals("CLI Default", AgentModelDiscoveryParser.shortModelDisplayName("default", options))
+        assertEquals("Select model", AgentModelDiscoveryParser.shortModelDisplayName("default", options))
 
         // Cache serialization round-trip preserves id, label, and description
         val roundTrip = AgentModelDiscoveryParser.deserializeModels(
@@ -1682,30 +1682,51 @@ class CodeGramUnitTest {
         assertEquals(2, roundTrip.size)
         assertEquals("Gemini 2.5 Pro", roundTrip[0].label)
 
-        // Plain CLI text parser handles tabs, bullets, and deduplicates
+        // Strict CLI parser accepts real two-column `agy models` rows, rejects help/menu lines & spinners
         val cliOut = """
-            - gemini-2.5-pro	Gemini 2.5 Pro
-            * gemini-2.5-flash  Gemini 2.5 Flash
-            - gemini-2.5-pro	Duplicate
+            ERROR: logging before google.Init: I1226 16:54:14 server_zerog.go:64] Initialized timezone
+            ${'\r'}Fetching available models...${'\r'}gemini-helium-high        Gemini Helium (High)
+            gemini-4-hydrogen-low     Gemini Hydrogen (Low)
+            mic-serve                 Serve this machine's microphone to a CLI on another host
+            remote-control            Connect this machine to web/mobile Remote Control (start, status, stop)
+            gemini-helium-high        Duplicate
         """.trimIndent()
         val fromText = AgentModelDiscoveryParser.parseCliModelsText(cliOut)
         assertEquals(2, fromText.size)
-        assertEquals("gemini-2.5-pro", fromText[0].id)
-        assertEquals("gemini-2.5-flash", fromText[1].id)
+        assertEquals("gemini-helium-high", fromText[0].id)
+        assertEquals("gemini-4-hydrogen-low", fromText[1].id)
+        assertFalse(fromText.any { it.id == "mic-serve" || it.id == "remote-control" })
 
-        // Runner supports discover_models, --model forwarding, and emits usage telemetry
+        // Legacy cached help lines are dropped on deserializeModels
+        val cleanedCache = AgentModelDiscoveryParser.deserializeModels(
+            listOf(
+                "mic-serve\tServe this machine's microphone to a CLI on another host\t",
+                "remote-control\tConnect this machine to web/mobile Remote Control (start, status, stop)\t",
+                "gemini-helium-high\tGemini Helium (High)\t"
+            )
+        )
+        assertEquals(1, cleanedCache.size)
+        assertEquals("gemini-helium-high", cleanedCache[0].id)
+
+        // Runner supports discover_models using ONLY `agy models` (never `--help`)
         val runnerFile = File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
             ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")
         val runnerSrc = runnerFile.readText()
         assertTrue(runnerSrc.contains("def discover_models(agent_id: str)"))
         assertTrue(runnerSrc.contains("mtype == \"discover_models\""))
+        assertTrue(runnerSrc.contains("def _parse_agy_models_stdout("))
+        assertTrue(runnerSrc.contains("[binary, \"models\"]"))
+        assertFalse(runnerSrc.contains("[\"config\", \"list\"], [\"--help\"]"))
         assertTrue(runnerSrc.contains("cli_supports_flag(binary, \"--model\")"))
         assertTrue(runnerSrc.contains("\"type\": \"usage\""))
         assertTrue(runnerSrc.contains("\"type\": \"models\""))
 
-        // SelectModelBottomSheet exposes circular Refresh button in header
+        // SelectModelBottomSheet exposes circular Refresh button, Retry error state & inline Effort selector
         val sheetSrc = resolveSource("com/codegram/android/ui/chat/ComposerSheets.kt").readText()
         assertTrue(sheetSrc.contains("contentDescription = \"Refresh models\"") || sheetSrc.contains("\"Refresh models\""))
+        assertTrue(sheetSrc.contains("\"Retry\""))
+        assertTrue(sheetSrc.contains("supportedEfforts"))
+        assertEquals("xhigh", EffortLevel.EXTRA.id)
     }
 
     @Test
@@ -1721,14 +1742,20 @@ class CodeGramUnitTest {
             ModelOption("gemini-hydrogen-low", "Gemini Hydrogen (Low)", "")
         )
 
-        // 8 effort variants deduplicate into exactly 2 clean base models (+ CLI Default)
+        // 8 effort variants deduplicate into exactly 2 clean real base models (ZERO CLI Default)
         val options = AgentModelDiscoveryParser.buildModelOptions(rawVariants)
-        val nonDefault = options.filter { it.id != "default" }
-        assertEquals(2, nonDefault.size)
-        assertEquals("Gemini Helium", nonDefault[0].label)
-        assertEquals("Gemini Hydrogen", nonDefault[1].label)
-        nonDefault.forEach { opt ->
+        assertEquals(2, options.size)
+        assertEquals("Gemini Helium", options[0].label)
+        assertEquals("Low · Medium · High · XHigh", options[0].description)
+        assertEquals("Gemini Hydrogen", options[1].label)
+        assertEquals("Low · Medium · High · XHigh", options[1].description)
+        assertEquals(
+            listOf(EffortLevel.LOW, EffortLevel.MEDIUM, EffortLevel.HIGH, EffortLevel.EXTRA),
+            AgentModelDiscoveryParser.supportedEffortsForModel("Gemini Helium", rawVariants)
+        )
+        options.forEach { opt ->
             assertFalse("Effort label must not appear in title: ${opt.label}", opt.label.contains("(High)") || opt.label.contains("(XHigh)") || opt.label.contains("(Medium)") || opt.label.contains("(Low)"))
+            assertFalse("CLI Default must not appear", opt.id == "default")
         }
 
         // Resolving (Gemini Helium, Extra) maps to exact XHigh CLI model ID

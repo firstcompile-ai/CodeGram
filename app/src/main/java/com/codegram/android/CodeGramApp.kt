@@ -114,6 +114,9 @@ class CodeGramApp : Application() {
     private val _discoveredModels = MutableStateFlow<Pair<AgentId, List<ModelOption>>?>(null)
     val discoveredModels: StateFlow<Pair<AgentId, List<ModelOption>>?> = _discoveredModels.asStateFlow()
 
+    private val _modelDiscoveryError = MutableStateFlow<String?>(null)
+    val modelDiscoveryError: StateFlow<String?> = _modelDiscoveryError.asStateFlow()
+
     private val _liveContextPercent = MutableStateFlow<Int>(0)
     val liveContextPercent: StateFlow<Int> = _liveContextPercent.asStateFlow()
 
@@ -511,6 +514,9 @@ class CodeGramApp : Application() {
                     is AgentEvent.ModelsDiscovered -> {
                         if (event.models.isNotEmpty()) {
                             settings.setCachedModels(event.agentId, AgentModelDiscoveryParser.serializeModels(event.models))
+                            _modelDiscoveryError.value = null
+                        } else {
+                            _modelDiscoveryError.value = event.error.ifBlank { "Antigravity CLI returned no models." }
                         }
                         _discoveredModels.value = event.agentId to event.models
                     }
@@ -712,7 +718,7 @@ class CodeGramApp : Application() {
                 turnId = turnId,
                 policy = settings.approvalPolicy,
                 modelId = selectedModel,
-                effort = selectedEffort.name.lowercase(),
+                effort = selectedEffort.id,
                 systemPrompt = systemPrompt,
                 attachments = attachments,
                 cliSessionId = resumeCliSessionId,

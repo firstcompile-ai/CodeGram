@@ -1176,9 +1176,15 @@ class AgyAcpClient:
             if cid == "model" and base_model and base_model != "default" and base_model in valid_vals and base_model != current:
                 self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "model", "value": base_model}, timeout=15.0)
                 cfg["currentValue"] = base_model
-            elif cid == "thought_level" and eff_val and eff_val in valid_vals and eff_val != current:
-                self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "thought_level", "value": eff_val}, timeout=15.0)
-                cfg["currentValue"] = eff_val
+            elif cid == "thought_level" and eff_val:
+                target_eff = eff_val
+                if target_eff == "extra" and "xhigh" in valid_vals:
+                    target_eff = "xhigh"
+                elif target_eff == "xhigh" and "extra" in valid_vals and "xhigh" not in valid_vals:
+                    target_eff = "extra"
+                if target_eff in valid_vals and target_eff != current:
+                    self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "thought_level", "value": target_eff}, timeout=15.0)
+                    cfg["currentValue"] = target_eff
             elif cid == "mode":
                 # Full Access chooses auto mode when advertised; Request review strictly enforces default.
                 is_full = str(approval_policy or "").lower().strip() in FULL_ACCESS_MODES

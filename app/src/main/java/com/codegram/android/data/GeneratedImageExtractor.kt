@@ -10,8 +10,8 @@ import java.nio.charset.StandardCharsets
  * Handles:
  *  - Markdown image links: `![alt](file:///root/.../img.png)` or `![alt](/root/.../img.jpg)`
  *  - Markdown links to local images: `[car_123.jpg](file:///root/.gemini/.../car_123.jpg)`
- *  - Bare `file:///.../*.{jpg,jpeg,png,webp}` URLs
- *  - Bare absolute guest paths `/.../*.{jpg,jpeg,png,webp}` (never matches http/https URLs)
+ *  - Bare `file://` URLs ending in `.jpg`, `.jpeg`, `.png`, or `.webp`
+ *  - Bare absolute guest paths ending in `.jpg`, `.jpeg`, `.png`, or `.webp` (never matches http/https URLs)
  */
 object GeneratedImageExtractor {
 

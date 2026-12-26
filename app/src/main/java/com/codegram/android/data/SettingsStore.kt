@@ -91,9 +91,14 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_PROFILE_NAME, value.trim()).apply()
 
     var selectedEffortLevel: EffortLevel
-        get() = EffortLevel.entries.firstOrNull {
-            it.id == prefs.getString(KEY_EFFORT_LEVEL, EffortLevel.HIGH.id)
-        } ?: EffortLevel.HIGH
+        get() {
+            val raw = prefs.getString(KEY_EFFORT_LEVEL, EffortLevel.HIGH.id)?.lowercase().orEmpty()
+            return if (raw == "extra") {
+                EffortLevel.EXTRA
+            } else {
+                EffortLevel.entries.firstOrNull { it.id == raw } ?: EffortLevel.HIGH
+            }
+        }
         set(value) = prefs.edit().putString(KEY_EFFORT_LEVEL, value.id).apply()
 
     fun getSelectedModelId(agentId: AgentId): String =
