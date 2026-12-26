@@ -162,7 +162,7 @@ class PtyTerminalEmulatorController(
                 val chars = tr.mText
                 val spaceUsed = tr.spaceUsed
                 if (spaceUsed <= 0) {
-                    lines += emptyList()
+                    lines.add(emptyList())
                     continue
                 }
                 val runs = mutableListOf<TerminalStyledRun>()
@@ -220,7 +220,7 @@ class PtyTerminalEmulatorController(
                     col += width
                 }
                 flushRun()
-                lines += runs
+                lines.add(runs)
             }
 
             val cursorVisible = emulator.shouldCursorBeVisible() && clampedScroll == 0
