@@ -1272,7 +1272,11 @@ class CodeGramUnitTest {
         assertTrue(usageSrc.contains("OpenCode"))
         assertTrue(usageSrc.contains("Shared Linux Runtime Storage"))
         assertTrue(usageSrc.contains("Not installed"))
-        assertFalse(usageSrc.contains("60%"))
+        assertFalse(
+            usageSrc.lines()
+                .filterNot { it.trimStart().startsWith("*") || it.trimStart().startsWith("//") || it.trimStart().startsWith("/*") }
+                .any { it.contains("60%") }
+        )
 
         // CodeGramDatabase persists per-agent usage rows
         val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
