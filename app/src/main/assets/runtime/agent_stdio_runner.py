@@ -615,13 +615,81 @@ def _record_cli_session(session_id: str, agent_id: str, cli_sid: str, usage_stat
     })
 
 
+_THOUGHT_TAG_RE = re.compile(r"<(?:thought|thinking)>(.*?)</(?:thought|thinking)>", re.DOTALL | re.IGNORECASE)
+_BOLD_HEADING_RE = re.compile(r"\*\*([^*]{3,72})\*\*")
+
+
+def _extract_thought_heading(text: str) -> str:
+    if not text:
+        return ""
+    for raw in reversed(_BOLD_HEADING_RE.findall(text)):
+        cleaned = " ".join(raw.replace("\n", " ").split()).strip(" :-–—.")
+        if 3 <= len(cleaned) <= 72:
+            return cleaned
+    return ""
+
+
+def _emit_thought_delta(text: str, usage_state: dict) -> None:
+    if not text:
+        return
+    cleaned = mask_secrets(text)
+    if not cleaned:
+        return
+    started = usage_state.setdefault("thinking_started_at", time.monotonic())
+    acc = usage_state.get("thoughts_acc", "") + cleaned
+    usage_state["thoughts_acc"] = acc
+    heading = _extract_thought_heading(acc) or usage_state.get("thought_heading", "")
+    usage_state["thought_heading"] = heading
+    emit({
+        "type": "thought_delta",
+        "text": cleaned,
+        "heading": heading,
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    })
+
+
 def _emit_token(txt: str, usage_state: dict) -> None:
     if not txt:
         return
-    cleaned = sanitize_output(txt)
-    if cleaned:
-        usage_state["output_chars"] += len(cleaned)
-        emit({"type": "token", "text": cleaned})
+    # Extract real <thought>...</thought> or <thinking>...</thinking> blocks cleanly.
+    pos = 0
+    for m in _THOUGHT_TAG_RE.finditer(txt):
+        before = txt[pos:m.start()]
+        if before:
+            cleaned_before = sanitize_output(before)
+            if cleaned_before:
+                usage_state["output_chars"] += len(cleaned_before)
+                emit({"type": "token", "text": cleaned_before})
+        thought_body = m.group(1)
+        if thought_body.strip():
+            _emit_thought_delta(thought_body, usage_state)
+        pos = m.end()
+    tail = txt[pos:]
+    if tail:
+        cleaned = sanitize_output(tail)
+        if cleaned:
+            usage_state["output_chars"] += len(cleaned)
+            emit({"type": "token", "text": cleaned})
+
+
+def _extract_thoughts_from_obj(obj: dict) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("thinking_delta", "thought", "thinking", "reasoning"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    parts = obj.get("parts")
+    if isinstance(parts, list):
+        chunks = []
+        for p in parts:
+            if isinstance(p, dict) and p.get("thought") is True:
+                t = p.get("text")
+                if isinstance(t, str) and t:
+                    chunks.append(t)
+        if chunks:
+            return "".join(chunks)
+    return ""
 
 
 class BaseAdapter:
@@ -729,17 +797,12 @@ class AgyAdapter(BaseAdapter):
             dur_ms = int(float(dur_s) * 1000) if isinstance(dur_s, (int, float)) else 0
 
             if step_type == "agent_response":
+                think_chunk = _extract_thoughts_from_obj(su)
+                if think_chunk:
+                    _emit_thought_delta(think_chunk, usage_state)
                 td = su.get("text_delta")
                 if isinstance(td, str) and td:
                     _emit_token(td, usage_state)
-                think = su.get("thinking_delta")
-                if isinstance(think, str) and think.strip() and state == "ACTIVE":
-                    emit({
-                        "type": "tool_step",
-                        "id": f"think-{step_idx or uuid.uuid4()}",
-                        "label": "Thinking",
-                        "status": "running",
-                    })
                 return
 
             if step_type == "tool":
@@ -747,27 +810,49 @@ class AgyAdapter(BaseAdapter):
                 tname = str(su.get("tool_name") or (tinfo.get("name") if isinstance(tinfo, dict) else "") or "tool")
                 params = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
                 detail = _extract_tool_detail(params)
-                label = f"{tname}: {detail}".strip(": ")[:96]
+                summary = f"{tname}: {detail}".strip(": ")[:64]
+                if tname.lower() in ("write_file", "write_to_file"):
+                    summary = f"Writing {os.path.basename(detail)}" if detail else "Writing file"
+                elif tname.lower() in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+                    summary = f"Editing {os.path.basename(detail)}" if detail else "Editing file"
+                elif tname.lower() in ("read_file", "view_file"):
+                    summary = f"Reading {os.path.basename(detail)}" if detail else "Reading file"
+                elif tname.lower() in ("run_command", "run_shell_command", "bash", "shell"):
+                    summary = "Running command"
+                elif tname.lower() in ("list_dir", "find_by_name"):
+                    summary = f"Listing {os.path.basename(detail)}" if detail else "Listing files"
+                elif tname.lower() in ("grep_search", "rg", "grep"):
+                    summary = "Searching code"
+                elif tname.lower() in ("web_search", "search_web"):
+                    summary = "Searching web"
                 tid = f"agy-step-{step_idx or tname}"
                 if state in ("ACTIVE", "RUNNING", ""):
                     step_tracker[tid] = time.monotonic()
-                    status = "running"
-                elif state in ("ERROR", "FAILED", "DENIED"):
-                    step_tracker.pop(tid, None)
-                    status = "error"
+                    emit({
+                        "type": "tool_start",
+                        "call_id": tid,
+                        "tool": tname,
+                        "summary": mask_secrets(summary),
+                        "detail": mask_secrets(detail),
+                    })
                 else:
                     started = step_tracker.pop(tid, None)
                     if dur_ms <= 0 and started:
                         dur_ms = int((time.monotonic() - started) * 1000)
-                    status = "done"
-                emit({
-                    "type": "tool_step",
-                    "id": tid,
-                    "label": mask_secrets(label),
-                    "status": status,
-                    "duration_ms": dur_ms,
-                    "exit_code": 1 if status == "error" else (0 if status == "done" else None),
-                })
+                    ok = state not in ("ERROR", "FAILED", "DENIED")
+                    out_prev = mask_secrets(str(su.get("output") or (tinfo.get("output") if isinstance(tinfo, dict) else "") or ""))[:4000]
+                    emit({
+                        "type": "tool_end",
+                        "call_id": tid,
+                        "tool": tname,
+                        "summary": mask_secrets(summary),
+                        "detail": mask_secrets(detail),
+                        "ok": ok,
+                        "status": "done" if ok else "error",
+                        "duration_ms": dur_ms,
+                        "exit_code": 0 if ok else 1,
+                        "output_preview": out_prev,
+                    })
                 return
 
             if state in ("ERROR", "FAILED"):
@@ -795,6 +880,11 @@ class AgyAdapter(BaseAdapter):
         if ev == "error":
             usage_state["result_error"] = mask_secrets(str(obj.get("error") or obj.get("message") or raw))
             return
+
+        # Also capture top-level real thought/reasoning payloads on generic JSON events
+        top_thought = _extract_thoughts_from_obj(obj)
+        if top_thought:
+            _emit_thought_delta(top_thought, usage_state)
 
         # Generic JSON fallback (e.g., older agy builds)
         for key in ("text", "response", "content", "result"):

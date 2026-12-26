@@ -73,8 +73,8 @@ object ContextualWorkspaceCoordinator {
     }
 
     /**
-     * Returns the ToolStep ID to auto-open Terminal for, ONCE per newly started running command,
-     * only while the user is currently viewing MAIN_CHAT.
+     * NEVER auto-open Terminal during agy coding turns, shell commands, or background PTY output.
+     * AppScreen.TERMINAL opens strictly on explicit user tap (Terminal pill, tab, or Drawer item).
      */
     fun findCommandStepToAutoOpen(
         currentScreen: AppScreen,
@@ -82,13 +82,7 @@ object ContextualWorkspaceCoordinator {
         latestAssistantSteps: List<ToolStep>,
         handledStepIds: Set<String>
     ): String? {
-        if (currentScreen != AppScreen.MAIN_CHAT || !isGenerating) return null
-        val runningCmd = latestAssistantSteps.lastOrNull { step ->
-            step.status == StepStatus.RUNNING &&
-                isShellExecutionStep(step) &&
-                step.id !in handledStepIds
-        }
-        return runningCmd?.id
+        return null
     }
 
     /**

@@ -683,59 +683,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             recentToolSteps = allSteps
         )
 
-        var autoOpenScreen: AppScreen? = null
-        var autoOpenFilePath: String? = null
-        if (checkAutoOpen && st.currentScreen == AppScreen.MAIN_CHAT) {
-            val cmdStepId = com.codegram.android.workspace.ContextualWorkspaceCoordinator.findCommandStepToAutoOpen(
-                currentScreen = st.currentScreen,
-                isGenerating = st.isGenerating,
-                latestAssistantSteps = latestSteps,
-                handledStepIds = handledAutoOpenCmdStepIds
-            )
-            if (cmdStepId != null) {
-                handledAutoOpenCmdStepIds += cmdStepId
-                autoOpenScreen = AppScreen.TERMINAL
-            } else if (!st.isGenerating) {
-                val fileKey = com.codegram.android.workspace.ContextualWorkspaceCoordinator.findFileChangeKeyToAutoOpen(
-                    currentScreen = st.currentScreen,
-                    latestAssistantMessage = latestAssistant,
-                    handledFileChangeKeys = handledAutoOpenFileKeys
-                )
-                if (fileKey != null) {
-                    handledAutoOpenFileKeys += fileKey
-                    autoOpenFilePath = latestAssistant?.diffs?.firstOrNull()?.file
-                    autoOpenScreen = AppScreen.FILES
-                }
-            }
-        }
-
+        // NEVER auto-open Terminal during agy coding turns or background PTY events.
+        // Only update contextual badge counts (runningTerminalJobs, changedFilesCount, isPreviewReady).
         _uiState.update { cur ->
             cur.copy(
                 runningTerminalJobs = runningJobs,
                 changedFilesCount = changedCount,
                 isPreviewReady = previewReady
             )
-        }
-
-        when (autoOpenScreen) {
-            AppScreen.TERMINAL -> {
-                app.ensureTerminalTabExists()
-                _uiState.update { it.copy(currentScreen = AppScreen.TERMINAL) }
-            }
-            AppScreen.FILES -> {
-                val ws = st.workspacePath.ifBlank { "/root/workspace" }
-                browseFilesDir(ws)
-                if (!autoOpenFilePath.isNullOrBlank()) {
-                    val guestTarget = if (autoOpenFilePath.startsWith("/")) {
-                        autoOpenFilePath
-                    } else {
-                        com.codegram.android.workspace.WorkspaceFileManager.joinGuestPath(ws, autoOpenFilePath)
-                    }
-                    openEditorFile(guestTarget, null)
-                }
-                _uiState.update { it.copy(currentScreen = AppScreen.FILES) }
-            }
-            else -> Unit
         }
     }
 

@@ -647,7 +647,95 @@ object TaskChecklistParser {
     }
 }
 
+object ThoughtHeadingParser {
+    private val BOLD_HEADING_REGEX = Regex("\\*\\*([^*]{3,72})\\*\\*")
+    private val MD_HEADING_REGEX = Regex("(?m)^#{1,4}\\s+([^\\n]{3,72})$")
+
+    fun extractLatestHeading(text: String): String {
+        if (text.isBlank()) return ""
+        val boldMatches = BOLD_HEADING_REGEX.findAll(text).toList()
+        for (m in boldMatches.asReversed()) {
+            val clean = m.groupValues[1].replace("\n", " ").replace(Regex("\\s+"), " ").trim(' ', ':', '-', '.')
+            if (clean.length in 3..72) return clean
+        }
+        val mdMatches = MD_HEADING_REGEX.findAll(text).toList()
+        for (m in mdMatches.asReversed()) {
+            val clean = m.groupValues[1].replace(Regex("\\s+"), " ").trim(' ', ':', '-', '.')
+            if (clean.length in 3..72) return clean
+        }
+        return ""
+    }
+}
+
 object TurnActivityFormatter {
+    fun realToolSteps(steps: List<ToolStep>): List<ToolStep> =
+        steps.filterNot { it.kind == "thinking" || it.label.equals("Thinking", ignoreCase = true) }
+
+    fun effectiveThoughts(message: ChatMessage): String {
+        if (message.thoughtsText.isNotBlank()) return message.thoughtsText
+        // Backward compatibility for legacy chats stored with kind="thinking" ToolStep rows
+        return message.toolSteps
+            .filter { it.kind == "thinking" || it.label.equals("Thinking", ignoreCase = true) }
+            .mapNotNull { it.detail.trim().takeIf { d -> d.isNotEmpty() } }
+            .joinToString("\n\n")
+    }
+
+    fun effectiveThinkingDurationMs(message: ChatMessage): Long {
+        if (message.thinkingDurationMs > 0L) return message.thinkingDurationMs
+        val legacyMs = message.toolSteps
+            .filter { it.kind == "thinking" || it.label.equals("Thinking", ignoreCase = true) }
+            .sumOf { it.durationMs }
+        if (legacyMs > 0L) return legacyMs
+        return realToolSteps(message.toolSteps).sumOf { it.durationMs }
+    }
+
+    fun formatDurationShort(durationMs: Long): String {
+        val ms = durationMs.coerceAtLeast(0L)
+        return when {
+            ms >= 60_000L -> "${ms / 60_000L}m ${(ms % 60_000L) / 1000L}s"
+            ms >= 1_000L -> "${ms / 1000L}s"
+            else -> "1s"
+        }
+    }
+
+    fun formatToolDuration(durationMs: Long): String {
+        val ms = durationMs.coerceAtLeast(0L)
+        return when {
+            ms <= 0L -> ""
+            ms < 1000L -> "${String.format("%.1f", ms / 1000.0)}s"
+            ms < 60_000L -> "${String.format("%.1f", ms / 1000.0)}s"
+            else -> "${ms / 60_000L}m ${(ms % 60_000L) / 1000L}s"
+        }
+    }
+
+    fun unifiedLiveTitle(message: ChatMessage): String {
+        val realTools = realToolSteps(message.toolSteps)
+        val runningTool = realTools.lastOrNull { it.status == StepStatus.RUNNING }
+        if (runningTool != null && runningTool.label.isNotBlank()) return runningTool.label
+        val heading = message.currentThoughtHeading.ifBlank {
+            ThoughtHeadingParser.extractLatestHeading(effectiveThoughts(message))
+        }
+        if (heading.isNotBlank()) return heading
+        if (message.content.isNotBlank()) return "Generating response..."
+        return "Thinking..."
+    }
+
+    fun unifiedCollapsedTitle(message: ChatMessage, stopped: Boolean = false): String {
+        val realTools = realToolSteps(message.toolSteps)
+        if (stopped || realTools.any { it.status == StepStatus.STOPPED }) return "Stopped"
+        val hasThoughts = effectiveThoughts(message).isNotBlank()
+        val durMs = if (hasThoughts) effectiveThinkingDurationMs(message) else realTools.sumOf { it.durationMs }
+        val durText = formatDurationShort(durMs)
+        val toolCount = realTools.size
+        val toolLabel = if (toolCount == 1) "1 tool" else "$toolCount tools"
+        return when {
+            hasThoughts && toolCount > 0 -> "Thought for $durText · $toolLabel"
+            hasThoughts -> "Thought for $durText"
+            toolCount > 0 -> "Worked for $durText · $toolLabel"
+            else -> "Thought for $durText"
+        }
+    }
+
     fun summaryTitle(steps: List<ToolStep>, stopped: Boolean = false): String {
         if (stopped || steps.any { it.status == StepStatus.STOPPED }) return "Stopped"
         val totalMs = steps.sumOf { it.durationMs }
@@ -660,15 +748,16 @@ object TurnActivityFormatter {
     }
 
     fun summarySubtitle(steps: List<ToolStep>): String {
-        if (steps.isEmpty()) return ""
-        val labels = steps.map { it.label.substringBefore(':').trim() }.distinct()
+        val real = realToolSteps(steps)
+        if (real.isEmpty()) return ""
+        val labels = real.map { it.label.substringBefore(':').trim() }.distinct()
         return when {
             labels.size <= 2 -> "Used ${labels.joinToString(", ")}"
             else -> "Used ${labels[0]}, ${labels[1]}, and ${labels.size - 2} more..."
         }
     }
 
-    fun hasFailure(steps: List<ToolStep>): Boolean = steps.any { it.status == StepStatus.ERROR }
+    fun hasFailure(steps: List<ToolStep>): Boolean = realToolSteps(steps).any { it.status == StepStatus.ERROR }
 }
 
 object SmartScrollLogic {
@@ -694,7 +783,10 @@ data class ChatMessage(
     val diffs: List<FileDiff> = emptyList(),
     val shadowGitRef: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-    val attachments: List<ChatAttachment> = emptyList()
+    val attachments: List<ChatAttachment> = emptyList(),
+    val thoughtsText: String = "",
+    val currentThoughtHeading: String = "",
+    val thinkingDurationMs: Long = 0L
 ) {
     val hasFileChanges: Boolean get() = diffs.isNotEmpty()
     val changedFileCount: Int get() = diffs.size

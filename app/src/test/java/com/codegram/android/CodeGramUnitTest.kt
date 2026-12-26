@@ -985,11 +985,13 @@ class CodeGramUnitTest {
         assertTrue(bridgeSrc.contains("\"plan\" ->"))
         assertTrue(bridgeSrc.contains("diffText = obj.optString(\"diff_text\", \"\")"))
 
-        // 4. ChatScreen shows Ask/Turbo chip OUTSIDE composer + collapsible live Thinking block
+        // 4. ChatScreen shows Ask/Turbo chip OUTSIDE composer + single unified Reasoning/Activity card
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("if (isTurbo) \"Turbo\" else \"Ask\""))
-        assertTrue(chatSrc.contains("Thought for \${thinkSecs}s"))
-        assertTrue(chatSrc.contains("Thinking..."))
+        assertTrue(chatSrc.contains("UnifiedReasoningActivityCard"))
+        val modelsSrc = resolveSource("com/codegram/android/data/Models.kt").readText()
+        assertTrue(modelsSrc.contains("Thought for \$durText"))
+        assertTrue(modelsSrc.contains("Thinking..."))
     }
 
     @Test
@@ -2121,12 +2123,10 @@ class CodeGramUnitTest {
         assertEquals(1, coord.computeRunningJobCount(tabs, isGenerating = false, latestAssistantSteps = listOf(runningCmd)))
         assertEquals(0, coord.computeRunningJobCount(listOf(tabs[1]), isGenerating = false, latestAssistantSteps = emptyList()))
 
-        // 3. Terminal auto-opens ONCE per new running command while on MAIN_CHAT
+        // 3. Terminal MUST NEVER auto-open during agy coding turns or background PTY events
         val handledCmds = mutableSetOf<String>()
-        val open1 = coord.findCommandStepToAutoOpen(AppScreen.MAIN_CHAT, true, listOf(runningCmd), handledCmds)
-        assertEquals("cmd-1", open1)
-        handledCmds += open1!!
         assertNull(coord.findCommandStepToAutoOpen(AppScreen.MAIN_CHAT, true, listOf(runningCmd), handledCmds))
+        assertNull(coord.findCommandStepToAutoOpen(AppScreen.MAIN_CHAT, false, listOf(runningCmd), handledCmds))
         assertNull(coord.findCommandStepToAutoOpen(AppScreen.TERMINAL, true, listOf(ToolStep(id = "cmd-2", label = "Running ls", status = StepStatus.RUNNING, command = "ls")), handledCmds))
 
         // 4. Files auto-opens ONCE per newly created/changed file batch
@@ -2401,6 +2401,92 @@ class CodeGramUnitTest {
         assertTrue(emu.isBracketedPasteModeEnabled())
         emu.appendOutput("\u001Bc")
         assertFalse(emu.isBracketedPasteModeEnabled())
+    }
+
+    @Test
+    fun unifiedReasoningAndToolStreaming_parsesEventsSingleCardPersistenceAndNoTerminalAutoOpen() {
+        // 1. Real thought_delta, tool_start, and tool_end event parsing in StdioAgentBridge
+        val thoughtEv = com.codegram.android.pty.StdioAgentBridge.parseEventLine(
+            """{"type":"thought_delta","text":"**Planning portfolio layout**\nUsing clean OLED tokens.","heading":"Planning portfolio layout","elapsed_ms":3400}"""
+        ) as? com.codegram.android.pty.AgentEvent.ThoughtDelta
+        assertNotNull(thoughtEv)
+        assertEquals("Planning portfolio layout", thoughtEv!!.heading)
+        assertEquals(3400L, thoughtEv.elapsedMs)
+        assertTrue(thoughtEv.text.contains("OLED tokens"))
+
+        val startEv = com.codegram.android.pty.StdioAgentBridge.parseEventLine(
+            """{"type":"tool_start","call_id":"call-1","tool":"write_file","summary":"Writing index.html","detail":"/root/workspace/index.html","kind":"edit"}"""
+        ) as? com.codegram.android.pty.AgentEvent.ToolStart
+        assertNotNull(startEv)
+        assertEquals("call-1", startEv!!.callId)
+        assertEquals("Writing index.html", startEv.summary)
+
+        val endEv = com.codegram.android.pty.StdioAgentBridge.parseEventLine(
+            """{"type":"tool_end","call_id":"call-1","tool":"write_file","summary":"Writing index.html","detail":"/root/workspace/index.html","ok":true,"duration_ms":210,"exit_code":0,"output_preview":"wrote 420 bytes"}"""
+        ) as? com.codegram.android.pty.AgentEvent.ToolEnd
+        assertNotNull(endEv)
+        assertTrue(endEv!!.ok)
+        assertEquals(210L, endEv.durationMs)
+        assertEquals("wrote 420 bytes", endEv.outputPreview)
+
+        // 2. Bold heading extraction from real thought text
+        assertEquals(
+            "Inspecting layout constraints",
+            ThoughtHeadingParser.extractLatestHeading("First step.\n**Inspecting layout constraints**\nChecking padding.")
+        )
+
+        // 3. Single unified card contract (never renders duplicate Thinking + Activity cards)
+        val legacyThinkingStep = ToolStep(id = "think-1", label = "Thinking", status = StepStatus.RUNNING, detail = "Real thought text", kind = "thinking")
+        assertFalse("Legacy thinking step must never trigger a second Activity card", ChatDisplayGuards.shouldShowActivityCard(listOf(legacyThinkingStep)))
+        val liveMsg = ChatMessage(
+            id = "m-live",
+            conversationId = "c-1",
+            role = "assistant",
+            content = "",
+            thoughtsText = "**Planning UI**\nChecking dark theme tokens.",
+            currentThoughtHeading = "Planning UI",
+            thinkingDurationMs = 12_000L,
+            toolSteps = listOf(
+                legacyThinkingStep,
+                ToolStep("t1", "Writing index.html", StepStatus.DONE, durationMs = 200L, kind = "edit"),
+                ToolStep("t2", "Editing styles.css", StepStatus.DONE, durationMs = 300L, kind = "edit"),
+                ToolStep("t3", "Running command", StepStatus.RUNNING, command = "ls -la", kind = "execute")
+            )
+        )
+        assertTrue(ChatDisplayGuards.shouldShowUnifiedReasoningCard(liveMsg, isStreaming = true))
+        assertEquals("Running command", TurnActivityFormatter.unifiedLiveTitle(liveMsg))
+        val doneMsg = liveMsg.copy(
+            toolSteps = liveMsg.toolSteps.map { if (it.id == "t3") it.copy(status = StepStatus.DONE, durationMs = 500L) else it }
+        )
+        assertEquals("Thought for 12s · 3 tools", TurnActivityFormatter.unifiedCollapsedTitle(doneMsg))
+
+        // 4. SQLite DB_VERSION = 5 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("const val DB_VERSION = 5"))
+        assertTrue(dbSrc.contains("thoughts_text"))
+        assertTrue(dbSrc.contains("thought_heading"))
+        assertTrue(dbSrc.contains("thinking_duration_ms"))
+
+        // 5. Python ACP client & runner emit thought_delta / tool_start / tool_end and tail real transcripts
+        val acpFile = File("src/main/assets/runtime/agy_acp_client.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agy_acp_client.py")
+        val acpSrc = acpFile.readText()
+        assertTrue(acpSrc.contains("\"type\": \"thought_delta\""))
+        assertTrue(acpSrc.contains("\"type\": \"tool_start\""))
+        assertTrue(acpSrc.contains("\"type\": \"tool_end\""))
+        assertTrue(acpSrc.contains("class TranscriptTailer"))
+
+        // 6. CodeGramViewModel never auto-opens AppScreen.TERMINAL during agy turns
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertFalse("recomputeContextualWorkspaceState must never auto-open TERMINAL", vmSrc.contains("autoOpenScreen = AppScreen.TERMINAL"))
+        assertNull(
+            com.codegram.android.workspace.ContextualWorkspaceCoordinator.findCommandStepToAutoOpen(
+                currentScreen = AppScreen.MAIN_CHAT,
+                isGenerating = true,
+                latestAssistantSteps = listOf(ToolStep("cmd-99", "Running bash", StepStatus.RUNNING, kind = "execute", command = "echo hi")),
+                handledStepIds = emptySet()
+            )
+        )
     }
 
     private fun resolveSource(relJavaPath: String): File {

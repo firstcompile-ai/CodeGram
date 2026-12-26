@@ -418,8 +418,48 @@ class CodeGramApp : Application() {
                 when (event) {
                     is AgentEvent.Ready -> Unit
                     is AgentEvent.Token -> appendAssistantToken(event.text)
+                    is AgentEvent.ThoughtDelta -> appendAssistantThought(event.text, event.heading, event.elapsedMs)
+                    is AgentEvent.ToolStart -> {
+                        val step = ToolStep(
+                            id = event.callId,
+                            label = event.summary,
+                            status = StepStatus.RUNNING,
+                            kind = event.kind,
+                            command = event.detail,
+                            cwd = event.cwd
+                        )
+                        upsertAssistantStep(step)
+                        ForegroundRuntimeService.updateProgress(
+                            context = this@CodeGramApp,
+                            title = "${currentCodingAgentId.displayName} working",
+                            body = event.summary,
+                            percent = 0
+                        )
+                    }
+                    is AgentEvent.ToolEnd -> {
+                        val step = ToolStep(
+                            id = event.callId,
+                            label = event.summary,
+                            status = event.status,
+                            durationMs = event.durationMs,
+                            exitCode = event.exitCode,
+                            kind = event.kind,
+                            command = event.detail,
+                            cwd = event.cwd,
+                            output = event.outputPreview,
+                            diffText = event.diffText
+                        )
+                        upsertAssistantStep(step)
+                    }
                     is AgentEvent.Step -> {
-                        upsertAssistantStep(event.toolStep)
+                        if (event.toolStep.kind == "thinking" || event.toolStep.label.equals("Thinking", ignoreCase = true)) {
+                            val detail = event.toolStep.detail
+                            if (detail.isNotBlank()) {
+                                appendAssistantThought(detail, "", event.toolStep.durationMs, replaceSnapshot = true)
+                            }
+                        } else {
+                            upsertAssistantStep(event.toolStep)
+                        }
                         ForegroundRuntimeService.updateProgress(
                             context = this@CodeGramApp,
                             title = "${currentCodingAgentId.displayName} working",
@@ -696,6 +736,33 @@ class CodeGramApp : Application() {
             return
         }
         stdioAgentBridge.undo(_activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }, message.shadowGitRef)
+    }
+
+    private fun appendAssistantThought(
+        text: String,
+        heading: String,
+        elapsedMs: Long,
+        replaceSnapshot: Boolean = false
+    ) {
+        val id = currentAssistantMsgId ?: return
+        if (text.isEmpty()) return
+        _activeMessages.update { list ->
+            list.map { msg ->
+                if (msg.id == id) {
+                    val nextThoughts = if (replaceSnapshot) text else (msg.thoughtsText + text)
+                    val nextHeading = heading.ifBlank {
+                        com.codegram.android.data.ThoughtHeadingParser.extractLatestHeading(nextThoughts)
+                    }.ifBlank { msg.currentThoughtHeading }
+                    val nextDur = maxOf(msg.thinkingDurationMs, elapsedMs)
+                    msg.copy(
+                        thoughtsText = nextThoughts,
+                        currentThoughtHeading = nextHeading,
+                        thinkingDurationMs = nextDur
+                    )
+                } else msg
+            }
+        }
+        scheduleDebouncedMessagePersist(id)
     }
 
     private fun appendAssistantToken(text: String) {

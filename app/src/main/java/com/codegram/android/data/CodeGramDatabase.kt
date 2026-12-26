@@ -15,7 +15,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         const val DB_NAME = "codegram.db"
-        const val DB_VERSION = 4
+        const val DB_VERSION = 5
 
         private const val TABLE_CONVERSATIONS = "conversations"
         private const val TABLE_MESSAGES = "messages"
@@ -100,6 +100,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 diffs_json TEXT NOT NULL DEFAULT '[]',
                 shadow_git_ref TEXT NOT NULL DEFAULT '',
                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                thoughts_text TEXT NOT NULL DEFAULT '',
+                thought_heading TEXT NOT NULL DEFAULT '',
+                thinking_duration_ms INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY(conversation_id) REFERENCES $TABLE_CONVERSATIONS(id) ON DELETE CASCADE
             )
@@ -160,6 +163,15 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cli_session_id TEXT NOT NULL DEFAULT ''")
         }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thoughts_text TEXT NOT NULL DEFAULT ''")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thought_heading TEXT NOT NULL DEFAULT ''")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
+        }
         ensureUsageTable(db)
     }
 
@@ -172,6 +184,15 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         }
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cli_session_id TEXT NOT NULL DEFAULT ''")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thoughts_text TEXT NOT NULL DEFAULT ''")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thought_heading TEXT NOT NULL DEFAULT ''")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
         }
         ensureUsageTable(db)
     }
@@ -380,7 +401,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessagesPage(conversationId: String, limit: Int = 60, offset: Int = 0): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, thoughts_text, thought_heading, thinking_duration_ms " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             arrayOf(conversationId, limit.toString(), offset.toString())
         ).use { c ->
@@ -394,7 +415,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     diffs = decodeDiffs(c.getString(5)),
                     shadowGitRef = c.getString(6),
                     createdAt = c.getLong(7),
-                    attachments = decodeAttachments(c.getString(8))
+                    attachments = decodeAttachments(c.getString(8)),
+                    thoughtsText = c.getString(9) ?: "",
+                    currentThoughtHeading = c.getString(10) ?: "",
+                    thinkingDurationMs = c.getLong(11)
                 )
             }
         }
@@ -510,6 +534,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("diffs_json", encodeDiffs(msg.diffs))
             put("shadow_git_ref", msg.shadowGitRef)
             put("attachments_json", encodeAttachments(msg.attachments))
+            put("thoughts_text", msg.thoughtsText)
+            put("thought_heading", msg.currentThoughtHeading)
+            put("thinking_duration_ms", msg.thinkingDurationMs)
             put("created_at", msg.createdAt)
         }
         val db = writableDatabase

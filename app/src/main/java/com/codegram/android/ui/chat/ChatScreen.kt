@@ -1167,6 +1167,246 @@ private fun UserBubble(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun UnifiedReasoningActivityCard(
+    message: ChatMessage,
+    isStreaming: Boolean,
+    hasFailure: Boolean,
+    onOpenTurnActivity: (List<ToolStep>) -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val effectiveThoughts = remember(message.thoughtsText, message.toolSteps) {
+        TurnActivityFormatter.effectiveThoughts(message)
+    }
+    val realTools = remember(message.toolSteps) {
+        TurnActivityFormatter.realToolSteps(message.toolSteps)
+    }
+    val hasThoughts = effectiveThoughts.isNotBlank()
+    val hasTools = realTools.isNotEmpty()
+    val hasRunningTool = realTools.any { it.status == StepStatus.RUNNING }
+
+    // Auto-expand while streaming (to stream live real thoughts & tool calls), auto-collapse on finish
+    var expanded by remember(message.id) { mutableStateOf(isStreaming) }
+    var fullThoughtsExpanded by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(isStreaming) {
+        if (!isStreaming) {
+            expanded = false
+            fullThoughtsExpanded = false
+        } else if (hasThoughts || hasTools) {
+            expanded = true
+        }
+    }
+
+    // Live 1-second ticking elapsed timer while turn is streaming
+    var elapsedSec by remember(message.id) {
+        mutableStateOf(((System.currentTimeMillis() - message.createdAt).coerceAtLeast(0L)) / 1000L)
+    }
+    LaunchedEffect(isStreaming, message.id) {
+        if (isStreaming) {
+            while (true) {
+                elapsedSec = ((System.currentTimeMillis() - message.createdAt).coerceAtLeast(0L)) / 1000L
+                kotlinx.coroutines.delay(1000L)
+            }
+        }
+    }
+
+    val headerTitle = remember(
+        isStreaming,
+        message.thoughtsText,
+        message.currentThoughtHeading,
+        message.toolSteps,
+        message.content,
+        message.thinkingDurationMs
+    ) {
+        if (isStreaming) {
+            TurnActivityFormatter.unifiedLiveTitle(message)
+        } else {
+            TurnActivityFormatter.unifiedCollapsedTitle(message)
+        }
+    }
+
+    val pulseAlpha by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (isStreaming && (elapsedSec % 2L == 0L)) 1f else 0.45f,
+        animationSpec = tween(durationMillis = 650),
+        label = "reasoningPulse"
+    )
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (c.isDark) Color(0xFF0E1320) else c.cardAlt,
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                hasFailure -> Color(0xFFF59E0B).copy(alpha = 0.5f)
+                isStreaming -> c.accent.copy(alpha = 0.35f)
+                else -> c.border.copy(alpha = 0.8f)
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (isStreaming) Modifier.sapphireCardShimmer(cornerRadius = 14.dp) else Modifier)
+            .clip(RoundedCornerShape(14.dp))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Single sleek Header Row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                when {
+                    isStreaming -> Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .background(c.accent.copy(alpha = pulseAlpha), CircleShape)
+                    )
+                    hasFailure -> CodeGramSvgIcon(
+                        R.drawable.ic_warning,
+                        "Warning",
+                        size = 13.dp,
+                        tint = Color(0xFFF59E0B)
+                    )
+                    else -> CodeGramSvgIcon(
+                        R.drawable.ic_sparkle,
+                        null,
+                        size = 13.dp,
+                        tint = c.accent
+                    )
+                }
+                Spacer(modifier = Modifier.width(9.dp))
+                Text(
+                    text = headerTitle,
+                    color = if (isStreaming) c.textPrimary else c.textMuted,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(if (isStreaming) Modifier.sapphireTextShimmer() else Modifier)
+                )
+                if (isStreaming) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "${elapsedSec}s",
+                        color = c.accent,
+                        fontSize = 11.5.sp,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                CodeGramSvgIcon(
+                    resId = if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+                    contentDescription = "Toggle reasoning",
+                    size = 14.dp,
+                    tint = c.textMuted
+                )
+            }
+
+            AnimatedVisibility(visible = expanded && (hasThoughts || hasTools || (isStreaming && hasRunningTool))) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hasThoughts) {
+                        val showFull = !isStreaming || fullThoughtsExpanded
+                        val previewLines = remember(effectiveThoughts, showFull) {
+                            if (showFull) {
+                                effectiveThoughts
+                            } else {
+                                effectiveThoughts.trimEnd()
+                                    .lines()
+                                    .takeLast(4)
+                                    .joinToString("\n")
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (c.isDark) Color(0xFF0A0D16) else c.canvasTop,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .border(1.dp, c.border.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                                .clickable { fullThoughtsExpanded = !fullThoughtsExpanded }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = previewLines,
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                maxLines = if (showFull) Int.MAX_VALUE else 4,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (hasTools) {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            realTools.forEach { step ->
+                                val isRun = step.status == StepStatus.RUNNING && isStreaming
+                                val isErr = step.status == StepStatus.ERROR
+                                val durLabel = TurnActivityFormatter.formatToolDuration(step.durationMs)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onOpenTurnActivity(realTools) }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    when {
+                                        isRun -> CircularProgressIndicator(
+                                            modifier = Modifier.size(11.dp),
+                                            color = c.accent,
+                                            strokeWidth = 1.6.dp
+                                        )
+                                        isErr -> CodeGramSvgIcon(
+                                            R.drawable.ic_warning,
+                                            "Error",
+                                            size = 12.dp,
+                                            tint = Color(0xFFF59E0B)
+                                        )
+                                        else -> CodeGramSvgIcon(
+                                            R.drawable.ic_check,
+                                            "Done",
+                                            size = 12.dp,
+                                            tint = Color(0xFF10B981)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = step.label,
+                                        color = if (isErr) Color(0xFFF59E0B) else c.textPrimary.copy(alpha = 0.9f),
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (durLabel.isNotEmpty() && !isRun) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = durLabel,
+                                            color = c.textMuted,
+                                            fontSize = 11.sp,
+                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AssistantTurnBlock(
     message: ChatMessage,
     isStreaming: Boolean,
@@ -1178,8 +1418,8 @@ private fun AssistantTurnBlock(
 ) {
     val c = CodeGramThemeTokens.colors
     val clipboard = LocalClipboardManager.current
-    val showActivity = remember(message.toolSteps) {
-        ChatDisplayGuards.shouldShowActivityCard(message.toolSteps)
+    val showUnifiedCard = remember(message.thoughtsText, message.toolSteps, message.content, isStreaming) {
+        ChatDisplayGuards.shouldShowUnifiedReasoningCard(message, isStreaming)
     }
     val showUndo = remember(message.diffs, message.shadowGitRef) {
         ChatDisplayGuards.shouldShowUndoButton(message)
@@ -1198,113 +1438,14 @@ private fun AssistantTurnBlock(
             .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Live collapsible Thinking block (ONLY shown when real ACP thought chunks were received)
-        val thinkingSteps = remember(message.toolSteps) {
-            message.toolSteps.filter { it.kind == "thinking" || it.label.equals("Thinking", true) }
-        }
-        if (thinkingSteps.isNotEmpty()) {
-            val latestThought = thinkingSteps.last()
-            val isThinkingNow = latestThought.status == StepStatus.RUNNING && isStreaming
-            val totalThinkMs = thinkingSteps.sumOf { it.durationMs }
-            val thinkSecs = (totalThinkMs / 1000L).coerceAtLeast(1L)
-            var thoughtExpanded by remember(message.id, isThinkingNow) { mutableStateOf(isThinkingNow) }
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = if (c.isDark) Color(0xFF0E121C) else c.cardAlt,
-                border = BorderStroke(1.dp, c.border.copy(alpha = 0.7f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { thoughtExpanded = !thoughtExpanded }
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isThinkingNow) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(12.dp),
-                                color = c.accent,
-                                strokeWidth = 1.8.dp
-                            )
-                        } else {
-                            CodeGramSvgIcon(R.drawable.ic_sparkle, null, size = 12.dp, tint = c.textMuted)
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (isThinkingNow) "Thinking..." else "Thought for ${thinkSecs}s",
-                            color = if (isThinkingNow) c.accent else c.textMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.weight(1f)
-                        )
-                        CodeGramSvgIcon(
-                            resId = if (thoughtExpanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
-                            contentDescription = "Toggle thinking",
-                            size = 14.dp,
-                            tint = c.textMuted
-                        )
-                    }
-                    AnimatedVisibility(visible = thoughtExpanded && latestThought.detail.isNotBlank()) {
-                        Text(
-                            text = latestThought.detail,
-                            color = c.textMuted,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Inline compact Turn Activity trigger (hidden on plain conversational replies)
-        if (showActivity) {
-            val activeStep = message.toolSteps.lastOrNull { it.status == StepStatus.RUNNING }
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = if (c.isDark) Color(0xFF121622) else c.cardAlt,
-                border = BorderStroke(1.dp, if (hasFailure) Color(0xFFF59E0B).copy(alpha = 0.5f) else c.border),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .sapphireCardShimmer(cornerRadius = 12.dp)
-                    .pressScaleAnimation(pressedScale = 0.985f)
-                    .clickable { onOpenTurnActivity(message.toolSteps) }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    when {
-                        activeStep != null && isStreaming -> CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
-                            color = c.accent,
-                            strokeWidth = 2.dp
-                        )
-                        hasFailure -> CodeGramSvgIcon(R.drawable.ic_warning, "Warning", size = 14.dp, tint = Color(0xFFF59E0B))
-                        else -> CodeGramSvgIcon(R.drawable.ic_sparkle, null, size = 13.dp, tint = c.accent)
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (activeStep != null && isStreaming) activeStep.label else TurnActivityFormatter.summaryTitle(message.toolSteps),
-                            color = c.textPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = if (activeStep != null && isStreaming) Modifier.sapphireTextShimmer() else Modifier
-                        )
-                        if (activeStep == null || !isStreaming) {
-                            Text(
-                                text = TurnActivityFormatter.summarySubtitle(message.toolSteps),
-                                color = c.textMuted,
-                                fontSize = 11.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    CodeGramSvgIcon(R.drawable.ic_chevron_right, null, size = 15.dp, tint = c.textMuted)
-                }
-            }
+        // EXACTLY ONE unified live Reasoning & Tool-Activity card per assistant turn (zero duplicate cards)
+        if (showUnifiedCard) {
+            UnifiedReasoningActivityCard(
+                message = message,
+                isStreaming = isStreaming,
+                hasFailure = hasFailure,
+                onOpenTurnActivity = onOpenTurnActivity
+            )
         }
 
         // Compact inline Multi-File Edit Summary Card (tapping opens Review Changes)

@@ -48,6 +48,161 @@ SAFE_READ_TOOLS = frozenset({
     "find_by_name",
 })
 PATH_PARAM_KEYS = ("Path", "TargetFile", "file_path", "path", "DirectoryPath", "SearchPath", "AbsolutePath")
+BOLD_HEADING_RE = re.compile(r"\*\*([^*]{3,72})\*\*")
+MD_HEADING_RE = re.compile(r"(?m)^#{1,4}\s+([^\n]{3,72})$")
+
+
+def extract_thought_heading(text: str) -> str:
+    """Extracts the latest clean bold (**Heading**) or markdown heading from real thought text."""
+    if not text:
+        return ""
+    bold_matches = BOLD_HEADING_RE.findall(text)
+    for raw in reversed(bold_matches):
+        cleaned = " ".join(raw.replace("\n", " ").split()).strip(" :-–—.")
+        if 3 <= len(cleaned) <= 72:
+            return cleaned
+    md_matches = MD_HEADING_RE.findall(text)
+    for raw in reversed(md_matches):
+        cleaned = " ".join(raw.strip().split()).strip(" :-–—.")
+        if 3 <= len(cleaned) <= 72:
+            return cleaned
+    return ""
+
+
+def _short_basename(path_val: str) -> str:
+    cleaned = str(path_val or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    return os.path.basename(cleaned) or cleaned
+
+
+def summarize_tool_call(tool_name: str, args: dict | None, fallback_title: str = "") -> tuple[str, str]:
+    """Returns (human_summary, detail_path_or_command) for a real agy tool call."""
+    name_raw = str(tool_name or "").strip()
+    name = name_raw.lower()
+    params = args if isinstance(args, dict) else {}
+
+    path_arg = ""
+    for k in ("Path", "TargetFile", "file_path", "path", "AbsolutePath", "DirectoryPath", "SearchPath"):
+        val = params.get(k)
+        if isinstance(val, str) and val.strip():
+            path_arg = val.strip()
+            break
+    cmd_arg = ""
+    for k in ("CommandLine", "command", "cmd"):
+        val = params.get(k)
+        if isinstance(val, str) and val.strip():
+            cmd_arg = val.strip()
+            break
+    query_arg = ""
+    for k in ("query", "Query", "pattern", "Pattern", "search_term"):
+        val = params.get(k)
+        if isinstance(val, str) and val.strip():
+            query_arg = val.strip()
+            break
+
+    base = _short_basename(path_arg)
+    if name in ("write_file", "write_to_file"):
+        return (f"Writing {base}" if base else "Writing file", path_arg or fallback_title)
+    if name in ("edit_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"):
+        return (f"Editing {base}" if base else "Editing file", path_arg or fallback_title)
+    if name in ("read_file", "view_file"):
+        return (f"Reading {base}" if base else "Reading file", path_arg or fallback_title)
+    if name in ("run_command", "run_shell_command", "bash", "shell", "execute"):
+        summary = str(params.get("toolSummary") or "").strip() or "Running command"
+        return (summary[:64], cmd_arg or fallback_title)
+    if name in ("list_dir", "find_by_name"):
+        return (f"Listing {base}" if base else "Listing files", path_arg or fallback_title)
+    if name in ("grep_search", "rg", "grep"):
+        label = f"Searching for {query_arg[:32]}" if query_arg else "Searching code"
+        return (label, path_arg or query_arg or fallback_title)
+    if name in ("web_search", "search_web"):
+        label = f"Searching web: {query_arg[:32]}" if query_arg else "Searching web"
+        return (label, query_arg or fallback_title)
+    if DELETE_TOOL_RE.search(name):
+        return (f"Deleting {base}" if base else "Deleting file", path_arg or fallback_title)
+
+    title = str(fallback_title or name_raw or "Tool action").strip()
+    detail = cmd_arg or path_arg or query_arg or title
+    if name_raw and name_raw.lower() not in title.lower():
+        return (f"{name_raw}: {title}"[:64], detail)
+    return (title[:64], detail)
+
+
+class TranscriptTailer:
+    """Safely tails real agy transcript.jsonl files ONLY as a supplement when ACP omits thoughts."""
+
+    def __init__(self, session_id: str, emit_thought: Callable[[str], None]) -> None:
+        self.session_id = session_id
+        self.emit_thought = emit_thought
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._seen_steps: set[int] = set()
+        self._offset = 0
+        self._path = self._resolve_transcript_path(session_id)
+        if self._path and os.path.isfile(self._path):
+            try:
+                self._offset = os.path.getsize(self._path)
+            except OSError:
+                self._offset = 0
+
+    @staticmethod
+    def _resolve_transcript_path(session_id: str) -> str:
+        if not session_id:
+            return ""
+        home = os.environ.get("HOME", "/root")
+        roots = [
+            os.path.join(home, ".gemini", "antigravity-cli", "brain"),
+            "/root/.gemini/antigravity-cli/brain",
+            "/root/.agy/brain",
+            "/root/.antigravity/brain",
+        ]
+        for root in roots:
+            candidate = os.path.join(root, session_id, ".system_generated", "logs", "transcript.jsonl")
+            if os.path.isfile(candidate):
+                return candidate
+        return ""
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if not self._path:
+                self._path = self._resolve_transcript_path(self.session_id)
+            if self._path and os.path.isfile(self._path):
+                try:
+                    size = os.path.getsize(self._path)
+                    if size > self._offset:
+                        with open(self._path, "r", encoding="utf-8", errors="ignore") as fh:
+                            fh.seek(self._offset)
+                            chunk = fh.read()
+                            self._offset = fh.tell()
+                        for raw_line in chunk.splitlines():
+                            line = raw_line.strip()
+                            if not line.startswith("{"):
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            step_idx = obj.get("step_index")
+                            if isinstance(step_idx, int) and step_idx in self._seen_steps:
+                                continue
+                            thinking = obj.get("thinking")
+                            if isinstance(thinking, str) and thinking.strip():
+                                if isinstance(step_idx, int):
+                                    self._seen_steps.add(step_idx)
+                                self.emit_thought(thinking.strip())
+                except OSError:
+                    pass
+            self._stop.wait(0.35)
 
 
 def _extract_paths(params: dict) -> list[str]:
@@ -270,7 +425,10 @@ class AgyAcpClient:
         # Live thinking & tool step tracking matched strictly by ID
         self._active_thinking_id: str | None = None
         self._active_thinking_text: str = ""
+        self._active_thinking_heading: str = ""
         self._active_thinking_start: float = 0.0
+        self._acp_emitted_thought_this_turn: bool = False
+        self._seen_transcript_thoughts: set[str] = set()
         self._tool_states: dict[str, dict] = {}
 
     def is_alive(self) -> bool:
@@ -458,18 +616,37 @@ class AgyAcpClient:
         tid = self._active_thinking_id
         if not tid:
             return
-        elapsed_ms = int((time.monotonic() - self._active_thinking_start) * 1000)
-        text = self._active_thinking_text.strip()
         self._active_thinking_id = None
         self._active_thinking_text = ""
+
+    def _emit_thought_delta(self, raw_chunk: str, from_transcript: bool = False) -> None:
+        if not raw_chunk:
+            return
+        cleaned = self.mask(raw_chunk)
+        if not cleaned.strip() and not cleaned:
+            return
+        if from_transcript:
+            if self._acp_emitted_thought_this_turn:
+                return
+            key = cleaned.strip()[:120]
+            if key in self._seen_transcript_thoughts:
+                return
+            self._seen_transcript_thoughts.add(key)
+        else:
+            self._acp_emitted_thought_this_turn = True
+
+        if self._active_thinking_start <= 0.0:
+            self._active_thinking_start = time.monotonic()
+        self._active_thinking_text += cleaned
+        heading = extract_thought_heading(self._active_thinking_text)
+        if heading:
+            self._active_thinking_heading = heading
+        elapsed_ms = int((time.monotonic() - self._active_thinking_start) * 1000)
         self.emit({
-            "type": "tool_step",
-            "id": tid,
-            "kind": "thinking",
-            "label": "Thinking",
-            "detail": self.mask(text[:4000]),
-            "status": "done",
-            "duration_ms": max(500, elapsed_ms),
+            "type": "thought_delta",
+            "text": cleaned,
+            "heading": self._active_thinking_heading,
+            "elapsed_ms": elapsed_ms,
         })
 
     def _handle_session_update(self, params: dict) -> None:
@@ -485,21 +662,10 @@ class AgyAcpClient:
                 msg_id = str(update.get("messageId") or "thought")
                 tid = f"think-{msg_id}"
                 if self._active_thinking_id != tid:
-                    self._finalize_active_thinking()
                     self._active_thinking_id = tid
-                    self._active_thinking_text = ""
-                    self._active_thinking_start = time.monotonic()
-                self._active_thinking_text += self.mask(text)
-                elapsed_ms = int((time.monotonic() - self._active_thinking_start) * 1000)
-                self.emit({
-                    "type": "tool_step",
-                    "id": tid,
-                    "kind": "thinking",
-                    "label": "Thinking",
-                    "detail": self._active_thinking_text.strip()[:4000],
-                    "status": "running",
-                    "duration_ms": elapsed_ms,
-                })
+                    if self._active_thinking_start <= 0.0:
+                        self._active_thinking_start = time.monotonic()
+                self._emit_thought_delta(text, from_transcript=False)
             return
 
         if kind == "agent_message_chunk":
@@ -532,12 +698,14 @@ class AgyAcpClient:
             if not tid:
                 tid = f"tool-{len(self._tool_states) + 1}"
             st = self._tool_states.get(tid)
+            is_new = st is None
             if st is None:
                 st = {
                     "id": tid,
                     "name": "",
                     "kind": "",
                     "title": "",
+                    "summary": "",
                     "command": "",
                     "cwd": self._active_workspace,
                     "output": "",
@@ -545,6 +713,7 @@ class AgyAcpClient:
                     "exit_code": None,
                     "started_at": time.monotonic(),
                     "status": "running",
+                    "ended_emitted": False,
                 }
                 self._tool_states[tid] = st
 
@@ -554,9 +723,16 @@ class AgyAcpClient:
                 st["kind"] = str(update["kind"]).lower()
             if update.get("title"):
                 st["title"] = str(update["title"]).strip()
-            preview = format_permission_preview(update, self._active_workspace)
-            if preview and not st["command"]:
-                st["command"] = self.mask(preview)
+            args_obj = update.get("args") or update.get("rawInput") or {}
+            summary, detail = summarize_tool_call(st["name"], args_obj if isinstance(args_obj, dict) else {}, st["title"])
+            if summary:
+                st["summary"] = self.mask(summary)
+            if detail and not st["command"]:
+                st["command"] = self.mask(detail)
+            else:
+                preview = format_permission_preview(update, self._active_workspace)
+                if preview and not st["command"]:
+                    st["command"] = self.mask(preview)
             out_txt, exit_code = _extract_tool_output_text(update)
             if out_txt:
                 st["output"] = self.mask(out_txt)
@@ -570,22 +746,34 @@ class AgyAcpClient:
             if status_raw:
                 st["status"] = when_status(status_raw)
             elapsed_ms = int((time.monotonic() - st["started_at"]) * 1000)
-            name = st["name"]
-            title = st["title"] or name or "Tool"
-            label = f"{name}: {title}" if name and name.lower() not in title.lower() else title
-            self.emit({
-                "type": "tool_step",
-                "id": tid,
-                "kind": st["kind"] or "other",
-                "label": self.mask(label[:110]),
-                "command": st["command"][:1000],
-                "cwd": st["cwd"],
-                "output": st["output"][:8000],
-                "diff_text": st["diff_text"][:4000],
-                "status": st["status"],
-                "duration_ms": elapsed_ms,
-                "exit_code": st["exit_code"],
-            })
+
+            if is_new or st["status"] == "running":
+                self.emit({
+                    "type": "tool_start",
+                    "call_id": tid,
+                    "tool": st["name"] or st["kind"] or "tool",
+                    "summary": st["summary"] or st["title"] or st["name"] or "Running tool",
+                    "detail": st["command"][:1000],
+                    "kind": st["kind"] or "other",
+                    "cwd": st["cwd"],
+                })
+            if st["status"] in ("done", "error", "stopped") and (not st["ended_emitted"] or out_txt or diff_txt):
+                st["ended_emitted"] = True
+                self.emit({
+                    "type": "tool_end",
+                    "call_id": tid,
+                    "tool": st["name"] or st["kind"] or "tool",
+                    "summary": st["summary"] or st["title"] or st["name"] or "Completed tool",
+                    "detail": st["command"][:1000],
+                    "kind": st["kind"] or "other",
+                    "cwd": st["cwd"],
+                    "ok": st["status"] == "done",
+                    "status": st["status"],
+                    "duration_ms": elapsed_ms,
+                    "exit_code": st["exit_code"],
+                    "output_preview": st["output"][:8000],
+                    "diff_text": st["diff_text"][:4000],
+                })
             return
 
         if kind == "usage_update":
@@ -822,6 +1010,10 @@ class AgyAcpClient:
             self._active_denied_count = 0
             self._active_thinking_id = None
             self._active_thinking_text = ""
+            self._active_thinking_heading = ""
+            self._active_thinking_start = 0.0
+            self._acp_emitted_thought_this_turn = False
+            self._seen_transcript_thoughts.clear()
             self._tool_states.clear()
             self._active_usage = {
                 "reported": False,
@@ -852,6 +1044,11 @@ class AgyAcpClient:
 
             blocks.append({"type": "text", "text": text_for_cli})
 
+            tailer = TranscriptTailer(
+                session_id=acp_sid,
+                emit_thought=lambda txt: self._emit_thought_delta(txt, from_transcript=True),
+            )
+            tailer.start()
             try:
                 resp, perr = self._rpc(
                     "session/prompt",
@@ -859,6 +1056,7 @@ class AgyAcpClient:
                     timeout=600.0,
                 )
             finally:
+                tailer.stop()
                 self._finalize_active_thinking()
                 self._active_conv_id = None
                 self._active_acp_sid = None

@@ -25,6 +25,33 @@ import java.io.OutputStreamWriter
 sealed interface AgentEvent {
     data object Ready : AgentEvent
     data class Token(val text: String) : AgentEvent
+    data class ThoughtDelta(
+        val text: String,
+        val heading: String = "",
+        val elapsedMs: Long = 0L
+    ) : AgentEvent
+    data class ToolStart(
+        val callId: String,
+        val tool: String,
+        val summary: String,
+        val detail: String = "",
+        val kind: String = "",
+        val cwd: String = ""
+    ) : AgentEvent
+    data class ToolEnd(
+        val callId: String,
+        val tool: String,
+        val summary: String,
+        val detail: String = "",
+        val kind: String = "",
+        val cwd: String = "",
+        val ok: Boolean = true,
+        val durationMs: Long = 0L,
+        val exitCode: Int? = null,
+        val outputPreview: String = "",
+        val diffText: String = "",
+        val status: StepStatus = StepStatus.DONE
+    ) : AgentEvent
     data class Step(val toolStep: ToolStep) : AgentEvent
     data class Diff(val diff: FileDiff) : AgentEvent
     data class Approval(
@@ -155,91 +182,137 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     }
 
     private suspend fun parseEvent(line: String) {
-        val trimmed = line.trim()
-        if (trimmed.isEmpty()) return
-        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return
-        when (obj.optString("type")) {
-            "ready" -> _events.emit(AgentEvent.Ready)
-            "token" -> {
-                val clean = CodingAgentSystemPromptEngine.sanitizeAssistantOutput(obj.optString("text", ""))
-                if (clean.isNotEmpty()) _events.emit(AgentEvent.Token(clean))
-            }
-            "tool_step" -> {
-                val status = when (obj.optString("status")) {
-                    "running" -> StepStatus.RUNNING
-                    "error" -> StepStatus.ERROR
-                    "stopped" -> StepStatus.STOPPED
-                    else -> StepStatus.DONE
+        val event = parseEventLine(line) ?: return
+        _events.emit(event)
+    }
+
+    companion object {
+        fun parseEventLine(line: String): AgentEvent? {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return null
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+            return when (obj.optString("type")) {
+                "ready" -> AgentEvent.Ready
+                "token" -> {
+                    val clean = CodingAgentSystemPromptEngine.sanitizeAssistantOutput(obj.optString("text", ""))
+                    if (clean.isNotEmpty()) AgentEvent.Token(clean) else null
                 }
-                val step = ToolStep(
-                    id = obj.optString("id"),
-                    label = obj.optString("label"),
-                    status = status,
-                    durationMs = obj.optLong("duration_ms", 0L),
-                    exitCode = if (obj.has("exit_code") && !obj.isNull("exit_code")) obj.optInt("exit_code") else null,
-                    detail = obj.optString("detail", ""),
-                    kind = obj.optString("kind", ""),
-                    command = obj.optString("command", ""),
-                    cwd = obj.optString("cwd", ""),
-                    output = obj.optString("output", ""),
-                    diffText = obj.optString("diff_text", "")
-                )
-                _events.emit(AgentEvent.Step(step))
-            }
-            "plan" -> {
-                val arr = obj.optJSONArray("entries")
-                if (arr != null) {
-                    val items = buildList {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            val lbl = o.optString("label").trim()
-                            if (lbl.isEmpty()) continue
-                            val st = o.optString("status", "pending").lowercase()
-                            add(
-                                com.codegram.android.data.TaskChecklistItem(
-                                    id = "acp-plan-$i",
-                                    label = lbl,
-                                    done = st == "completed" || st == "done",
-                                    active = st == "in_progress" || st == "running"
-                                )
-                            )
-                        }
-                    }
-                    _events.emit(AgentEvent.PlanUpdate(items))
-                }
-            }
-            "diff" -> {
-                _events.emit(
-                    AgentEvent.Diff(
-                        FileDiff(
-                            file = obj.optString("file"),
-                            added = obj.optInt("added", 0),
-                            removed = obj.optInt("removed", 0),
-                            hunk = obj.optString("hunk")
-                        )
+                "thought_delta" -> {
+                    val raw = obj.optString("text", "")
+                    if (raw.isEmpty()) null else AgentEvent.ThoughtDelta(
+                        text = raw,
+                        heading = obj.optString("heading", ""),
+                        elapsedMs = obj.optLong("elapsed_ms", 0L)
                     )
-                )
-            }
-            "approval_request" -> {
-                val optsArr = obj.optJSONArray("options")
-                val parsedOpts = if (optsArr != null) {
-                    buildList {
-                        for (i in 0 until optsArr.length()) {
-                            val o = optsArr.optJSONObject(i) ?: continue
-                            val oid = o.optString("option_id")
-                            if (oid.isNotBlank()) {
+                }
+                "tool_start" -> {
+                    val cid = obj.optString("call_id", obj.optString("id"))
+                    val tool = obj.optString("tool", "tool")
+                    val summary = obj.optString("summary", tool)
+                    AgentEvent.ToolStart(
+                        callId = cid.ifBlank { tool },
+                        tool = tool,
+                        summary = summary.ifBlank { tool },
+                        detail = obj.optString("detail", ""),
+                        kind = obj.optString("kind", ""),
+                        cwd = obj.optString("cwd", "")
+                    )
+                }
+                "tool_end" -> {
+                    val cid = obj.optString("call_id", obj.optString("id"))
+                    val tool = obj.optString("tool", "tool")
+                    val ok = obj.optBoolean("ok", true)
+                    val st = when (obj.optString("status", if (ok) "done" else "error").lowercase()) {
+                        "error", "failed" -> StepStatus.ERROR
+                        "stopped", "cancelled" -> StepStatus.STOPPED
+                        else -> if (ok) StepStatus.DONE else StepStatus.ERROR
+                    }
+                    AgentEvent.ToolEnd(
+                        callId = cid.ifBlank { tool },
+                        tool = tool,
+                        summary = obj.optString("summary", tool),
+                        detail = obj.optString("detail", ""),
+                        kind = obj.optString("kind", ""),
+                        cwd = obj.optString("cwd", ""),
+                        ok = ok,
+                        durationMs = obj.optLong("duration_ms", 0L),
+                        exitCode = if (obj.has("exit_code") && !obj.isNull("exit_code")) obj.optInt("exit_code") else null,
+                        outputPreview = obj.optString("output_preview", obj.optString("output", "")),
+                        diffText = obj.optString("diff_text", ""),
+                        status = st
+                    )
+                }
+                "tool_step" -> {
+                    val status = when (obj.optString("status")) {
+                        "running" -> StepStatus.RUNNING
+                        "error" -> StepStatus.ERROR
+                        "stopped" -> StepStatus.STOPPED
+                        else -> StepStatus.DONE
+                    }
+                    val step = ToolStep(
+                        id = obj.optString("id"),
+                        label = obj.optString("label"),
+                        status = status,
+                        durationMs = obj.optLong("duration_ms", 0L),
+                        exitCode = if (obj.has("exit_code") && !obj.isNull("exit_code")) obj.optInt("exit_code") else null,
+                        detail = obj.optString("detail", ""),
+                        kind = obj.optString("kind", ""),
+                        command = obj.optString("command", ""),
+                        cwd = obj.optString("cwd", ""),
+                        output = obj.optString("output", ""),
+                        diffText = obj.optString("diff_text", "")
+                    )
+                    AgentEvent.Step(step)
+                }
+                "plan" -> {
+                    val arr = obj.optJSONArray("entries")
+                    if (arr != null) {
+                        val items = buildList {
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                val lbl = o.optString("label").trim()
+                                if (lbl.isEmpty()) continue
+                                val st = o.optString("status", "pending").lowercase()
                                 add(
-                                    ApprovalOption(
-                                        optionId = oid,
-                                        name = o.optString("name", oid),
-                                        kind = o.optString("kind", "")
+                                    com.codegram.android.data.TaskChecklistItem(
+                                        id = "acp-plan-$i",
+                                        label = lbl,
+                                        done = st == "completed" || st == "done",
+                                        active = st == "in_progress" || st == "running"
                                     )
                                 )
                             }
                         }
-                    }
-                } else emptyList()
-                _events.emit(
+                        AgentEvent.PlanUpdate(items)
+                    } else null
+                }
+                "diff" -> AgentEvent.Diff(
+                    FileDiff(
+                        file = obj.optString("file"),
+                        added = obj.optInt("added", 0),
+                        removed = obj.optInt("removed", 0),
+                        hunk = obj.optString("hunk")
+                    )
+                )
+                "approval_request" -> {
+                    val optsArr = obj.optJSONArray("options")
+                    val parsedOpts = if (optsArr != null) {
+                        buildList {
+                            for (i in 0 until optsArr.length()) {
+                                val o = optsArr.optJSONObject(i) ?: continue
+                                val oid = o.optString("option_id")
+                                if (oid.isNotBlank()) {
+                                    add(
+                                        ApprovalOption(
+                                            optionId = oid,
+                                            name = o.optString("name", oid),
+                                            kind = o.optString("kind", "")
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    } else emptyList()
                     AgentEvent.Approval(
                         requestId = obj.optString("request_id"),
                         command = obj.optString("command"),
@@ -247,64 +320,42 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                         toolName = obj.optString("tool_name", ""),
                         options = parsedOpts
                     )
-                )
-            }
-            "diagnostics" -> {
-                _events.emit(
-                    AgentEvent.Diagnostics(
-                        requestId = obj.optString("request_id"),
-                        text = obj.optString("text", "")
-                    )
-                )
-            }
-            "done" -> {
-                _events.emit(
-                    AgentEvent.Done(
-                        turnId = obj.optString("turn_id"),
-                        shadowGitRef = obj.optString("shadow_git_ref")
-                    )
-                )
-            }
-            "session_id" -> {
-                val sid = obj.optString("session_id")
-                val cliSid = obj.optString("cli_session_id")
-                val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
-                if (sid.isNotBlank() && cliSid.isNotBlank()) {
-                    _events.emit(AgentEvent.SessionId(sid, cliSid, aid))
                 }
-            }
-            "stopped" -> {
-                _events.emit(
-                    AgentEvent.Stopped(
-                        sessionId = obj.optString("session_id"),
-                        killed = obj.optBoolean("killed", false)
-                    )
+                "diagnostics" -> AgentEvent.Diagnostics(
+                    requestId = obj.optString("request_id"),
+                    text = obj.optString("text", "")
                 )
-            }
-            "undo_result" -> {
-                _events.emit(
-                    AgentEvent.UndoResult(
-                        ok = obj.optBoolean("ok", false),
-                        message = obj.optString("message", "")
-                    )
+                "done" -> AgentEvent.Done(
+                    turnId = obj.optString("turn_id"),
+                    shadowGitRef = obj.optString("shadow_git_ref")
                 )
-            }
-            "models" -> {
-                val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
-                val arr = obj.optJSONArray("models")
-                val parsed = if (arr != null) AgentModelDiscoveryParser.parseModelsFromJsonArray(arr) else emptyList()
-                _events.emit(
+                "session_id" -> {
+                    val sid = obj.optString("session_id")
+                    val cliSid = obj.optString("cli_session_id")
+                    val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
+                    if (sid.isNotBlank() && cliSid.isNotBlank()) AgentEvent.SessionId(sid, cliSid, aid) else null
+                }
+                "stopped" -> AgentEvent.Stopped(
+                    sessionId = obj.optString("session_id"),
+                    killed = obj.optBoolean("killed", false)
+                )
+                "undo_result" -> AgentEvent.UndoResult(
+                    ok = obj.optBoolean("ok", false),
+                    message = obj.optString("message", "")
+                )
+                "models" -> {
+                    val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
+                    val arr = obj.optJSONArray("models")
+                    val parsed = if (arr != null) AgentModelDiscoveryParser.parseModelsFromJsonArray(arr) else emptyList()
                     AgentEvent.ModelsDiscovered(
                         agentId = aid,
                         models = parsed,
                         source = obj.optString("source", ""),
                         error = obj.optString("error", "")
                     )
-                )
-            }
-            "usage" -> {
-                val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
-                _events.emit(
+                }
+                "usage" -> {
+                    val aid = AgentId.fromId(obj.optString("agent_id", "agy"))
                     AgentEvent.Usage(
                         agentId = aid,
                         modelId = obj.optString("model_id", "default"),
@@ -315,12 +366,10 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                         quotaLabel = obj.optString("quota_label", ""),
                         estimated = obj.optBoolean("estimated", true)
                     )
-                )
-            }
-            "mcp_probe" -> {
-                val toolsArr = obj.optJSONArray("tools")
-                val toolsList = if (toolsArr != null) List(toolsArr.length()) { i -> toolsArr.optString(i) }.filter { it.isNotBlank() } else emptyList()
-                _events.emit(
+                }
+                "mcp_probe" -> {
+                    val toolsArr = obj.optJSONArray("tools")
+                    val toolsList = if (toolsArr != null) List(toolsArr.length()) { i -> toolsArr.optString(i) }.filter { it.isNotBlank() } else emptyList()
                     AgentEvent.McpProbeResult(
                         requestId = obj.optString("request_id"),
                         name = obj.optString("name"),
@@ -328,10 +377,9 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                         tools = toolsList,
                         message = obj.optString("message", "")
                     )
-                )
-            }
-            "error" -> {
-                _events.emit(AgentEvent.Error(obj.optString("message", "Unknown agent error")))
+                }
+                "error" -> AgentEvent.Error(obj.optString("message", "Unknown agent error"))
+                else -> null
             }
         }
     }

@@ -65,9 +65,17 @@ object ChatDisplayGuards {
         if (steps.isEmpty()) return false
         return steps.any { step ->
             val l = step.label.trim()
-            !(l.startsWith("Completed agy") ||
+            val isThinkingStep = step.kind == "thinking" || l.equals("Thinking", ignoreCase = true)
+            !isThinkingStep && !(l.startsWith("Completed agy") ||
                 l.startsWith("Running agy "))
         }
+    }
+
+    /** Strictly single unified card per assistant turn (never duplicate Thinking + Activity cards). */
+    fun shouldShowUnifiedReasoningCard(message: ChatMessage, isStreaming: Boolean): Boolean {
+        val hasThoughts = com.codegram.android.data.TurnActivityFormatter.effectiveThoughts(message).isNotBlank()
+        val hasRealTools = shouldShowActivityCard(message.toolSteps)
+        return hasThoughts || hasRealTools || (isStreaming && message.content.isBlank())
     }
 
     fun shouldShowUndoButton(message: ChatMessage): Boolean {
