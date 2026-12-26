@@ -323,21 +323,7 @@ fun FullTerminalScreen(
                 )
             }
 
-            // Centered Chat | Terminal toggle pill (Terminal active)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                ChatTerminalTogglePill(
-                    isTerminalActive = true,
-                    onSelectChat = onSwitchToChat,
-                    onSelectTerminal = {}
-                )
-            }
-
-            // Scrollable Extra-Keys Bar with sticky CTRL / ALT
+            // Extra-Keys Bar with sticky CTRL / ALT (1-tap Back to Chat is in the top bar)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

@@ -1,0 +1,633 @@
+package com.codegram.android.ui.chat
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.codegram.android.R
+import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.FileDiff
+import com.codegram.android.data.ToolStep
+import com.codegram.android.ui.components.CodeGramSvgIcon
+import com.codegram.android.ui.components.pressScaleAnimation
+import com.codegram.android.ui.theme.CodeGramThemeTokens
+import kotlinx.coroutines.delay
+
+/**
+ * Pure display visibility guards keeping plain conversational replies spotless.
+ */
+object ChatDisplayGuards {
+    fun shouldShowActivityCard(steps: List<ToolStep>): Boolean {
+        if (steps.isEmpty()) return false
+        return steps.any { step ->
+            val l = step.label.trim()
+            !(l.startsWith("Completed agy") ||
+                l.startsWith("Completed claude") ||
+                l.startsWith("Completed opencode") ||
+                l.startsWith("Running agy ") ||
+                l.startsWith("Running claude ") ||
+                l.startsWith("Running opencode "))
+        }
+    }
+
+    fun shouldShowUndoButton(message: ChatMessage): Boolean {
+        return message.hasFileChanges && message.shadowGitRef.isNotBlank()
+    }
+
+    fun undoLabel(changedFileCount: Int): String {
+        return if (changedFileCount == 1) "Undo (1 file)" else "Undo ($changedFileCount files)"
+    }
+}
+
+sealed interface MarkdownBlock {
+    data class Heading(val level: Int, val text: String) : MarkdownBlock
+    data class CodeBlock(val language: String, val code: String) : MarkdownBlock
+    data class Blockquote(val text: String) : MarkdownBlock
+    data class BulletItem(val text: String, val indentLevel: Int = 0) : MarkdownBlock
+    data class NumberedItem(val number: String, val text: String) : MarkdownBlock
+    data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
+    data class Paragraph(val text: String) : MarkdownBlock
+}
+
+enum class DiffLineKind { ADDED, REMOVED, CONTEXT }
+data class ParsedDiffLine(val kind: DiffLineKind, val text: String)
+
+object MarkdownParser {
+    private val filePathRegex = Regex(
+        """(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:kt|java|py|js|jsx|ts|tsx|json|xml|yml|yaml|md|sh|kts|gradle|toml|rs|go|c|cpp|h|css|html|sql|txt)|[A-Za-z0-9_-]+\.(?:kt|java|py|js|ts|json|xml|yml|yaml|md|sh|kts|gradle|toml|txt))(?![A-Za-z0-9_/-])"""
+    )
+
+    fun parseBlocks(raw: String): List<MarkdownBlock> {
+        if (raw.isBlank()) return emptyList()
+        val lines = raw.replace("\r\n", "\n").split("\n")
+        val blocks = mutableListOf<MarkdownBlock>()
+        var i = 0
+
+        while (i < lines.size) {
+            val line = lines[i]
+            val trimmed = line.trim()
+
+            if (trimmed.startsWith("```")) {
+                val lang = trimmed.removePrefix("```").trim().ifBlank { "text" }
+                val codeLines = mutableListOf<String>()
+                i++
+                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                    codeLines += lines[i]
+                    i++
+                }
+                if (i < lines.size) i++
+                blocks += MarkdownBlock.CodeBlock(lang, codeLines.joinToString("\n"))
+                continue
+            }
+
+            if (trimmed.isEmpty()) {
+                i++
+                continue
+            }
+
+            // Markdown table detection
+            if (trimmed.startsWith("|") && i + 1 < lines.size && lines[i + 1].trim().matches(Regex("""^\|?[\s:|-]+\|[\s:|-]*$"""))) {
+                val headers = splitTableRow(trimmed)
+                i += 2
+                val rows = mutableListOf<List<String>>()
+                while (i < lines.size && lines[i].trim().startsWith("|")) {
+                    rows += splitTableRow(lines[i].trim())
+                    i++
+                }
+                blocks += MarkdownBlock.TableBlock(headers, rows)
+                continue
+            }
+
+            // Headings H1-H3
+            when {
+                trimmed.startsWith("### ") -> {
+                    blocks += MarkdownBlock.Heading(3, trimmed.removePrefix("### ").trim())
+                    i++; continue
+                }
+                trimmed.startsWith("## ") -> {
+                    blocks += MarkdownBlock.Heading(2, trimmed.removePrefix("## ").trim())
+                    i++; continue
+                }
+                trimmed.startsWith("# ") -> {
+                    blocks += MarkdownBlock.Heading(1, trimmed.removePrefix("# ").trim())
+                    i++; continue
+                }
+            }
+
+            // Blockquotes
+            if (trimmed.startsWith(">")) {
+                val quoteLines = mutableListOf<String>()
+                while (i < lines.size && lines[i].trim().startsWith(">")) {
+                    quoteLines += lines[i].trim().removePrefix(">").trim()
+                    i++
+                }
+                blocks += MarkdownBlock.Blockquote(quoteLines.joinToString("\n"))
+                continue
+            }
+
+            // Bullets (supports nesting)
+            val bulletMatch = Regex("""^(\s*)[-*]\s+(.+)$""").find(line)
+            if (bulletMatch != null) {
+                val indent = (bulletMatch.groupValues[1].length / 2).coerceAtMost(3)
+                blocks += MarkdownBlock.BulletItem(bulletMatch.groupValues[2].trim(), indent)
+                i++; continue
+            }
+
+            // Numbered list
+            val numMatch = Regex("""^\s*(\d+)\.\s+(.+)$""").find(line)
+            if (numMatch != null) {
+                blocks += MarkdownBlock.NumberedItem(numMatch.groupValues[1], numMatch.groupValues[2].trim())
+                i++; continue
+            }
+
+            // Paragraph
+            val para = mutableListOf<String>()
+            while (i < lines.size) {
+                val ln = lines[i]
+                val t = ln.trim()
+                if (t.isEmpty() || t.startsWith("```") || t.startsWith("# ") ||
+                    t.startsWith("## ") || t.startsWith("### ") || t.startsWith(">") ||
+                    Regex("""^(\s*)[-*]\s+""").containsMatchIn(ln) ||
+                    Regex("""^\s*\d+\.\s+""").containsMatchIn(ln)
+                ) break
+                para += t
+                i++
+            }
+            if (para.isNotEmpty()) {
+                blocks += MarkdownBlock.Paragraph(para.joinToString("\n"))
+            } else {
+                i++
+            }
+        }
+        return blocks
+    }
+
+    fun extractCodeOnly(raw: String): String {
+        return parseBlocks(raw)
+            .filterIsInstance<MarkdownBlock.CodeBlock>()
+            .joinToString("\n\n") { it.code }
+    }
+
+    fun extractFilePaths(text: String, diffs: List<FileDiff>): List<String> {
+        val found = linkedSetOf<String>()
+        diffs.forEach { if (it.file.isNotBlank()) found += it.file }
+        filePathRegex.findAll(text).forEach { match ->
+            val p = match.groupValues[1]
+            if (!p.startsWith("http") && !p.contains("..")) {
+                found += p
+            }
+        }
+        return found.toList().take(8)
+    }
+
+    fun parseDiffLines(hunk: String): List<ParsedDiffLine> {
+        return hunk.lines()
+            .filterNot { it.startsWith("---") || it.startsWith("+++") || it.startsWith("@@") || it.isEmpty() }
+            .map { line ->
+                when {
+                    line.startsWith("+") -> ParsedDiffLine(DiffLineKind.ADDED, line)
+                    line.startsWith("-") -> ParsedDiffLine(DiffLineKind.REMOVED, line)
+                    else -> ParsedDiffLine(DiffLineKind.CONTEXT, line)
+                }
+            }
+    }
+
+    private fun splitTableRow(row: String): List<String> {
+        return row.trim().trim('|').split('|').map { it.trim() }
+    }
+}
+
+object SyntaxHighlighter {
+    private val keywords = setOf(
+        "fun", "val", "var", "class", "object", "interface", "enum", "data", "sealed",
+        "if", "else", "when", "for", "while", "return", "import", "package", "try", "catch",
+        "finally", "throw", "true", "false", "null", "override", "private", "public", "internal",
+        "suspend", "def", "from", "async", "await", "const", "let", "function", "export",
+        "type", "struct", "fn", "pub", "mut", "impl", "SELECT", "FROM", "WHERE", "CREATE",
+        "TABLE", "INSERT", "UPDATE", "DELETE", "echo", "fi", "then", "done", "do", "set"
+    )
+    private val tokenRegex = Regex(
+        """(//[^\n]*|#[^\n]*)|("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')|\b([0-9]+(?:\.[0-9]+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b"""
+    )
+
+    fun highlight(code: String, language: String, isDark: Boolean): AnnotatedString {
+        val defaultColor = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1F2937)
+        val kwColor = if (isDark) Color(0xFF7AA2F7) else Color(0xFF1D4ED8)
+        val strColor = if (isDark) Color(0xFF9ECE6A) else Color(0xFF15803D)
+        val commentColor = if (isDark) Color(0xFF6B7280) else Color(0xFF6B7280)
+        val numColor = if (isDark) Color(0xFFE0AF68) else Color(0xFFB45309)
+        val typeColor = if (isDark) Color(0xFF7DCFFF) else Color(0xFF0369A1)
+
+        return buildAnnotatedString {
+            var cursor = 0
+            for (match in tokenRegex.findAll(code)) {
+                val start = match.range.first
+                if (start > cursor) {
+                    val seg = code.substring(cursor, start)
+                    val s = length
+                    append(seg)
+                    addStyle(SpanStyle(color = defaultColor), s, length)
+                }
+                val comment = match.groups[1]?.value
+                val str = match.groups[2]?.value
+                val num = match.groups[3]?.value
+                val ident = match.groups[4]?.value
+                val s = length
+                val text = match.value
+                append(text)
+                val color = when {
+                    comment != null -> if (comment.startsWith("#") && language.equals("kotlin", true)) defaultColor else commentColor
+                    str != null -> strColor
+                    num != null -> numColor
+                    ident != null && ident in keywords -> kwColor
+                    ident != null && ident.first().isUpperCase() && ident.length > 1 -> typeColor
+                    else -> defaultColor
+                }
+                addStyle(
+                    SpanStyle(
+                        color = color,
+                        fontWeight = if (ident != null && ident in keywords) FontWeight.Medium else FontWeight.Normal
+                    ),
+                    s,
+                    length
+                )
+                cursor = match.range.last + 1
+            }
+            if (cursor < code.length) {
+                val s = length
+                append(code.substring(cursor))
+                addStyle(SpanStyle(color = defaultColor), s, length)
+            }
+        }
+    }
+}
+
+@Composable
+fun ThinkingPill() {
+    val c = CodeGramThemeTokens.colors
+    val infinite = rememberInfiniteTransition(label = "thinkingDots")
+    val dot1 by infinite.animateFloat(0.3f, 1f, infiniteRepeatable(tween(550), RepeatMode.Reverse), label = "d1")
+    val dot2 by infinite.animateFloat(0.3f, 1f, infiniteRepeatable(tween(550, delayMillis = 150), RepeatMode.Reverse), label = "d2")
+    val dot3 by infinite.animateFloat(0.3f, 1f, infiniteRepeatable(tween(550, delayMillis = 300), RepeatMode.Reverse), label = "d3")
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = c.card,
+        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = "Thinking",
+                color = c.accent,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Box(Modifier.size(5.dp).alpha(dot1).clip(CircleShape).background(c.accent))
+            Box(Modifier.size(5.dp).alpha(dot2).clip(CircleShape).background(c.accent))
+            Box(Modifier.size(5.dp).alpha(dot3).clip(CircleShape).background(c.accent))
+        }
+    }
+}
+
+@Composable
+fun RichMarkdownView(
+    text: String,
+    isStreaming: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    val blocks = remember(text) { MarkdownParser.parseBlocks(text) }
+    val primaryColor = if (c.isDark) Color(0xFFECEFF4) else Color(0xFF1F1F1F)
+    val secondaryColor = if (c.isDark) Color(0xFF9BA3B4) else Color(0xFF5F6368)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        blocks.forEach { block ->
+            when (block) {
+                is MarkdownBlock.Heading -> {
+                    val size = when (block.level) {
+                        1 -> 20.sp
+                        2 -> 17.5.sp
+                        else -> 16.sp
+                    }
+                    Text(
+                        text = buildInlineStyled(block.text, c.isDark, primaryColor),
+                        fontSize = size,
+                        lineHeight = size * 1.32f,
+                        fontWeight = FontWeight.SemiBold,
+                        color = primaryColor
+                    )
+                }
+                is MarkdownBlock.CodeBlock -> {
+                    FencedCodeBlockCard(language = block.language, code = block.code)
+                }
+                is MarkdownBlock.Blockquote -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.card.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                            .padding(vertical = 8.dp, horizontal = 10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(22.dp)
+                                .background(c.accent, RoundedCornerShape(2.dp))
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = buildInlineStyled(block.text, c.isDark, secondaryColor),
+                            fontSize = 14.5.sp,
+                            lineHeight = 21.sp,
+                            color = secondaryColor
+                        )
+                    }
+                }
+                is MarkdownBlock.BulletItem -> {
+                    Row(
+                        modifier = Modifier.padding(start = (block.indentLevel * 14 + 4).dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = "-",
+                            color = c.accent,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        Text(
+                            text = buildInlineStyled(block.text, c.isDark, primaryColor),
+                            fontSize = 15.5.sp,
+                            lineHeight = 23.sp,
+                            color = primaryColor
+                        )
+                    }
+                }
+                is MarkdownBlock.NumberedItem -> {
+                    Row(
+                        modifier = Modifier.padding(start = 4.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = "${block.number}.",
+                            color = c.accent,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        Text(
+                            text = buildInlineStyled(block.text, c.isDark, primaryColor),
+                            fontSize = 15.5.sp,
+                            lineHeight = 23.sp,
+                            color = primaryColor
+                        )
+                    }
+                }
+                is MarkdownBlock.TableBlock -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                            .horizontalScroll(rememberScrollState())
+                            .background(Color(0xFF0D1017))
+                    ) {
+                        Row(modifier = Modifier.background(Color(0xFF141925))) {
+                            block.headers.forEach { header ->
+                                Text(
+                                    text = header,
+                                    color = primaryColor,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(120.dp)
+                                )
+                            }
+                        }
+                        block.rows.forEach { row ->
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.6f)))
+                            Row {
+                                row.forEach { cell ->
+                                    Text(
+                                        text = cell,
+                                        color = secondaryColor,
+                                        fontSize = 12.5.sp,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(120.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                is MarkdownBlock.Paragraph -> {
+                    Text(
+                        text = buildInlineStyled(block.text, c.isDark, primaryColor),
+                        fontSize = 15.5.sp,
+                        lineHeight = 23.sp,
+                        color = primaryColor
+                    )
+                }
+            }
+        }
+        if (isStreaming && text.isNotEmpty()) {
+            val infinite = rememberInfiniteTransition(label = "streamCursor")
+            val cursorAlpha by infinite.animateFloat(
+                initialValue = 0.15f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(450), RepeatMode.Reverse),
+                label = "cursorAlpha"
+            )
+            Box(
+                modifier = Modifier
+                    .size(width = 8.dp, height = 16.dp)
+                    .alpha(cursorAlpha)
+                    .background(c.accent, RoundedCornerShape(2.dp))
+            )
+        }
+    }
+}
+
+@Composable
+private fun FencedCodeBlockCard(language: String, code: String) {
+    val c = CodeGramThemeTokens.colors
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_500L)
+            copied = false
+        }
+    }
+
+    val highlighted = remember(code, language, c.isDark) {
+        SyntaxHighlighter.highlight(code, language, c.isDark)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (c.isDark) Color(0xFF0D1017) else Color(0xFFF6F8FA),
+        border = BorderStroke(1.dp, if (c.isDark) Color(0xFF1F2636) else c.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (c.isDark) Color(0xFF141925) else Color(0xFFEBEEF3))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = language.uppercase(),
+                    color = if (c.isDark) Color(0xFF9BA3B4) else Color(0xFF5F6368),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.6.sp
+                )
+                AnimatedContent(
+                    targetState = copied,
+                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                    label = "copyCodeMorph"
+                ) { isCopied ->
+                    Row(
+                        modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.92f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                clipboard.setText(AnnotatedString(code))
+                                copied = true
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CodeGramSvgIcon(
+                            resId = if (isCopied) R.drawable.ic_check else R.drawable.ic_copy,
+                            contentDescription = "Copy code",
+                            size = 14.dp,
+                            tint = if (isCopied) c.success else c.textMuted
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isCopied) "Copied" else "Copy",
+                            color = if (isCopied) c.success else c.textMuted,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(if (c.isDark) Color(0xFF1F2636) else c.border)
+            )
+            Text(
+                text = highlighted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+            )
+        }
+    }
+}
+
+private fun buildInlineStyled(text: String, isDark: Boolean, defaultColor: Color): AnnotatedString {
+    val inlineCodeBg = if (isDark) Color(0xFF1B2130) else Color(0xFFE8EEF7)
+    val inlineCodeFg = if (isDark) Color(0xFFA5D6FF) else Color(0xFF0A4DA2)
+    val regex = Regex("""(`[^`\n]+`|\*\*[^*\n]+\*\*)""")
+
+    return buildAnnotatedString {
+        var cursor = 0
+        for (match in regex.findAll(text)) {
+            if (match.range.first > cursor) {
+                val s = length
+                append(text.substring(cursor, match.range.first))
+                addStyle(SpanStyle(color = defaultColor), s, length)
+            }
+            val token = match.value
+            if (token.startsWith("`")) {
+                val inner = token.removeSurrounding("`")
+                val s = length
+                append(" $inner ")
+                addStyle(
+                    SpanStyle(
+                        color = inlineCodeFg,
+                        background = inlineCodeBg,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.5.sp
+                    ),
+                    s,
+                    length
+                )
+            } else if (token.startsWith("**")) {
+                val inner = token.removeSurrounding("**")
+                val s = length
+                append(inner)
+                addStyle(SpanStyle(color = defaultColor, fontWeight = FontWeight.SemiBold), s, length)
+            }
+            cursor = match.range.last + 1
+        }
+        if (cursor < text.length) {
+            val s = length
+            append(text.substring(cursor))
+            addStyle(SpanStyle(color = defaultColor), s, length)
+        }
+    }
+}

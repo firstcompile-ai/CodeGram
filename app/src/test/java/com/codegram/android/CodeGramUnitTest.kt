@@ -3,10 +3,18 @@ package com.codegram.android
 import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.FileDiff
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TelemetryMode
+import com.codegram.android.data.ToolStep
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.runtime.BaseLinuxInstaller
+import com.codegram.android.ui.chat.ChatDisplayGuards
+import com.codegram.android.ui.chat.DiffLineKind
+import com.codegram.android.ui.chat.MarkdownBlock
+import com.codegram.android.ui.chat.MarkdownParser
 import com.codegram.android.ui.components.AsyncButtonState
 import com.codegram.android.ui.components.BackgroundBannerState
 import com.codegram.android.ui.components.VerifyButtonStateMachine
@@ -182,6 +190,84 @@ class CodeGramUnitTest {
         assertTrue(readyBanner.visible)
         assertTrue(readyBanner.isReadyFlash)
         assertEquals("Runtime ready", readyBanner.title)
+    }
+
+    @Test
+    fun chatDisplayGuards_hideActivityCardAndUndoOnPlainChat() {
+        val plainMsg = ChatMessage(
+            id = "m1",
+            conversationId = "c1",
+            role = "assistant",
+            content = "Hi! How can I help you today?",
+            toolSteps = listOf(
+                ToolStep(id = "s1", label = "Completed agy", status = StepStatus.DONE, exitCode = 0)
+            ),
+            diffs = emptyList(),
+            shadowGitRef = "abc123"
+        )
+        assertFalse(ChatDisplayGuards.shouldShowActivityCard(emptyList()))
+        assertFalse(ChatDisplayGuards.shouldShowActivityCard(plainMsg.toolSteps))
+        assertFalse(ChatDisplayGuards.shouldShowUndoButton(plainMsg))
+
+        val editMsg = plainMsg.copy(
+            toolSteps = listOf(ToolStep(id = "s2", label = "Editing App.kt", status = StepStatus.DONE)),
+            diffs = listOf(
+                FileDiff("app/Main.kt", 3, 1, "+line1\n-old\n context"),
+                FileDiff("app/Helper.kt", 5, 0, "+helper")
+            ),
+            shadowGitRef = "def456"
+        )
+        assertTrue(ChatDisplayGuards.shouldShowActivityCard(editMsg.toolSteps))
+        assertTrue(ChatDisplayGuards.shouldShowUndoButton(editMsg))
+        assertEquals("Undo (2 files)", ChatDisplayGuards.undoLabel(editMsg.changedFileCount))
+        assertEquals("Undo (1 file)", ChatDisplayGuards.undoLabel(1))
+    }
+
+    @Test
+    fun markdownParser_parsesBlocksCodeDiffsAndFilePaths() {
+        val sample = """
+            # Architecture
+            Updated `MainActivity.kt` and `app/build.gradle.kts`.
+
+            ```kotlin
+            fun greet() = "hello"
+            ```
+
+            | File | Status |
+            | --- | --- |
+            | Main.kt | Done |
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parseBlocks(sample)
+        assertTrue(blocks.any { it is MarkdownBlock.Heading && it.level == 1 })
+        assertTrue(blocks.any { it is MarkdownBlock.CodeBlock && it.language == "kotlin" })
+        assertTrue(blocks.any { it is MarkdownBlock.TableBlock && it.headers.size == 2 })
+
+        assertEquals("""fun greet() = "hello"""", MarkdownParser.extractCodeOnly(sample))
+
+        val files = MarkdownParser.extractFilePaths(sample, listOf(FileDiff("scripts/check.py", 1, 0, "")))
+        assertTrue(files.contains("scripts/check.py"))
+        assertTrue(files.contains("MainActivity.kt"))
+        assertTrue(files.contains("app/build.gradle.kts"))
+
+        val diffLines = MarkdownParser.parseDiffLines("--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-old\n+new\n same")
+        assertEquals(3, diffLines.size)
+        assertEquals(DiffLineKind.REMOVED, diffLines[0].kind)
+        assertEquals(DiffLineKind.ADDED, diffLines[1].kind)
+        assertEquals(DiffLineKind.CONTEXT, diffLines[2].kind)
+    }
+
+    @Test
+    fun chatScreen_removesTogglePillAndDrawerContainsTerminal() {
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertFalse(
+            "ChatScreen must not render ChatTerminalTogglePill",
+            chatSrc.contains("ChatTerminalTogglePill")
+        )
+        val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
+        assertTrue(drawerSrc.contains("AppScreen.TERMINAL"))
+        assertTrue(drawerSrc.contains("activeTerminalCount"))
+        assertTrue(drawerSrc.contains("Project Folder"))
     }
 
     private fun resolveSource(relJavaPath: String): File {

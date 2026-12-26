@@ -47,6 +47,9 @@ import com.codegram.android.data.AppScreen
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.ChatScreen
+import com.codegram.android.ui.chat.CodePreviewBottomSheet
+import com.codegram.android.ui.chat.MessageActionsBottomSheet
+import com.codegram.android.ui.chat.ProjectFolderPickerSheet
 import com.codegram.android.ui.drawer.NavigationDrawerContent
 import com.codegram.android.ui.onboarding.AgentPickerScreen
 import com.codegram.android.ui.onboarding.AgentSignInScreen
@@ -274,6 +277,8 @@ class MainActivity : ComponentActivity() {
                                     conversations = state.conversations,
                                     installedCount = state.installedAgents.size,
                                     activeAgentId = state.activeAgentId,
+                                    activeTerminalCount = state.terminalTabs.size,
+                                    workspaceFolderName = state.workspacePath.trimEnd('/').substringAfterLast('/').ifBlank { "workspace" },
                                     onSearchChange = { viewModel.updateSearchQuery(it) },
                                     onNewChat = {
                                         scope.launch { drawerState.close() }
@@ -282,6 +287,10 @@ class MainActivity : ComponentActivity() {
                                     onOpenConversation = { conv ->
                                         scope.launch { drawerState.close() }
                                         viewModel.openConversation(conv)
+                                    },
+                                    onOpenFolderPicker = {
+                                        scope.launch { drawerState.close() }
+                                        viewModel.openFolderPicker()
                                     },
                                     onNavigate = { target ->
                                         scope.launch { drawerState.close() }
@@ -303,18 +312,23 @@ class MainActivity : ComponentActivity() {
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
                                 statusToast = state.statusToast,
+                                workspacePath = state.workspacePath,
+                                prefillPrompt = state.prefillPrompt,
                                 bannerState = bannerState,
                                 setupProgress = state.setupProgress,
                                 bannerExpanded = state.bannerExpanded,
+                                onPrefillConsumed = { viewModel.clearPrefillPrompt() },
                                 onToggleBanner = { viewModel.toggleBannerExpanded() },
                                 onOpenSetupDetails = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) },
                                 onRetrySetup = { viewModel.startBaseLinuxSetup(resetFirst = false) },
+                                onOpenFolderPicker = { viewModel.openFolderPicker() },
+                                onOpenFilePreview = { viewModel.openFilePreview(it) },
+                                onMessageLongPress = { viewModel.openMessageMenu(it) },
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onNewChat = { viewModel.startNewChat() },
                                 onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                                 onSwitchAgent = { viewModel.selectActiveAgent(it) },
                                 onOpenAgentsManager = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) },
-                                onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                                 onAttachImage = {
                                     runCatching {
                                         imagePickerLauncher.launch(
@@ -339,6 +353,44 @@ class MainActivity : ComponentActivity() {
                                 onAllowOnce = { viewModel.respondToApproval("allow_once") },
                                 onAllowSession = { viewModel.respondToApproval("allow_session") },
                                 onDeny = { viewModel.respondToApproval("deny") }
+                            )
+                        }
+
+                        if (state.showFolderPicker) {
+                            ProjectFolderPickerSheet(
+                                currentPath = state.workspacePath,
+                                folders = state.workspaceFolders,
+                                onSelectFolder = { viewModel.selectWorkspaceFolder(it) },
+                                onCreateFolder = { viewModel.createWorkspaceFolder(it) },
+                                onDismiss = { viewModel.closeFolderPicker() }
+                            )
+                        }
+
+                        if (state.previewFilePath != null && state.previewFileContent != null) {
+                            CodePreviewBottomSheet(
+                                filePath = state.previewFilePath!!,
+                                content = state.previewFileContent!!,
+                                onDismiss = { viewModel.closeFilePreview() }
+                            )
+                        }
+
+                        state.actionMenuMessage?.let { targetMsg ->
+                            MessageActionsBottomSheet(
+                                message = targetMsg,
+                                onDismiss = { viewModel.closeMessageMenu() },
+                                onCopyFull = {
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Message", targetMsg.content))
+                                    viewModel.showToast("Message copied")
+                                },
+                                onCopyCodeOnly = { code ->
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Code", code))
+                                    viewModel.showToast("Code copied")
+                                },
+                                onEditAndResend = { prompt ->
+                                    viewModel.prefillComposer(prompt)
+                                }
                             )
                         }
                     }

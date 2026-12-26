@@ -80,7 +80,13 @@ data class MainUiState(
     val repairReport: RepairReport? = null,
     val isRepairRunning: Boolean = false,
     val statusToast: String? = null,
-    val githubRepoSlug: String = ""
+    val githubRepoSlug: String = "",
+    val workspaceFolders: List<String> = listOf("/root/workspace"),
+    val showFolderPicker: Boolean = false,
+    val previewFilePath: String? = null,
+    val previewFileContent: String? = null,
+    val actionMenuMessage: ChatMessage? = null,
+    val prefillPrompt: String? = null
 )
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
@@ -769,6 +775,90 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun saveGithubRepoSlug(slug: String) {
         settings.githubRepoSlug = slug.trim()
         _uiState.update { it.copy(githubRepoSlug = slug.trim(), statusToast = "Repository saved.") }
+    }
+
+    // --- Phase 2: Project Folder Switcher, File Preview & Long-Press Menu ---
+
+    fun openFolderPicker() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val baseDir = launcher.workspaceDir
+            val discovered = mutableListOf("/root/workspace")
+            baseDir.listFiles()
+                ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { discovered += "/root/workspace/${it.name}" }
+            _uiState.update { it.copy(workspaceFolders = discovered, showFolderPicker = true) }
+        }
+    }
+
+    fun closeFolderPicker() {
+        _uiState.update { it.copy(showFolderPicker = false) }
+    }
+
+    fun selectWorkspaceFolder(guestPath: String) {
+        settings.activeWorkspacePath = guestPath
+        _uiState.update {
+            it.copy(
+                workspacePath = guestPath,
+                showFolderPicker = false,
+                statusToast = "Workspace: $guestPath"
+            )
+        }
+    }
+
+    fun createWorkspaceFolder(rawName: String) {
+        val safe = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_')
+        if (safe.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val hostDir = java.io.File(launcher.workspaceDir, safe)
+            hostDir.mkdirs()
+            val guestPath = "/root/workspace/$safe"
+            settings.activeWorkspacePath = guestPath
+            _uiState.update {
+                it.copy(
+                    workspacePath = guestPath,
+                    showFolderPicker = false,
+                    statusToast = "Created $guestPath"
+                )
+            }
+        }
+    }
+
+    fun openFilePreview(path: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val rel = path.removePrefix("/root/workspace/").removePrefix("./").removePrefix("/")
+            if (rel.contains("..")) return@launch
+            val candidate = java.io.File(launcher.workspaceDir, rel)
+            val rootCanonical = runCatching { launcher.workspaceDir.canonicalPath }.getOrNull() ?: return@launch
+            val fileCanonical = runCatching { candidate.canonicalPath }.getOrNull() ?: return@launch
+            if (!fileCanonical.startsWith(rootCanonical)) return@launch
+            val content = if (candidate.isFile && candidate.canRead()) {
+                runCatching { candidate.readText().take(32_000) }.getOrDefault("Unable to read file.")
+            } else {
+                "File not found in active workspace:\n$rel"
+            }
+            _uiState.update { it.copy(previewFilePath = path, previewFileContent = content) }
+        }
+    }
+
+    fun closeFilePreview() {
+        _uiState.update { it.copy(previewFilePath = null, previewFileContent = null) }
+    }
+
+    fun openMessageMenu(message: ChatMessage) {
+        _uiState.update { it.copy(actionMenuMessage = message) }
+    }
+
+    fun closeMessageMenu() {
+        _uiState.update { it.copy(actionMenuMessage = null) }
+    }
+
+    fun prefillComposer(text: String) {
+        _uiState.update { it.copy(prefillPrompt = text) }
+    }
+
+    fun clearPrefillPrompt() {
+        _uiState.update { it.copy(prefillPrompt = null) }
     }
 
     private fun refreshRuntimeSize() {

@@ -94,7 +94,10 @@ data class ChatMessage(
     val diffs: List<FileDiff> = emptyList(),
     val shadowGitRef: String = "",
     val createdAt: Long = System.currentTimeMillis()
-)
+) {
+    val hasFileChanges: Boolean get() = diffs.isNotEmpty()
+    val changedFileCount: Int get() = diffs.size
+}
 
 data class ApprovalRequest(
     val requestId: String,

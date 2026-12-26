@@ -1,10 +1,13 @@
 package com.codegram.android.ui.chat
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -64,18 +67,18 @@ import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.ToolStep
-import com.codegram.android.data.SetupProgress
 import com.codegram.android.ui.components.BackgroundBannerState
 import com.codegram.android.ui.components.CgMonogramBadge
-import com.codegram.android.ui.components.ChatTerminalTogglePill
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatDurationSec
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     activeAgentId: AgentId,
@@ -84,18 +87,23 @@ fun ChatScreen(
     attachments: List<ChatAttachment>,
     isGenerating: Boolean,
     statusToast: String?,
+    workspacePath: String = "/root/workspace",
+    prefillPrompt: String? = null,
     bannerState: BackgroundBannerState = BackgroundBannerState(),
     setupProgress: SetupProgress = SetupProgress(),
     bannerExpanded: Boolean = false,
+    onPrefillConsumed: () -> Unit = {},
     onToggleBanner: () -> Unit = {},
     onOpenSetupDetails: () -> Unit = {},
     onRetrySetup: () -> Unit = {},
+    onOpenFolderPicker: () -> Unit = {},
+    onOpenFilePreview: (String) -> Unit = {},
+    onMessageLongPress: (ChatMessage) -> Unit = {},
     onOpenDrawer: () -> Unit,
     onNewChat: () -> Unit,
     onOpenSettings: () -> Unit,
     onSwitchAgent: (AgentId) -> Unit,
     onOpenAgentsManager: () -> Unit,
-    onOpenTerminal: () -> Unit,
     onAttachImage: () -> Unit,
     onAttachFile: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -109,6 +117,16 @@ fun ChatScreen(
     var agentMenuExpanded by remember { mutableStateOf(false) }
     var attachMenuExpanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val folderName = remember(workspacePath) {
+        workspacePath.trimEnd('/').substringAfterLast('/').ifBlank { "workspace" }
+    }
+
+    LaunchedEffect(prefillPrompt) {
+        if (!prefillPrompt.isNullOrBlank()) {
+            promptText = prefillPrompt
+            onPrefillConsumed()
+        }
+    }
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
         if (messages.isNotEmpty()) {
@@ -124,7 +142,7 @@ fun ChatScreen(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Top bar matching screen-05.png & screen-06.png
+            // Top bar: Menu | CodeGram <Agent> v | Workspace chip | New Chat | CG
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -143,6 +161,7 @@ fun ChatScreen(
                 Box(modifier = Modifier.weight(1f)) {
                     Row(
                         modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.97f)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable { agentMenuExpanded = true }
                             .padding(horizontal = 6.dp, vertical = 6.dp),
@@ -192,13 +211,7 @@ fun ChatScreen(
                             )
                         }
                         DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "Manage agents...",
-                                    color = c.textMuted,
-                                    fontSize = 13.5.sp
-                                )
-                            },
+                            text = { Text("Manage agents...", color = c.textMuted, fontSize = 13.5.sp) },
                             onClick = {
                                 agentMenuExpanded = false
                                 onOpenAgentsManager()
@@ -207,17 +220,38 @@ fun ChatScreen(
                     }
                 }
 
+                // 1-tap project folder switcher chip
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.chip,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier
+                        .pressScaleAnimation(pressedScale = 0.95f)
+                        .clickable(onClick = onOpenFolderPicker)
+                ) {
+                    Text(
+                        text = folderName,
+                        color = c.textMuted,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .widthIn(max = 88.dp)
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+
                 IconButton(onClick = onNewChat) {
                     CodeGramSvgIcon(
                         resId = R.drawable.ic_new_chat,
                         contentDescription = "New chat",
-                        size = 23.dp,
+                        size = 22.dp,
                         tint = c.textPrimary
                     )
                 }
-                Spacer(modifier = Modifier.width(4.dp))
                 CgMonogramBadge(onClick = onOpenSettings, size = 34.dp)
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
             }
 
             // Slim live In-App Download Progress Banner below top bar
@@ -231,12 +265,12 @@ fun ChatScreen(
             )
 
             if (messages.isEmpty()) {
-                // Main Chat Home matching screen-05.png 1:1
+                // Clean OLED Gemini-style CodeGram empty state + Quick Coding Chips
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 28.dp),
+                        .padding(horizontal = 26.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Spacer(modifier = Modifier.weight(1.05f))
@@ -258,33 +292,35 @@ fun ChatScreen(
                         textAlign = TextAlign.Center
                     )
 
-                    Spacer(modifier = Modifier.weight(0.7f))
+                    Spacer(modifier = Modifier.weight(0.75f))
 
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(20.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        StarterPromptRow(
+                        QuickCodingChip(
                             iconRes = R.drawable.ic_browser_code,
-                            label = "Build a full-stack web app",
-                            onClick = { onSendPrompt("Build a full-stack web app") }
+                            label = "Explain codebase",
+                            onClick = { onSendPrompt("Explain this codebase architecture and entry points") }
                         )
-                        StarterPromptRow(
+                        QuickCodingChip(
                             iconRes = R.drawable.ic_wrench,
-                            label = "Fix Android Gradle build error",
-                            onClick = { onSendPrompt("Fix Android Gradle build error") }
+                            label = "Fix error",
+                            onClick = { onSendPrompt("Help me diagnose and fix the latest build error") }
                         )
-                        StarterPromptRow(
+                        QuickCodingChip(
                             iconRes = R.drawable.ic_git_branch,
-                            label = "Audit and refactor Git repo",
-                            onClick = { onSendPrompt("Audit and refactor Git repo") }
+                            label = "Run tests",
+                            onClick = { onSendPrompt("Run the project tests and summarize any failures") }
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(24.dp))
+                    Spacer(modifier = Modifier.height(18.dp))
                 }
             } else {
-                // Active Coding Chat matching screen-06.png 1:1
+                // Active Coding Chat with rich Markdown, syntax highlighting, strict Undo guard & file chips
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -296,16 +332,21 @@ fun ChatScreen(
                     item { Spacer(modifier = Modifier.height(4.dp)) }
                     items(messages, key = { it.id }) { msg ->
                         if (msg.role == "user") {
-                            UserBubble(text = msg.content)
+                            UserBubble(
+                                text = msg.content,
+                                onLongPress = { onMessageLongPress(msg) }
+                            )
                         } else {
                             AssistantTurnBlock(
                                 message = msg,
                                 isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
-                                onUndo = { onUndo(msg) }
+                                onUndo = { onUndo(msg) },
+                                onOpenFile = onOpenFilePreview,
+                                onLongPress = { onMessageLongPress(msg) }
                             )
                         }
                     }
-                    item { Spacer(modifier = Modifier.height(6.dp)) }
+                    item { Spacer(modifier = Modifier.height(8.dp)) }
                 }
             }
 
@@ -317,6 +358,7 @@ fun ChatScreen(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
                         .padding(bottom = 8.dp)
+                        .pressScaleAnimation()
                         .clickable(onClick = onDismissToast)
                 ) {
                     Text(
@@ -326,20 +368,6 @@ fun ChatScreen(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
                 }
-            }
-
-            // Centered Chat | Terminal toggle pill
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 12.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                ChatTerminalTogglePill(
-                    isTerminalActive = false,
-                    onSelectChat = {},
-                    onSelectTerminal = onOpenTerminal
-                )
             }
 
             // Removable attachment preview chips above composer
@@ -389,7 +417,7 @@ fun ChatScreen(
                 }
             }
 
-            // Floating full-pill composer ("Ask CodeGram")
+            // Floating full-pill composer ("Ask CodeGram") — clean, zero floating toggle above
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -484,38 +512,47 @@ fun ChatScreen(
 }
 
 @Composable
-private fun StarterPromptRow(
+private fun QuickCodingChip(
     iconRes: Int,
     label: String,
     onClick: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    Row(
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = c.card,
+        border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.75f)),
         modifier = Modifier
-            .fillMaxWidth()
-            .pressScaleAnimation(pressedScale = 0.98f)
-            .clip(RoundedCornerShape(12.dp))
+            .pressScaleAnimation(pressedScale = 0.95f)
             .clickable(onClick = onClick)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        CodeGramSvgIcon(
-            resId = iconRes,
-            contentDescription = null,
-            size = 22.dp,
-            tint = c.textPrimary.copy(alpha = 0.85f)
-        )
-        Spacer(modifier = Modifier.width(18.dp))
-        Text(
-            text = label,
-            color = c.textPrimary.copy(alpha = 0.94f),
-            fontSize = 15.5.sp
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CodeGramSvgIcon(
+                resId = iconRes,
+                contentDescription = null,
+                size = 16.dp,
+                tint = c.accent
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = label,
+                color = c.textPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun UserBubble(text: String) {
+private fun UserBubble(
+    text: String,
+    onLongPress: () -> Unit
+) {
     val c = CodeGramThemeTokens.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -524,34 +561,50 @@ private fun UserBubble(text: String) {
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = c.userBubble,
-            modifier = Modifier.widthIn(max = 285.dp)
+            modifier = Modifier
+                .widthIn(max = 290.dp)
+                .combinedClickable(onClick = {}, onLongClick = onLongPress)
         ) {
             Text(
                 text = text,
                 color = c.textPrimary,
                 fontSize = 15.sp,
-                lineHeight = 21.sp,
+                lineHeight = 22.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
             )
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AssistantTurnBlock(
     message: ChatMessage,
     isStreaming: Boolean,
-    onUndo: () -> Unit
+    onUndo: () -> Unit,
+    onOpenFile: (String) -> Unit,
+    onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     val clipboard = LocalClipboardManager.current
     var stepsExpanded by remember { mutableStateOf(true) }
+    val showActivity = remember(message.toolSteps) {
+        ChatDisplayGuards.shouldShowActivityCard(message.toolSteps)
+    }
+    val showUndo = remember(message.diffs, message.shadowGitRef) {
+        ChatDisplayGuards.shouldShowUndoButton(message)
+    }
+    val referencedFiles = remember(message.content, message.diffs) {
+        MarkdownParser.extractFilePaths(message.content, message.diffs)
+    }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (message.toolSteps.isNotEmpty()) {
+        if (showActivity) {
             LiveActivityCard(
                 steps = message.toolSteps,
                 expanded = stepsExpanded,
@@ -559,46 +612,68 @@ private fun AssistantTurnBlock(
             )
         }
 
-        message.diffs.forEach { diff ->
-            InlineDiffCard(diff = diff)
-        }
-
-        if (message.content.isNotBlank()) {
-            Text(
-                text = message.content,
-                color = c.textPrimary,
-                fontSize = 15.sp,
-                lineHeight = 22.sp
-            )
-        } else if (isStreaming && message.toolSteps.isEmpty()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    color = c.accent,
-                    strokeWidth = 2.dp
-                )
-                Text(
-                    text = "Working in workspace...",
-                    color = c.textMuted,
-                    fontSize = 13.5.sp
-                )
+        if (message.hasFileChanges) {
+            message.diffs.forEach { diff ->
+                InlineDiffCard(diff = diff, onOpenFile = { onOpenFile(diff.file) })
             }
         }
 
-        if (!isStreaming && (message.content.isNotBlank() || message.diffs.isNotEmpty())) {
+        if (message.content.isNotBlank()) {
+            RichMarkdownView(text = message.content, isStreaming = isStreaming)
+        } else if (isStreaming && !showActivity) {
+            ThinkingPill()
+        }
+
+        // Tappable file path chips -> In-App Code Preview Viewer
+        if (!isStreaming && referencedFiles.isNotEmpty()) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (message.shadowGitRef.isNotBlank()) {
+                referencedFiles.forEach { path ->
+                    val baseName = path.substringAfterLast('/')
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = c.card,
                         border = BorderStroke(1.dp, c.borderStrong),
-                        modifier = Modifier.pressScaleAnimation().clickable(onClick = onUndo)
+                        modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.94f)
+                            .clickable { onOpenFile(path) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 14.dp, tint = c.accent)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = baseName,
+                                color = c.textPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Action row: minimal copy always; Undo strictly when files were actually modified
+        if (!isStreaming && (message.content.isNotBlank() || message.hasFileChanges)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (showUndo) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = c.card,
+                        border = BorderStroke(1.dp, c.borderStrong),
+                        modifier = Modifier
+                            .pressScaleAnimation()
+                            .clickable(onClick = onUndo)
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -607,14 +682,14 @@ private fun AssistantTurnBlock(
                             CodeGramSvgIcon(
                                 resId = R.drawable.ic_undo,
                                 contentDescription = "Undo",
-                                size = 16.dp,
+                                size = 15.dp,
                                 tint = c.textPrimary
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Undo",
+                                text = ChatDisplayGuards.undoLabel(message.changedFileCount),
                                 color = c.textPrimary,
-                                fontSize = 13.5.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium
                             )
                         }
@@ -622,12 +697,12 @@ private fun AssistantTurnBlock(
                 }
                 IconButton(
                     onClick = { clipboard.setText(AnnotatedString(message.content)) },
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     CodeGramSvgIcon(
                         resId = R.drawable.ic_copy,
                         contentDescription = "Copy response",
-                        size = 18.dp,
+                        size = 16.dp,
                         tint = c.textMuted
                     )
                 }
@@ -729,10 +804,16 @@ private fun LiveActivityCard(
 }
 
 @Composable
-private fun InlineDiffCard(diff: FileDiff) {
+private fun InlineDiffCard(
+    diff: FileDiff,
+    onOpenFile: () -> Unit
+) {
     val c = CodeGramThemeTokens.colors
+    var expanded by remember { mutableStateOf(true) }
+    val diffLines = remember(diff.hunk) { MarkdownParser.parseDiffLines(diff.hunk).take(30) }
+
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         color = c.diffBg,
         border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
         modifier = Modifier.fillMaxWidth()
@@ -742,6 +823,7 @@ private fun InlineDiffCard(diff: FileDiff) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.cardAlt)
+                    .clickable { expanded = !expanded }
                     .padding(horizontal = 12.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -749,16 +831,19 @@ private fun InlineDiffCard(diff: FileDiff) {
                     resId = R.drawable.ic_file_code,
                     contentDescription = null,
                     size = 16.dp,
-                    tint = c.textMuted
+                    tint = c.accent
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = diff.file,
                     color = c.textPrimary,
                     fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(onClick = onOpenFile)
                 )
                 Text(
                     text = "+${diff.added} ",
@@ -773,41 +858,38 @@ private fun InlineDiffCard(diff: FileDiff) {
                     fontFamily = FontFamily.Monospace
                 )
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(c.border)
-            )
-            Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                val lines = diff.hunk.lines()
-                    .filterNot { it.startsWith("---") || it.startsWith("+++") || it.startsWith("@@") }
-                    .take(24)
-                for (line in lines) {
-                    val isAdded = line.startsWith("+")
-                    val isRemoved = line.startsWith("-")
-                    val bg = when {
-                        isAdded -> c.diffAddedBg
-                        isRemoved -> c.diffRemovedBg
-                        else -> Color.Transparent
-                    }
-                    val fg = when {
-                        isAdded -> c.diffAddedText
-                        isRemoved -> c.diffRemovedText
-                        else -> c.textMuted
-                    }
-                    Text(
-                        text = line,
-                        color = fg,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+            AnimatedVisibility(visible = expanded) {
+                Column {
+                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(bg)
-                            .padding(horizontal = 12.dp, vertical = 2.dp)
-                    )
+                            .horizontalScroll(rememberScrollState())
+                            .padding(vertical = 6.dp)
+                    ) {
+                        diffLines.forEach { dLine ->
+                            val bg = when (dLine.kind) {
+                                DiffLineKind.ADDED -> c.diffAddedBg
+                                DiffLineKind.REMOVED -> c.diffRemovedBg
+                                DiffLineKind.CONTEXT -> Color.Transparent
+                            }
+                            val fg = when (dLine.kind) {
+                                DiffLineKind.ADDED -> c.diffAddedText
+                                DiffLineKind.REMOVED -> c.diffRemovedText
+                                DiffLineKind.CONTEXT -> c.textMuted
+                            }
+                            Text(
+                                text = dLine.text,
+                                color = fg,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(bg)
+                                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

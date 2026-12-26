@@ -399,15 +399,7 @@ def execute_chat(msg: dict) -> None:
     shadow = ShadowGit(workspace)
     base_ref = shadow.snapshot(turn_id)
 
-    start_step_id = f"run-{turn_id[:8]}"
     started_at = time.monotonic()
-    emit({
-        "type": "tool_step",
-        "id": start_step_id,
-        "label": f"Running {agent_id} in {os.path.basename(workspace) or 'workspace'}",
-        "status": "running",
-    })
-
     cmd = adapter.build_command(binary, prompt, workspace)
     env = build_agent_env()
     step_tracker: dict[str, float] = {}
@@ -453,14 +445,6 @@ def execute_chat(msg: dict) -> None:
         stderr_thread.join(timeout=2)
 
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
-    emit({
-        "type": "tool_step",
-        "id": start_step_id,
-        "label": f"Completed {agent_id}",
-        "status": "done" if rc == 0 else "error",
-        "duration_ms": elapsed_ms,
-        "exit_code": rc,
-    })
 
     if base_ref:
         diffs = shadow.compute_diffs(base_ref)
@@ -471,7 +455,7 @@ def execute_chat(msg: dict) -> None:
         err_text = "".join(stderr_chunks).strip()
         if err_text:
             emit({"type": "token", "text": "\n" + err_text + "\n"})
-        emit({"type": "error", "message": f"{agent_id} exited with code {rc}."})
+        emit({"type": "error", "message": f"{agent_id} exited with code {rc} ({elapsed_ms}ms)."})
         return
 
     emit({

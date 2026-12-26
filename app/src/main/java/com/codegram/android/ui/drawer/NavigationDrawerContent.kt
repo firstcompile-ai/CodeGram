@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.LocalContentColor
@@ -40,6 +42,7 @@ import com.codegram.android.data.AppScreen
 import com.codegram.android.data.Conversation
 import com.codegram.android.ui.components.CgMonogramBadge
 import com.codegram.android.ui.components.CodeGramSvgIcon
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 @Composable
@@ -48,9 +51,12 @@ fun NavigationDrawerContent(
     conversations: List<Conversation>,
     installedCount: Int,
     activeAgentId: AgentId,
+    activeTerminalCount: Int = 0,
+    workspaceFolderName: String = "workspace",
     onSearchChange: (String) -> Unit,
     onNewChat: () -> Unit,
     onOpenConversation: (Conversation) -> Unit,
+    onOpenFolderPicker: () -> Unit = {},
     onNavigate: (AppScreen) -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -223,15 +229,23 @@ fun NavigationDrawerContent(
 
                     item {
                         DrawerWorkspaceItem(
+                            iconRes = R.drawable.ic_terminal,
+                            label = "Terminal",
+                            trailing = if (activeTerminalCount > 0) "$activeTerminalCount active" else null,
+                            showActiveDot = activeTerminalCount > 0,
+                            onClick = { onNavigate(AppScreen.TERMINAL) }
+                        )
+                        DrawerWorkspaceItem(
+                            iconRes = R.drawable.ic_file_code,
+                            label = "Project Folder",
+                            trailing = workspaceFolderName,
+                            onClick = onOpenFolderPicker
+                        )
+                        DrawerWorkspaceItem(
                             iconRes = R.drawable.ic_bot_agents,
                             label = "Agents Manager",
                             trailing = "$installedCount installed",
                             onClick = { onNavigate(AppScreen.AGENTS_MANAGER) }
-                        )
-                        DrawerWorkspaceItem(
-                            iconRes = R.drawable.ic_terminal,
-                            label = "Linux Terminal",
-                            onClick = { onNavigate(AppScreen.TERMINAL) }
                         )
                         DrawerWorkspaceItem(
                             iconRes = R.drawable.ic_cloud_build,
@@ -296,12 +310,14 @@ private fun DrawerWorkspaceItem(
     @DrawableRes iconRes: Int,
     label: String,
     trailing: String? = null,
+    showActiveDot: Boolean = false,
     onClick: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .pressScaleAnimation(pressedScale = 0.98f)
             .clickable(onClick = onClick)
             .padding(vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -320,10 +336,18 @@ private fun DrawerWorkspaceItem(
             fontWeight = FontWeight.Medium,
             modifier = Modifier.weight(1f)
         )
+        if (showActiveDot) {
+            Box(
+                modifier = Modifier
+                    .padding(end = 6.dp)
+                    .size(7.dp)
+                    .background(c.success, CircleShape)
+            )
+        }
         if (trailing != null) {
             Text(
                 text = trailing,
-                color = c.textMuted,
+                color = if (showActiveDot) c.success else c.textMuted,
                 fontSize = 12.5.sp
             )
         }
