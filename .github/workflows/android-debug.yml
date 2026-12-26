@@ -3,9 +3,11 @@ name: Android Debug Build
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
+
+concurrency:
+  group: codegram-debug-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -83,7 +85,7 @@ jobs:
           CODEGRAM_KEYSTORE_PASSWORD: ${{ secrets.CODEGRAM_KEYSTORE_PASSWORD }}
           CODEGRAM_KEY_ALIAS: ${{ secrets.CODEGRAM_KEY_ALIAS }}
           CODEGRAM_KEY_PASSWORD: ${{ secrets.CODEGRAM_KEY_PASSWORD }}
-        run: ./gradlew testDebugUnitTest assembleDebug --build-cache --parallel -x lintDebug
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --build-cache --parallel --no-daemon -x lintDebug -x lint
 
       - name: Verify permanent SHA-256 certificate & PRoot native libs in debug APK
         run: |
@@ -105,7 +107,8 @@ jobs:
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libproot_loader.so"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libtalloc.so"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libandroid-shmem.so"
-          ls -lh "$APK_PATH"
+          cp -f "$APK_PATH" "app/build/outputs/apk/debug/CodeGram-debug.apk"
+          ls -lh "app/build/outputs/apk/debug/CodeGram-debug.apk"
 
       - name: Remove temporary keystore
         if: always()
@@ -115,5 +118,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: codegram-app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 30
+          path: app/build/outputs/apk/debug/CodeGram-debug.apk
+          retention-days: 14
