@@ -740,8 +740,8 @@ private fun TermuxDrawerButton(
 @Composable
 private fun TermuxDrawerMiniAction(
     label: String,
-    highlight: Boolean = false,
     modifier: Modifier = Modifier,
+    highlight: Boolean = false,
     onClick: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
