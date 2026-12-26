@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Direct PTY bridge for CodeGram interactive shell and agent OAuth sessions.
+
+Uses pty.openpty(), TIOCSWINSZ, and select.select() directly over OS stdin/stdout
+pipes. Zero TCP ports, zero HTTP servers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import errno
+import fcntl
+import json
+import os
+import pty
+import select
+import shlex
+import signal
+import struct
+import sys
+import termios
+import tty
+
+
+def emit(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def set_winsize(fd: int, rows: int, cols: int) -> None:
+    rows = max(4, min(rows, 500))
+    cols = max(10, min(cols, 500))
+    winsize = struct.pack("HHHH", rows, cols, 0, 0)
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+    except OSError:
+        pass
+
+
+def resolve_shell() -> list[str]:
+    for candidate in ("/bin/bash", "/usr/bin/bash", "/bin/sh"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            if candidate.endswith("bash"):
+                return [candidate, "-l"]
+            return [candidate]
+    return ["/bin/sh"]
+
+
+def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int:
+    os.makedirs(cwd, exist_ok=True)
+    master_fd, slave_fd = pty.openpty()
+    set_winsize(slave_fd, rows, cols)
+
+    env = os.environ.copy()
+    env.setdefault("TERM", "xterm-256color")
+    env.setdefault("COLORTERM", "truecolor")
+    env.setdefault("HOME", "/root")
+    env.setdefault("LANG", "C.UTF-8")
+    existing_path = env.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    local_bin = "/root/.local/bin"
+    if local_bin not in existing_path.split(":"):
+        env["PATH"] = f"{local_bin}:{existing_path}"
+
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(master_fd)
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            os.dup2(slave_fd, 0)
+            os.dup2(slave_fd, 1)
+            os.dup2(slave_fd, 2)
+            if slave_fd > 2:
+                os.close(slave_fd)
+            os.chdir(cwd)
+            os.execvpe(cmd[0], cmd, env)
+        except Exception as exc:
+            sys.stderr.write(f"pty exec failed: {exc}\n")
+            os._exit(127)
+
+    os.close(slave_fd)
+    set_winsize(master_fd, rows, cols)
+
+    def _terminate_child(_signum=None, _frame=None) -> None:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _terminate_child)
+    signal.signal(signal.SIGHUP, _terminate_child)
+
+    if framed:
+        emit({"type": "ready", "pid": pid})
+
+    stdin_fd = sys.stdin.fileno()
+    old_tty = None
+    if not framed and os.isatty(stdin_fd):
+        old_tty = termios.tcgetattr(stdin_fd)
+        tty.setraw(stdin_fd)
+
+    stdin_buf = b""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    exit_code = 0
+    child_done = False
+
+    try:
+        while True:
+            read_fds = [master_fd]
+            if not child_done:
+                read_fds.append(stdin_fd)
+
+            try:
+                ready, _, _ = select.select(read_fds, [], [], 0.1)
+            except (InterruptedError, OSError):
+                continue
+
+            if master_fd in ready:
+                try:
+                    data = os.read(master_fd, 8192)
+                except OSError as exc:
+                    if exc.errno in (errno.EIO, errno.EBADF):
+                        data = b""
+                    else:
+                        raise
+                if not data:
+                    break
+                if framed:
+                    text = decoder.decode(data, final=False)
+                    if text:
+                        emit({"type": "output", "data": text})
+                else:
+                    os.write(sys.stdout.fileno(), data)
+
+            if stdin_fd in ready:
+                try:
+                    chunk = os.read(stdin_fd, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    # Parent closed stdin; terminate child session cleanly.
+                    _terminate_child()
+                    child_done = True
+                    continue
+
+                if not framed:
+                    try:
+                        os.write(master_fd, chunk)
+                    except OSError:
+                        break
+                else:
+                    stdin_buf += chunk
+                    while b"\n" in stdin_buf:
+                        raw_line, stdin_buf = stdin_buf.split(b"\n", 1)
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line)
+                        except json.JSONDecodeError:
+                            # Fallback: treat non-JSON line as raw input
+                            try:
+                                os.write(master_fd, (line + "\n").encode("utf-8"))
+                            except OSError:
+                                pass
+                            continue
+                        mtype = msg.get("type")
+                        if mtype == "input":
+                            payload = str(msg.get("data", "")).encode("utf-8")
+                            if payload:
+                                try:
+                                    os.write(master_fd, payload)
+                                except OSError:
+                                    pass
+                        elif mtype == "resize":
+                            set_winsize(
+                                master_fd,
+                                int(msg.get("rows", rows)),
+                                int(msg.get("cols", cols)),
+                            )
+                            try:
+                                os.killpg(pid, signal.SIGWINCH)
+                            except OSError:
+                                pass
+                        elif mtype == "signal":
+                            sig = int(msg.get("sig", signal.SIGINT))
+                            try:
+                                os.killpg(pid, sig)
+                            except OSError:
+                                pass
+                        elif mtype == "close":
+                            _terminate_child()
+                            child_done = True
+
+            # Non-blocking child status check
+            try:
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    if os.WIFEXITED(status):
+                        exit_code = os.WEXITSTATUS(status)
+                    elif os.WIFSIGNALED(status):
+                        exit_code = 128 + os.WTERMSIG(status)
+                    # Drain any remaining buffered PTY output
+                    while True:
+                        try:
+                            tail = os.read(master_fd, 8192)
+                        except OSError:
+                            break
+                        if not tail:
+                            break
+                        if framed:
+                            text = decoder.decode(tail, final=False)
+                            if text:
+                                emit({"type": "output", "data": text})
+                        else:
+                            os.write(sys.stdout.fileno(), tail)
+                    break
+            except ChildProcessError:
+                break
+    finally:
+        if old_tty is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if framed:
+            tail_text = decoder.decode(b"", final=True)
+            if tail_text:
+                emit({"type": "output", "data": tail_text})
+            emit({"type": "exit", "code": exit_code})
+
+    return exit_code
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="CodeGram direct PTY bridge")
+    parser.add_argument("--mode", choices=("shell", "exec"), default="shell")
+    parser.add_argument("--cmd", default="")
+    parser.add_argument("--cwd", default="/root/workspace")
+    parser.add_argument("--cols", type=int, default=80)
+    parser.add_argument("--rows", type=int, default=24)
+    parser.add_argument("--framed", action="store_true")
+    args = parser.parse_args()
+
+    if args.mode == "exec" and args.cmd.strip():
+        cmd = ["/bin/bash", "-lc", args.cmd] if os.path.isfile("/bin/bash") else ["/bin/sh", "-c", args.cmd]
+    else:
+        cmd = resolve_shell()
+
+    return run_pty(cmd, args.cwd, args.cols, args.rows, args.framed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

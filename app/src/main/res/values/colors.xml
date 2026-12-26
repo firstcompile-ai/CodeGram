@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="codegram_oled_black">#000000</color>
+    <color name="codegram_glow_mid">#0A163D</color>
+    <color name="codegram_glow_bottom">#0D1D52</color>
+    <color name="codegram_card">#161820</color>
+    <color name="codegram_composer">#18191D</color>
+    <color name="codegram_border">#2A2D3A</color>
+    <color name="codegram_accent">#4285F4</color>
+    <color name="codegram_cta">#1E3A8A</color>
+    <color name="codegram_text_primary">#F1F3F4</color>
+    <color name="codegram_text_muted">#9AA0A6</color>
+    <color name="codegram_success">#34A853</color>
+    <color name="codegram_danger">#E5534B</color>
+    <color name="codegram_terminal_bg">#06070A</color>
+</resources>

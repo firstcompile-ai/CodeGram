@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CodeGram</string>
+    <string name="notif_channel_name">CodeGram Linux Runtime</string>
+    <string name="notif_channel_desc">Keeps on-device PRoot PTY and coding agent pipes running.</string>
+    <string name="notif_runtime_title">CodeGram Runtime Active</string>
+    <string name="notif_runtime_body">On-device ARM64 Linux PTY session is running</string>
+</resources>

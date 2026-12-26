@@ -1,0 +1,233 @@
+package com.codegram.android.ui.onboarding
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.codegram.android.R
+import com.codegram.android.agents.AgentRegistry
+import com.codegram.android.data.AgentId
+import com.codegram.android.ui.components.OnboardingProgressHeader
+import com.codegram.android.ui.components.SapphirePillButton
+import com.codegram.android.ui.theme.AmbientGlowBackground
+import com.codegram.android.ui.theme.CodeGramThemeTokens
+
+@Composable
+fun AgentSignInScreen(
+    activeAgentId: AgentId,
+    authStatusMessage: String?,
+    onStartOAuth: (android.content.Context) -> Unit,
+    onVerifyCode: (String) -> Unit,
+    onSwitchAgent: () -> Unit,
+    onBack: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val context = LocalContext.current
+    val spec = AgentRegistry.specFor(activeAgentId)
+    var codeInput by remember(activeAgentId) { mutableStateOf("") }
+
+    AmbientGlowBackground {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            OnboardingProgressHeader(
+                step = 4,
+                totalSteps = 4,
+                showBack = true,
+                onBack = onBack
+            )
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            // Exact centered card layout matching screen-04.png
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp),
+                shape = RoundedCornerShape(22.dp),
+                color = c.card,
+                border = BorderStroke(1.dp, c.border)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 30.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = c.userBubble
+                    ) {
+                        Text(
+                            text = spec.id.displayName,
+                            color = c.accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(20.dp))
+
+                    Text(
+                        text = spec.signInTitle,
+                        color = c.textPrimary,
+                        fontSize = 25.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = spec.signInSubtitle,
+                        color = c.textMuted,
+                        fontSize = 14.5.sp,
+                        lineHeight = 21.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(28.dp))
+
+                    // ONE sapphire primary OAuth button
+                    SapphirePillButton(
+                        text = spec.primaryActionLabel,
+                        onClick = { onStartOAuth(context) },
+                        height = 52.dp,
+                        leadingIcon = if (activeAgentId == AgentId.AGY) R.drawable.ic_google_g else R.drawable.ic_terminal,
+                        leadingIconUnspecifiedTint = activeAgentId == AgentId.AGY
+                    )
+
+                    Spacer(modifier = Modifier.height(22.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(1.dp)
+                                .background(c.border)
+                        )
+                        Text(
+                            text = spec.dividerLabel,
+                            color = c.textMuted,
+                            fontSize = 12.sp
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(1.dp)
+                                .background(c.border)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(20.dp))
+
+                    // Clean rounded Authorization code input field
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .background(c.diffBg, RoundedCornerShape(10.dp))
+                            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (codeInput.isEmpty()) {
+                            Text(
+                                text = spec.codePlaceholder,
+                                color = c.textMuted,
+                                fontSize = 15.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = codeInput,
+                            onValueChange = { codeInput = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = c.textPrimary,
+                                fontSize = 15.sp
+                            ),
+                            cursorBrush = SolidColor(c.accent),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // ONE matching sapphire Verify pill
+                    SapphirePillButton(
+                        text = "Verify",
+                        onClick = { onVerifyCode(codeInput) },
+                        height = 50.dp
+                    )
+
+                    if (!authStatusMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = authStatusMessage,
+                            color = c.textMuted,
+                            fontSize = 12.5.sp,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(28.dp))
+
+            Text(
+                text = "Switch agent",
+                color = c.textMuted,
+                fontSize = 14.5.sp,
+                textDecoration = TextDecoration.Underline,
+                modifier = Modifier
+                    .clickable(onClick = onSwitchAgent)
+                    .padding(8.dp)
+            )
+
+            Spacer(modifier = Modifier.weight(1.1f))
+        }
+    }
+}

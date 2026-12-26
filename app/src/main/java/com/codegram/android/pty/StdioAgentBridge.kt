@@ -1,0 +1,228 @@
+package com.codegram.android.pty
+
+import com.codegram.android.data.AgentId
+import com.codegram.android.data.ApprovalPolicy
+import com.codegram.android.data.FileDiff
+import com.codegram.android.data.StepStatus
+import com.codegram.android.data.ToolStep
+import com.codegram.android.runtime.PRootLauncher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.BufferedWriter
+import java.io.OutputStreamWriter
+
+sealed interface AgentEvent {
+    data object Ready : AgentEvent
+    data class Token(val text: String) : AgentEvent
+    data class Step(val toolStep: ToolStep) : AgentEvent
+    data class Diff(val diff: FileDiff) : AgentEvent
+    data class Approval(val requestId: String, val command: String, val cwd: String) : AgentEvent
+    data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
+    data class Stopped(val sessionId: String, val killed: Boolean) : AgentEvent
+    data class UndoResult(val ok: Boolean, val message: String) : AgentEvent
+    data class Error(val message: String) : AgentEvent
+}
+
+/**
+ * Zero-network NDJSON stdin/stdout runner bridge communicating with
+ * /opt/codegram/agent_stdio_runner.py inside PRoot.
+ */
+class StdioAgentBridge(private val launcher: PRootLauncher) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var process: Process? = null
+    private var writer: BufferedWriter? = null
+
+    private val _events = MutableSharedFlow<AgentEvent>(extraBufferCapacity = 256)
+    val events: SharedFlow<AgentEvent> = _events.asSharedFlow()
+
+    @Volatile
+    private var running = false
+
+    fun ensureStarted(extraEnv: Map<String, String> = emptyMap()) {
+        if (running && process?.isAlive == true) return
+        running = true
+        scope.launch {
+            try {
+                val pb = launcher.buildProcessBuilder(
+                    guestCommand = listOf("python3", "-u", "/opt/codegram/agent_stdio_runner.py"),
+                    guestCwd = "/root/workspace",
+                    extraEnv = extraEnv,
+                    mergeStderr = true
+                )
+                val proc = pb.start()
+                process = proc
+                writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        parseEvent(line)
+                        line = reader.readLine()
+                    }
+                }
+                proc.waitFor()
+            } catch (e: Exception) {
+                _events.emit(AgentEvent.Error(e.message ?: "Agent stdio runner failed"))
+            } finally {
+                running = false
+                process = null
+                writer = null
+            }
+        }
+    }
+
+    private suspend fun parseEvent(line: String) {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return
+        when (obj.optString("type")) {
+            "ready" -> _events.emit(AgentEvent.Ready)
+            "token" -> _events.emit(AgentEvent.Token(obj.optString("text", "")))
+            "tool_step" -> {
+                val status = when (obj.optString("status")) {
+                    "running" -> StepStatus.RUNNING
+                    "error" -> StepStatus.ERROR
+                    else -> StepStatus.DONE
+                }
+                val step = ToolStep(
+                    id = obj.optString("id"),
+                    label = obj.optString("label"),
+                    status = status,
+                    durationMs = obj.optLong("duration_ms", 0L),
+                    exitCode = if (obj.has("exit_code") && !obj.isNull("exit_code")) obj.optInt("exit_code") else null
+                )
+                _events.emit(AgentEvent.Step(step))
+            }
+            "diff" -> {
+                _events.emit(
+                    AgentEvent.Diff(
+                        FileDiff(
+                            file = obj.optString("file"),
+                            added = obj.optInt("added", 0),
+                            removed = obj.optInt("removed", 0),
+                            hunk = obj.optString("hunk")
+                        )
+                    )
+                )
+            }
+            "approval_request" -> {
+                _events.emit(
+                    AgentEvent.Approval(
+                        requestId = obj.optString("request_id"),
+                        command = obj.optString("command"),
+                        cwd = obj.optString("cwd")
+                    )
+                )
+            }
+            "done" -> {
+                _events.emit(
+                    AgentEvent.Done(
+                        turnId = obj.optString("turn_id"),
+                        shadowGitRef = obj.optString("shadow_git_ref")
+                    )
+                )
+            }
+            "stopped" -> {
+                _events.emit(
+                    AgentEvent.Stopped(
+                        sessionId = obj.optString("session_id"),
+                        killed = obj.optBoolean("killed", false)
+                    )
+                )
+            }
+            "undo_result" -> {
+                _events.emit(
+                    AgentEvent.UndoResult(
+                        ok = obj.optBoolean("ok", false),
+                        message = obj.optString("message", "")
+                    )
+                )
+            }
+            "error" -> {
+                _events.emit(AgentEvent.Error(obj.optString("message", "Unknown agent error")))
+            }
+        }
+    }
+
+    fun sendChat(
+        sessionId: String,
+        agentId: AgentId,
+        workspace: String,
+        prompt: String,
+        turnId: String,
+        policy: ApprovalPolicy,
+        extraEnv: Map<String, String> = emptyMap()
+    ) {
+        ensureStarted(extraEnv)
+        val payload = JSONObject()
+            .put("type", "chat")
+            .put("session_id", sessionId)
+            .put("agent_id", agentId.id)
+            .put("workspace", workspace)
+            .put("prompt", prompt)
+            .put("turn_id", turnId)
+            .put("approval_policy", policy.value)
+        writeJson(payload)
+    }
+
+    fun sendApprovalDecision(requestId: String, decision: String) {
+        writeJson(
+            JSONObject()
+                .put("type", "approval_decision")
+                .put("request_id", requestId)
+                .put("decision", decision)
+        )
+    }
+
+    fun stop(sessionId: String) {
+        writeJson(
+            JSONObject()
+                .put("type", "stop")
+                .put("session_id", sessionId)
+        )
+    }
+
+    fun undo(workspace: String, shadowGitRef: String) {
+        writeJson(
+            JSONObject()
+                .put("type", "undo")
+                .put("workspace", workspace)
+                .put("shadow_git_ref", shadowGitRef)
+        )
+    }
+
+    fun shutdown() {
+        writeJson(JSONObject().put("type", "shutdown"))
+        scope.launch {
+            runCatching {
+                writer?.close()
+                process?.destroy()
+            }
+            running = false
+        }
+    }
+
+    private fun writeJson(obj: JSONObject) {
+        scope.launch {
+            // Wait briefly if runner process is still spawning.
+            var waited = 0
+            while (writer == null && waited < 40) {
+                kotlinx.coroutines.delay(50)
+                waited++
+            }
+            val w = writer ?: return@launch
+            runCatching {
+                synchronized(this@StdioAgentBridge) {
+                    w.write(obj.toString())
+                    w.newLine()
+                    w.flush()
+                }
+            }
+        }
+    }
+}
