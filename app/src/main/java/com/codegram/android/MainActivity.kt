@@ -1046,6 +1046,8 @@ class MainActivity : FragmentActivity() {
                             onRenameTab = { tabId, name -> viewModel.renameTerminalTab(tabId, name) },
                             onReconnect = { viewModel.reconnectTerminal() },
                             onClear = { viewModel.clearTerminal() },
+                            onResetTerminal = { viewModel.resetTerminal() },
+                            onKillProcess = { viewModel.killTerminalProcess() },
                             onSendInput = { viewModel.sendTerminalInput(it) },
                             onSendKeyEvent = { code, ev -> viewModel.sendTerminalKeyEvent(code, ev) },
                             onScrollWheelAlt = { up, col, row -> viewModel.sendTerminalScrollWheelAlt(up, col, row) },

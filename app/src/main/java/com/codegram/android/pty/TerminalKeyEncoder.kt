@@ -300,6 +300,74 @@ class TermuxPinchZoomAccumulator(
 }
 
 /**
+ * Pure JUnit-testable helpers for Termux-grade multi-line text selection:
+ *  - Auto-swap range normalization when dragging start handle past end handle
+ *  - Word/token boundary expansion on long-press
+ *  - Real http/https URL extraction for "Select URL"
+ *  - Non-overlapping floating bar Y positioning (above selection, or below at top edge)
+ */
+object TerminalSelectionHelper {
+    private val URL_REGEX = Regex("https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+")
+
+    fun normalizeRange(startRow: Int, startCol: Int, endRow: Int, endCol: Int): IntArray {
+        var r1 = startRow
+        var c1 = startCol
+        var r2 = endRow
+        var c2 = endCol
+        if (r1 > r2 || (r1 == r2 && c1 > c2)) {
+            val tr = r1; val tc = c1
+            r1 = r2; c1 = c2; r2 = tr; c2 = tc
+        }
+        return intArrayOf(r1, c1, r2, c2)
+    }
+
+    /** Expands left & right around [col] to whitespace boundaries to select the exact word/token. */
+    fun findWordBounds(rowText: String, col: Int): Pair<Int, Int> {
+        if (rowText.isEmpty()) return 0 to 0
+        val maxIdx = rowText.lastIndex
+        val safeCol = col.coerceIn(0, maxIdx)
+        if (rowText[safeCol].isWhitespace()) {
+            // If user tapped whitespace, try nearest non-whitespace char within 2 cols; else select cell
+            val near = listOf(safeCol - 1, safeCol + 1, safeCol - 2, safeCol + 2)
+                .firstOrNull { it in 0..maxIdx && !rowText[it].isWhitespace() }
+                ?: return safeCol to safeCol
+            return findWordBounds(rowText, near)
+        }
+        var start = safeCol
+        while (start > 0 && !rowText[start - 1].isWhitespace()) start--
+        var end = safeCol
+        while (end < maxIdx && !rowText[end + 1].isWhitespace()) end++
+        return start to end
+    }
+
+    fun extractUrls(text: String): List<String> {
+        if (text.isBlank()) return emptyList()
+        return URL_REGEX.findAll(text)
+            .map { it.value.trimEnd('.', ',', ';', ')', ']', '>', '\'', '"') }
+            .filter { it.startsWith("http://") || it.startsWith("https://") }
+            .distinct()
+            .toList()
+    }
+
+    fun computeFloatingBarOffsetYPx(
+        selTopY: Float,
+        selBottomY: Float,
+        barHeightPx: Float,
+        viewHeightPx: Float,
+        gapPx: Float = 16f,
+        handleBottomMarginPx: Float = 44f
+    ): Float {
+        val aboveY = selTopY - barHeightPx - gapPx
+        return if (aboveY >= gapPx) {
+            aboveY
+        } else {
+            (selBottomY + handleBottomMarginPx + gapPx)
+                .coerceAtMost((viewHeightPx - barHeightPx - gapPx).coerceAtLeast(gapPx))
+        }
+    }
+}
+
+/**
  * Pure JUnit-testable Gboard / Android IME bridge handler used by NativeTermuxView's
  * BaseInputConnection. Ensures EVERY typing path (commitText, setComposingText,
  * finishComposingText, deleteSurroundingText, performEditorAction, and sendKeyEvent)

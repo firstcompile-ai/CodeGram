@@ -1,6 +1,9 @@
 package com.codegram.android.ui.terminal
 
+import android.content.Intent
+import android.net.Uri
 import android.view.KeyEvent
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -57,12 +61,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.codegram.android.R
@@ -71,6 +81,7 @@ import com.codegram.android.data.ToolStep
 import com.codegram.android.pty.TerminalKeyEncoder
 import com.codegram.android.pty.TerminalModifierState
 import com.codegram.android.pty.TerminalScreenSnapshot
+import com.codegram.android.pty.TerminalSelectionHelper
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.WorkspaceTab
 import com.codegram.android.ui.components.WorkspaceTabBar
@@ -119,6 +130,8 @@ fun FullTerminalScreen(
     onRenameTab: (tabId: String, newName: String) -> Unit = { _, _ -> },
     onReconnect: () -> Unit,
     onClear: () -> Unit,
+    onResetTerminal: () -> Unit = onClear,
+    onKillProcess: () -> Unit = {},
     onSendInput: (String) -> Unit,
     onSendKeyEvent: (keyCode: Int, event: KeyEvent) -> Boolean = { _, _ -> false },
     onScrollWheelAlt: (up: Boolean, col1Based: Int, row1Based: Int) -> Unit = { up, _, _ ->
@@ -134,6 +147,9 @@ fun FullTerminalScreen(
     onBack
 
     val c = CodeGramThemeTokens.colors
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -155,6 +171,7 @@ fun FullTerminalScreen(
     var nativeViewRef by remember { mutableStateOf<NativeTermuxView?>(null) }
     var selectionState by remember(tabId) { mutableStateOf(TerminalSelectionState()) }
     var showMoreMenu by remember { mutableStateOf(false) }
+    var detectedUrls by remember { mutableStateOf<List<String>?>(null) }
     var renameTargetTab by remember { mutableStateOf<TerminalTabState?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var lastCtrlTapMs by remember { mutableLongStateOf(0L) }
@@ -164,9 +181,12 @@ fun FullTerminalScreen(
     val terminalBg = if (c.isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
     val drawerBg = if (c.isDark) Color(0xFF0A0D14) else c.drawerBg
 
-    // Close the Termux sessions drawer first on Back before returning to Chat.
+    // Close the Termux sessions drawer or exit selection cleanly on Back before returning to Chat.
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
+    }
+    BackHandler(enabled = selectionState.active && !drawerState.isOpen) {
+        nativeViewRef?.clearSelection()
     }
 
     // Always auto-start an active PTY session and open Gboard reliably when entering Terminal
@@ -518,25 +538,46 @@ fun FullTerminalScreen(
                     }
                 }
 
-                // Long-press Selection & Context Pill (Copy | Paste | All | More | Cancel)
+                // Sleek Icon-Only Termux Floating Selection Bar (Copy | Paste | More — ZERO text labels)
                 if (selectionState.active) {
+                    val barHeightPx = with(density) { 44.dp.toPx() }
+                    val barWidthPx = with(density) { 138.dp.toPx() }
+                    val gapPx = with(density) { 12.dp.toPx() }
+                    val handleMarginPx = with(density) { 26.dp.toPx() }
+                    val viewW = selectionState.viewWidthPx.takeIf { it > 0 } ?: 1080
+                    val viewH = selectionState.viewHeightPx.takeIf { it > 0 } ?: 1600
+                    val barY = TerminalSelectionHelper.computeFloatingBarOffsetYPx(
+                        selTopY = selectionState.topPx,
+                        selBottomY = selectionState.bottomPx,
+                        barHeightPx = barHeightPx,
+                        viewHeightPx = viewH.toFloat(),
+                        gapPx = gapPx,
+                        handleBottomMarginPx = handleMarginPx
+                    )
+                    val barX = (selectionState.centerXPx - barWidthPx / 2f)
+                        .coerceIn(gapPx, (viewW - barWidthPx - gapPx).coerceAtLeast(gapPx))
+
                     Box(
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 10.dp)
+                            .offset { IntOffset(barX.roundToInt(), barY.roundToInt()) }
+                            .focusProperties { canFocus = false }
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = if (c.isDark) Color(0xFF141B2D) else c.card,
-                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.7f)),
-                            shadowElevation = 6.dp
+                            shape = RoundedCornerShape(22.dp),
+                            color = if (c.isDark) Color(0xEE141B2D) else c.card,
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
+                            shadowElevation = 8.dp
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                SelectionActionChip("Copy", c.accent) {
+                                SelectionIconButton(
+                                    iconRes = R.drawable.ic_copy,
+                                    contentDescription = "Copy",
+                                    tint = c.accent
+                                ) {
                                     val text = getSelectedText(
                                         tabId,
                                         selectionState.startRow,
@@ -545,72 +586,140 @@ fun FullTerminalScreen(
                                         selectionState.endCol,
                                         nativeViewRef?.currentScrollOffsetRows() ?: 0
                                     )
-                                    if (text.isNotEmpty()) clipboard.setText(AnnotatedString(text))
+                                    if (text.isNotEmpty()) {
+                                        clipboard.setText(AnnotatedString(text))
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                                    }
                                     nativeViewRef?.clearSelection()
                                 }
-                                SelectionActionChip("Paste", c.textPrimary) {
+                                SelectionIconButton(
+                                    iconRes = R.drawable.ic_paste,
+                                    contentDescription = "Paste",
+                                    tint = c.textPrimary
+                                ) {
                                     val pasted = clipboard.getText()?.text.orEmpty()
                                     if (pasted.isNotEmpty()) onPaste(pasted)
                                     nativeViewRef?.clearSelection()
                                 }
-                                SelectionActionChip("All", c.textPrimary) {
-                                    nativeViewRef?.selectAllVisible()
-                                }
-                                SelectionActionChip("More", c.textPrimary) {
+                                SelectionIconButton(
+                                    iconRes = R.drawable.ic_more_vert,
+                                    contentDescription = "More",
+                                    tint = c.textPrimary
+                                ) {
                                     showMoreMenu = true
-                                }
-                                SelectionActionChip("Cancel", c.textMuted) {
-                                    nativeViewRef?.clearSelection()
                                 }
                             }
                         }
                         DropdownMenu(
                             expanded = showMoreMenu,
                             onDismissRequest = { showMoreMenu = false },
-                            containerColor = if (c.isDark) Color(0xFF161B26) else c.card
+                            containerColor = if (c.isDark) Color(0xFF141925) else c.card
                         ) {
                             DropdownMenuItem(
-                                text = { Text("Sessions", color = c.textPrimary) },
+                                text = { Text("Select URL", color = c.textPrimary) },
                                 onClick = {
                                     showMoreMenu = false
+                                    val fullText = if (tabId.isNotEmpty()) getCopyText(tabId) else ""
+                                    val urls = TerminalSelectionHelper.extractUrls(fullText)
                                     nativeViewRef?.clearSelection()
-                                    scope.launch { drawerState.open() }
+                                    if (urls.isEmpty()) {
+                                        Toast.makeText(context, "No URLs in terminal", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        detectedUrls = urls
+                                    }
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Clear terminal", color = c.textPrimary) },
+                                text = { Text("Share Transcript", color = c.textPrimary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    val transcript = if (tabId.isNotEmpty()) getCopyText(tabId) else ""
+                                    nativeViewRef?.clearSelection()
+                                    if (transcript.isNotBlank()) {
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, transcript)
+                                        }
+                                        runCatching {
+                                            context.startActivity(Intent.createChooser(share, "Share transcript"))
+                                        }
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Reset Terminal", color = c.textPrimary) },
                                 onClick = {
                                     showMoreMenu = false
                                     nativeViewRef?.clearSelection()
                                     nativeViewRef?.resetScrollToBottom()
-                                    onClear()
+                                    onResetTerminal()
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Reconnect PTY", color = c.textPrimary) },
+                                text = { Text("Kill Process", color = Color(0xFFF59E0B)) },
                                 onClick = {
                                     showMoreMenu = false
                                     nativeViewRef?.clearSelection()
-                                    onReconnect()
+                                    onKillProcess()
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text(if (keepScreenAwake) "Keep Awake: ON" else "Keep Awake: OFF", color = c.textPrimary) },
+                                text = { Text(if (keepScreenAwake) "Keep Screen On: ON" else "Keep Screen On: OFF", color = c.textPrimary) },
                                 onClick = {
                                     showMoreMenu = false
                                     onToggleKeepAwake(!keepScreenAwake)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Back to Chat", color = c.accent, fontWeight = FontWeight.SemiBold) },
-                                onClick = {
-                                    showMoreMenu = false
                                     nativeViewRef?.clearSelection()
-                                    onSwitchToChat()
                                 }
                             )
                         }
                     }
+                }
+
+                // Real URL Picker Dialog for "Select URL"
+                detectedUrls?.let { urls ->
+                    AlertDialog(
+                        onDismissRequest = { detectedUrls = null },
+                        containerColor = if (c.isDark) Color(0xFF141925) else c.card,
+                        title = { Text("Select URL", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                urls.take(10).forEach { url ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (c.isDark) Color(0xFF0D111A) else c.chip,
+                                        border = BorderStroke(1.dp, c.border),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                detectedUrls = null
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                                }.onFailure {
+                                                    clipboard.setText(AnnotatedString(url))
+                                                    Toast.makeText(context, "Copied URL", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                    ) {
+                                        Text(
+                                            text = url,
+                                            color = c.accent,
+                                            fontSize = 12.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { detectedUrls = null }) {
+                                Text("Close", color = c.textMuted)
+                            }
+                        }
+                    )
                 }
             }
 
@@ -839,15 +948,26 @@ private fun TermuxDrawerMiniAction(
 }
 
 @Composable
-private fun SelectionActionChip(label: String, color: Color, onClick: () -> Unit) {
-    Text(
-        text = label,
-        color = color,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.SemiBold,
+private fun SelectionIconButton(
+    iconRes: Int,
+    contentDescription: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp)
-    )
+            .size(36.dp)
+            .focusProperties { canFocus = false }
+            .clip(CircleShape)
+            .pressScaleAnimation(pressedScale = 0.9f)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        CodeGramSvgIcon(
+            resId = iconRes,
+            contentDescription = contentDescription,
+            size = 18.dp,
+            tint = tint
+        )
+    }
 }

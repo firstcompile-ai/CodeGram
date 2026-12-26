@@ -1649,6 +1649,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun renameTerminalTab(tabId: String, newName: String) = app.renameTerminalTab(tabId, newName)
     fun reconnectTerminal() = app.reconnectActiveTerminal()
     fun clearTerminal() = app.clearActiveTerminal()
+    fun resetTerminal() = app.resetActiveTerminal()
+    fun killTerminalProcess() = app.killActiveTerminalProcess()
     fun sendTerminalInput(text: String) = app.sendTerminalInput(text)
     fun sendTerminalKeyEvent(keyCode: Int, event: android.view.KeyEvent): Boolean = app.sendTerminalKeyEvent(keyCode, event)
     fun sendTerminalScrollWheelAlt(up: Boolean, col1Based: Int, row1Based: Int) = app.sendTerminalScrollWheelAlt(up, col1Based, row1Based)

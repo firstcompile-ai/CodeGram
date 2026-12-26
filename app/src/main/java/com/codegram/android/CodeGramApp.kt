@@ -1197,6 +1197,32 @@ class CodeGramApp : Application() {
         }
     }
 
+    fun resetActiveTerminal() {
+        val id = _activeTerminalTabId.value ?: return
+        terminalEmulators[id]?.clear()
+        _terminalTabs.update { list ->
+            list.map { if (it.id == id) it.copy(output = "", outputRevision = it.outputRevision + 1) else it }
+        }
+        val session = terminalSessions[id]
+        if (session != null && session.isRunning) {
+            // Send real RIS / clear + Enter to redraw a crisp prompt cleanly
+            session.sendInput("\u0003\rclear\r")
+        } else {
+            spawnPtyForTab(id, isReconnect = true)
+        }
+    }
+
+    fun killActiveTerminalProcess() {
+        val id = _activeTerminalTabId.value ?: return
+        val session = terminalSessions[id]
+        if (session != null && session.isRunning) {
+            session.sendSignal(2) // SIGINT
+            session.sendInput("\u0003")
+        } else {
+            spawnPtyForTab(id, isReconnect = true)
+        }
+    }
+
     private fun bumpTerminalRevision(tabId: String) {
         _terminalTabs.update { list ->
             list.map { tab ->

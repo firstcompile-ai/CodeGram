@@ -24,6 +24,7 @@ import com.codegram.android.pty.TerminalImeHandler
 import com.codegram.android.pty.TerminalKeyEncoder
 import com.codegram.android.pty.TerminalModifierState
 import com.codegram.android.pty.TerminalScreenSnapshot
+import com.codegram.android.pty.TerminalSelectionHelper
 import com.codegram.android.pty.TermuxPinchZoomAccumulator
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -35,7 +36,12 @@ data class TerminalSelectionState(
     val startRow: Int = 0,
     val startCol: Int = 0,
     val endRow: Int = 0,
-    val endCol: Int = 0
+    val endCol: Int = 0,
+    val topPx: Float = 0f,
+    val bottomPx: Float = 0f,
+    val centerXPx: Float = 0f,
+    val viewHeightPx: Int = 0,
+    val viewWidthPx: Int = 0
 )
 
 /**
@@ -73,7 +79,8 @@ class NativeTermuxView(context: Context) : View(context) {
 
     private var padHPx = 8f * resources.displayMetrics.density
     private var padVPx = 6f * resources.displayMetrics.density
-    private var handleRadiusPx = 11f * resources.displayMetrics.density
+    private var handleRadiusPx = 7.5f * resources.displayMetrics.density
+    private var handleHitRadiusPx = 22f * resources.displayMetrics.density // 44dp touch target
     private var lastGridCols = 0
     private var lastGridRows = 0
 
@@ -82,7 +89,7 @@ class NativeTermuxView(context: Context) : View(context) {
     }
     private val bgPaint = Paint()
     private val cursorPaint = Paint()
-    private val selPaint = Paint().apply { color = 0x553B82F6 }
+    private val selPaint = Paint().apply { color = 0x4D3B82F6 }
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF3B82F6.toInt() }
     private val handlePath = Path()
 
@@ -177,14 +184,16 @@ class NativeTermuxView(context: Context) : View(context) {
                 if (pinchAccumulator.shouldSuppressSingleFingerGestures(SystemClock.uptimeMillis(), e.pointerCount)) return
                 val (r, c) = pixelToGrid(e.x, e.y)
                 val snap = snapshot ?: return
-                val startC = max(0, c - 2)
-                val endC = min(snap.cols - 1, c + 2)
-                selection = TerminalSelectionState(
-                    active = true,
-                    startRow = r,
-                    startCol = startC,
-                    endRow = r,
-                    endCol = endC
+                val rowText = buildRowPlainText(snap, r)
+                val (startC, endC) = TerminalSelectionHelper.findWordBounds(rowText, c)
+                selection = withSelectionBounds(
+                    TerminalSelectionState(
+                        active = true,
+                        startRow = r,
+                        startCol = startC,
+                        endRow = r,
+                        endCol = endC
+                    )
                 )
                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 onSelectionChanged(selection)
@@ -497,8 +506,8 @@ class NativeTermuxView(context: Context) : View(context) {
         val fm = textPaint.fontMetrics
         cellHeightPx = (fm.descent - fm.ascent + fm.leading).coerceAtLeast(10f)
         baselineOffsetPx = -fm.ascent
-        handlePaint.color = if (isDark) 0xFF60A5FA.toInt() else 0xFF1D4ED8.toInt()
-        selPaint.color = if (isDark) 0x5560A5FA else 0x441D4ED8
+        handlePaint.color = if (isDark) 0xFF60A5FA.toInt() else 0xFF2563EB.toInt()
+        selPaint.color = 0x4D3B82F6
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -571,13 +580,44 @@ class NativeTermuxView(context: Context) : View(context) {
         return true
     }
 
+    private fun buildRowPlainText(snap: TerminalScreenSnapshot, row: Int): String {
+        val runs = snap.lines.getOrNull(row) ?: return ""
+        val buf = CharArray(snap.cols) { ' ' }
+        for (run in runs) {
+            var col = run.startCol
+            for (ch in run.text) {
+                if (col in buf.indices) buf[col] = ch
+                col++
+            }
+        }
+        return String(buf)
+    }
+
+    private fun withSelectionBounds(sel: TerminalSelectionState): TerminalSelectionState {
+        if (!sel.active) return sel
+        val (r1, c1, r2, c2) = TerminalSelectionHelper.normalizeRange(sel.startRow, sel.startCol, sel.endRow, sel.endCol)
+        val topPx = padVPx + r1 * cellHeightPx
+        val bottomPx = padVPx + (r2 + 1) * cellHeightPx
+        val sx = padHPx + c1 * cellWidthPx
+        val ex = padHPx + (c2 + 1) * cellWidthPx
+        val centerX = if (r1 == r2) (sx + ex) / 2f else width / 2f
+        return sel.copy(
+            topPx = topPx,
+            bottomPx = bottomPx,
+            centerXPx = centerX,
+            viewHeightPx = height,
+            viewWidthPx = width
+        )
+    }
+
     private fun handleSelectionTouch(event: MotionEvent): Boolean {
         val (r1, c1, r2, c2) = normalizedSelection()
         val startX = padHPx + c1 * cellWidthPx
         val startY = padVPx + (r1 + 1) * cellHeightPx + handleRadiusPx
         val endX = padHPx + (c2 + 1) * cellWidthPx
         val endY = padVPx + (r2 + 1) * cellHeightPx + handleRadiusPx
-        val hitRadius = handleRadiusPx * 2.8f
+        val hitRadius = handleHitRadiusPx
+        val edgeZonePx = 36f * resources.displayMetrics.density
 
         return when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -597,12 +637,22 @@ class NativeTermuxView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 if (draggingHandle == 0) return false
+                // Auto-scroll smoothly when dragging a handle near top or bottom edge
+                val snap = snapshot
+                if (snap != null && !snap.isAlternateBuffer) {
+                    if (event.y < edgeZonePx && scrollOffsetRows < snap.activeTranscriptRows) {
+                        scrollOffsetRows = (scrollOffsetRows + 1).coerceAtMost(snap.activeTranscriptRows)
+                    } else if (event.y > height - edgeZonePx && scrollOffsetRows > 0) {
+                        scrollOffsetRows = (scrollOffsetRows - 1).coerceAtLeast(0)
+                    }
+                }
                 val (row, col) = pixelToGrid(event.x, event.y - handleRadiusPx * 0.8f)
-                selection = if (draggingHandle == 1) {
+                val updated = if (draggingHandle == 1) {
                     selection.copy(startRow = row, startCol = col)
                 } else {
                     selection.copy(endRow = row, endCol = col)
                 }
+                selection = withSelectionBounds(updated)
                 onSelectionChanged(selection)
                 invalidate()
                 true
@@ -618,17 +668,13 @@ class NativeTermuxView(context: Context) : View(context) {
         }
     }
 
-    private fun normalizedSelection(): IntArray {
-        var r1 = selection.startRow
-        var c1 = selection.startCol
-        var r2 = selection.endRow
-        var c2 = selection.endCol
-        if (r1 > r2 || (r1 == r2 && c1 > c2)) {
-            val tr = r1; val tc = c1
-            r1 = r2; c1 = c2; r2 = tr; c2 = tc
-        }
-        return intArrayOf(r1, c1, r2, c2)
-    }
+    private fun normalizedSelection(): IntArray =
+        TerminalSelectionHelper.normalizeRange(
+            selection.startRow,
+            selection.startCol,
+            selection.endRow,
+            selection.endCol
+        )
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
@@ -723,15 +769,15 @@ class NativeTermuxView(context: Context) : View(context) {
 
     private fun drawTeardropHandle(canvas: Canvas, tipX: Float, tipY: Float, left: Boolean) {
         val r = handleRadiusPx
-        val cx = if (left) tipX - r * 0.65f else tipX + r * 0.65f
+        val cx = if (left) tipX - r * 0.85f else tipX + r * 0.85f
         val cy = tipY + r * 1.15f
         handlePath.reset()
         handlePath.moveTo(tipX, tipY)
-        handlePath.lineTo(cx - r * 0.55f, cy - r * 0.35f)
-        handlePath.lineTo(cx + r * 0.55f, cy - r * 0.35f)
+        handlePath.lineTo(cx, cy - r * 0.95f)
+        handlePath.lineTo(if (left) cx + r * 0.95f else cx - r * 0.95f, cy)
         handlePath.close()
         canvas.drawPath(handlePath, handlePaint)
-        canvas.drawCircle(cx, cy, r * 0.78f, handlePaint)
+        canvas.drawCircle(cx, cy, r * 0.92f, handlePaint)
     }
 
     companion object {

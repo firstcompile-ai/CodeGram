@@ -2624,6 +2624,50 @@ class CodeGramUnitTest {
         assertTrue(viewSrc.contains("canvas.clipRect("))
     }
 
+    @Test
+    fun termuxSelection_wordBoundsSwapNormalizationUrlsAndIconOnlyBar() {
+        // 1. Word-boundary initial selection expands cleanly around tapped token
+        val line = "root@codegram:~ $ ls -la /root/workspace/index.html"
+        val (ws, we) = com.codegram.android.pty.TerminalSelectionHelper.findWordBounds(line, 27)
+        assertEquals("/root/workspace/index.html", line.substring(ws, we + 1))
+
+        // 2. Handle drag swap normalizes start > end seamlessly
+        val swapped = com.codegram.android.pty.TerminalSelectionHelper.normalizeRange(5, 12, 2, 4)
+        assertEquals(2, swapped[0]); assertEquals(4, swapped[1])
+        assertEquals(5, swapped[2]); assertEquals(12, swapped[3])
+
+        // 3. URL extraction for "Select URL"
+        val urls = com.codegram.android.pty.TerminalSelectionHelper.extractUrls(
+            "Open https://github.com/firstcompile-ai/CodeGram. Also http://example.com/docs?a=1."
+        )
+        assertEquals(
+            listOf("https://github.com/firstcompile-ai/CodeGram", "http://example.com/docs?a=1"),
+            urls
+        )
+
+        // 4. Floating bar positions above selection, or below when selection is near top edge
+        val above = com.codegram.android.pty.TerminalSelectionHelper.computeFloatingBarOffsetYPx(
+            selTopY = 300f, selBottomY = 360f, barHeightPx = 120f, viewHeightPx = 1600f
+        )
+        assertTrue("Bar must sit above selection when space allows", above < 300f)
+        val below = com.codegram.android.pty.TerminalSelectionHelper.computeFloatingBarOffsetYPx(
+            selTopY = 40f, selBottomY = 100f, barHeightPx = 120f, viewHeightPx = 1600f
+        )
+        assertTrue("Bar must flip below selection when at top edge", below > 100f)
+
+        // 5. FullTerminalScreen uses icon-only Copy/Paste/More bar (NO All, NO Cancel)
+        val screenSrc = resolveSource("com/codegram/android/ui/terminal/FullTerminalScreen.kt").readText()
+        assertTrue(screenSrc.contains("R.drawable.ic_copy"))
+        assertTrue(screenSrc.contains("R.drawable.ic_paste"))
+        assertTrue(screenSrc.contains("R.drawable.ic_more_vert"))
+        assertTrue(screenSrc.contains("Select URL"))
+        assertTrue(screenSrc.contains("Share Transcript"))
+        assertTrue(screenSrc.contains("Reset Terminal"))
+        assertTrue(screenSrc.contains("Kill Process"))
+        assertFalse("Old text ActionChip bar must be removed", screenSrc.contains("SelectionActionChip(\"All\""))
+        assertFalse("Old Cancel button must be removed", screenSrc.contains("SelectionActionChip(\"Cancel\""))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

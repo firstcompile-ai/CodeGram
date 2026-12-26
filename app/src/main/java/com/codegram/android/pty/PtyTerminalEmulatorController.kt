@@ -162,14 +162,16 @@ class PtyTerminalEmulatorController(
         val transcript = if (emulator.isAlternateBufferActive) 0 else screen.activeTranscriptRows
         val clampedScroll = scrollOffsetRows.coerceIn(0, transcript)
 
-        var r1 = startRow.coerceIn(0, totalRows - 1)
-        var c1 = startCol.coerceIn(0, totalCols - 1)
-        var r2 = endRow.coerceIn(0, totalRows - 1)
-        var c2 = endCol.coerceIn(0, totalCols - 1)
-        if (r1 > r2 || (r1 == r2 && c1 > c2)) {
-            val tr = r1; val tc = c1
-            r1 = r2; c1 = c2; r2 = tr; c2 = tc
-        }
+        val (r1Raw, c1Raw, r2Raw, c2Raw) = TerminalSelectionHelper.normalizeRange(
+            startRow.coerceIn(0, totalRows - 1),
+            startCol.coerceIn(0, totalCols - 1),
+            endRow.coerceIn(0, totalRows - 1),
+            endCol.coerceIn(0, totalCols - 1)
+        )
+        val r1 = r1Raw
+        val c1 = c1Raw
+        val r2 = r2Raw
+        val c2 = c2Raw
 
         val sb = StringBuilder()
         for (row in r1..r2) {
@@ -177,12 +179,17 @@ class PtyTerminalEmulatorController(
             val internalRow = screen.externalToInternalRow(externalRow)
             val lineObj = screen.allocateFullLineIfNecessary(internalRow)
             val rawLine = String(lineObj.mText, 0, lineObj.spaceUsed)
+            val isSoftWrapped = runCatching {
+                screen.javaClass.getMethod("getLineWrap", Int::class.javaPrimitiveType)
+                    .invoke(screen, internalRow) as? Boolean ?: false
+            }.getOrDefault(false)
             val from = if (row == r1) c1.coerceAtMost(rawLine.length) else 0
             val to = if (row == r2) (c2 + 1).coerceAtMost(rawLine.length) else rawLine.length
             if (from < to) {
-                sb.append(rawLine.substring(from, to).trimEnd())
+                val slice = rawLine.substring(from, to)
+                sb.append(if (isSoftWrapped && row < r2) slice else slice.trimEnd())
             }
-            if (row < r2) sb.append('\n')
+            if (row < r2 && !isSoftWrapped) sb.append('\n')
         }
         sb.toString()
     }
