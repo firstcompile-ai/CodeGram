@@ -45,6 +45,8 @@ data class TerminalSelectionState(
 class NativeTermuxView(context: Context) : View(context) {
 
     var onTextInput: (String) -> Unit = {}
+    var onPasteText: (String) -> Unit = {}
+    var onRequestClipboardPaste: () -> Unit = {}
     var onKeyInput: (keyCode: Int, event: KeyEvent) -> Boolean = { _, _ -> false }
     var onResizeGrid: (cols: Int, rows: Int) -> Unit = { _, _ -> }
     var onFontSizeChanged: (Float) -> Unit = {}
@@ -210,7 +212,12 @@ class NativeTermuxView(context: Context) : View(context) {
                 val s = text?.toString().orEmpty()
                 if (s.isNotEmpty()) {
                     scrollOffsetRows = 0
-                    onTextInput(s)
+                    // Multi-line IME/Gboard clipboard pastes go through bracketed paste (DECSET 2004).
+                    if (s.length > 1 && (s.contains('\n') || s.contains('\r'))) {
+                        onPasteText(s)
+                    } else {
+                        onTextInput(s)
+                    }
                     cursorVisiblePhase = true
                     invalidate()
                 }
@@ -233,6 +240,14 @@ class NativeTermuxView(context: Context) : View(context) {
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_MULTIPLE) {
                     scrollOffsetRows = 0
+                    if (event.keyCode == KeyEvent.KEYCODE_PASTE ||
+                        (event.keyCode == KeyEvent.KEYCODE_V && event.isCtrlPressed && event.isShiftPressed)
+                    ) {
+                        onRequestClipboardPaste()
+                        cursorVisiblePhase = true
+                        invalidate()
+                        return true
+                    }
                     val handled = onKeyInput(event.keyCode, event)
                     if (handled) {
                         cursorVisiblePhase = true
@@ -255,6 +270,14 @@ class NativeTermuxView(context: Context) : View(context) {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         scrollOffsetRows = 0
+        if (keyCode == KeyEvent.KEYCODE_PASTE ||
+            (keyCode == KeyEvent.KEYCODE_V && event.isCtrlPressed && event.isShiftPressed)
+        ) {
+            onRequestClipboardPaste()
+            cursorVisiblePhase = true
+            invalidate()
+            return true
+        }
         if (onKeyInput(keyCode, event)) {
             cursorVisiblePhase = true
             invalidate()

@@ -1033,12 +1033,31 @@ class CodeGramApp : Application() {
     fun pasteIntoActiveTerminal(text: String) {
         if (text.isEmpty()) return
         val id = _activeTerminalTabId.value ?: return
+        val session = terminalSessions[id]
+        if (session == null || !session.isRunning) {
+            spawnPtyForTab(id, isReconnect = true)
+            return
+        }
         val emu = terminalEmulators[id]
-        if (emu != null) {
-            // Let Termux TerminalEmulator handle bracketed paste escape framing safely.
-            emu.paste(text)
+        val payload = if (emu != null) {
+            emu.formatPastePayload(text)
         } else {
-            sendTerminalInput(text)
+            com.codegram.android.pty.PtyTerminalEmulatorController.formatBracketedPastePayload(
+                text,
+                bracketedPasteEnabled = false
+            )
+        }
+        if (payload.isEmpty()) return
+        val chunks = com.codegram.android.pty.PtyTerminalEmulatorController.chunkUtf8Strings(
+            payload,
+            com.codegram.android.pty.PtyTerminalEmulatorController.MAX_PASTE_CHUNK_BYTES
+        )
+        // Stream all chunks synchronously inside a single DECSET 2004 envelope so large
+        // multi-line pastes (50-500+ lines) never overflow the kernel PTY buffer.
+        appScope.launch(Dispatchers.IO) {
+            for (chunk in chunks) {
+                if (!session.sendInputAndFlush(chunk)) break
+            }
         }
     }
 

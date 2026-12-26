@@ -399,6 +399,11 @@ fun FullTerminalScreen(
                     update = { view ->
                         nativeViewRef = view
                         view.onTextInput = { text -> onSendInput(text) }
+                        view.onPasteText = { text -> onPaste(text) }
+                        view.onRequestClipboardPaste = {
+                            val pasted = clipboard.getText()?.text.orEmpty()
+                            if (pasted.isNotEmpty()) onPaste(pasted)
+                        }
                         view.onKeyInput = { code, ev -> onSendKeyEvent(code, ev) }
                         view.onResizeGrid = { cols, rows ->
                             if (tabId.isNotEmpty()) onResize(tabId, cols, rows)

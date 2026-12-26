@@ -123,6 +123,26 @@ def _register_unmapped_android_gids() -> None:
         pass
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte to the PTY master fd even when the kernel returns partial writes."""
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+        except BlockingIOError:
+            select.select([], [fd], [], 0.05)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                select.select([], [fd], [], 0.05)
+                continue
+            break
+
+
 def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int:
     os.makedirs(cwd, exist_ok=True)
     _register_unmapped_android_gids()
@@ -259,10 +279,7 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
                         if mtype == "input":
                             payload = str(msg.get("data", "")).encode("utf-8")
                             if payload:
-                                try:
-                                    os.write(master_fd, payload)
-                                except OSError:
-                                    pass
+                                _write_all(master_fd, payload)
                         elif mtype == "resize":
                             set_winsize(
                                 master_fd,

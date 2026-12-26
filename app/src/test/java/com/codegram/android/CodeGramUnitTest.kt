@@ -2390,6 +2390,64 @@ class CodeGramUnitTest {
         assertFalse("SoftRepair must NEVER call resetBaseRuntime", repairSrc.contains("resetBaseRuntime"))
     }
 
+    @Test
+    fun terminalBracketedPaste_decset2004EnableDisableResetSanitizeAndLarge100LineChunking() {
+        val sentChunks = mutableListOf<String>()
+        val emu = com.codegram.android.pty.PtyTerminalEmulatorController(
+            initialCols = 80,
+            initialRows = 24,
+            onSendToPty = { sentChunks += it }
+        )
+
+        // Initially disabled -> raw unwrapped paste (CRLF normalized to CR)
+        assertFalse(emu.isBracketedPasteModeEnabled())
+        emu.paste("echo one\r\necho two")
+        assertEquals("echo one\recho two", sentChunks.joinToString(""))
+        sentChunks.clear()
+
+        // Receiving CSI ?2004h enables bracketed paste (also works split across reads & combined params)
+        emu.appendOutput("\u001B[?1;20")
+        assertFalse(emu.isBracketedPasteModeEnabled())
+        emu.appendOutput("04h")
+        assertTrue(emu.isBracketedPasteModeEnabled())
+
+        val multiLine = "line 1\r\nline 2\nline 3\nmalicious\u001B[201~inject"
+        emu.paste(multiLine)
+        val wrapped = sentChunks.joinToString("")
+        assertTrue("Must start with ESC[200~", wrapped.startsWith("\u001B[200~"))
+        assertTrue("Must end with ESC[201~", wrapped.endsWith("\u001B[201~"))
+        val inner = wrapped.removePrefix("\u001B[200~").removeSuffix("\u001B[201~")
+        assertFalse("Must sanitize embedded ESC[201~", inner.contains("\u001B[201~"))
+        assertEquals("line 1\rline 2\rline 3\rmaliciousinject", inner)
+        sentChunks.clear()
+
+        // Large 100-line paste preserves every single byte across <=1024-byte chunks in ONE envelope
+        val hundredLines = (1..100).joinToString("\n") { idx ->
+            "LINE_$idx: alpha beta gamma delta epsilon zeta eta theta iota kappa"
+        }
+        emu.paste(hundredLines)
+        assertTrue("Should split large paste into multiple chunks", sentChunks.size > 1)
+        assertTrue(sentChunks.all { it.toByteArray(Charsets.UTF_8).size <= 1024 })
+        val reassembled = sentChunks.joinToString("")
+        assertEquals(
+            "\u001B[200~" + hundredLines.replace("\n", "\r") + "\u001B[201~",
+            reassembled
+        )
+        sentChunks.clear()
+
+        // Receiving CSI ?2004l disables bracketed paste -> raw text
+        emu.appendOutput("\u001B[?2004l")
+        assertFalse(emu.isBracketedPasteModeEnabled())
+        emu.paste("plain\nraw")
+        assertEquals("plain\rraw", sentChunks.joinToString(""))
+
+        // Full reset RIS (ESC c) disables bracketed paste
+        emu.appendOutput("\u001B[?2004h")
+        assertTrue(emu.isBracketedPasteModeEnabled())
+        emu.appendOutput("\u001Bc")
+        assertFalse(emu.isBracketedPasteModeEnabled())
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

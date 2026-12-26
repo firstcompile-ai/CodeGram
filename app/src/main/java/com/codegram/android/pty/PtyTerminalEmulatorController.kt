@@ -49,6 +49,7 @@ class PtyTerminalEmulatorController(
     private val onTitleChanged: (String) -> Unit = {}
 ) {
     private val lock = Any()
+    private val bracketedPasteTracker = BracketedPasteModeTracker()
     private val termOutput = object : TerminalOutput() {
         override fun write(data: ByteArray, offset: Int, count: Int) {
             if (count > 0) {
@@ -84,6 +85,7 @@ class PtyTerminalEmulatorController(
         if (chunk.isEmpty()) return
         val bytes = chunk.toByteArray(StandardCharsets.UTF_8)
         synchronized(lock) {
+            bracketedPasteTracker.processOutput(chunk)
             emulator.append(bytes, bytes.size)
         }
     }
@@ -100,6 +102,7 @@ class PtyTerminalEmulatorController(
 
     fun clear() {
         synchronized(lock) {
+            bracketedPasteTracker.reset()
             emulator.reset()
             val seq = "\u001B[2J\u001B[3J\u001B[H".toByteArray(StandardCharsets.UTF_8)
             emulator.append(seq, seq.size)
@@ -107,10 +110,21 @@ class PtyTerminalEmulatorController(
         }
     }
 
+    fun isBracketedPasteModeEnabled(): Boolean = synchronized(lock) {
+        bracketedPasteTracker.isEnabled
+    }
+
+    /** Formats a clipboard paste respecting DECSET 2004 and sanitizing embedded end-paste markers. */
+    fun formatPastePayload(text: String): String = synchronized(lock) {
+        formatBracketedPastePayload(text, bracketedPasteTracker.isEnabled)
+    }
+
     fun paste(text: String) {
         if (text.isEmpty()) return
-        synchronized(lock) {
-            emulator.paste(text)
+        val payload = formatPastePayload(text)
+        if (payload.isEmpty()) return
+        chunkUtf8Strings(payload, MAX_PASTE_CHUNK_BYTES).forEach { chunk ->
+            onSendToPty(chunk)
         }
     }
 
@@ -290,6 +304,58 @@ class PtyTerminalEmulatorController(
 
     companion object {
         const val DEFAULT_TRANSCRIPT_ROWS = TerminalKeyEncoder.MAX_TRANSCRIPT_ROWS
+        const val MAX_PASTE_CHUNK_BYTES = 1024
+        const val BRACKETED_PASTE_START = "\u001B[200~"
+        const val BRACKETED_PASTE_END = "\u001B[201~"
+
+        /**
+         * Sanitizes embedded `\x1b[200~` / `\x1b[201~` (preventing paste-escape injection),
+         * normalizes CRLF/LF -> CR (matching Termux), and wraps inside DECSET 2004 delimiters
+         * only when bracketed paste mode is enabled.
+         */
+        fun formatBracketedPastePayload(rawText: String, bracketedPasteEnabled: Boolean): String {
+            if (rawText.isEmpty()) return ""
+            val sanitized = rawText
+                .replace(BRACKETED_PASTE_END, "")
+                .replace(BRACKETED_PASTE_START, "")
+                .replace("\r\n", "\r")
+                .replace("\n", "\r")
+            return if (bracketedPasteEnabled) {
+                "$BRACKETED_PASTE_START$sanitized$BRACKETED_PASTE_END"
+            } else {
+                sanitized
+            }
+        }
+
+        /** Splits a UTF-8 string into chunks <= [maxChunkBytes] without breaking code points. */
+        fun chunkUtf8Strings(payload: String, maxChunkBytes: Int = MAX_PASTE_CHUNK_BYTES): List<String> {
+            if (payload.isEmpty()) return emptyList()
+            val limit = maxChunkBytes.coerceAtLeast(16)
+            val result = mutableListOf<String>()
+            val sb = StringBuilder()
+            var curBytes = 0
+            var idx = 0
+            while (idx < payload.length) {
+                val cp = payload.codePointAt(idx)
+                val charCount = Character.charCount(cp)
+                val cpBytes = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                if (sb.isNotEmpty() && curBytes + cpBytes > limit) {
+                    result += sb.toString()
+                    sb.setLength(0)
+                    curBytes = 0
+                }
+                sb.append(payload, idx, idx + charCount)
+                curBytes += cpBytes
+                idx += charCount
+            }
+            if (sb.isNotEmpty()) result += sb.toString()
+            return result
+        }
 
         /** Resolves Termux indexed (0..258) or 24-bit ARGB (0xFF000000 mask) colors safely for Dark & Light mode. */
         fun resolveTermuxColor(
@@ -359,5 +425,55 @@ class PtyTerminalEmulatorController(
             0xFF6B7280.toInt(), 0xFFB91C1C.toInt(), 0xFF16A34A.toInt(), 0xFFD97706.toInt(),
             0xFF2563EB.toInt(), 0xFF9333EA.toInt(), 0xFF0891B2.toInt(), 0xFF111827.toInt()
         )
+    }
+}
+
+/**
+ * Stateful DECSET 2004 tracker supporting split chunk boundaries, combined CSI private
+ * mode lists (`\x1b[?1;2004h`), disable (`\x1b[?2004l`), and full reset RIS (`\x1bc`).
+ */
+class BracketedPasteModeTracker {
+    @Volatile
+    var isEnabled: Boolean = false
+        private set
+
+    private val pending = StringBuilder()
+
+    private val eventRegex = Regex("\\u001B(?:\\[\\?([0-9;]+)([hl])|c)")
+
+    fun reset() {
+        isEnabled = false
+        pending.setLength(0)
+    }
+
+    fun processOutput(chunk: String) {
+        if (chunk.isEmpty()) return
+        val combined = if (pending.isNotEmpty()) {
+            val s = pending.toString() + chunk
+            pending.setLength(0)
+            s
+        } else chunk
+
+        for (m in eventRegex.findAll(combined)) {
+            val raw = m.value
+            if (raw == "\u001Bc") {
+                isEnabled = false
+            } else {
+                val params = m.groupValues[1].split(';')
+                val action = m.groupValues[2]
+                if ("2004" in params) {
+                    isEnabled = (action == "h")
+                }
+            }
+        }
+
+        // Preserve incomplete trailing ESC sequence across PTY read chunks.
+        val lastEsc = combined.lastIndexOf('\u001B')
+        if (lastEsc >= 0 && combined.length - lastEsc <= 32) {
+            val tail = combined.substring(lastEsc)
+            if (tail == "\u001B" || tail.startsWith("\u001B[") && tail.none { it in 'A'..'Z' || it in 'a'..'z' }) {
+                pending.append(tail)
+            }
+        }
     }
 }
