@@ -341,6 +341,29 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun openDeliverable(deliverable: com.codegram.android.data.DeliverableFile) {
+        if (deliverable.extension in setOf("md", "txt", "html", "htm", "json", "csv")) {
+            viewModel.openFullFileViewer(deliverable.guestPath)
+            return
+        }
+        runCatching {
+            val file = java.io.File(deliverable.hostPath)
+            if (!file.isFile || file.length() <= 0L) {
+                viewModel.showToast("File not found")
+                return
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            val mime = com.codegram.android.data.DeliverableManager.mimeTypeForExtension(deliverable.extension)
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(viewIntent)
+        }.onFailure {
+            viewModel.showToast("No app found to open .${deliverable.extension} file")
+        }
+    }
+
     private fun copyCrashLogToClipboard() {
         val log = viewModel.getLastCrashLog()
         if (log.isNullOrBlank()) {
@@ -681,7 +704,7 @@ class MainActivity : FragmentActivity() {
                                 },
                                 onOpenTurnActivity = { viewModel.openTurnActivity(it) },
                                 onOpenReviewChanges = { viewModel.openReviewChanges() },
-                                onOpenDeliverable = { viewModel.openDeliverableFile(it, this@MainActivity) },
+                                onOpenDeliverable = { openDeliverable(it) },
                                 onDownloadDeliverable = { viewModel.downloadDeliverableFile(it) },
                                 onOpenHtmlPreview = { viewModel.openHtmlInPreview(it) },
                                 resolveHostFile = { viewModel.resolveHostFile(it) },

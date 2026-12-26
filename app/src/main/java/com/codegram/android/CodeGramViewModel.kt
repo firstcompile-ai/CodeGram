@@ -1838,30 +1838,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
         }
     }
-
-    fun openDeliverableFile(deliverable: com.codegram.android.data.DeliverableFile, context: Context) {
-        if (deliverable.extension in setOf("md", "txt", "html", "htm", "json", "csv")) {
-            openFullFileViewer(deliverable.guestPath)
-            return
-        }
-        // Binary deliverable (PDF / ZIP / APK) -> open via system FileProvider viewer
-        runCatching {
-            val file = java.io.File(deliverable.hostPath)
-            if (!file.isFile || file.length() <= 0L) {
-                showToast("File not found")
-                return
-            }
-            val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val mime = com.codegram.android.data.DeliverableManager.mimeTypeForExtension(deliverable.extension)
-            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
-                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        }.onFailure {
-            showToast("No app found to open .${deliverable.extension} file")
-        }
-    }
     fun closeTurnActivity() {
         _uiState.update { it.copy(turnActivitySteps = null) }
     }
