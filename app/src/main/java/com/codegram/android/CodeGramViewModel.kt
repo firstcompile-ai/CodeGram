@@ -1845,13 +1845,29 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun selectModel(modelId: String) {
         val agentId = _uiState.value.activeAgentId
-        settings.setSelectedModelId(agentId, modelId)
-        _uiState.update { it.copy(selectedModelId = modelId, statusToast = "Model updated") }
+        val rawEntries = AgentModelDiscoveryParser.deserializeModels(settings.getCachedModels(agentId))
+        val exactCliId = AgentModelDiscoveryParser.resolveExactCliModelId(
+            selectedModelOrVariant = modelId,
+            effort = _uiState.value.selectedEffort,
+            rawEntries = rawEntries
+        )
+        settings.setSelectedModelId(agentId, exactCliId)
+        _uiState.update { it.copy(selectedModelId = exactCliId, statusToast = "Model updated") }
     }
 
     fun selectEffort(level: EffortLevel) {
+        val agentId = _uiState.value.activeAgentId
         settings.selectedEffortLevel = level
-        _uiState.update { it.copy(selectedEffort = level) }
+        val rawEntries = AgentModelDiscoveryParser.deserializeModels(settings.getCachedModels(agentId))
+        val resolvedCliId = AgentModelDiscoveryParser.resolveExactCliModelId(
+            selectedModelOrVariant = _uiState.value.selectedModelId,
+            effort = level,
+            rawEntries = rawEntries
+        )
+        if (resolvedCliId != _uiState.value.selectedModelId) {
+            settings.setSelectedModelId(agentId, resolvedCliId)
+        }
+        _uiState.update { it.copy(selectedEffort = level, selectedModelId = resolvedCliId) }
     }
 
     /** Queries real models dynamically from the active installed CLI via discover_models. */

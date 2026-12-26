@@ -91,22 +91,100 @@ data class RealUsageMetrics(
 }
 
 object AgentModelDiscoveryParser {
+    private val PAREN_EFFORT_REGEX = Regex("\\s*\\((xhigh|extra|high|medium|low)\\)\\s*$", RegexOption.IGNORE_CASE)
+    private val SUFFIX_EFFORT_REGEX = Regex("[-_:\\s]+(xhigh|extra|high|medium|low)\\s*$", RegexOption.IGNORE_CASE)
+
+    fun extractEffort(raw: String): Pair<String, EffortLevel?> {
+        val trimmed = raw.trim()
+        val paren = PAREN_EFFORT_REGEX.find(trimmed)
+        if (paren != null) {
+            val base = trimmed.removeRange(paren.range).trim()
+            return base to parseEffortToken(paren.groupValues[1])
+        }
+        val suf = SUFFIX_EFFORT_REGEX.find(trimmed)
+        if (suf != null) {
+            val base = trimmed.removeRange(suf.range).trim()
+            if (base.isNotEmpty()) {
+                return base to parseEffortToken(suf.groupValues[1])
+            }
+        }
+        return trimmed to null
+    }
+
+    private fun parseEffortToken(tok: String): EffortLevel = when (tok.lowercase()) {
+        "low" -> EffortLevel.LOW
+        "medium" -> EffortLevel.MEDIUM
+        "high" -> EffortLevel.HIGH
+        "xhigh", "extra" -> EffortLevel.EXTRA
+        else -> EffortLevel.HIGH
+    }
+
+    fun baseModelKey(raw: String): String {
+        val (base, _) = extractEffort(raw.substringAfterLast('/'))
+        return base.lowercase()
+            .replace('-', ' ')
+            .replace('_', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    fun cleanBaseLabel(raw: String): String {
+        val (base, _) = extractEffort(raw.substringAfterLast('/'))
+        return base.replace(Regex("\\s+"), " ").trim().ifBlank { raw.trim() }
+    }
+
     fun buildModelOptions(rawEntries: List<ModelOption>): List<ModelOption> {
         val list = mutableListOf(
-            ModelOption("default", "CLI Default", "Uses the installed agent's configured default model")
+            ModelOption("default", "CLI Default", "")
         )
-        val seen = mutableSetOf("default")
+        val seenKeys = mutableSetOf("default")
         rawEntries.forEach { m ->
-            val cleanId = m.id.trim()
-            if (cleanId.isNotEmpty() && seen.add(cleanId.lowercase())) {
-                list += m.copy(
-                    id = cleanId,
-                    label = m.label.ifBlank { cleanId },
-                    description = m.description.ifBlank { "Reported by installed CLI" }
-                )
+            val rawId = m.id.trim()
+            if (rawId.isEmpty() || rawId.equals("default", ignoreCase = true)) return@forEach
+            val baseLbl = cleanBaseLabel(m.label.ifBlank { rawId })
+            val key = baseModelKey(m.label.ifBlank { rawId }).ifBlank { baseModelKey(rawId) }
+            if (key.isNotEmpty() && seenKeys.add(key)) {
+                val baseId = extractEffort(rawId).first.ifBlank { rawId }
+                list += ModelOption(id = baseId, label = baseLbl, description = "")
             }
         }
         return list
+    }
+
+    /**
+     * Maps a selected base model + effort level to the EXACT real CLI variant ID.
+     * Example: ("Gemini Helium", EffortLevel.EXTRA) -> "Gemini Helium (XHigh)" / "gemini-helium-xhigh".
+     */
+    fun resolveExactCliModelId(
+        selectedModelOrVariant: String,
+        effort: EffortLevel,
+        rawEntries: List<ModelOption>
+    ): String {
+        if (selectedModelOrVariant.isBlank() || selectedModelOrVariant == "default") return "default"
+        val targetKey = baseModelKey(selectedModelOrVariant)
+        val matching = rawEntries.filter { entry ->
+            baseModelKey(entry.label.ifBlank { entry.id }) == targetKey ||
+                baseModelKey(entry.id) == targetKey
+        }
+        if (matching.isEmpty()) return selectedModelOrVariant
+
+        // Exact effort match first (EXTRA matches both xhigh and extra)
+        matching.firstOrNull { entry ->
+            val e = extractEffort(entry.label.ifBlank { entry.id }).second
+                ?: extractEffort(entry.id).second
+            e == effort
+        }?.let { return it.id }
+
+        // Deterministic fallback order if that specific variant isn't available
+        val fallbackOrder = listOf(EffortLevel.HIGH, EffortLevel.MEDIUM, EffortLevel.LOW, EffortLevel.EXTRA)
+        for (fb in fallbackOrder) {
+            matching.firstOrNull { entry ->
+                val e = extractEffort(entry.label.ifBlank { entry.id }).second
+                    ?: extractEffort(entry.id).second
+                e == fb
+            }?.let { return it.id }
+        }
+        return matching.first().id
     }
 
     fun parseModelsFromJsonArray(arr: org.json.JSONArray): List<ModelOption> {
@@ -116,7 +194,7 @@ object AgentModelDiscoveryParser {
             val id = obj.optString("id").trim()
             if (id.isEmpty()) continue
             val label = obj.optString("label").ifBlank { id }
-            val desc = obj.optString("description").ifBlank { "Reported by installed CLI" }
+            val desc = obj.optString("description").ifBlank { "" }
             list += ModelOption(id, label, desc)
         }
         return list
@@ -135,13 +213,13 @@ object AgentModelDiscoveryParser {
             val id = parts[0].trim()
             if (id.isEmpty()) return@mapNotNull null
             val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { id }
-            val desc = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "Reported by installed CLI" }
+            val desc = parts.getOrNull(2)?.trim().orEmpty()
             ModelOption(id, label, desc)
         }
     }
 
     fun parseCliModelsText(output: String): List<ModelOption> {
-        val idRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._:/-]{1,72}$")
+        val idRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._:/()-]{1,72}$")
         val seen = mutableSetOf<String>()
         val result = mutableListOf<ModelOption>()
         output.lines().forEach { raw ->
@@ -155,26 +233,38 @@ object AgentModelDiscoveryParser {
             val id = parts.firstOrNull()?.trim().orEmpty()
             if (id.matches(idRegex) && !id.equals("default", true) && seen.add(id.lowercase())) {
                 val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { id }
-                result += ModelOption(id, label, "Reported by installed CLI")
+                result += ModelOption(id, label, "")
             }
         }
-        return result.take(40)
+        return result.take(60)
     }
 
     fun shortModelDisplayName(modelId: String, options: List<ModelOption>): String {
         if (modelId.isBlank() || modelId == "default") return "CLI Default"
-        val raw = options.firstOrNull { it.id == modelId }?.label ?: modelId
-        val withoutProvider = raw.substringAfterLast('/')
-        val pretty = withoutProvider
+        val key = baseModelKey(modelId)
+        val matched = options.firstOrNull {
+            it.id == modelId || baseModelKey(it.id) == key || baseModelKey(it.label) == key
+        }
+        val rawBase = cleanBaseLabel(matched?.label ?: modelId)
+        val prettyWords = rawBase
             .replace('-', ' ')
             .replace('_', ' ')
             .split(Regex("\\s+"))
             .filter { it.isNotEmpty() }
-            .joinToString(" ") { tok ->
+            .map { tok ->
                 if (tok.any { it.isDigit() }) tok.uppercase()
                 else tok.replaceFirstChar { it.uppercaseChar() }
             }
-        return pretty.take(22)
+        // For codename models like "Gemini Helium" -> concise "Helium" (never duplicates effort label)
+        val concise = if (prettyWords.size == 2 &&
+            prettyWords[0].equals("Gemini", ignoreCase = true) &&
+            prettyWords[1].none { it.isDigit() }
+        ) {
+            prettyWords[1]
+        } else {
+            prettyWords.joinToString(" ")
+        }
+        return concise.take(22)
     }
 }
 

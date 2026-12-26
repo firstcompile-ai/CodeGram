@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.codegram.android.R
+import com.codegram.android.data.AgentModelDiscoveryParser
 import com.codegram.android.data.ContextEstimator
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.EffortLevel
@@ -533,68 +534,64 @@ fun SelectModelBottomSheet(
                     }
                 }
             } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                val selectedBaseKey = AgentModelDiscoveryParser.baseModelKey(selectedModelId)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = c.card,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    models.forEach { option ->
-                        val active = option.id == selectedModelId
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (active) c.ctaFill.copy(alpha = 0.25f) else c.card,
-                            border = BorderStroke(1.dp, if (active) c.accent else c.border),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .pressScaleAnimation(pressedScale = 0.98f)
-                                .clickable {
-                                    onSelectModel(option.id)
-                                    onDismiss()
-                                }
-                        ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        models.forEachIndexed { idx, option ->
+                            val active = if (selectedModelId == "default") {
+                                option.id == "default"
+                            } else {
+                                option.id != "default" && (
+                                    AgentModelDiscoveryParser.baseModelKey(option.id) == selectedBaseKey ||
+                                        AgentModelDiscoveryParser.baseModelKey(option.label) == selectedBaseKey
+                                    )
+                            }
                             Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (active) c.ctaFill.copy(alpha = 0.22f) else Color.Transparent)
+                                    .pressScaleAnimation(pressedScale = 0.985f)
+                                    .clickable {
+                                        onSelectModel(option.id)
+                                        onDismiss()
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(option.label, color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(option.description, color = c.textMuted, fontSize = 12.sp)
-                                }
+                                Text(
+                                    text = option.label,
+                                    color = c.textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 if (active) {
                                     CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = c.accent)
                                 }
                             }
+                            if (idx < models.lastIndex) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp)
+                                        .height(0.7.dp)
+                                        .background(c.border.copy(alpha = 0.8f))
+                                )
+                            }
                         }
                     }
                 }
-
-                // Refresh models dynamically from installed CLI
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .pressScaleAnimation(enabled = !isRefreshingModels, pressedScale = 0.98f)
-                        .clickable(enabled = !isRefreshingModels, onClick = onRefreshModels)
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (isRefreshingModels) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), color = c.accent, strokeWidth = 2.dp)
-                    } else {
-                        CodeGramSvgIcon(R.drawable.ic_refresh, null, size = 15.dp, tint = c.accent)
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isRefreshingModels) "Querying CLI models..." else "Refresh models from CLI",
-                        color = c.accent,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
 
                 // Context >= 80% Compact warning
                 if (ContextEstimator.shouldShowCompactWarning(contextPercent)) {

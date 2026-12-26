@@ -332,7 +332,9 @@ class CodeGramUnitTest {
         val photoXml = photoDrawable.readText()
         assertTrue("ic_photo.xml must contain photo frame + mountain path", photoXml.contains("M5,3h14") && photoXml.contains("M21,15.5"))
         assertFalse("ic_photo.xml must not use old refresh arrows", photoXml.contains("M21,12 A9,9"))
-        assertTrue("SelectModelBottomSheet must support CLI refresh", composerSheetsSrc.contains("Refresh models from CLI"))
+        assertTrue("SelectModelBottomSheet must support CLI refresh icon button", composerSheetsSrc.contains("Refresh models"))
+        assertFalse("Duplicate bottom Refresh models from CLI link must be removed", composerSheetsSrc.contains("Refresh models from CLI"))
+        assertFalse("Repetitive Reported by installed CLI subtitle must be removed", composerSheetsSrc.contains("Reported by installed CLI"))
         assertTrue("SelectModelBottomSheet must support Effort drill-down", composerSheetsSrc.contains("Reasoning Effort"))
 
         val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
@@ -1205,6 +1207,49 @@ class CodeGramUnitTest {
         // SelectModelBottomSheet exposes circular Refresh button in header
         val sheetSrc = resolveSource("com/codegram/android/ui/chat/ComposerSheets.kt").readText()
         assertTrue(sheetSrc.contains("contentDescription = \"Refresh models\"") || sheetSrc.contains("\"Refresh models\""))
+    }
+
+    @Test
+    fun modelDiscovery_deduplicatesEffortVariantsAndResolvesExactCliModelId() {
+        val rawVariants = listOf(
+            ModelOption("gemini-helium-high", "Gemini Helium (High)", ""),
+            ModelOption("gemini-helium-xhigh", "Gemini Helium (XHigh)", ""),
+            ModelOption("gemini-helium-medium", "Gemini Helium (Medium)", ""),
+            ModelOption("gemini-helium-low", "Gemini Helium (Low)", ""),
+            ModelOption("gemini-hydrogen-high", "Gemini Hydrogen (High)", ""),
+            ModelOption("gemini-hydrogen-xhigh", "Gemini Hydrogen (XHigh)", ""),
+            ModelOption("gemini-hydrogen-medium", "Gemini Hydrogen (Medium)", ""),
+            ModelOption("gemini-hydrogen-low", "Gemini Hydrogen (Low)", "")
+        )
+
+        // 8 effort variants deduplicate into exactly 2 clean base models (+ CLI Default)
+        val options = AgentModelDiscoveryParser.buildModelOptions(rawVariants)
+        val nonDefault = options.filter { it.id != "default" }
+        assertEquals(2, nonDefault.size)
+        assertEquals("Gemini Helium", nonDefault[0].label)
+        assertEquals("Gemini Hydrogen", nonDefault[1].label)
+        nonDefault.forEach { opt ->
+            assertFalse("Effort label must not appear in title: ${opt.label}", opt.label.contains("(High)") || opt.label.contains("(XHigh)") || opt.label.contains("(Medium)") || opt.label.contains("(Low)"))
+        }
+
+        // Resolving (Gemini Helium, Extra) maps to exact XHigh CLI model ID
+        assertEquals(
+            "gemini-helium-xhigh",
+            AgentModelDiscoveryParser.resolveExactCliModelId("Gemini Helium", EffortLevel.EXTRA, rawVariants)
+        )
+        assertEquals(
+            "gemini-helium-high",
+            AgentModelDiscoveryParser.resolveExactCliModelId("gemini-helium-low", EffortLevel.HIGH, rawVariants)
+        )
+        assertEquals(
+            "gemini-hydrogen-medium",
+            AgentModelDiscoveryParser.resolveExactCliModelId("Gemini Hydrogen", EffortLevel.MEDIUM, rawVariants)
+        )
+
+        // Composer pill never duplicates effort text
+        assertEquals("Helium", AgentModelDiscoveryParser.shortModelDisplayName("gemini-helium-xhigh", options))
+        assertEquals("Hydrogen", AgentModelDiscoveryParser.shortModelDisplayName("gemini-hydrogen-low", options))
+        assertEquals("Gemini 2.5 Pro", AgentModelDiscoveryParser.shortModelDisplayName("gemini-2.5-pro", options))
     }
 
     @Test

@@ -123,6 +123,21 @@ def cli_supports_flag(binary: str, flag: str) -> bool:
     return flag in help_txt
 
 
+EFFORT_PAREN_RE = re.compile(r"\s*\((xhigh|extra|high|medium|low)\)\s*$", re.IGNORECASE)
+EFFORT_SUFFIX_RE = re.compile(r"[-_:\s]+(xhigh|extra|high|medium|low)\s*$", re.IGNORECASE)
+
+
+def _split_effort(raw: str) -> tuple[str, str]:
+    txt = raw.strip()
+    m = EFFORT_PAREN_RE.search(txt)
+    if m:
+        return txt[:m.start()].strip(), m.group(1).lower()
+    m2 = EFFORT_SUFFIX_RE.search(txt)
+    if m2 and m2.start() > 0:
+        return txt[:m2.start()].strip(), m2.group(1).lower()
+    return txt, ""
+
+
 def _add_model(bucket: dict[str, dict], model_id: str, label: str = "", description: str = "") -> None:
     mid = model_id.strip().strip("`'\",").strip()
     if not mid or mid.lower() in ("default", "model", "models", "id", "name", "auto", "none", "true", "false"):
@@ -132,11 +147,17 @@ def _add_model(bucket: dict[str, dict], model_id: str, label: str = "", descript
     if not any(k in mid.lower() for k in ("gemini", "claude", "gpt", "o1", "o3", "o4", "llama", "deepseek", "qwen", "mistral", "sonnet", "opus", "haiku", "/")):
         if len(mid) < 4 or not any(ch.isdigit() or ch == "-" for ch in mid):
             return
+    clean_lbl = (label.strip() or mid)[:64]
+    base_name, effort = _split_effort(clean_lbl)
+    if not effort:
+        _, effort = _split_effort(mid)
     if mid not in bucket:
         bucket[mid] = {
             "id": mid,
-            "label": (label.strip() or mid)[:64],
-            "description": (description.strip() or "Reported by installed CLI")[:120],
+            "label": clean_lbl,
+            "base_name": base_name,
+            "effort": effort,
+            "description": "",
         }
 
 
