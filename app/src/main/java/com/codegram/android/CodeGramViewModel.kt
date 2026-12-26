@@ -2,6 +2,7 @@ package com.codegram.android
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import androidx.browser.customtabs.CustomTabsIntent
@@ -51,9 +52,9 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import com.codegram.android.data.TerminalTabState
-import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.ForegroundRuntimeService
-import com.codegram.android.pty.PtyEvent
+import com.codegram.android.runtime.AuthVerifyOutcome
+import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.RepairReport
 import com.codegram.android.ui.components.AsyncButtonState
 import com.codegram.android.ui.components.BackgroundBannerState
@@ -100,6 +101,7 @@ data class MainUiState(
     val verifyButtonState: AsyncButtonState = AsyncButtonState.IDLE,
     val verifyError: String? = null,
     val authShakeTrigger: Int = 0,
+    val authLog: String = "",
     val showBannerReadyFlash: Boolean = false,
     val bannerExpanded: Boolean = false,
     val oauthUrlDetected: String? = null,
@@ -213,7 +215,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private val settings get() = app.settings
     private val launcher get() = app.prootLauncher
 
-    private var authPtySession: DirectPtySession? = null
     private var devicePollJob: Job? = null
     private var pendingDeepLinkTarget: String? = null
     private var hasPendingDeepLink: Boolean = false
@@ -228,6 +229,21 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun observeAppState() {
+        viewModelScope.launch {
+            app.ptyAuthManager.snapshot.collect { snap ->
+                _uiState.update { state ->
+                    if (snap.activeAgentId != null && snap.activeAgentId == state.activeAgentId) {
+                        state.copy(
+                            authInProgress = snap.isRunning,
+                            oauthUrlDetected = snap.detectedUrl ?: state.oauthUrlDetected,
+                            authLog = snap.authLog
+                        )
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
         viewModelScope.launch {
             app.baseSetupProgress.collect { progress ->
                 val justCompleted = progress.completed && !_uiState.value.baseRuntimeReady
@@ -766,18 +782,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun launchAgentOAuth(context: Context) {
         val agentId = _uiState.value.activeAgentId
-        val spec = AgentRegistry.specFor(agentId)
         ForegroundRuntimeService.start(app, acquireWakeLock = true)
-
-        authPtySession?.close()
-        val session = DirectPtySession(
-            launcher = launcher,
-            mode = "exec",
-            command = spec.loginCommand,
-            cwd = _uiState.value.workspacePath,
-            extraEnv = buildAgentEnv()
-        )
-        authPtySession = session
 
         _uiState.update {
             it.copy(
@@ -785,53 +790,54 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 oauthLaunching = true,
                 authStatusMessage = "Opening browser for ${agentId.displayName}...",
                 verifyError = null,
-                oauthUrlDetected = null
+                oauthUrlDetected = null,
+                authLog = ""
             )
         }
 
-        val buffer = StringBuilder()
-        viewModelScope.launch {
-            session.events.collect { ev ->
-                when (ev) {
-                    is PtyEvent.Ready -> Unit
-                    is PtyEvent.Output -> {
-                        buffer.append(ev.data)
-                        val maybeUrl = SecretMasker.extractAuthUrl(buffer.toString())
-                        if (maybeUrl != null && _uiState.value.oauthUrlDetected != maybeUrl) {
-                            _uiState.update {
-                                it.copy(
-                                    oauthUrlDetected = maybeUrl,
-                                    oauthLaunching = false,
-                                    authStatusMessage = "Complete sign-in in browser, then paste the authorization code below."
-                                )
-                            }
-                            runCatching {
-                                CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(maybeUrl))
-                            }
-                        }
-                        if (agentId != AgentId.AGY && ev.data.contains("logged in", ignoreCase = true)) {
-                            completeAgentSignIn(AuthStatus.SIGNED_IN)
-                        }
+        // Application-scoped PTY stays alive across Custom Tabs / browser switch.
+        app.ptyAuthManager.startOAuthSession(
+            agentId = agentId,
+            cwd = _uiState.value.workspacePath,
+            extraEnv = buildAgentEnv(),
+            onUrlDetected = { url ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            oauthUrlDetected = url,
+                            oauthLaunching = false,
+                            authStatusMessage = "Complete sign-in in browser, then paste the authorization code below."
+                        )
                     }
-                    is PtyEvent.Exited -> {
-                        _uiState.update { it.copy(authInProgress = false, oauthLaunching = false) }
-                        if (ev.code == 0 || launcher.authVault.hasExistingCredentials(agentId)) {
-                            completeAgentSignIn(AuthStatus.SIGNED_IN)
-                        }
-                    }
-                    is PtyEvent.Error -> {
-                        _uiState.update {
-                            it.copy(
-                                authInProgress = false,
-                                oauthLaunching = false,
-                                authStatusMessage = ev.message
-                            )
+                    runCatching {
+                        CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
+                    }.onFailure {
+                        runCatching {
+                            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(fallback)
                         }
                     }
                 }
+            },
+            onAutoCompleted = {
+                viewModelScope.launch(Dispatchers.Main) {
+                    completeAgentSignIn(AuthStatus.SIGNED_IN)
+                }
+            },
+            onError = { errMessage ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            authInProgress = false,
+                            oauthLaunching = false,
+                            authStatusMessage = errMessage
+                        )
+                    }
+                }
             }
-        }
-        session.start(cols = 100, rows = 30)
+        )
     }
 
     fun submitAuthCodeOrKey(rawInput: String) {
@@ -858,54 +864,52 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
         val trimmed = rawInput.trim()
         val agentId = _uiState.value.activeAgentId
-        val spec = AgentRegistry.specFor(agentId)
 
-        val looksLikeApiKey = spec.envKeyName != null &&
-            (trimmed.startsWith("sk-") || trimmed.startsWith("AIza") || trimmed.startsWith("gsk_") || (trimmed.length >= 28 && !trimmed.contains("http")))
-
-        if (looksLikeApiKey && spec.envKeyName != null) {
-            settings.setApiKey(agentId, trimmed)
-            viewModelScope.launch {
-                verifyMachine.markSuccess()
-                _uiState.update { it.copy(verifyButtonState = AsyncButtonState.SUCCESS) }
-                delay(360L)
-                completeAgentSignIn(AuthStatus.API_KEY)
+        if (PtyAuthManager.looksLikeApiKey(agentId, trimmed)) {
+            val envName = PtyAuthManager.inferProviderEnvVar(agentId, trimmed)
+            if (envName != null) {
+                settings.setApiKey(agentId, trimmed)
+                settings.setApiKeyEnvName(agentId, envName)
+                app.restartAgentBridgeWithFreshEnv()
+                viewModelScope.launch {
+                    verifyMachine.markSuccess()
+                    _uiState.update {
+                        it.copy(
+                            verifyButtonState = AsyncButtonState.SUCCESS,
+                            authStatusMessage = "API key saved securely ($envName)."
+                        )
+                    }
+                    delay(360L)
+                    completeAgentSignIn(AuthStatus.API_KEY)
+                }
+                return
             }
-            return
         }
 
-        val code = SecretMasker.extractOAuthCode(trimmed)
-        val liveSession = authPtySession
-        if (liveSession != null && liveSession.isRunning) {
-            liveSession.sendInput(code + "\r")
-            viewModelScope.launch(Dispatchers.IO) {
-                delay(1_800L)
-                if (launcher.authVault.hasExistingCredentials(agentId) || !liveSession.isRunning) {
+        viewModelScope.launch(Dispatchers.IO) {
+            when (val outcome = app.ptyAuthManager.submitCodeAndWait(agentId, trimmed)) {
+                is AuthVerifyOutcome.Verified -> {
                     verifyMachine.markSuccess()
-                    _uiState.update { it.copy(verifyButtonState = AsyncButtonState.SUCCESS) }
+                    _uiState.update {
+                        it.copy(
+                            verifyButtonState = AsyncButtonState.SUCCESS,
+                            authStatusMessage = outcome.detail
+                        )
+                    }
                     delay(360L)
                     completeAgentSignIn(AuthStatus.SIGNED_IN)
-                } else {
-                    val err = "Invalid or expired code. Double-check the authorization code and try again."
-                    verifyMachine.markError(err)
+                }
+                is AuthVerifyOutcome.Failed -> {
+                    verifyMachine.markError(outcome.message)
                     _uiState.update {
                         it.copy(
                             verifyButtonState = AsyncButtonState.ERROR,
-                            verifyError = err,
+                            verifyError = outcome.message,
+                            authLog = outcome.authLog,
                             authShakeTrigger = it.authShakeTrigger + 1
                         )
                     }
                 }
-            }
-        } else {
-            val err = "Tap '${spec.primaryActionLabel}' first to start the live PTY sign-in session."
-            verifyMachine.markError(err)
-            _uiState.update {
-                it.copy(
-                    verifyButtonState = AsyncButtonState.ERROR,
-                    verifyError = err,
-                    authShakeTrigger = it.authShakeTrigger + 1
-                )
             }
         }
     }
@@ -915,8 +919,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             db.updateAgentAuthStatus(agentId, status)
             settings.onboardingComplete = true
-            authPtySession?.close()
-            authPtySession = null
+            app.ptyAuthManager.closeSession()
+            app.restartAgentBridgeWithFreshEnv()
             verifyMachine.resetToIdle()
             _uiState.update {
                 it.copy(
@@ -935,13 +939,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun signOutActiveAgent() {
         val agentId = _uiState.value.activeAgentId
         viewModelScope.launch(Dispatchers.IO) {
+            app.ptyAuthManager.closeSession()
             launcher.authVault.clearAgentCredentials(agentId)
             settings.clearApiKey(agentId)
+            app.restartAgentBridgeWithFreshEnv()
             db.updateAgentAuthStatus(agentId, AuthStatus.SIGNED_OUT)
             _uiState.update {
                 it.copy(
                     installedAgents = db.listInstalledAgents(),
                     currentScreen = AppScreen.ONBOARDING_SIGN_IN,
+                    authLog = "",
                     authStatusMessage = "Signed out of ${agentId.displayName}."
                 )
             }
@@ -1921,18 +1928,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun buildAgentEnv(): Map<String, String> {
-        val env = mutableMapOf<String, String>()
-        for (spec in AgentRegistry.all) {
-            val key = spec.envKeyName ?: continue
-            val value = settings.getApiKey(spec.id)
-            if (value.isNotBlank()) env[key] = value
-        }
-        return env
-    }
+    private fun buildAgentEnv(): Map<String, String> = app.buildAgentEnv()
 
     override fun onCleared() {
-        authPtySession?.close()
+        // Do NOT kill app.ptyAuthManager here; OAuth PTY must survive Activity/ViewModel recreation
+        // while the user authorizes in Chrome / Custom Tabs.
         super.onCleared()
     }
 }

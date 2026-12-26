@@ -502,6 +502,7 @@ class MainActivity : FragmentActivity() {
                             verifyError = state.verifyError,
                             authShakeTrigger = state.authShakeTrigger,
                             oauthLaunching = state.oauthLaunching,
+                            authLog = state.authLog,
                             onStartOAuth = { ctx -> viewModel.launchAgentOAuth(ctx) },
                             onVerifyCode = { input -> viewModel.submitAuthCodeOrKey(input) },
                             onClearVerifyError = { viewModel.clearVerifyError() },

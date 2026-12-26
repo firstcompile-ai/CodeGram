@@ -28,6 +28,7 @@ import com.codegram.android.pty.StdioAgentBridge
 import com.codegram.android.runtime.AgentInstaller
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.PRootLauncher
+import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.SoftRepairManager
 import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.formatSpeedMbPerSec
@@ -55,6 +56,7 @@ class CodeGramApp : Application() {
     val agentInstaller: AgentInstaller by lazy { AgentInstaller(prootLauncher) }
     val softRepairManager: SoftRepairManager by lazy { SoftRepairManager(prootLauncher) }
     val stdioAgentBridge: StdioAgentBridge by lazy { StdioAgentBridge(prootLauncher) }
+    val ptyAuthManager: PtyAuthManager by lazy { PtyAuthManager(prootLauncher) }
     val updateManager: UpdateManager by lazy { UpdateManager(this) }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -777,12 +779,24 @@ class CodeGramApp : Application() {
         }
     }
 
-    private fun buildAgentEnv(): Map<String, String> {
+    fun restartAgentBridgeWithFreshEnv() {
+        stdioAgentBridge.shutdown()
+        appScope.launch {
+            kotlinx.coroutines.delay(250L)
+            stdioAgentBridge.ensureStarted(buildAgentEnv())
+        }
+    }
+
+    fun buildAgentEnv(): Map<String, String> {
         val env = mutableMapOf<String, String>()
         for (spec in AgentRegistry.all) {
-            val key = spec.envKeyName ?: continue
             val value = settings.getApiKey(spec.id)
-            if (value.isNotBlank()) env[key] = value
+            if (value.isBlank()) continue
+            val savedEnvName = settings.getApiKeyEnvName(spec.id)
+            val resolvedEnvName = savedEnvName.ifBlank {
+                PtyAuthManager.inferProviderEnvVar(spec.id, value) ?: spec.envKeyName.orEmpty()
+            }
+            if (resolvedEnvName.isNotBlank()) env[resolvedEnvName] = value
         }
         return env
     }

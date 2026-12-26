@@ -139,14 +139,27 @@ class SettingsStore(context: Context) {
     }
 
     fun clearApiKey(agentId: AgentId) {
-        prefs.edit().remove("api_key_enc_${agentId.id}").remove("api_key_${agentId.id}").apply()
+        prefs.edit()
+            .remove("api_key_enc_${agentId.id}")
+            .remove("api_key_${agentId.id}")
+            .remove("api_key_env_${agentId.id}")
+            .apply()
     }
+
+    fun setApiKeyEnvName(agentId: AgentId, envVarName: String) {
+        prefs.edit().putString("api_key_env_${agentId.id}", envVarName.trim()).apply()
+    }
+
+    fun getApiKeyEnvName(agentId: AgentId): String =
+        prefs.getString("api_key_env_${agentId.id}", "") ?: ""
 
     /** Clears ONLY auth tokens & credentials; preserves chats, projects, and preferences. */
     fun clearAllAuthTokensOnly() {
         val editor = prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).remove(KEY_PROFILE_NAME)
         AgentId.entries.forEach { agent ->
-            editor.remove("api_key_enc_${agent.id}").remove("api_key_${agent.id}")
+            editor.remove("api_key_enc_${agent.id}")
+                .remove("api_key_${agent.id}")
+                .remove("api_key_env_${agent.id}")
         }
         editor.apply()
     }

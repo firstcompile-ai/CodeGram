@@ -1,10 +1,12 @@
 package com.codegram.android.ui.onboarding
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,13 +15,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -59,6 +65,7 @@ fun AgentSignInScreen(
     verifyError: String?,
     authShakeTrigger: Int,
     oauthLaunching: Boolean,
+    authLog: String = "",
     onStartOAuth: (android.content.Context) -> Unit,
     onVerifyCode: (String) -> Unit,
     onClearVerifyError: () -> Unit,
@@ -69,6 +76,7 @@ fun AgentSignInScreen(
     val context = LocalContext.current
     val spec = AgentRegistry.specFor(activeAgentId)
     var codeInput by remember(activeAgentId) { mutableStateOf("") }
+    var showAuthLog by remember { mutableStateOf(false) }
     val shakeOffset = remember { Animatable(0f) }
 
     LaunchedEffect(authShakeTrigger) {
@@ -260,6 +268,38 @@ fun AgentSignInScreen(
                             textAlign = TextAlign.Center,
                             lineHeight = 17.sp
                         )
+                    }
+
+                    if (authLog.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = if (showAuthLog) "Hide auth log" else "Show auth log",
+                            color = c.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clickable { showAuthLog = !showAuthLog }
+                                .padding(vertical = 4.dp)
+                        )
+                        AnimatedVisibility(visible = showAuthLog) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 150.dp)
+                                    .background(c.diffBg, RoundedCornerShape(10.dp))
+                                    .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                                    .verticalScroll(rememberScrollState())
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(10.dp)
+                            ) {
+                                Text(
+                                    text = authLog,
+                                    color = c.textMuted,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
                     }
                 }
             }

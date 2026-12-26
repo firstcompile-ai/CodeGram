@@ -33,6 +33,7 @@ import com.codegram.android.data.UsageCalculator
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.runtime.BaseLinuxInstaller
+import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.update.ReleaseUpdateParser
 import com.codegram.android.update.UpdateState
@@ -870,6 +871,71 @@ class CodeGramUnitTest {
 
         val installerSrc = resolveSource("com/codegram/android/runtime/BaseLinuxInstaller.kt").readText()
         assertTrue("Installer must run parallel OkHttp downloads via coroutineScope/async", installerSrc.contains("coroutineScope") && installerSrc.contains("async("))
+    }
+
+    @Test
+    fun ptyAuthManager_lockedOAuthAndApiKeyRegressionGuards() {
+        // Redirect URL query parameter extraction & whitespace/newline trimming
+        assertEquals(
+            "4/0AX4XfWh_test123",
+            PtyAuthManager.normalizeSubmittedCode("http://localhost:8085/callback?code=4/0AX4XfWh_test123&scope=openid\n")
+        )
+        assertEquals(
+            "raw_auth_code_99",
+            PtyAuthManager.normalizeSubmittedCode("  raw_auth_code_99\r\n")
+        )
+
+        // CRLF payload flushed to live PTY stdin
+        assertEquals("abc123\r\n", PtyAuthManager.buildPtyStdinPayload("abc123"))
+
+        // Real provider env var inference for Claude Code & OpenCode (never agy)
+        assertNull(PtyAuthManager.inferProviderEnvVar(AgentId.AGY, "sk-ant-123"))
+        assertEquals("ANTHROPIC_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.CLAUDE, "sk-ant-api03-xyz"))
+        assertEquals("ANTHROPIC_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "sk-ant-api03-xyz"))
+        assertEquals("OPENROUTER_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "sk-or-v1-xyz"))
+        assertEquals("GEMINI_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "AIzaSyExampleKey12345"))
+        assertEquals("GROQ_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "gsk_example12345"))
+        assertEquals("OPENAI_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "sk-proj-example12345"))
+
+        // API key detection avoids false positives on OAuth URLs and agy codes
+        assertFalse(PtyAuthManager.looksLikeApiKey(AgentId.AGY, "sk-ant-123456789012345678901234567890"))
+        assertFalse(PtyAuthManager.looksLikeApiKey(AgentId.CLAUDE, "https://accounts.google.com/o/oauth2?code=abc123"))
+        assertTrue(PtyAuthManager.looksLikeApiKey(AgentId.CLAUDE, "sk-ant-api03-abcdefghijklmnopqrstuvwxyz"))
+        assertTrue(PtyAuthManager.looksLikeApiKey(AgentId.OPENCODE, "AIzaSyExampleKey1234567890"))
+
+        // Completion & real error line parsers
+        assertTrue(PtyAuthManager.isCompletionLine("Successfully authenticated as user@example.com"))
+        assertTrue(PtyAuthManager.isCompletionLine("Credentials saved to /root/.agy"))
+        assertFalse(PtyAuthManager.isCompletionLine("Waiting for authorization code..."))
+        assertTrue(PtyAuthManager.isAuthErrorLine("Error: invalid_grant: Code was already redeemed."))
+        assertTrue(PtyAuthManager.isAuthErrorLine("Authentication failed: token expired"))
+        assertFalse(PtyAuthManager.isAuthErrorLine("Completed with 0 errors"))
+
+        // 45s live verify wait (never the broken 1.8s timeout)
+        assertEquals(45_000L, PtyAuthManager.VERIFY_TIMEOUT_MS)
+
+        // Application-scoped ownership: live PTY lives on CodeGramApp, NOT killed in ViewModel.onCleared()
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("val ptyAuthManager: PtyAuthManager"))
+        assertTrue(appSrc.contains("fun restartAgentBridgeWithFreshEnv()"))
+
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertFalse("ViewModel must not own authPtySession", vmSrc.contains("private var authPtySession"))
+        assertTrue(vmSrc.contains("app.ptyAuthManager.startOAuthSession"))
+        assertTrue(vmSrc.contains("app.ptyAuthManager.submitCodeAndWait"))
+        assertTrue(vmSrc.contains("app.restartAgentBridgeWithFreshEnv()"))
+
+        // Collapsible real auth log viewer on Step 4 sign-in screen
+        val signInSrc = resolveSource("com/codegram/android/ui/onboarding/AgentSignInScreen.kt").readText()
+        assertTrue(signInSrc.contains("Show auth log"))
+        assertTrue(signInSrc.contains("Hide auth log"))
+
+        // Permanent regression lock documentation present
+        val lockDoc = File("../LOCKED_WORKING_FEATURES.md").takeIf { it.exists() } ?: File("LOCKED_WORKING_FEATURES.md")
+        assertTrue("LOCKED_WORKING_FEATURES.md must exist", lockDoc.exists())
+        val lockText = lockDoc.readText()
+        assertTrue(lockText.contains("PtyAuthManager"))
+        assertTrue(lockText.contains("stdbuf"))
     }
 
     private fun resolveSource(relJavaPath: String): File {

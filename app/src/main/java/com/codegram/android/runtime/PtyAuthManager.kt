@@ -1,0 +1,321 @@
+package com.codegram.android.runtime
+
+import com.codegram.android.agents.AgentRegistry
+import com.codegram.android.agents.SecretMasker
+import com.codegram.android.data.AgentId
+import com.codegram.android.pty.DirectPtySession
+import com.codegram.android.pty.PtyEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+
+data class PtyAuthSnapshot(
+    val activeAgentId: AgentId? = null,
+    val sessionStarted: Boolean = false,
+    val isRunning: Boolean = false,
+    val detectedUrl: String? = null,
+    val exitCode: Int? = null,
+    val authLog: String = "",
+    val lastErrorLine: String? = null,
+    val completionDetected: Boolean = false
+)
+
+sealed interface AuthVerifyOutcome {
+    data class Verified(val detail: String) : AuthVerifyOutcome
+    data class Failed(val message: String, val authLog: String) : AuthVerifyOutcome
+}
+
+/**
+ * Application-scoped persistent PTY OAuth session manager.
+ *
+ * Lives on CodeGramApp (never inside a Composable or ViewModel) so opening Chrome /
+ * Custom Tabs for Google/Anthropic/OpenCode OAuth NEVER kills or respawns the live
+ * PRoot PTY process waiting on stdin.
+ */
+class PtyAuthManager(private val launcher: PRootLauncher) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var liveSession: DirectPtySession? = null
+    private val rawBuffer = StringBuilder()
+
+    private val _snapshot = MutableStateFlow(PtyAuthSnapshot())
+    val snapshot: StateFlow<PtyAuthSnapshot> = _snapshot.asStateFlow()
+
+    fun isLiveSessionRunning(): Boolean = liveSession?.isRunning == true
+
+    fun startOAuthSession(
+        agentId: AgentId,
+        cwd: String,
+        extraEnv: Map<String, String> = emptyMap(),
+        onUrlDetected: (String) -> Unit,
+        onAutoCompleted: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val spec = AgentRegistry.specFor(agentId)
+        closeSession()
+        synchronized(rawBuffer) { rawBuffer.clear() }
+        launcher.ensureResolvConf(forceWrite = true)
+
+        val session = DirectPtySession(
+            launcher = launcher,
+            mode = "exec",
+            command = spec.loginCommand,
+            cwd = cwd,
+            extraEnv = extraEnv
+        )
+        liveSession = session
+        _snapshot.value = PtyAuthSnapshot(
+            activeAgentId = agentId,
+            sessionStarted = true,
+            isRunning = true
+        )
+
+        var urlDispatched = false
+        scope.launch {
+            session.events.collect { ev ->
+                when (ev) {
+                    is PtyEvent.Ready -> {
+                        _snapshot.update { it.copy(isRunning = true) }
+                    }
+                    is PtyEvent.Output -> {
+                        val combined = synchronized(rawBuffer) {
+                            rawBuffer.append(ev.data)
+                            if (rawBuffer.length > 16_000) {
+                                rawBuffer.delete(0, rawBuffer.length - 12_000)
+                            }
+                            rawBuffer.toString()
+                        }
+                        val maskedLog = SecretMasker.mask(combined).takeLast(4_000)
+                        val maybeUrl = if (!urlDispatched) SecretMasker.extractAuthUrl(combined) else null
+                        val completed = ev.data.lines().any { isCompletionLine(it) }
+                        val errLine = ev.data.lines().firstOrNull { isAuthErrorLine(it) }?.trim()
+                            ?.let { SecretMasker.mask(it).take(180) }
+
+                        _snapshot.update {
+                            it.copy(
+                                detectedUrl = maybeUrl ?: it.detectedUrl,
+                                authLog = maskedLog,
+                                completionDetected = it.completionDetected || completed,
+                                lastErrorLine = errLine ?: it.lastErrorLine
+                            )
+                        }
+                        if (maybeUrl != null && !urlDispatched) {
+                            urlDispatched = true
+                            onUrlDetected(maybeUrl)
+                        }
+                        if (completed && agentId != AgentId.AGY) {
+                            onAutoCompleted()
+                        }
+                    }
+                    is PtyEvent.Exited -> {
+                        _snapshot.update {
+                            it.copy(isRunning = false, exitCode = ev.code)
+                        }
+                    }
+                    is PtyEvent.Error -> {
+                        val masked = SecretMasker.mask(ev.message)
+                        _snapshot.update {
+                            it.copy(isRunning = false, lastErrorLine = masked)
+                        }
+                        onError(masked)
+                    }
+                }
+            }
+        }
+        session.start(cols = 100, rows = 30)
+    }
+
+    /**
+     * Submits the cleaned authorization code + CRLF directly into the LIVE PTY stdin
+     * and polls up to 45 seconds for real CLI completion, real vault credential changes,
+     * or real CLI error output.
+     */
+    suspend fun submitCodeAndWait(
+        agentId: AgentId,
+        rawInput: String,
+        timeoutMs: Long = VERIFY_TIMEOUT_MS
+    ): AuthVerifyOutcome {
+        val spec = AgentRegistry.specFor(agentId)
+        val session = liveSession
+        if (session == null || !session.isRunning) {
+            val prevLog = _snapshot.value.authLog
+            val message = if (_snapshot.value.sessionStarted) {
+                "Auth session closed — tap ${spec.primaryActionLabel} to start a fresh sign-in."
+            } else {
+                "Tap '${spec.primaryActionLabel}' first to start the live PTY sign-in session."
+            }
+            return AuthVerifyOutcome.Failed(message, prevLog)
+        }
+
+        val cleanedCode = normalizeSubmittedCode(rawInput)
+        if (cleanedCode.isBlank()) {
+            return AuthVerifyOutcome.Failed("Paste the authorization code first.", _snapshot.value.authLog)
+        }
+
+        val beforeStamp = captureVaultCredentialStamp(agentId)
+        val errorBefore = _snapshot.value.lastErrorLine
+        _snapshot.update { it.copy(lastErrorLine = null, completionDetected = false) }
+
+        // Flush cleaned code + CRLF directly into the live PTY stdin.
+        session.sendInput(buildPtyStdinPayload(cleanedCode))
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            delay(500L)
+            val snap = _snapshot.value
+            val afterStamp = captureVaultCredentialStamp(agentId)
+            val vaultUpdated = afterStamp != beforeStamp && hasRealCredentialFile(agentId)
+
+            if (vaultUpdated || snap.completionDetected) {
+                return AuthVerifyOutcome.Verified("Credentials verified in persistent Auth Vault.")
+            }
+
+            if (!session.isRunning && snap.exitCode != null) {
+                if (snap.exitCode == 0 && hasRealCredentialFile(agentId)) {
+                    return AuthVerifyOutcome.Verified("Authenticated successfully.")
+                }
+                // Run one real non-interactive probe if exit was 0 even without stamp change.
+                if (snap.exitCode == 0 && probeAgentAuth(agentId)) {
+                    return AuthVerifyOutcome.Verified("Authenticated via CLI check.")
+                }
+                val realErr = snap.lastErrorLine
+                    ?: extractMostUsefulErrorLine(snap.authLog)
+                    ?: "Auth CLI exited with code ${snap.exitCode}."
+                return AuthVerifyOutcome.Failed(realErr, snap.authLog)
+            }
+
+            if (snap.lastErrorLine != null && snap.lastErrorLine != errorBefore) {
+                return AuthVerifyOutcome.Failed(snap.lastErrorLine, snap.authLog)
+            }
+        }
+
+        val snap = _snapshot.value
+        val realErr = snap.lastErrorLine
+            ?: "Timed out waiting for ${agentId.displayName} to finish token exchange. Check auth log and try again."
+        return AuthVerifyOutcome.Failed(realErr, snap.authLog)
+    }
+
+    private fun probeAgentAuth(agentId: AgentId): Boolean {
+        val spec = AgentRegistry.specFor(agentId)
+        val (code, out) = runCatching {
+            launcher.runGuestCommand(spec.verifyCommand, inactivityTimeoutMs = 15_000L)
+        }.getOrDefault(-1 to "")
+        return code == 0 && out.isNotBlank() && hasRealCredentialFile(agentId)
+    }
+
+    private fun vaultDirsFor(agentId: AgentId): List<File> {
+        val root = launcher.authVault.vaultRoot
+        val rels = when (agentId) {
+            AgentId.AGY -> listOf("antigravity", "agy", "config/antigravity", "config/agy")
+            AgentId.CLAUDE -> listOf("claude", "config/claude")
+            AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode")
+        }
+        return rels.map { File(root, it) }
+    }
+
+    private fun captureVaultCredentialStamp(agentId: AgentId): Long {
+        var stamp = 0L
+        for (dir in vaultDirsFor(agentId)) {
+            if (!dir.exists()) continue
+            dir.walkTopDown().maxDepth(4).filter { it.isFile }.forEach { f ->
+                stamp = stamp xor (f.lastModified() * 31L + f.length())
+            }
+        }
+        return stamp
+    }
+
+    private fun hasRealCredentialFile(agentId: AgentId): Boolean {
+        return vaultDirsFor(agentId).any { dir ->
+            dir.exists() && dir.walkTopDown().maxDepth(4).any { f ->
+                f.isFile && f.length() > 16L &&
+                    !f.name.endsWith(".lock") &&
+                    !f.name.endsWith(".tmp")
+            }
+        }
+    }
+
+    fun closeSession() {
+        runCatching { liveSession?.close() }
+        liveSession = null
+        _snapshot.update { it.copy(isRunning = false) }
+    }
+
+    companion object {
+        const val VERIFY_TIMEOUT_MS = 45_000L
+
+        fun normalizeSubmittedCode(rawInput: String): String {
+            return SecretMasker.extractOAuthCode(rawInput)
+                .replace("\r", "")
+                .replace("\n", "")
+                .trim()
+        }
+
+        fun buildPtyStdinPayload(cleanedCode: String): String = "${cleanedCode.trim()}\r\n"
+
+        fun inferProviderEnvVar(agentId: AgentId, apiKey: String): String? {
+            val k = apiKey.trim()
+            if (k.isEmpty()) return null
+            return when (agentId) {
+                AgentId.AGY -> null
+                AgentId.CLAUDE -> "ANTHROPIC_API_KEY"
+                AgentId.OPENCODE -> when {
+                    k.startsWith("sk-ant-") -> "ANTHROPIC_API_KEY"
+                    k.startsWith("sk-or-") -> "OPENROUTER_API_KEY"
+                    k.startsWith("AIza") -> "GEMINI_API_KEY"
+                    k.startsWith("gsk_") -> "GROQ_API_KEY"
+                    k.startsWith("sk-") -> "OPENAI_API_KEY"
+                    else -> "OPENROUTER_API_KEY"
+                }
+            }
+        }
+
+        fun looksLikeApiKey(agentId: AgentId, rawInput: String): Boolean {
+            if (agentId == AgentId.AGY) return false
+            val t = rawInput.trim()
+            if (t.contains("http://") || t.contains("https://") || t.contains("code=")) return false
+            return t.startsWith("sk-") ||
+                t.startsWith("AIza") ||
+                t.startsWith("gsk_") ||
+                (t.length >= 32 && !t.contains(" "))
+        }
+
+        fun isCompletionLine(line: String): Boolean {
+            val l = line.lowercase()
+            return l.contains("logged in") ||
+                l.contains("successfully authenticated") ||
+                l.contains("authentication successful") ||
+                l.contains("signed in as") ||
+                l.contains("credentials saved") ||
+                l.contains("login succeeded")
+        }
+
+        fun isAuthErrorLine(line: String): Boolean {
+            val l = line.lowercase().trim()
+            if (l.isEmpty()) return false
+            return l.contains("invalid_grant") ||
+                l.contains("invalid code") ||
+                l.contains("invalid authorization") ||
+                l.contains("code has expired") ||
+                l.contains("token expired") ||
+                l.contains("access_denied") ||
+                l.contains("authentication failed") ||
+                l.contains("login failed") ||
+                (l.startsWith("error:") && !l.contains("0 error"))
+        }
+
+        fun extractMostUsefulErrorLine(authLog: String): String? {
+            return authLog.lines()
+                .map { it.trim() }
+                .lastOrNull { isAuthErrorLine(it) || it.contains("failed", true) || it.contains("error", true) }
+                ?.take(180)
+        }
+    }
+}
