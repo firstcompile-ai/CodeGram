@@ -411,6 +411,7 @@ fun ChatScreen(
                                             isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
                                             onUndo = { onUndo(msg) },
                                             onOpenFile = onOpenFilePreview,
+                                            onOpenImage = { att -> previewImageAttachment = att },
                                             onOpenTurnActivity = onOpenTurnActivity,
                                             onOpenReviewChanges = onOpenReviewChanges,
                                             onLongPress = { onMessageLongPress(msg) }
@@ -758,7 +759,7 @@ fun ChatScreen(
                                 ) {
                                     CodeGramSvgIcon(
                                         resId = shieldIcon,
-                                        contentDescription = if (isTurboMode) "Permissions: Turbo" else "Permissions: Request review",
+                                        contentDescription = if (isTurboMode) "Permissions: Full Access" else "Permissions: Request review",
                                         size = 20.dp,
                                         tint = shieldTint
                                     )
@@ -806,7 +807,7 @@ fun ChatScreen(
                                                     tint = if (isTurboMode) Color(0xFFF59E0B) else c.textMuted
                                                 )
                                                 Text(
-                                                    text = "Turbo",
+                                                    text = "Full Access",
                                                     color = if (isTurboMode) Color(0xFFF59E0B) else c.textPrimary,
                                                     fontSize = 13.5.sp,
                                                     fontWeight = if (isTurboMode) FontWeight.SemiBold else FontWeight.Normal
@@ -1004,6 +1005,13 @@ fun ChatScreen(
                         }
                         IconButton(
                             onClick = {
+                                saveImageToGallery(ctx, att)
+                            }
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_download, "Save to Gallery", size = 20.dp, tint = Color.White)
+                        }
+                        IconButton(
+                            onClick = {
                                 runCatching {
                                     val file = java.io.File(att.hostPath)
                                     val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
@@ -1102,6 +1110,107 @@ fun ChatScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+@Composable
+private fun GeneratedImageBubbleCard(
+    attachment: ChatAttachment,
+    onOpenZoom: () -> Unit,
+    onSaveToGallery: () -> Unit,
+    onShare: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val bmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, attachment.hostPath) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                android.graphics.BitmapFactory.decodeFile(attachment.hostPath)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (c.isDark) Color(0xFF0E1320) else c.card,
+        border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp!!,
+                    contentDescription = attachment.displayName,
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(260.dp)
+                        .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                        .clickable(onClick = onOpenZoom)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clickable(onClick = onOpenZoom),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Loading image...", color = c.textMuted, fontSize = 12.5.sp)
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = attachment.displayName,
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onSaveToGallery, modifier = Modifier.size(32.dp)) {
+                    CodeGramSvgIcon(R.drawable.ic_download, "Save to Gallery", size = 16.dp, tint = c.accent)
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                IconButton(onClick = onShare, modifier = Modifier.size(32.dp)) {
+                    CodeGramSvgIcon(R.drawable.ic_share, "Share image", size = 16.dp, tint = c.textPrimary)
+                }
+            }
+        }
+    }
+}
+
+private fun saveImageToGallery(context: android.content.Context, attachment: ChatAttachment): Boolean {
+    return runCatching {
+        val srcFile = java.io.File(attachment.hostPath)
+        if (!srcFile.exists() || srcFile.length() <= 0L) return false
+        val mime = attachment.mimeType.ifBlank { "image/png" }
+        val fileName = attachment.displayName.ifBlank { srcFile.name }
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .let { if (it.contains('.')) it else "$it.png" }
+        val resolver = context.contentResolver
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CodeGram")
+                put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return false
+        resolver.openOutputStream(uri)?.use { out ->
+            srcFile.inputStream().use { inp -> inp.copyTo(out) }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            values.clear()
+            values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        }
+        true
+    }.getOrDefault(false)
+}
+
 private fun UserBubble(
     text: String,
     attachments: List<ChatAttachment> = emptyList(),
@@ -1480,6 +1589,7 @@ private fun AssistantTurnBlock(
     isStreaming: Boolean,
     onUndo: () -> Unit,
     onOpenFile: (String) -> Unit,
+    onOpenImage: (ChatAttachment) -> Unit = {},
     onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
     onOpenReviewChanges: () -> Unit = {},
     onLongPress: () -> Unit
@@ -1554,6 +1664,35 @@ private fun AssistantTurnBlock(
         } else if (isStreaming && !showUnifiedCard) {
             Box(modifier = Modifier.sapphireTextShimmer()) {
                 ThinkingPill()
+            }
+        }
+
+        // Real generated image cards rendered directly inside the assistant chat bubble
+        val generatedImages = remember(message.attachments) {
+            message.attachments.filter { it.isImage && it.hostPath.isNotBlank() }
+        }
+        if (generatedImages.isNotEmpty()) {
+            val ctx = LocalContext.current
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                generatedImages.forEach { imgAtt ->
+                    GeneratedImageBubbleCard(
+                        attachment = imgAtt,
+                        onOpenZoom = { onOpenImage(imgAtt) },
+                        onSaveToGallery = { saveImageToGallery(ctx, imgAtt) },
+                        onShare = {
+                            runCatching {
+                                val file = java.io.File(imgAtt.hostPath)
+                                val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+                                val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                    type = imgAtt.mimeType.ifBlank { "image/*" }
+                                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                ctx.startActivity(android.content.Intent.createChooser(share, "Share image"))
+                            }
+                        }
+                    )
+                }
             }
         }
 

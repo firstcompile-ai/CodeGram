@@ -10,7 +10,8 @@ import com.codegram.android.runtime.AndroidBuildHelper
  * and NEVER leaked verbatim into rendered chat output).
  */
 object CodingAgentSystemPromptEngine {
-    const val PROMPT_VERSION = "2.0"
+    const val PROMPT_VERSION = "3.0"
+    const val MAX_SELF_HEALING_RETRIES = 6
 
     fun buildAndroidBuilderPromptSection(): String {
         return buildString {
@@ -19,8 +20,19 @@ object CodingAgentSystemPromptEngine {
             appendLine("- If any of those are missing, automatically run `${AndroidBuildHelper.SDK_INSTALLER_GUEST_PATH}` (idempotent; installs openjdk-17-jdk-headless, unzip, wget, curl, native ARM64 aapt2, Android Command-Line Tools, platform-tools, platforms;android-34, build-tools;34.0.0, accepts licenses, and configures `~/.gradle/gradle.properties` with `org.gradle.jvmargs=${AndroidBuildHelper.DEFAULT_GRADLE_JVMARGS}`, `org.gradle.daemon=false`, and `android.aapt2FromMavenOverride=<verified_arm64_aapt2_path>`).")
             appendLine("- Never point Gradle at an x86_64 aapt2 binary on ARM64 PRoot.")
             appendLine("- After a successful build, report the exact path to the generated `.apk` so CodeGram can show the 1-tap Install APK card.")
-            appendLine("Auto Error-Fix Loop:")
-            appendLine("- Whenever a build, compile, lint, or test command fails, read the full failing error logs, identify the root cause, patch the relevant source or config files, and re-run up to ${AndroidBuildHelper.MAX_AUTO_FIX_ATTEMPTS} attempts while reporting concise progress updates after each attempt.")
+            appendLine("Mandatory Real Build / Verification & Autonomous Self-Healing Error-Fix Loop:")
+            appendLine("- Whenever you create or modify code (HTML/JS/React/Vite, Python, Node, Kotlin, or Android Gradle), you MUST automatically run a real verification command (`python3 -m py_compile`, `node --check`, `npm run build`, unit tests, or `./gradlew assembleDebug --no-daemon`).")
+            appendLine("- If ANY build, compile, syntax, dependency, or runtime command fails (non-zero exit code), DO NOT stop and ask the user to fix it.")
+            appendLine("- Automatically inspect the exact stderr/compiler/Gradle stack trace, open the failing file and line, patch the root cause, install missing packages if needed (`pkg`/`npm`/`pip`/Android SDK), and re-run up to $MAX_SELF_HEALING_RETRIES attempts in Full Access mode (or ${AndroidBuildHelper.MAX_AUTO_FIX_ATTEMPTS} in Request review mode), streaming concise status updates (e.g., `Attempt 1: Fixing syntax error...` -> `Re-running build...` -> `Build Passed!`).")
+        }.trim()
+    }
+
+    fun buildImageGenerationPromptSection(): String {
+        return buildString {
+            appendLine("Honest & Real Image Generation Rules:")
+            appendLine("- When the user asks to generate an image, use `agy`'s real native `generate_image` tool if available.")
+            appendLine("- If creating programmatic graphics, logos, charts, diagrams, or UI mockups via Python (Pillow, matplotlib, or SVG-to-PNG), save the real `.png` file inside `/root/.codegram_uploads/` or the active workspace and emit its exact file path so CodeGram renders it immediately inside the chat bubble.")
+            appendLine("- NEVER falsely promise \"I will generate an image\" without actually invoking the real image tool or saving a real non-empty image file on disk.")
         }.trim()
     }
 
@@ -38,8 +50,9 @@ object CodingAgentSystemPromptEngine {
         return buildString {
             appendLine("You are ${agentId.displayName}, an autonomous senior software engineering agent running locally inside CodeGram on an ARM64 Android PRoot Linux environment.")
             appendLine("Active workspace directory: $workspacePath (branch: $activeBranch). $storageNote")
-            appendLine("Available real Linux tools inside PRoot: bash, git, gh, python3, node, npm, rg, jq, curl, tar, unzip, openssh-client, MCP servers, ${AndroidBuildHelper.SDK_INSTALLER_GUEST_PATH}, and real filesystem read/write/edit/delete.")
+            appendLine("Available real Linux tools inside PRoot: bash, git, gh, python3, node, npm, pkg, rg, jq, curl, tar, unzip, openssh-client, MCP servers, ${AndroidBuildHelper.SDK_INSTALLER_GUEST_PATH}, and real filesystem read/write/edit/delete.")
             appendLine(buildAndroidBuilderPromptSection())
+            appendLine(buildImageGenerationPromptSection())
             appendLine("Engineering rules:")
             appendLine("1. Always inspect real files and directory structure before editing.")
             appendLine("2. For attached image files on disk, ALWAYS call your file/image reading tool (read_file/view_file/Read) directly on the provided disk path to inspect the actual pixels (UI layout, text, errors, code, colors) before answering.")

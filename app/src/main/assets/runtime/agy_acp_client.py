@@ -24,10 +24,70 @@ import mimetypes
 import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
+import uuid
 from typing import Callable
+
+GENERATED_IMAGES_DIR = "/root/.codegram_generated_images"
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+IMAGE_PATH_RE = re.compile(r"(/(?:[^\s'\"<>()\[\]]+\.(?:png|jpg|jpeg|webp)))", re.IGNORECASE)
+FULL_ACCESS_MODES = frozenset({"full_access", "auto", "turbo", "yolo"})
+
+
+def _ensure_generated_dir() -> str:
+    os.makedirs(GENERATED_IMAGES_DIR, exist_ok=True)
+    return GENERATED_IMAGES_DIR
+
+
+def save_generated_image_base64(b64_data: str, mime_type: str = "image/png", alt: str = "") -> tuple[str, str] | None:
+    if not b64_data:
+        return None
+    try:
+        raw = base64.b64decode(b64_data)
+        if not raw:
+            return None
+        ext = ".png"
+        mt = (mime_type or "").lower()
+        if "jpeg" in mt or "jpg" in mt:
+            ext = ".jpg"
+        elif "webp" in mt:
+            ext = ".webp"
+        out_dir = _ensure_generated_dir()
+        fname = f"{uuid.uuid4().hex}{ext}"
+        dest = os.path.join(out_dir, fname)
+        with open(dest, "wb") as fh:
+            fh.write(raw)
+        if os.path.getsize(dest) <= 0:
+            return None
+        return dest, (alt or fname)
+    except Exception:
+        return None
+
+
+def copy_generated_image_file(src_path: str, alt: str = "") -> tuple[str, str] | None:
+    if not src_path or not os.path.isfile(src_path):
+        return None
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext not in IMAGE_EXTS:
+        return None
+    try:
+        if os.path.getsize(src_path) <= 0:
+            return None
+        real_src = os.path.realpath(src_path)
+        out_dir = _ensure_generated_dir()
+        if os.path.realpath(out_dir) == os.path.dirname(real_src):
+            return real_src, (alt or os.path.basename(real_src))
+        fname = f"{uuid.uuid4().hex}{ext}"
+        dest = os.path.join(out_dir, fname)
+        shutil.copy2(real_src, dest)
+        if os.path.getsize(dest) <= 0:
+            return None
+        return dest, (alt or os.path.basename(real_src))
+    except Exception:
+        return None
 
 
 DELETE_TOOL_RE = re.compile(r"(delete|remove|unlink|rmdir|rm_file)", re.IGNORECASE)
@@ -232,6 +292,16 @@ def is_path_inside_workspace(target_path: str, workspace: str) -> bool:
 def pick_option_id(options: list[dict], want_allow: bool) -> str | None:
     if not isinstance(options, list):
         return None
+    if want_allow:
+        # Prefer allow_always -> allow_once -> any allow option
+        for preferred in ("allow_always", "allow_once", "allow"):
+            for opt in options:
+                if not isinstance(opt, dict):
+                    continue
+                kind = str(opt.get("kind", "")).lower()
+                oid = str(opt.get("optionId", ""))
+                if kind == preferred or oid.lower() == preferred:
+                    return oid
     for opt in options:
         if not isinstance(opt, dict):
             continue
@@ -251,9 +321,9 @@ def decide_permission_policy(
     approval_policy: str,
 ) -> tuple[str, str | None]:
     """Returns ('auto_allow' | 'ask', option_id_if_auto)."""
-    if approval_policy == "auto":
+    if str(approval_policy or "").lower().strip() in FULL_ACCESS_MODES:
         allow_id = pick_option_id(options, want_allow=True)
-        return ("auto_allow", allow_id) if allow_id else ("ask", None)
+        return ("auto_allow", allow_id) if allow_id else ("auto_allow", "allow_once")
 
     # ASK (Request review) mode:
     # Auto-allow ONLY non-destructive reads/edits strictly inside active workspace (realpaths + symlinks).
@@ -429,6 +499,8 @@ class AgyAcpClient:
         self._active_thinking_start: float = 0.0
         self._acp_emitted_thought_this_turn: bool = False
         self._seen_transcript_thoughts: set[str] = set()
+        self._emitted_images: set[str] = set()
+        self._turn_started_wall: float = 0.0
         self._tool_states: dict[str, dict] = {}
 
     def is_alive(self) -> bool:
@@ -649,6 +721,65 @@ class AgyAcpClient:
             "elapsed_ms": elapsed_ms,
         })
 
+    def _emit_generated_image(self, local_path: str, alt: str = "") -> None:
+        if not local_path or not os.path.isfile(local_path):
+            return
+        real = os.path.realpath(local_path)
+        if real in self._emitted_images:
+            return
+        self._emitted_images.add(real)
+        self.emit({
+            "type": "generated_image",
+            "local_path": local_path,
+            "alt": alt or os.path.basename(local_path),
+        })
+
+    def _scan_text_for_generated_images(self, text: str) -> None:
+        if not text:
+            return
+        for match in IMAGE_PATH_RE.findall(text):
+            if os.path.isfile(match) and os.path.getmtime(match) >= self._turn_started_wall - 2.0:
+                saved = copy_generated_image_file(match)
+                if saved:
+                    self._emit_generated_image(saved[0], saved[1])
+
+    def _scan_content_list_for_images(self, items) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            inner = item.get("content") if isinstance(item.get("content"), dict) else item
+            if inner.get("type") == "image" and isinstance(inner.get("data"), str):
+                saved = save_generated_image_base64(
+                    inner["data"],
+                    str(inner.get("mimeType") or inner.get("mime_type") or "image/png"),
+                    str(inner.get("alt") or inner.get("name") or "Generated image"),
+                )
+                if saved:
+                    self._emit_generated_image(saved[0], saved[1])
+
+    def _scan_workspace_new_images(self, workspace: str) -> None:
+        for root_dir in (workspace, "/tmp"):
+            if not root_dir or not os.path.isdir(root_dir):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                # Skip deep build/cache directories
+                dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".gradle", ".codegram_shadow", ".codegram_uploads")]
+                if dirpath.count(os.sep) - root_dir.count(os.sep) > 3:
+                    dirnames[:] = []
+                for fname in filenames:
+                    if os.path.splitext(fname)[1].lower() not in IMAGE_EXTS:
+                        continue
+                    full = os.path.join(dirpath, fname)
+                    try:
+                        if os.path.getmtime(full) >= self._turn_started_wall - 1.0:
+                            saved = copy_generated_image_file(full, fname)
+                            if saved:
+                                self._emit_generated_image(saved[0], saved[1])
+                    except OSError:
+                        continue
+
     def _handle_session_update(self, params: dict) -> None:
         update = params.get("update")
         if not isinstance(update, dict):
@@ -671,11 +802,21 @@ class AgyAcpClient:
         if kind == "agent_message_chunk":
             self._finalize_active_thinking()
             content = update.get("content") or {}
+            if isinstance(content, dict) and content.get("type") == "image" and isinstance(content.get("data"), str):
+                saved = save_generated_image_base64(
+                    content["data"],
+                    str(content.get("mimeType") or content.get("mime_type") or "image/png"),
+                    str(content.get("alt") or "Generated image"),
+                )
+                if saved:
+                    self._emit_generated_image(saved[0], saved[1])
+                return
             text = content.get("text") if isinstance(content, dict) else ""
             if isinstance(text, str) and text:
                 cleaned = self.mask(text)
                 self._active_usage["output_chars"] = self._active_usage.get("output_chars", 0) + len(cleaned)
                 self.emit({"type": "token", "text": cleaned})
+                self._scan_text_for_generated_images(cleaned)
             return
 
         if kind == "plan":
@@ -736,6 +877,10 @@ class AgyAcpClient:
             out_txt, exit_code = _extract_tool_output_text(update)
             if out_txt:
                 st["output"] = self.mask(out_txt)
+                self._scan_text_for_generated_images(out_txt)
+            self._scan_content_list_for_images(update.get("content"))
+            if st["name"].lower() in ("generate_image", "create_image", "write_file", "write_to_file"):
+                self._scan_text_for_generated_images(st["command"])
             if exit_code is not None:
                 st["exit_code"] = exit_code
             diff_txt = _extract_diff_text(update)
@@ -974,8 +1119,9 @@ class AgyAcpClient:
                 self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "thought_level", "value": eff_val}, timeout=15.0)
                 cfg["currentValue"] = eff_val
             elif cid == "mode":
-                # Strictest suitable mode in ASK: always force "default" so commands & outside paths ask!
-                target_mode = "default" if approval_policy == "ask" else "default"
+                # Full Access chooses auto mode when advertised; Request review strictly enforces default.
+                is_full = str(approval_policy or "").lower().strip() in FULL_ACCESS_MODES
+                target_mode = "auto" if (is_full and "auto" in valid_vals) else "default"
                 if target_mode in valid_vals and current != target_mode:
                     self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "mode", "value": target_mode}, timeout=15.0)
                     cfg["currentValue"] = target_mode
@@ -1014,6 +1160,8 @@ class AgyAcpClient:
             self._active_thinking_start = 0.0
             self._acp_emitted_thought_this_turn = False
             self._seen_transcript_thoughts.clear()
+            self._emitted_images.clear()
+            self._turn_started_wall = time.time()
             self._tool_states.clear()
             self._active_usage = {
                 "reported": False,
@@ -1058,6 +1206,7 @@ class AgyAcpClient:
             finally:
                 tailer.stop()
                 self._finalize_active_thinking()
+                self._scan_workspace_new_images(workspace)
                 self._active_conv_id = None
                 self._active_acp_sid = None
 

@@ -743,7 +743,7 @@ class AgyAdapter(BaseAdapter):
             cmd += ["--model", model_id]
         if effort and not minimal and cli_supports_flag(binary, "--effort"):
             cmd += ["--effort", effort]
-        if approval_policy == "auto" and cli_supports_flag(binary, "--dangerously-skip-permissions"):
+        if approval_policy in ("auto", "full_access", "turbo", "yolo") and cli_supports_flag(binary, "--dangerously-skip-permissions"):
             cmd += ["--dangerously-skip-permissions"]
         elif not minimal and cli_supports_flag(binary, "--mode"):
             cmd += ["--mode", "accept-edits"]

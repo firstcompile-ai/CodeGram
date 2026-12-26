@@ -21,12 +21,16 @@ enum class AuthStatus(val value: String) {
 }
 
 enum class ApprovalPolicy(val value: String, val label: String, val description: String) {
-    ASK("ask", "Request review", "Run sandboxed commands; ask for sensitive actions."),
-    AUTO("auto", "Turbo", "Run all commands without asking.");
+    ASK("ask", "Request review", "Ask confirmation before risky shell commands or destructive writes."),
+    AUTO("full_access", "Full Access", "100% autonomous — zero permission approval cards, full tool & build access.");
+
+    val isFullAccess: Boolean get() = this == AUTO
 
     companion object {
-        fun fromValue(v: String): ApprovalPolicy =
-            entries.firstOrNull { it.value == v } ?: ASK
+        fun fromValue(v: String): ApprovalPolicy = when (v.lowercase().trim()) {
+            "full_access", "auto", "turbo", "yolo" -> AUTO
+            else -> ASK
+        }
     }
 }
 

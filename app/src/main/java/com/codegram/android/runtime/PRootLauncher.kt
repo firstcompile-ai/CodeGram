@@ -42,6 +42,7 @@ class PRootLauncher(private val context: Context) {
     val tmpDir: File = File(runtimeRoot, "tmp")
     val prootLibsDir: File = File(runtimeRoot, "proot_libs")
     val workspaceDir: File = File(appContext.filesDir, "workspace")
+    val generatedImagesDir: File = File(appContext.filesDir, "generated_images")
     val setupInProgressMarker: File = File(runtimeRoot, ".setup_in_progress")
     val baseReadyMarker: File = File(runtimeRoot, ".base_ready_v1")
     val authVault = AuthVaultManager(appContext)
@@ -380,6 +381,10 @@ class PRootLauncher(private val context: Context) {
                 val rel = clean.removePrefix("/root/workspace/")
                 if (rel.contains("..")) null else File(workspaceDir, rel)
             }
+            clean.startsWith("/root/.codegram_generated_images/") -> {
+                val rel = clean.removePrefix("/root/.codegram_generated_images/")
+                if (rel.contains("..")) null else File(generatedImagesDir, rel)
+            }
             else -> null
         }
     }
@@ -391,6 +396,7 @@ class PRootLauncher(private val context: Context) {
         mergeStderr: Boolean = false
     ): ProcessBuilder {
         ensureRuntimeLayout()
+        generatedImagesDir.mkdirs()
 
         val cmd = mutableListOf(
             prootBinary.absolutePath,
@@ -401,6 +407,7 @@ class PRootLauncher(private val context: Context) {
             "-b", "/proc",
             "-b", "/sys",
             "-b", "${workspaceDir.absolutePath}:/root/workspace",
+            "-b", "${generatedImagesDir.absolutePath}:/root/.codegram_generated_images",
             "-b", "${tmpDir.absolutePath}:/dev/shm"
         )
         cmd.addAll(StoragePermissionHelper.storageBindMountArgs(hasAllFilesAccess()))

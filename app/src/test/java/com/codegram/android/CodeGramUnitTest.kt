@@ -2691,6 +2691,53 @@ class CodeGramUnitTest {
         assertFalse("Old Cancel button must be removed", screenSrc.contains("SelectionActionChip(\"Cancel\""))
     }
 
+    @Test
+    fun autonomousEngine_generatedImageFullAccessAndSelfHealingBuildLoop() {
+        // 1. generated_image event parsing in StdioAgentBridge + SQLite attachments_json persistence
+        val imgEv = com.codegram.android.pty.StdioAgentBridge.parseEventLine(
+            """{"type":"generated_image","local_path":"/root/.codegram_generated_images/out.png","alt":"Portfolio logo"}"""
+        ) as? com.codegram.android.pty.AgentEvent.GeneratedImage
+        assertNotNull(imgEv)
+        assertEquals("/root/.codegram_generated_images/out.png", imgEv!!.localPath)
+        assertEquals("Portfolio logo", imgEv.alt)
+
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("attachments_json"))
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("GeneratedImageBubbleCard"))
+        assertTrue(chatSrc.contains("Pictures/CodeGram"))
+        assertTrue(chatSrc.contains("R.drawable.ic_download"))
+
+        // 2. FULL_ACCESS permission mode (maps "full_access", "auto", "turbo", "yolo")
+        assertEquals(ApprovalPolicy.AUTO, ApprovalPolicy.fromValue("full_access"))
+        assertEquals(ApprovalPolicy.AUTO, ApprovalPolicy.fromValue("auto"))
+        assertEquals(ApprovalPolicy.AUTO, ApprovalPolicy.fromValue("yolo"))
+        assertEquals(ApprovalPolicy.ASK, ApprovalPolicy.fromValue("ask"))
+        assertEquals("Full Access", ApprovalPolicy.AUTO.label)
+        assertTrue(ApprovalPolicy.AUTO.isFullAccess)
+        assertFalse(ApprovalPolicy.ASK.isFullAccess)
+
+        val acpFile = File("src/main/assets/runtime/agy_acp_client.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agy_acp_client.py")
+        val acpSrc = acpFile.readText()
+        assertTrue(acpSrc.contains("FULL_ACCESS_MODES"))
+        assertTrue(acpSrc.contains("allow_always"))
+        assertTrue(acpSrc.contains("save_generated_image_base64"))
+        assertTrue(acpSrc.contains("copy_generated_image_file"))
+        assertTrue(acpSrc.contains("\"type\": \"generated_image\""))
+
+        // 3. Hardcoded CodingAgentSystemPromptEngine self-healing build loop & honest image-gen rules
+        val prompt = CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = AgentId.AGY,
+            workspacePath = "/root/workspace"
+        )
+        assertTrue(prompt.contains("6 attempts in Full Access mode"))
+        assertTrue(prompt.contains("generate_image"))
+        assertTrue(prompt.contains("NEVER falsely promise"))
+        assertTrue(prompt.contains("python3 -m py_compile"))
+        assertTrue(prompt.contains("./gradlew assembleDebug --no-daemon"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

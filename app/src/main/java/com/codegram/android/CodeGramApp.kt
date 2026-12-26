@@ -418,6 +418,7 @@ class CodeGramApp : Application() {
                 when (event) {
                     is AgentEvent.Ready -> Unit
                     is AgentEvent.Token -> appendAssistantToken(event.text)
+                    is AgentEvent.GeneratedImage -> appendAssistantGeneratedImage(event.localPath, event.alt)
                     is AgentEvent.ThoughtDelta -> appendAssistantThought(event.text, event.heading, event.elapsedMs)
                     is AgentEvent.ToolStart -> {
                         val step = ToolStep(
@@ -736,6 +737,39 @@ class CodeGramApp : Application() {
             return
         }
         stdioAgentBridge.undo(_activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }, message.shadowGitRef)
+    }
+
+    private fun appendAssistantGeneratedImage(guestPath: String, alt: String) {
+        val id = currentAssistantMsgId ?: return
+        val hostFile = prootLauncher.resolveHostFile(guestPath)
+            ?: File(guestPath).takeIf { it.isFile }
+            ?: File(prootLauncher.rootfsDir, guestPath.removePrefix("/")).takeIf { it.isFile }
+            ?: return
+        if (!hostFile.exists() || hostFile.length() <= 0L) return
+        val ext = hostFile.extension.lowercase()
+        val mime = when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            else -> "image/png"
+        }
+        val att = ChatAttachment(
+            id = "gen-${UUID.randomUUID().toString().take(8)}",
+            displayName = alt.ifBlank { hostFile.name },
+            guestPath = guestPath,
+            isImage = true,
+            sizeBytes = hostFile.length(),
+            hostPath = hostFile.absolutePath,
+            mimeType = mime
+        )
+        _activeMessages.update { list ->
+            list.map { msg ->
+                if (msg.id == id && msg.attachments.none { it.hostPath == att.hostPath }) {
+                    val next = msg.copy(attachments = msg.attachments + att)
+                    runCatching { database.upsertMessage(next) }
+                    next
+                } else msg
+            }
+        }
     }
 
     private fun appendAssistantThought(
