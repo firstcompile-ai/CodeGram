@@ -800,6 +800,85 @@ class CodeGramUnitTest {
     }
 
     @Test
+    fun phase1_workspaceSwitcherAndTermuxVt100EmulatorBehavior() {
+        // 1. WorkspaceTab shows ONLY implemented tabs (Chat & Terminal in Phase 1)
+        val defaultTabs = com.codegram.android.ui.components.WorkspaceTab.implementedTabs()
+        assertEquals(
+            listOf(
+                com.codegram.android.ui.components.WorkspaceTab.CHAT,
+                com.codegram.android.ui.components.WorkspaceTab.TERMINAL
+            ),
+            defaultTabs
+        )
+        assertEquals(5, com.codegram.android.ui.components.WorkspaceTab.implementedTabs(true, true, true).size)
+
+        // 2. Real Termux TerminalEmulator behavioral test (VT100 cursor move, 256-color, truecolor,
+        //    alt screen buffer, clear screen, resize, capped scrollback, bracketed paste)
+        val sentBack = mutableListOf<String>()
+        val titles = mutableListOf<String>()
+        val ctrl = com.codegram.android.pty.PtyTerminalEmulatorController(
+            initialCols = 40,
+            initialRows = 10,
+            maxTranscriptRows = 120,
+            onSendToPty = { sentBack += it },
+            onTitleChanged = { titles += it }
+        )
+
+        // Cursor move + 256-color + truecolor + OSC title
+        ctrl.appendOutput("\u001B]0;codegram-pty\u0007")
+        ctrl.appendOutput("\u001B[38;5;196mRED256\u001B[0m \u001B[38;2;10;200;100mTRUECOL\u001B[0m\r\n")
+        ctrl.appendOutput("Line2")
+        val snap = ctrl.snapshot(scrollOffsetRows = 0, isDark = true)
+        assertEquals(40, snap.cols)
+        assertEquals(10, snap.rows)
+        assertTrue(ctrl.getPlainVisibleText().contains("RED256"))
+        assertTrue(ctrl.getPlainVisibleText().contains("TRUECOL"))
+        assertTrue(titles.contains("codegram-pty"))
+        val redRun = snap.lines[0].first { it.text.contains("RED256") }
+        val trueRun = snap.lines[0].first { it.text.contains("TRUECOL") }
+        assertEquals(0xFF000000.toInt() or (255 shl 16) or (0 shl 8) or 0, redRun.fgArgb)
+        assertEquals(0xFF0AC864.toInt(), trueRun.fgArgb)
+
+        // Alternate screen buffer (vim / top simulation)
+        ctrl.appendOutput("\u001B[?1049h\u001B[2J\u001B[1;1HVIM_ALT_SCREEN")
+        assertTrue(ctrl.isAlternateBufferActive())
+        assertTrue(ctrl.getPlainVisibleText().contains("VIM_ALT_SCREEN"))
+        ctrl.appendOutput("\u001B[?1049l")
+        assertFalse(ctrl.isAlternateBufferActive())
+        assertTrue(ctrl.getPlainVisibleText().contains("RED256"))
+
+        // Resize works cleanly
+        assertTrue(ctrl.resize(60, 18))
+        assertEquals(60, ctrl.cols)
+        assertEquals(18, ctrl.rows)
+
+        // Bracketed paste forwards to PTY callback
+        sentBack.clear()
+        ctrl.paste("echo hi")
+        assertTrue(sentBack.joinToString("").contains("echo hi"))
+
+        // Clear resets screen & transcript
+        ctrl.clear()
+        assertFalse(ctrl.getPlainVisibleText().contains("RED256"))
+
+        // 3. pty_shell.py exports JAVA_HOME/ANDROID_HOME when present and escalates SIGTERM -> SIGKILL
+        val ptySrc = (File("src/main/assets/runtime/pty_shell.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/pty_shell.py")).readText()
+        assertTrue(ptySrc.contains("JAVA_HOME"))
+        assertTrue(ptySrc.contains("ANDROID_HOME"))
+        assertTrue(ptySrc.contains("signal.SIGKILL"))
+
+        // 4. Terminal arrow keys use SVG vector icons (zero Unicode arrow glyphs)
+        val termSrc = resolveSource("com/codegram/android/ui/terminal/FullTerminalScreen.kt").readText()
+        assertTrue(termSrc.contains("R.drawable.ic_arrow_up"))
+        assertTrue(termSrc.contains("R.drawable.ic_arrow_down"))
+        assertTrue(termSrc.contains("R.drawable.ic_arrow_left"))
+        assertTrue(termSrc.contains("R.drawable.ic_arrow_right"))
+        assertFalse(termSrc.contains("\\u2191"))
+        assertFalse(termSrc.contains("\\u2193"))
+    }
+
+    @Test
     fun phase3_taskChecklistTurnActivityUnifiedDiffScrollCompactAndSafeStop() {
         // Task Checklist parser
         val planMd = """

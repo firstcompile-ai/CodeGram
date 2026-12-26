@@ -626,7 +626,18 @@ class MainActivity : FragmentActivity() {
                                 onUndo = { viewModel.undoMessageChanges(it) },
                                 onDismissToast = { viewModel.clearToast() },
                                 onSelectAgent = { viewModel.selectActiveAgent(it) },
-                                liveContextPercent = state.liveContextPercent
+                                liveContextPercent = state.liveContextPercent,
+                                workspaceSwitcherSlot = {
+                                    com.codegram.android.ui.components.WorkspaceTabBar(
+                                        activeTab = com.codegram.android.ui.components.WorkspaceTab.CHAT,
+                                        terminalTabCount = state.terminalTabs.size,
+                                        onSelectTab = { tab ->
+                                            if (tab == com.codegram.android.ui.components.WorkspaceTab.TERMINAL) {
+                                                viewModel.navigateTo(AppScreen.TERMINAL)
+                                            }
+                                        }
+                                    )
+                                }
                             )
                         }
 
@@ -827,6 +838,10 @@ class MainActivity : FragmentActivity() {
                             activeTabId = state.activeTerminalTabId,
                             fontSizeSp = state.terminalFontSizeSp,
                             keepScreenAwake = state.keepScreenAwake,
+                            getSnapshot = { tabId, scroll, dark -> viewModel.getTerminalSnapshot(tabId, scroll, dark) },
+                            getCopyText = { tabId -> viewModel.getTerminalCopyText(tabId) },
+                            onResize = { tabId, cols, rows -> viewModel.resizeTerminalTab(tabId, cols, rows) },
+                            onPaste = { text -> viewModel.pasteIntoTerminal(text) },
                             onFontSizeChange = { viewModel.updateTerminalFontSize(it) },
                             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },

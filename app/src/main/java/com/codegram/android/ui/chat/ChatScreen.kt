@@ -173,7 +173,8 @@ fun ChatScreen(
     onUndo: (ChatMessage) -> Unit,
     onDismissToast: () -> Unit,
     onSelectAgent: (AgentId) -> Unit = {},
-    liveContextPercent: Int = 0
+    liveContextPercent: Int = 0,
+    workspaceSwitcherSlot: @Composable () -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
     val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
@@ -356,6 +357,9 @@ fun ChatScreen(
                         }
                     }
                 }
+
+                // Optional compact Workspace Switcher slot (mounted cleanly by MainActivity)
+                workspaceSwitcherSlot()
 
                 // Body: Pure OLED Empty State or Active Conversation
                 if (messages.isEmpty()) {

@@ -65,7 +65,8 @@ class CodeGramApp : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var baseSetupJob: Job? = null
     private val agentInstallJobs = mutableMapOf<AgentId, Job>()
-    private val terminalSessions = mutableMapOf<String, DirectPtySession>()
+    private val terminalSessions = java.util.concurrent.ConcurrentHashMap<String, DirectPtySession>()
+    private val terminalEmulators = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.PtyTerminalEmulatorController>()
     private var terminalTabCounter = 1
     private var bridgeObserverStarted = false
 
@@ -146,7 +147,7 @@ class CodeGramApp : Application() {
         val tabId = "term-${UUID.randomUUID().toString().take(8)}"
         val tabNum = terminalTabCounter++
         val folderName = guestPath.trimEnd('/').substringAfterLast('/').ifBlank { "bash" }
-        val tab = TerminalTabState(id = tabId, title = "$folderName $tabNum")
+        val tab = TerminalTabState(id = tabId, title = "$folderName $tabNum", cwd = guestPath)
         _terminalTabs.update { it + tab }
         _activeTerminalTabId.value = tabId
         spawnPtyForTab(tabId, isReconnect = false, overrideCwd = guestPath)
@@ -817,10 +818,50 @@ class CodeGramApp : Application() {
     fun openNewTerminalTab() {
         val tabId = "term-${UUID.randomUUID().toString().take(8)}"
         val tabNum = terminalTabCounter++
-        val tab = TerminalTabState(id = tabId, title = "bash $tabNum")
+        val startDir = resolveTerminalStartDir()
+        val tab = TerminalTabState(id = tabId, title = "bash $tabNum", cwd = startDir)
         _terminalTabs.update { it + tab }
         _activeTerminalTabId.value = tabId
-        spawnPtyForTab(tabId, isReconnect = false)
+        spawnPtyForTab(tabId, isReconnect = false, overrideCwd = startDir)
+    }
+
+    private fun resolveTerminalStartDir(): String =
+        _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }.ifBlank { "/root/workspace" }
+
+    fun getTerminalSnapshot(
+        tabId: String,
+        scrollOffsetRows: Int,
+        isDark: Boolean
+    ): com.codegram.android.pty.TerminalScreenSnapshot? {
+        return terminalEmulators[tabId]?.snapshot(scrollOffsetRows, isDark)
+    }
+
+    fun getTerminalCopyText(tabId: String): String {
+        return terminalEmulators[tabId]?.getCopyableText()
+            ?.takeIf { it.isNotBlank() }
+            ?: _terminalTabs.value.firstOrNull { it.id == tabId }?.output.orEmpty()
+    }
+
+    fun pasteIntoActiveTerminal(text: String) {
+        if (text.isEmpty()) return
+        val id = _activeTerminalTabId.value ?: return
+        val emu = terminalEmulators[id]
+        if (emu != null) {
+            // Let Termux TerminalEmulator handle bracketed paste escape framing safely.
+            emu.paste(text)
+        } else {
+            sendTerminalInput(text)
+        }
+    }
+
+    fun resizeTerminalTab(tabId: String, cols: Int, rows: Int) {
+        val safeCols = cols.coerceIn(10, 300)
+        val safeRows = rows.coerceIn(4, 200)
+        val changed = terminalEmulators[tabId]?.resize(safeCols, safeRows) ?: false
+        if (changed) {
+            terminalSessions[tabId]?.resize(safeCols, safeRows)
+            bumpTerminalRevision(tabId)
+        }
     }
 
     fun selectTerminalTab(tabId: String) {
@@ -835,6 +876,7 @@ class CodeGramApp : Application() {
 
     fun closeTerminalTab(tabId: String) {
         terminalSessions.remove(tabId)?.close()
+        terminalEmulators.remove(tabId)
         val remaining = _terminalTabs.value.filterNot { it.id == tabId }
         _terminalTabs.value = remaining
         if (remaining.isEmpty()) {
@@ -856,16 +898,50 @@ class CodeGramApp : Application() {
 
     fun clearActiveTerminal() {
         val id = _activeTerminalTabId.value ?: return
-        _terminalTabs.update { list -> list.map { if (it.id == id) it.copy(output = "") else it } }
+        terminalEmulators[id]?.clear()
+        _terminalTabs.update { list ->
+            list.map { if (it.id == id) it.copy(output = "", outputRevision = it.outputRevision + 1) else it }
+        }
+    }
+
+    private fun bumpTerminalRevision(tabId: String) {
+        _terminalTabs.update { list ->
+            list.map { tab ->
+                if (tab.id == tabId) tab.copy(outputRevision = tab.outputRevision + 1) else tab
+            }
+        }
+    }
+
+    private fun ensureEmulatorForTab(tabId: String, initialCols: Int = 80, initialRows: Int = 28): com.codegram.android.pty.PtyTerminalEmulatorController {
+        return terminalEmulators.getOrPut(tabId) {
+            com.codegram.android.pty.PtyTerminalEmulatorController(
+                initialCols = initialCols,
+                initialRows = initialRows,
+                maxTranscriptRows = com.codegram.android.pty.PtyTerminalEmulatorController.DEFAULT_TRANSCRIPT_ROWS,
+                onSendToPty = { reply -> terminalSessions[tabId]?.sendInput(reply) },
+                onTitleChanged = { title ->
+                    val shortTitle = title.trim().take(24)
+                    if (shortTitle.isNotEmpty()) {
+                        _terminalTabs.update { list ->
+                            list.map { if (it.id == tabId) it.copy(title = shortTitle) else it }
+                        }
+                    }
+                }
+            )
+        }
     }
 
     private fun spawnPtyForTab(tabId: String, isReconnect: Boolean, overrideCwd: String? = null) {
+        val emu = ensureEmulatorForTab(tabId)
         if (!prootLauncher.isRootfsReady()) {
+            val msg = "Linux runtime is not installed yet. Complete Base Linux Setup first.\r\n"
+            emu.appendOutput(msg)
             _terminalTabs.update { list ->
                 list.map {
                     if (it.id == tabId) {
                         it.copy(
-                            output = "Linux runtime is not installed yet. Complete Base Linux Setup first.\n",
+                            output = msg,
+                            outputRevision = it.outputRevision + 1,
                             isConnected = false
                         )
                     } else it
@@ -875,7 +951,8 @@ class CodeGramApp : Application() {
         }
 
         ForegroundRuntimeService.start(this, acquireWakeLock = false)
-        val targetCwd = overrideCwd ?: _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
+        val tabCwd = _terminalTabs.value.firstOrNull { it.id == tabId }?.cwd.orEmpty()
+        val targetCwd = overrideCwd ?: tabCwd.ifBlank { resolveTerminalStartDir() }
         val session = DirectPtySession(
             launcher = prootLauncher,
             mode = "shell",
@@ -884,7 +961,7 @@ class CodeGramApp : Application() {
         )
         terminalSessions[tabId] = session
         if (isReconnect) {
-            appendTerminalOutput(tabId, "\n[Reconnecting PTY session...]\n")
+            appendTerminalOutput(tabId, "\r\n[Reconnecting PTY session...]\r\n")
         }
 
         appScope.launch {
@@ -900,27 +977,28 @@ class CodeGramApp : Application() {
                         _terminalTabs.update { list ->
                             list.map { if (it.id == tabId) it.copy(isConnected = false) else it }
                         }
-                        appendTerminalOutput(tabId, "\n[Session exited (${ev.code}). Tap refresh to reconnect.]\n")
+                        appendTerminalOutput(tabId, "\r\n[Session exited (${ev.code}). Tap refresh to reconnect.]\r\n")
                     }
                     is PtyEvent.Error -> {
                         _terminalTabs.update { list ->
                             list.map { if (it.id == tabId) it.copy(isConnected = false) else it }
                         }
-                        appendTerminalOutput(tabId, "\n[PTY error: ${ev.message}]\n")
+                        appendTerminalOutput(tabId, "\r\n[PTY error: ${ev.message}]\r\n")
                     }
                 }
             }
         }
-        session.start(cols = 80, rows = 28)
+        session.start(cols = emu.cols, rows = emu.rows)
     }
 
     private fun appendTerminalOutput(tabId: String, chunk: String) {
+        terminalEmulators[tabId]?.appendOutput(chunk)
         _terminalTabs.update { list ->
             list.map { tab ->
                 if (tab.id == tabId) {
                     val combined = tab.output + chunk
-                    val trimmed = if (combined.length > 48_000) combined.takeLast(40_000) else combined
-                    tab.copy(output = trimmed)
+                    val trimmed = if (combined.length > 24_000) combined.takeLast(18_000) else combined
+                    tab.copy(output = trimmed, outputRevision = tab.outputRevision + 1)
                 } else tab
             }
         }
@@ -953,6 +1031,7 @@ class CodeGramApp : Application() {
     fun sendTerminalExtraKey(key: String) {
         val id = _activeTerminalTabId.value ?: return
         val session = terminalSessions[id]
+        val appCursor = terminalEmulators[id]?.isCursorKeysApplicationMode() == true
         when (key) {
             "ESC" -> session?.sendInput("\u001B")
             "TAB" -> session?.sendInput("\t")
@@ -962,10 +1041,10 @@ class CodeGramApp : Application() {
             "ALT" -> _terminalTabs.update { list ->
                 list.map { if (it.id == id) it.copy(altActive = !it.altActive) else it }
             }
-            "UP" -> session?.sendInput("\u001B[A")
-            "DOWN" -> session?.sendInput("\u001B[B")
-            "LEFT" -> session?.sendInput("\u001B[D")
-            "RIGHT" -> session?.sendInput("\u001B[C")
+            "UP" -> session?.sendInput(if (appCursor) "\u001BOA" else "\u001B[A")
+            "DOWN" -> session?.sendInput(if (appCursor) "\u001BOB" else "\u001B[B")
+            "LEFT" -> session?.sendInput(if (appCursor) "\u001BOD" else "\u001B[D")
+            "RIGHT" -> session?.sendInput(if (appCursor) "\u001BOC" else "\u001B[C")
             "|" -> session?.sendInput("|")
             "/" -> session?.sendInput("/")
             "-" -> session?.sendInput("-")

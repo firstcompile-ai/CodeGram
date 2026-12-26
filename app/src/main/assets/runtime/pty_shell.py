@@ -47,6 +47,49 @@ def resolve_shell() -> list[str]:
     return ["/bin/sh"]
 
 
+def _detect_java_and_android_env(env: dict[str, str]) -> None:
+    path_parts = [p for p in env.get("PATH", "").split(":") if p]
+
+    def _prepend_path(entry: str) -> None:
+        if entry and os.path.isdir(entry) and entry not in path_parts:
+            path_parts.insert(0, entry)
+
+    if not env.get("JAVA_HOME"):
+        for candidate in (
+            "/usr/lib/jvm/java-17-openjdk-arm64",
+            "/usr/lib/jvm/default-java",
+        ):
+            if os.path.isdir(candidate):
+                env["JAVA_HOME"] = candidate
+                break
+        if not env.get("JAVA_HOME") and os.path.isdir("/usr/lib/jvm"):
+            try:
+                for name in sorted(os.listdir("/usr/lib/jvm")):
+                    full = os.path.join("/usr/lib/jvm", name)
+                    if os.path.isdir(os.path.join(full, "bin")):
+                        env["JAVA_HOME"] = full
+                        break
+            except OSError:
+                pass
+    if env.get("JAVA_HOME"):
+        _prepend_path(os.path.join(env["JAVA_HOME"], "bin"))
+
+    if not env.get("ANDROID_HOME"):
+        for candidate in ("/opt/android-sdk", "/root/android-sdk", "/root/Android/Sdk"):
+            if os.path.isdir(candidate):
+                env["ANDROID_HOME"] = candidate
+                env.setdefault("ANDROID_SDK_ROOT", candidate)
+                break
+    android_home = env.get("ANDROID_HOME", "")
+    if android_home:
+        _prepend_path(os.path.join(android_home, "platform-tools"))
+        _prepend_path(os.path.join(android_home, "cmdline-tools", "latest", "bin"))
+
+    for extra in ("/usr/local/bin", "/root/.opencode/bin", "/root/.local/bin"):
+        _prepend_path(extra)
+    env["PATH"] = ":".join(path_parts)
+
+
 def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int:
     os.makedirs(cwd, exist_ok=True)
     master_fd, slave_fd = pty.openpty()
@@ -57,10 +100,8 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
     env.setdefault("COLORTERM", "truecolor")
     env.setdefault("HOME", "/root")
     env.setdefault("LANG", "C.UTF-8")
-    existing_path = env.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    local_bin = "/root/.local/bin"
-    if local_bin not in existing_path.split(":"):
-        env["PATH"] = f"{local_bin}:{existing_path}"
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    _detect_java_and_android_env(env)
 
     pid = os.fork()
     if pid == 0:
@@ -85,6 +126,20 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
     def _terminate_child(_signum=None, _frame=None) -> None:
         try:
             os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            return
+        # Escalate to SIGKILL if child process group ignores SIGTERM (e.g. vim/top/stuck build).
+        import time as _time
+        for _ in range(5):
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    return
+            except ChildProcessError:
+                return
+            _time.sleep(0.08)
+        try:
+            os.killpg(pid, signal.SIGKILL)
         except OSError:
             pass
 

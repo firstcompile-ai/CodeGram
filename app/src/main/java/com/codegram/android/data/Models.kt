@@ -787,6 +787,8 @@ data class TerminalTabState(
     val id: String,
     val title: String,
     val output: String = "",
+    val outputRevision: Int = 0,
+    val cwd: String = "/root/workspace",
     val ctrlActive: Boolean = false,
     val altActive: Boolean = false,
     val isConnected: Boolean = false

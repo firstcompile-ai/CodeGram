@@ -1177,6 +1177,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun clearTerminal() = app.clearActiveTerminal()
     fun sendTerminalInput(text: String) = app.sendTerminalInput(text)
     fun sendTerminalExtraKey(key: String) = app.sendTerminalExtraKey(key)
+    fun resizeTerminalTab(tabId: String, cols: Int, rows: Int) = app.resizeTerminalTab(tabId, cols, rows)
+    fun getTerminalSnapshot(
+        tabId: String,
+        scrollOffsetRows: Int,
+        isDark: Boolean
+    ): com.codegram.android.pty.TerminalScreenSnapshot? = app.getTerminalSnapshot(tabId, scrollOffsetRows, isDark)
+    fun getTerminalCopyText(tabId: String): String = app.getTerminalCopyText(tabId)
+    fun pasteIntoTerminal(text: String) = app.pasteIntoActiveTerminal(text)
 
     // --- Settings, Soft-Repair, Backup & Restore ---
 
