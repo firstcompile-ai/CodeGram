@@ -148,6 +148,12 @@ fun ChatScreen(
     onOpenDrawer: () -> Unit,
     onNewChat: () -> Unit,
     onOpenTerminal: () -> Unit,
+    onOpenFilesSection: () -> Unit = {},
+    onOpenGitSection: () -> Unit = {},
+    onOpenPreviewSection: () -> Unit = {},
+    isCurrentProjectGitRepo: Boolean = false,
+    isPreviewReady: Boolean = false,
+    runningTerminalJobs: Int = 0,
     onOpenFolderPicker: () -> Unit,
     onOpenBranchPicker: () -> Unit = {},
     onOpenFilePreview: (String) -> Unit,
@@ -178,6 +184,7 @@ fun ChatScreen(
     approvalPolicy: ApprovalPolicy = ApprovalPolicy.ASK,
     onToggleApprovalPolicy: () -> Unit = {},
     workspaceSwitcherSlot: @Composable () -> Unit = {},
+    contextualWorkspaceSlot: @Composable () -> Unit = {},
     builtApkSlot: @Composable () -> Unit = {},
     pendingApprovalSlot: @Composable () -> Unit = {}
 ) {
@@ -605,6 +612,9 @@ fun ChatScreen(
                     }
                 }
 
+                // Contextual indicators (Terminal running count, Preview ready, Files changed, Git repo)
+                contextualWorkspaceSlot()
+
                 // Detected on-device built APK 1-tap installer card
                 builtApkSlot()
 
@@ -1017,6 +1027,12 @@ fun ChatScreen(
                 onOpenTerminal = onOpenTerminal,
                 onRunGitStatus = onRunGitStatus,
                 onCompactContext = onNewChat,
+                onOpenFiles = onOpenFilesSection,
+                onOpenGit = onOpenGitSection,
+                onOpenPreview = onOpenPreviewSection,
+                isGitRepo = isCurrentProjectGitRepo,
+                isPreviewReady = isPreviewReady,
+                runningTerminalJobs = runningTerminalJobs,
                 onDismiss = { showActionsSheet = false }
             )
         }

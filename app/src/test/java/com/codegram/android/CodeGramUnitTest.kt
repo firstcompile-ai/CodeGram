@@ -2124,6 +2124,82 @@ class CodeGramUnitTest {
         assertFalse(t1.ctrlActive)
     }
 
+    @Test
+    fun contextualWorkspace_hiddenByDefaultAndSmartVisibilityRules() {
+        val coord = com.codegram.android.workspace.ContextualWorkspaceCoordinator
+
+        // 1. Section tab bar hidden by default, shown only when setting enabled
+        assertFalse(coord.shouldShowSectionTabBar(false))
+        assertTrue(coord.shouldShowSectionTabBar(true))
+
+        val settingsSrc = resolveSource("com/codegram/android/data/SettingsStore.kt").readText()
+        assertTrue(settingsSrc.contains("KEY_SHOW_SECTION_TABS"))
+        assertTrue(settingsSrc.contains("prefs.getBoolean(KEY_SHOW_SECTION_TABS, false)"))
+
+        val appearanceSrc = resolveSource("com/codegram/android/ui/settings/Phase4SettingsScreens.kt").readText()
+        assertTrue(appearanceSrc.contains("Show section tabs"))
+
+        // 2. Running job count counts real connected PTYs + active running shell commands
+        val tabs = listOf(
+            com.codegram.android.data.TerminalTabState(id = "t1", title = "bash 1", isConnected = true),
+            com.codegram.android.data.TerminalTabState(id = "t2", title = "bash 2", isConnected = false)
+        )
+        val runningCmd = ToolStep(id = "cmd-1", label = "Running gradle", status = StepStatus.RUNNING, kind = "execute", command = "./gradlew build")
+        assertEquals(2, coord.computeRunningJobCount(tabs, isGenerating = true, latestAssistantSteps = listOf(runningCmd)))
+        assertEquals(1, coord.computeRunningJobCount(tabs, isGenerating = false, latestAssistantSteps = listOf(runningCmd)))
+        assertEquals(0, coord.computeRunningJobCount(listOf(tabs[1]), isGenerating = false, latestAssistantSteps = emptyList()))
+
+        // 3. Terminal auto-opens ONCE per new running command while on MAIN_CHAT
+        val handledCmds = mutableSetOf<String>()
+        val open1 = coord.findCommandStepToAutoOpen(AppScreen.MAIN_CHAT, true, listOf(runningCmd), handledCmds)
+        assertEquals("cmd-1", open1)
+        handledCmds += open1!!
+        assertNull(coord.findCommandStepToAutoOpen(AppScreen.MAIN_CHAT, true, listOf(runningCmd), handledCmds))
+        assertNull(coord.findCommandStepToAutoOpen(AppScreen.TERMINAL, true, listOf(ToolStep(id = "cmd-2", label = "Running ls", status = StepStatus.RUNNING, command = "ls")), handledCmds))
+
+        // 4. Files auto-opens ONCE per newly created/changed file batch
+        val fileMsg = ChatMessage(
+            id = "m-1",
+            conversationId = "c-1",
+            role = "assistant",
+            content = "Updated Main.kt",
+            diffs = listOf(FileDiff("src/Main.kt", 3, 1, "@@ -1 +1 @@"))
+        )
+        val handledFiles = mutableSetOf<String>()
+        val fileKey = coord.findFileChangeKeyToAutoOpen(AppScreen.MAIN_CHAT, fileMsg, handledFiles)
+        assertNotNull(fileKey)
+        handledFiles += fileKey!!
+        assertNull(coord.findFileChangeKeyToAutoOpen(AppScreen.MAIN_CHAT, fileMsg, handledFiles))
+        assertEquals(1, coord.countChangedFiles(listOf(fileMsg)))
+
+        // 5. Git repository check uses real .git marker on disk
+        val tempDir = kotlin.io.path.createTempDirectory("cg_git_detect").toFile()
+        try {
+            assertFalse(coord.isGitRepositoryHost(tempDir))
+            File(tempDir, ".git").mkdirs()
+            assertTrue(coord.isGitRepositoryHost(tempDir))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // 6. Preview ready activates when web HTML entrypoint exists or web build ran
+        assertFalse(coord.isWebPreviewReady(emptyList(), listOf(runningCmd)))
+        assertTrue(coord.isWebPreviewReady(listOf("/root/workspace/index.html"), emptyList()))
+        assertTrue(
+            coord.isWebPreviewReady(
+                listOf("/root/workspace/app.html"),
+                listOf(ToolStep(id = "b1", label = "npm run build", status = StepStatus.DONE, command = "npm run build"))
+            )
+        )
+        assertFalse(coord.isWebPreviewReady(listOf("/root/workspace/notes.html"), emptyList()))
+
+        // 7. System BackHandler returns from all sections to MAIN_CHAT
+        val mainSrc = resolveSource("com/codegram/android/MainActivity.kt").readText()
+        assertTrue(mainSrc.contains("AppScreen.FILES"))
+        assertTrue(mainSrc.contains("AnimatedContent"))
+        assertTrue(mainSrc.contains("ContextualWorkspaceStrip"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

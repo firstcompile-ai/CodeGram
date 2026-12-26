@@ -177,6 +177,7 @@ data class MainUiState(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val logoStyle: LogoStyle = LogoStyle.FULL_COLOR,
     val biometricLockEnabled: Boolean = false,
+    val showSectionTabs: Boolean = false,
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
     val isLoadingUsage: Boolean = false,
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
@@ -202,6 +203,10 @@ data class MainUiState(
     val gitStatusMessage: String = "",
     val previewCandidates: List<String> = emptyList(),
     val previewSelectedGuestPath: String? = null,
+    val isCurrentProjectGitRepo: Boolean = false,
+    val isPreviewReady: Boolean = false,
+    val runningTerminalJobs: Int = 0,
+    val changedFilesCount: Int = 0,
     val detectedBuiltApks: List<com.codegram.android.runtime.BuiltApkInfo> = emptyList(),
     // Notification deep-link state
     val openedFromNotificationToDownload: Boolean = false
@@ -236,6 +241,8 @@ object NotificationDeepLinkRouter {
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as CodeGramApp
     private val editorHistory = com.codegram.android.workspace.EditorUndoRedoStack()
+    private val handledAutoOpenCmdStepIds = mutableSetOf<String>()
+    private val handledAutoOpenFileKeys = mutableSetOf<String>()
 
     private val db get() = app.database
     private val settings get() = app.settings
@@ -327,11 +334,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.activeMessages.collect { msgs ->
                 _uiState.update { it.copy(messages = msgs) }
+                recomputeContextualWorkspaceState(checkAutoOpen = true)
             }
         }
         viewModelScope.launch {
             app.isGenerating.collect { gen ->
                 _uiState.update { it.copy(isGenerating = gen) }
+                recomputeContextualWorkspaceState(checkAutoOpen = gen)
             }
         }
         viewModelScope.launch {
@@ -355,6 +364,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.terminalTabs.collect { tabs ->
                 _uiState.update { it.copy(terminalTabs = tabs) }
+                recomputeContextualWorkspaceState(checkAutoOpen = false)
             }
         }
         viewModelScope.launch {
@@ -407,6 +417,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.activeWorkspacePath.collect { path ->
                 _uiState.update { it.copy(workspacePath = path) }
+                refreshContextualProjectSignals(path)
             }
         }
         viewModelScope.launch {
@@ -431,6 +442,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val themeMode = settings.themeMode
                         val logoStyle = settings.logoStyle
                         val biometricEnabled = settings.biometricLockEnabled
+                        val showSectionTabs = settings.showSectionTabs
                         val keepAwake = settings.keepScreenAwake
                         val fontSp = settings.terminalFontSizeSp
                         val onboardingDone = settings.onboardingComplete
@@ -472,6 +484,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             themeMode = themeMode,
                             logoStyle = logoStyle,
                             biometricLockEnabled = biometricEnabled,
+                            showSectionTabs = showSectionTabs,
                             keepScreenAwake = keepAwake,
                             terminalFontSizeSp = fontSp,
                             isIgnoringBatteryOpt = batteryIgnored,
@@ -615,6 +628,103 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
         if (screen == AppScreen.SETTINGS_PLUGINS) {
             refreshPluginTools()
+        }
+    }
+
+    fun setShowSectionTabs(enabled: Boolean) {
+        settings.showSectionTabs = enabled
+        _uiState.update { it.copy(showSectionTabs = enabled) }
+    }
+
+    private fun refreshContextualProjectSignals(guestPath: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val hostDir = launcher.resolveHostFile(guestPath)
+            val isGit = com.codegram.android.workspace.ContextualWorkspaceCoordinator.isGitRepositoryHost(hostDir)
+            val htmlList = if (hostDir != null) {
+                com.codegram.android.workspace.WorkspaceFileManager.findHtmlPreviewCandidates(hostDir, guestPath)
+            } else emptyList()
+            _uiState.update { st ->
+                val allSteps = st.messages.flatMap { it.toolSteps }
+                val ready = com.codegram.android.workspace.ContextualWorkspaceCoordinator.isWebPreviewReady(htmlList, allSteps)
+                st.copy(
+                    isCurrentProjectGitRepo = isGit,
+                    previewCandidates = htmlList,
+                    previewSelectedGuestPath = st.previewSelectedGuestPath?.takeIf { it in htmlList } ?: htmlList.firstOrNull(),
+                    isPreviewReady = ready
+                )
+            }
+        }
+    }
+
+    private fun recomputeContextualWorkspaceState(checkAutoOpen: Boolean) {
+        val st = _uiState.value
+        val latestAssistant = st.messages.lastOrNull { it.role == "assistant" }
+        val latestSteps = latestAssistant?.toolSteps.orEmpty()
+        val allSteps = st.messages.flatMap { it.toolSteps }
+        val runningJobs = com.codegram.android.workspace.ContextualWorkspaceCoordinator.computeRunningJobCount(
+            terminalTabs = st.terminalTabs,
+            isGenerating = st.isGenerating,
+            latestAssistantSteps = latestSteps
+        )
+        val changedCount = com.codegram.android.workspace.ContextualWorkspaceCoordinator.countChangedFiles(st.messages)
+        val previewReady = com.codegram.android.workspace.ContextualWorkspaceCoordinator.isWebPreviewReady(
+            htmlCandidates = st.previewCandidates,
+            recentToolSteps = allSteps
+        )
+
+        var autoOpenScreen: AppScreen? = null
+        var autoOpenFilePath: String? = null
+        if (checkAutoOpen && st.currentScreen == AppScreen.MAIN_CHAT) {
+            val cmdStepId = com.codegram.android.workspace.ContextualWorkspaceCoordinator.findCommandStepToAutoOpen(
+                currentScreen = st.currentScreen,
+                isGenerating = st.isGenerating,
+                latestAssistantSteps = latestSteps,
+                handledStepIds = handledAutoOpenCmdStepIds
+            )
+            if (cmdStepId != null) {
+                handledAutoOpenCmdStepIds += cmdStepId
+                autoOpenScreen = AppScreen.TERMINAL
+            } else if (!st.isGenerating) {
+                val fileKey = com.codegram.android.workspace.ContextualWorkspaceCoordinator.findFileChangeKeyToAutoOpen(
+                    currentScreen = st.currentScreen,
+                    latestAssistantMessage = latestAssistant,
+                    handledFileChangeKeys = handledAutoOpenFileKeys
+                )
+                if (fileKey != null) {
+                    handledAutoOpenFileKeys += fileKey
+                    autoOpenFilePath = latestAssistant?.diffs?.firstOrNull()?.file
+                    autoOpenScreen = AppScreen.FILES
+                }
+            }
+        }
+
+        _uiState.update { cur ->
+            cur.copy(
+                runningTerminalJobs = runningJobs,
+                changedFilesCount = changedCount,
+                isPreviewReady = previewReady
+            )
+        }
+
+        when (autoOpenScreen) {
+            AppScreen.TERMINAL -> {
+                app.ensureTerminalTabExists()
+                _uiState.update { it.copy(currentScreen = AppScreen.TERMINAL) }
+            }
+            AppScreen.FILES -> {
+                val ws = st.workspacePath.ifBlank { "/root/workspace" }
+                browseFilesDir(ws)
+                if (!autoOpenFilePath.isNullOrBlank()) {
+                    val guestTarget = if (autoOpenFilePath.startsWith("/")) {
+                        autoOpenFilePath
+                    } else {
+                        com.codegram.android.workspace.WorkspaceFileManager.joinGuestPath(ws, autoOpenFilePath)
+                    }
+                    openEditorFile(guestTarget, null)
+                }
+                _uiState.update { it.copy(currentScreen = AppScreen.FILES) }
+            }
+            else -> Unit
         }
     }
 

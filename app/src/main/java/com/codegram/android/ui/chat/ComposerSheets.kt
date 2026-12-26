@@ -342,6 +342,12 @@ fun QuickActionsSheet(
     onOpenTerminal: () -> Unit,
     onRunGitStatus: () -> Unit,
     onCompactContext: () -> Unit,
+    onOpenFiles: () -> Unit = {},
+    onOpenGit: () -> Unit = {},
+    onOpenPreview: () -> Unit = {},
+    isGitRepo: Boolean = false,
+    isPreviewReady: Boolean = false,
+    runningTerminalJobs: Int = 0,
     onDismiss: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -359,10 +365,35 @@ fun QuickActionsSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text("Quick actions", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            QuickActionRow(R.drawable.ic_terminal, "Open Terminal", "Launch interactive Linux PTY shell") {
+            QuickActionRow(
+                iconRes = R.drawable.ic_folder,
+                title = "Files",
+                subtitle = "Browse project files, edit code, and search with rg"
+            ) {
+                onDismiss(); onOpenFiles()
+            }
+            QuickActionRow(
+                iconRes = R.drawable.ic_terminal,
+                title = if (runningTerminalJobs > 0) "Terminal ($runningTerminalJobs active)" else "Terminal",
+                subtitle = "Launch interactive Linux PTY shell"
+            ) {
                 onDismiss(); onOpenTerminal()
             }
-            QuickActionRow(R.drawable.ic_git_branch, "Run git status", "Inspect current workspace git status") {
+            QuickActionRow(
+                iconRes = R.drawable.ic_git_branch,
+                title = if (isGitRepo) "Git (Repository detected)" else "Git",
+                subtitle = "Inspect status, unified diff, stage, commit, push & pull"
+            ) {
+                onDismiss(); onOpenGit()
+            }
+            QuickActionRow(
+                iconRes = R.drawable.ic_globe,
+                title = if (isPreviewReady) "Preview (Ready)" else "Preview",
+                subtitle = "Open in-app live HTML/WebView preview"
+            ) {
+                onDismiss(); onOpenPreview()
+            }
+            QuickActionRow(R.drawable.ic_code, "Run git status", "Ask agent to summarize workspace git status") {
                 onDismiss(); onRunGitStatus()
             }
             QuickActionRow(R.drawable.ic_clear_eraser, "Compact Context", "Start a fresh context keeping saved chats") {

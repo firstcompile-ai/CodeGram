@@ -87,6 +87,7 @@ import com.codegram.android.ui.settings.SettingsScreen
 import com.codegram.android.ui.settings.UsageScreen
 import com.codegram.android.ui.terminal.FullTerminalScreen
 import com.codegram.android.ui.workspace.BuiltApkInstallCard
+import com.codegram.android.ui.workspace.ContextualWorkspaceStrip
 import com.codegram.android.ui.workspace.FilesEditorScreen
 import com.codegram.android.ui.workspace.GitControlScreen
 import com.codegram.android.ui.workspace.WebPreviewScreen
@@ -452,6 +453,16 @@ class MainActivity : FragmentActivity() {
                     return@CodeGramTheme
                 }
 
+                // System Back from any workspace section returns cleanly to Chat without losing state.
+                BackHandler(
+                    enabled = state.currentScreen == AppScreen.FILES ||
+                        state.currentScreen == AppScreen.TERMINAL ||
+                        state.currentScreen == AppScreen.GIT ||
+                        state.currentScreen == AppScreen.PREVIEW
+                ) {
+                    viewModel.navigateTo(AppScreen.MAIN_CHAT)
+                }
+
                 // System Back from notification-opened live download screen returns cleanly to Chat
                 // without interrupting the running background download.
                 BackHandler(
@@ -462,7 +473,42 @@ class MainActivity : FragmentActivity() {
                     viewModel.returnToChatFromDownloadScreen()
                 }
 
-                when (state.currentScreen) {
+                val isWorkspaceGroup = state.currentScreen in setOf(
+                    AppScreen.MAIN_CHAT, AppScreen.FILES, AppScreen.TERMINAL, AppScreen.GIT, AppScreen.PREVIEW
+                )
+                androidx.compose.animation.AnimatedContent(
+                    targetState = state.currentScreen,
+                    transitionSpec = {
+                        val enteringSection = targetState != AppScreen.MAIN_CHAT && initialState == AppScreen.MAIN_CHAT
+                        val returningChat = targetState == AppScreen.MAIN_CHAT && initialState != AppScreen.MAIN_CHAT
+                        if (isWorkspaceGroup && (enteringSection || returningChat)) {
+                            val dir = if (enteringSection) 1 else -1
+                            androidx.compose.animation.ContentTransform(
+                                targetContentEnter = androidx.compose.animation.slideInHorizontally(
+                                    animationSpec = androidx.compose.animation.core.tween(240)
+                                ) { w -> (w / 4) * dir } + androidx.compose.animation.fadeIn(
+                                    animationSpec = androidx.compose.animation.core.tween(200)
+                                ),
+                                initialContentExit = androidx.compose.animation.slideOutHorizontally(
+                                    animationSpec = androidx.compose.animation.core.tween(220)
+                                ) { w -> -(w / 5) * dir } + androidx.compose.animation.fadeOut(
+                                    animationSpec = androidx.compose.animation.core.tween(160)
+                                )
+                            )
+                        } else {
+                            androidx.compose.animation.ContentTransform(
+                                targetContentEnter = androidx.compose.animation.fadeIn(
+                                    animationSpec = androidx.compose.animation.core.tween(160)
+                                ),
+                                initialContentExit = androidx.compose.animation.fadeOut(
+                                    animationSpec = androidx.compose.animation.core.tween(120)
+                                )
+                            )
+                        }
+                    },
+                    label = "screenTransition"
+                ) { activeScreen ->
+                when (activeScreen) {
                     AppScreen.ONBOARDING_WELCOME -> {
                         WelcomeScreen(onGetStarted = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) })
                     }
@@ -538,7 +584,7 @@ class MainActivity : FragmentActivity() {
                                     conversations = state.conversations,
                                     installedAgents = state.installedAgents,
                                     activeAgentId = state.activeAgentId,
-                                    activeTerminalCount = state.terminalTabs.size,
+                                    activeTerminalCount = state.runningTerminalJobs,
                                     onSearchChange = { viewModel.updateSearchQuery(it) },
                                     onFilterChange = { viewModel.setConversationFilter(it) },
                                     onNewChat = {
@@ -592,6 +638,12 @@ class MainActivity : FragmentActivity() {
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onNewChat = { viewModel.startNewChat() },
                                 onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
+                                onOpenFilesSection = { viewModel.navigateTo(AppScreen.FILES) },
+                                onOpenGitSection = { viewModel.navigateTo(AppScreen.GIT) },
+                                onOpenPreviewSection = { viewModel.navigateTo(AppScreen.PREVIEW) },
+                                isCurrentProjectGitRepo = state.isCurrentProjectGitRepo,
+                                isPreviewReady = state.isPreviewReady,
+                                runningTerminalJobs = state.runningTerminalJobs,
                                 onOpenFolderPicker = { viewModel.openProjectSheet() },
                                 onOpenBranchPicker = { viewModel.openBranchSheet() },
                                 onOpenFilePreview = { viewModel.openFilePreview(it) },
@@ -640,11 +692,32 @@ class MainActivity : FragmentActivity() {
                                     viewModel.showToast("Mode: ${next.label}")
                                 },
                                 workspaceSwitcherSlot = {
-                                    com.codegram.android.ui.components.WorkspaceTabBar(
-                                        activeTab = com.codegram.android.ui.components.WorkspaceTab.CHAT,
-                                        terminalTabCount = state.terminalTabs.size,
-                                        onSelectTab = { tab -> viewModel.selectWorkspaceTab(tab) }
-                                    )
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = state.showSectionTabs,
+                                        enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+                                        exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+                                    ) {
+                                        com.codegram.android.ui.components.WorkspaceTabBar(
+                                            activeTab = com.codegram.android.ui.components.WorkspaceTab.CHAT,
+                                            terminalTabCount = state.runningTerminalJobs,
+                                            onSelectTab = { tab -> viewModel.selectWorkspaceTab(tab) }
+                                        )
+                                    }
+                                },
+                                contextualWorkspaceSlot = {
+                                    if (!state.showSectionTabs) {
+                                        ContextualWorkspaceStrip(
+                                            runningTerminalJobs = state.runningTerminalJobs,
+                                            isPreviewReady = state.isPreviewReady,
+                                            isGitRepo = state.isCurrentProjectGitRepo,
+                                            activeBranch = state.activeBranch,
+                                            changedFilesCount = state.changedFilesCount,
+                                            onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
+                                            onOpenPreview = { viewModel.navigateTo(AppScreen.PREVIEW) },
+                                            onOpenGit = { viewModel.navigateTo(AppScreen.GIT) },
+                                            onOpenFiles = { viewModel.navigateTo(AppScreen.FILES) }
+                                        )
+                                    }
                                 },
                                 builtApkSlot = {
                                     state.detectedBuiltApks.firstOrNull()?.let { apk ->
@@ -866,6 +939,7 @@ class MainActivity : FragmentActivity() {
                             canRedo = state.editorCanRedo,
                             highlightLine = state.editorHighlightLine,
                             isSaving = state.isSavingEditorFile,
+                            showSectionTabs = state.showSectionTabs,
                             onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
                             onBrowseDir = { viewModel.browseFilesDir(it) },
                             onRefreshDir = { viewModel.browseFilesDir(state.filesBrowseDir) },
@@ -895,7 +969,8 @@ class MainActivity : FragmentActivity() {
                             diffTitle = state.gitDiffTitle,
                             diffText = state.gitDiffText,
                             statusMessage = state.gitStatusMessage,
-                            terminalTabCount = state.terminalTabs.size,
+                            terminalTabCount = state.runningTerminalJobs,
+                            showSectionTabs = state.showSectionTabs,
                             onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
                             onRefresh = { viewModel.refreshGitWorkspace() },
                             onInitRepo = { viewModel.gitInitRepo() },
@@ -919,7 +994,8 @@ class MainActivity : FragmentActivity() {
                             selectedGuestPath = state.previewSelectedGuestPath,
                             resolveHostFile = { viewModel.resolveHostFile(it) },
                             readFallbackHtml = { viewModel.readPreviewHtmlFallback(it) },
-                            terminalTabCount = state.terminalTabs.size,
+                            terminalTabCount = state.runningTerminalJobs,
+                            showSectionTabs = state.showSectionTabs,
                             onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
                             onSelectFile = { viewModel.selectPreviewFile(it) },
                             onRefreshCandidates = { viewModel.refreshHtmlPreviewCandidates() },
@@ -942,6 +1018,7 @@ class MainActivity : FragmentActivity() {
                             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
                             onSwitchToChat = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
+                            showSectionTabs = state.showSectionTabs,
                             onSelectWorkspaceTab = { viewModel.selectWorkspaceTab(it) },
                             agentToolSteps = state.messages.flatMap { it.toolSteps },
                             onNewTab = { viewModel.openNewTerminalTab() },
@@ -1030,6 +1107,8 @@ class MainActivity : FragmentActivity() {
                         AppearanceScreen(
                             themeMode = state.themeMode,
                             logoStyle = state.logoStyle,
+                            showSectionTabs = state.showSectionTabs,
+                            onToggleShowSectionTabs = { viewModel.setShowSectionTabs(it) },
                             onSelectThemeMode = { viewModel.setThemeMode(it) },
                             onSelectLogoStyle = { viewModel.setLogoStyle(it) },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
@@ -1088,6 +1167,7 @@ class MainActivity : FragmentActivity() {
                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) }
                         )
                     }
+                }
                 }
             }
         }

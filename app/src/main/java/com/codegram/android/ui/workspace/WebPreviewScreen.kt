@@ -73,6 +73,7 @@ fun WebPreviewScreen(
     resolveHostFile: (String) -> File?,
     readFallbackHtml: (String) -> String,
     terminalTabCount: Int,
+    showSectionTabs: Boolean = false,
     onSelectWorkspaceTab: (WorkspaceTab) -> Unit,
     onSelectFile: (String) -> Unit,
     onRefreshCandidates: () -> Unit,
@@ -141,11 +142,17 @@ fun WebPreviewScreen(
                 }
             }
 
-            WorkspaceTabBar(
-                activeTab = WorkspaceTab.PREVIEW,
-                terminalTabCount = terminalTabCount,
-                onSelectTab = onSelectWorkspaceTab
-            )
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showSectionTabs,
+                enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+                exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+            ) {
+                WorkspaceTabBar(
+                    activeTab = WorkspaceTab.PREVIEW,
+                    terminalTabCount = terminalTabCount,
+                    onSelectTab = onSelectWorkspaceTab
+                )
+            }
 
             // File selector bar
             if (activeGuestPath != null) {

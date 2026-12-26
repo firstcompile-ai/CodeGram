@@ -93,6 +93,7 @@ fun FullTerminalScreen(
     onToggleKeepAwake: (Boolean) -> Unit,
     onBack: () -> Unit,
     onSwitchToChat: () -> Unit,
+    showSectionTabs: Boolean = false,
     onSelectWorkspaceTab: (WorkspaceTab) -> Unit = { tab ->
         if (tab == WorkspaceTab.CHAT) onSwitchToChat()
     },
@@ -237,12 +238,18 @@ fun FullTerminalScreen(
                 }
             }
 
-            // Compact Workspace Switcher (Chat | Files | Terminal | Git | Preview)
-            WorkspaceTabBar(
-                activeTab = WorkspaceTab.TERMINAL,
-                terminalTabCount = tabs.size,
-                onSelectTab = onSelectWorkspaceTab
-            )
+            // Compact Workspace Switcher (hidden unless "Show section tabs" is ON)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showSectionTabs,
+                enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+                exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+            ) {
+                WorkspaceTabBar(
+                    activeTab = WorkspaceTab.TERMINAL,
+                    terminalTabCount = tabs.size,
+                    onSelectTab = onSelectWorkspaceTab
+                )
+            }
 
             // Optional collapsible live Agent Activity strip showing real agent-run shell commands
             val agentShellSteps = remember(agentToolSteps) {

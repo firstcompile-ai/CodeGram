@@ -93,6 +93,7 @@ fun FilesEditorScreen(
     canRedo: Boolean,
     highlightLine: Int?,
     isSaving: Boolean,
+    showSectionTabs: Boolean = false,
     onSelectWorkspaceTab: (WorkspaceTab) -> Unit,
     onBrowseDir: (String) -> Unit,
     onRefreshDir: () -> Unit,
@@ -242,12 +243,18 @@ fun FilesEditorScreen(
                 }
             }
 
-            // Unified Workspace Mode Strip
-            WorkspaceTabBar(
-                activeTab = WorkspaceTab.FILES,
-                terminalTabCount = terminalTabCount,
-                onSelectTab = onSelectWorkspaceTab
-            )
+            // Unified Workspace Mode Strip (hidden unless "Show section tabs" is ON)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showSectionTabs,
+                enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+                exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+            ) {
+                WorkspaceTabBar(
+                    activeTab = WorkspaceTab.FILES,
+                    terminalTabCount = terminalTabCount,
+                    onSelectTab = onSelectWorkspaceTab
+                )
+            }
 
             if (openFilePath == null) {
                 // Quick root switcher pills (Project | /root/workspace | /sdcard)

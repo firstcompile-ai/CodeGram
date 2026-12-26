@@ -279,7 +279,7 @@ fun NavigationDrawerContent(
                     )
                     DrawerToolItem(
                         iconRes = R.drawable.ic_git_branch,
-                        label = "Git Control",
+                        label = "Git",
                         onClick = { onNavigate(AppScreen.GIT) }
                     )
                     DrawerToolItem(

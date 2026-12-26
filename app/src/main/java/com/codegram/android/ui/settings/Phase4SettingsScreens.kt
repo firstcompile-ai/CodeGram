@@ -588,6 +588,8 @@ fun ManagePluginsScreen(
 fun AppearanceScreen(
     themeMode: ThemeMode,
     logoStyle: LogoStyle,
+    showSectionTabs: Boolean = false,
+    onToggleShowSectionTabs: (Boolean) -> Unit = {},
     onSelectThemeMode: (ThemeMode) -> Unit,
     onSelectLogoStyle: (LogoStyle) -> Unit,
     onBack: () -> Unit
@@ -682,6 +684,44 @@ fun AppearanceScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                Text("WORKSPACE", color = c.textMuted, fontSize = 12.sp, letterSpacing = 0.7.sp)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = c.card,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleShowSectionTabs(!showSectionTabs) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Show section tabs",
+                                color = c.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = "Show the Chat, Files, Terminal, Git, and Preview tab row below the header. Off by default for a cleaner chat.",
+                                color = c.textMuted,
+                                fontSize = 12.5.sp,
+                                lineHeight = 17.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = showSectionTabs,
+                            onCheckedChange = onToggleShowSectionTabs
+                        )
                     }
                 }
             }

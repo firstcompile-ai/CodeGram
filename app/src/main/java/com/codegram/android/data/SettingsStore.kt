@@ -26,6 +26,10 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_BIOMETRIC_LOCK, false)
         set(value) = prefs.edit().putBoolean(KEY_BIOMETRIC_LOCK, value).apply()
 
+    var showSectionTabs: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_SECTION_TABS, false)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_SECTION_TABS, value).apply()
+
     var onboardingComplete: Boolean
         get() = prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
         set(value) = prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETE, value).apply()
@@ -170,6 +174,7 @@ class SettingsStore(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_LOGO_STYLE = "logo_style"
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock_enabled"
+        private const val KEY_SHOW_SECTION_TABS = "show_section_tabs"
         private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
         private const val KEY_BASE_RUNTIME_READY = "base_runtime_ready"
         private const val KEY_ACTIVE_AGENT = "active_agent"

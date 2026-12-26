@@ -75,6 +75,7 @@ fun GitControlScreen(
     diffText: String,
     statusMessage: String,
     terminalTabCount: Int,
+    showSectionTabs: Boolean = false,
     onSelectWorkspaceTab: (WorkspaceTab) -> Unit,
     onRefresh: () -> Unit,
     onInitRepo: () -> Unit,
@@ -144,11 +145,17 @@ fun GitControlScreen(
                 }
             }
 
-            WorkspaceTabBar(
-                activeTab = WorkspaceTab.GIT,
-                terminalTabCount = terminalTabCount,
-                onSelectTab = onSelectWorkspaceTab
-            )
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showSectionTabs,
+                enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+                exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+            ) {
+                WorkspaceTabBar(
+                    activeTab = WorkspaceTab.GIT,
+                    terminalTabCount = terminalTabCount,
+                    onSelectTab = onSelectWorkspaceTab
+                )
+            }
 
             if (statusMessage.isNotBlank()) {
                 Surface(
