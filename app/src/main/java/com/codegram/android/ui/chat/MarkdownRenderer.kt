@@ -66,11 +66,7 @@ object ChatDisplayGuards {
         return steps.any { step ->
             val l = step.label.trim()
             !(l.startsWith("Completed agy") ||
-                l.startsWith("Completed claude") ||
-                l.startsWith("Completed opencode") ||
-                l.startsWith("Running agy ") ||
-                l.startsWith("Running claude ") ||
-                l.startsWith("Running opencode "))
+                l.startsWith("Running agy "))
         }
     }
 

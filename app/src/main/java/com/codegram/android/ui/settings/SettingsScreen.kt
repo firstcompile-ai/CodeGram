@@ -119,7 +119,7 @@ fun SettingsScreen(
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_plugin_puzzle, "Manage plugins", "CLI tools, GitHub CLI & local integrations", onClick = onOpenPlugins)
                     SettingsDivider()
-                    SettingsNavRow(R.drawable.ic_bot_agents, "Coding agents", "Install, switch, or remove agy / claude / opencode", onClick = onManageAgents)
+                    SettingsNavRow(R.drawable.ic_bot_agents, "Coding agent", "Install, verify, or update Antigravity CLI (agy)", onClick = onManageAgents)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_layers, "Appearance", if (isDarkTheme) "Dark theme · Emblem style" else "Light theme · Emblem style", onClick = onOpenAppearance)
                     SettingsDivider()

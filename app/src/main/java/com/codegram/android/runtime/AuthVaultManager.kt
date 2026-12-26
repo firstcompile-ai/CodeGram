@@ -5,14 +5,13 @@ import com.codegram.android.data.AgentId
 import java.io.File
 
 /**
- * Persistent Multi-Agent Auth Vault.
+ * Persistent Antigravity Auth Vault.
  *
  * Strictly bind-mounts ONLY the scoped auth/config paths:
  *   /root/.config
  *   /root/.local/state
  *   /root/.antigravity
  *   /root/.agy
- *   /root/.claude
  *   /root/.gemini
  *
  * Never bind-mounts /root/.local/share wholesale.
@@ -25,10 +24,8 @@ class AuthVaultManager(
     private val scopedMappings: List<Pair<String, String>> = listOf(
         "config" to "/root/.config",
         "local_state" to "/root/.local/state",
-        "opencode_data" to "/root/.local/share/opencode",
         "antigravity" to "/root/.antigravity",
         "agy" to "/root/.agy",
-        "claude" to "/root/.claude",
         "gemini" to "/root/.gemini"
     )
 
@@ -150,8 +147,6 @@ class AuthVaultManager(
                 "config/antigravity",
                 "config/agy"
             )
-            AgentId.CLAUDE -> listOf("claude", "config/claude")
-            AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode", "opencode_data")
         }
         return dirsToCheck.any { rel ->
             val f = File(vaultRoot, rel)
@@ -162,8 +157,6 @@ class AuthVaultManager(
     fun clearAgentCredentials(agentId: AgentId) {
         val targets = when (agentId) {
             AgentId.AGY -> listOf("gemini", "antigravity", "agy", "config/antigravity", "config/agy")
-            AgentId.CLAUDE -> listOf("claude", "config/claude")
-            AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode", "opencode_data")
         }
         for (rel in targets) {
             File(vaultRoot, rel).deleteRecursively()

@@ -3,9 +3,7 @@
 
 Supports:
   - AgyAdapter (Antigravity CLI: `agy`)
-  - ClaudeCodeAdapter (Claude Code: `claude`)
-  - OpenCodeAdapter (OpenCode: `opencode`)
-  - Live CLI model discovery (`discover_models`) per agent
+  - Live CLI model discovery (`discover_models`) for Antigravity CLI
   - Per-turn real usage telemetry (`usage`) with honest chars/4 fallback
   - ShadowGit snapshots and 1-tap rollback without polluting user .git
   - SecretMasker redaction before emitting previews or logs
@@ -122,7 +120,7 @@ def build_agent_env() -> dict[str, str]:
     env.setdefault("NO_COLOR", "1")
     env["PYTHONUNBUFFERED"] = "1"
     path = env.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    extras = ["/root/.local/bin", "/usr/local/bin", "/root/.opencode/bin"]
+    extras = ["/root/.local/bin", "/usr/local/bin"]
     parts = path.split(":")
     for item in reversed(extras):
         if item not in parts:
@@ -189,7 +187,7 @@ def _add_model(bucket: dict[str, dict], model_id: str, label: str = "", descript
         return
     if not MODEL_ID_RE.match(mid):
         return
-    if not any(k in mid.lower() for k in ("gemini", "claude", "gpt", "o1", "o3", "o4", "llama", "deepseek", "qwen", "mistral", "sonnet", "opus", "haiku", "/")):
+    if not any(k in mid.lower() for k in ("gemini", "gpt", "o1", "o3", "o4", "llama", "deepseek", "qwen", "mistral", "sonnet", "opus", "haiku", "/")):
         if len(mid) < 4 or not any(ch.isdigit() or ch == "-" for ch in mid):
             return
     clean_lbl = (label.strip() or mid)[:64]
@@ -222,7 +220,7 @@ def _extract_models_from_text(text: str, bucket: dict[str, dict], source: str) -
             _add_model(bucket, parts[0], parts[1] if len(parts) > 1 else parts[0], source)
             continue
         # Match quoted/bare model names inside help/config lines
-        for tok in re.findall(r"(?:gemini|claude|gpt|deepseek|qwen|llama|mistral|o[134])[A-Za-z0-9._\-:/]*", cleaned, re.IGNORECASE):
+        for tok in re.findall(r"(?:gemini|gpt|deepseek|qwen|llama|mistral|o[134])[A-Za-z0-9._\-:/]*", cleaned, re.IGNORECASE):
             _add_model(bucket, tok, tok, source)
         for tok in re.findall(r"\b[a-z0-9][a-z0-9._\-]+/[a-z0-9][a-z0-9._:\-]+\b", cleaned, re.IGNORECASE):
             _add_model(bucket, tok, tok, source)
@@ -320,23 +318,6 @@ def discover_models(agent_id: str) -> None:
             ["/root/.agy", "/root/.antigravity", "/root/.config/agy", "/root/.config/antigravity"],
             bucket,
         )
-    elif agent_id == "claude":
-        out = _run_probe([binary, "--help"])
-        if out.strip():
-            before = len(bucket)
-            _extract_models_from_text(out, bucket, "claude --help")
-            if len(bucket) > before:
-                sources.append("claude --help")
-        _scan_config_dirs(["/root/.claude", "/root/.config/claude"], bucket)
-    elif agent_id == "opencode":
-        for args in (["models"], ["--help"]):
-            out = _run_probe([binary] + args)
-            if out.strip():
-                before = len(bucket)
-                _extract_models_from_text(out, bucket, f"opencode {' '.join(args)}")
-                if len(bucket) > before:
-                    sources.append(f"opencode {' '.join(args)}")
-        _scan_config_dirs(["/root/.config/opencode", "/root/.local/state/opencode"], bucket)
 
     models = list(bucket.values())[:40]
     emit({
@@ -823,197 +804,8 @@ class AgyAdapter(BaseAdapter):
                 return
 
 
-class ClaudeCodeAdapter(BaseAdapter):
-    agent_id = "claude"
-    binary_candidates = ["claude", "/usr/local/bin/claude", "/root/.local/bin/claude"]
-
-    def build_command(
-        self,
-        binary: str,
-        prompt: str,
-        workspace: str,
-        model_id: str = "",
-        effort: str = "",
-        approval_policy: str = "ask",
-        cli_session_id: str = "",
-        add_dirs: list[str] | None = None,
-        attachments: list[dict] | None = None,
-        minimal: bool = False,
-    ) -> list[str]:
-        cmd = [binary, "-p", prompt]
-        if not minimal and cli_supports_flag(binary, "--output-format"):
-            cmd += ["--output-format", "stream-json"]
-        if not minimal and cli_supports_flag(binary, "--verbose"):
-            cmd += ["--verbose"]
-        if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
-            cmd += ["--model", model_id]
-        if effort and not minimal and cli_supports_flag(binary, "--effort"):
-            cmd += ["--effort", effort]
-        if approval_policy == "auto" and cli_supports_flag(binary, "--dangerously-skip-permissions"):
-            cmd += ["--dangerously-skip-permissions"]
-        elif not minimal and cli_supports_flag(binary, "--permission-mode"):
-            cmd += ["--permission-mode", "acceptEdits"]
-        if not minimal and add_dirs and cli_supports_flag(binary, "--add-dir"):
-            for d in add_dirs:
-                cmd += ["--add-dir", d]
-        if not minimal and cli_session_id and cli_supports_flag(binary, "--resume"):
-            cmd += ["--resume", cli_session_id]
-        return cmd
-
-    def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
-        raw = line.strip()
-        if not raw:
-            return
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            _emit_token(line, usage_state)
-            return
-
-        _update_usage_from_obj(obj, usage_state)
-        if obj.get("session_id"):
-            _record_cli_session(usage_state["session_id"], self.agent_id, str(obj["session_id"]), usage_state)
-        etype = obj.get("type", "")
-        if etype == "assistant":
-            message = obj.get("message", {})
-            if isinstance(message, dict):
-                _update_usage_from_obj(message, usage_state)
-            for part in message.get("content", []):
-                ptype = part.get("type")
-                if ptype == "text":
-                    _emit_token(part.get("text", ""), usage_state)
-                elif ptype == "thinking":
-                    emit({
-                        "type": "tool_step",
-                        "id": f"claude-think-{uuid.uuid4().hex[:8]}",
-                        "label": "Thinking",
-                        "status": "done",
-                    })
-                elif ptype == "tool_use":
-                    tid = str(part.get("id", uuid.uuid4()))
-                    name = part.get("name", "tool")
-                    inp = part.get("input", {})
-                    detail = _extract_tool_detail(inp) if isinstance(inp, dict) else ""
-                    label = f"{name}: {detail}".strip(": ")[:96]
-                    step_tracker[tid] = time.monotonic()
-                    emit({
-                        "type": "tool_step",
-                        "id": tid,
-                        "label": mask_secrets(label),
-                        "status": "running",
-                    })
-        elif etype == "user":
-            message = obj.get("message", {})
-            for part in message.get("content", []):
-                if part.get("type") == "tool_result":
-                    tid = str(part.get("tool_use_id", ""))
-                    started = step_tracker.pop(tid, None)
-                    duration_ms = int((time.monotonic() - started) * 1000) if started else 0
-                    is_err = bool(part.get("is_error", False))
-                    emit({
-                        "type": "tool_step",
-                        "id": tid or str(uuid.uuid4()),
-                        "label": "Completed tool action",
-                        "status": "error" if is_err else "done",
-                        "duration_ms": duration_ms,
-                        "exit_code": 1 if is_err else 0,
-                    })
-        elif etype == "stream_event":
-            ev_obj = obj.get("event") or {}
-            if isinstance(ev_obj, dict) and ev_obj.get("type") == "content_block_delta":
-                delta = ev_obj.get("delta") or {}
-                if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                    td = delta.get("text")
-                    if isinstance(td, str) and td:
-                        _emit_token(td, usage_state)
-        elif etype == "result":
-            result_text = obj.get("result")
-            if isinstance(result_text, str) and result_text.strip() and usage_state["output_chars"] == 0:
-                _emit_token(result_text, usage_state)
-            if obj.get("is_error"):
-                usage_state["result_error"] = mask_secrets(str(result_text or obj.get("subtype") or "Claude returned an error"))
-
-
-class OpenCodeAdapter(BaseAdapter):
-    agent_id = "opencode"
-    binary_candidates = ["opencode", "/root/.opencode/bin/opencode", "/root/.local/bin/opencode"]
-
-    def build_command(
-        self,
-        binary: str,
-        prompt: str,
-        workspace: str,
-        model_id: str = "",
-        effort: str = "",
-        approval_policy: str = "ask",
-        cli_session_id: str = "",
-        add_dirs: list[str] | None = None,
-        attachments: list[dict] | None = None,
-        minimal: bool = False,
-    ) -> list[str]:
-        cmd = [binary, "run"]
-        if not minimal and cli_supports_flag(binary, "--format"):
-            cmd += ["--format", "json"]
-        if model_id and model_id != "default" and cli_supports_flag(binary, "--model"):
-            cmd += ["--model", model_id]
-        if not minimal and cli_session_id:
-            if cli_supports_flag(binary, "--session"):
-                cmd += ["--session", cli_session_id]
-            elif cli_supports_flag(binary, "-s"):
-                cmd += ["-s", cli_session_id]
-        if attachments:
-            file_flag = next((fl for fl in ("--file", "-f", "--attach") if cli_supports_flag(binary, fl)), "")
-            if file_flag:
-                for att in attachments:
-                    gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
-                    if gp and os.path.isfile(gp):
-                        cmd += [file_flag, gp]
-        cmd.append(prompt)
-        return cmd
-
-    def handle_stdout_line(self, line: str, step_tracker: dict, usage_state: dict) -> None:
-        raw = line.strip()
-        if not raw:
-            return
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            _emit_token(line, usage_state)
-            return
-        _update_usage_from_obj(obj, usage_state)
-        oc_sid = obj.get("sessionID") or obj.get("session_id")
-        if oc_sid:
-            _record_cli_session(usage_state["session_id"], self.agent_id, str(oc_sid), usage_state)
-        etype = obj.get("type", "")
-        if etype in ("text", "assistant", "message"):
-            text = obj.get("text") or obj.get("content") or ""
-            if not text and isinstance(obj.get("part"), dict):
-                text = obj["part"].get("text") or ""
-            if isinstance(text, str) and text:
-                _emit_token(text, usage_state)
-        elif etype in ("tool", "tool_call", "tool_use"):
-            part = obj.get("part") if isinstance(obj.get("part"), dict) else obj
-            tid = str(part.get("id") or obj.get("id") or uuid.uuid4())
-            label = str(part.get("title") or part.get("tool") or part.get("name") or "Running tool")
-            state_obj = part.get("state")
-            status = state_obj.get("status", "running") if isinstance(state_obj, dict) else str(part.get("status", "running"))
-            emit({
-                "type": "tool_step",
-                "id": tid,
-                "label": mask_secrets(label),
-                "status": status if status in ("running", "done", "error") else "running",
-            })
-        elif etype in ("step_start", "step_finish"):
-            return
-        elif etype == "error":
-            err = obj.get("error") or obj.get("message") or raw
-            usage_state["result_error"] = mask_secrets(str(err))
-
-
 ADAPTERS: dict[str, BaseAdapter] = {
     "agy": AgyAdapter(),
-    "claude": ClaudeCodeAdapter(),
-    "opencode": OpenCodeAdapter(),
 }
 
 
@@ -1169,9 +961,6 @@ def _run_adapter_turn(
 
 
 def _append_native_attachment_flags(binary: str, cmd: list[str], attachments: list[dict]) -> list[str]:
-    # OpenCode already attaches -f/--file directly inside OpenCodeAdapter.build_command
-    if os.path.basename(binary).startswith("opencode"):
-        return cmd
     for att in attachments:
         if not isinstance(att, dict):
             continue
@@ -1259,9 +1048,6 @@ def execute_chat(msg: dict) -> None:
     )
     cmd = _append_native_attachment_flags(binary, cmd, verified_attachments)
     env = build_agent_env()
-    if agent_id == "claude":
-        # PRoot runs as UID 0 (root); Claude Code requires IS_SANDBOX=1 to allow non-interactive bypass permissions.
-        env["IS_SANDBOX"] = "1"
     step_tracker: dict[str, float] = {}
     usage_state = {
         "session_id": session_id,

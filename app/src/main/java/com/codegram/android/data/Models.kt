@@ -1,9 +1,7 @@
 package com.codegram.android.data
 
 enum class AgentId(val id: String, val displayName: String, val shortHeader: String) {
-    AGY("agy", "Antigravity CLI", "Antigravity"),
-    CLAUDE("claude", "Claude Code", "Claude"),
-    OPENCODE("opencode", "OpenCode", "OpenCode");
+    AGY("agy", "Antigravity CLI", "Antigravity");
 
     companion object {
         fun fromId(value: String): AgentId =

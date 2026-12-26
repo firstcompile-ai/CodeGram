@@ -86,7 +86,7 @@ fun WelcomeScreen(onGetStarted: () -> Unit) {
                 )
                 WelcomeFeatureRow(
                     iconRes = R.drawable.ic_layers,
-                    label = "Antigravity CLI, Claude Code, OpenCode"
+                    label = "Antigravity CLI with Google sign-in"
                 )
                 WelcomeFeatureRow(
                     iconRes = R.drawable.ic_code,

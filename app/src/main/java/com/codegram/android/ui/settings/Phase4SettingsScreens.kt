@@ -77,9 +77,8 @@ private val EmeraldRing = Color(0xFF10B981)
 private val AmberWarn = Color(0xFFF59E0B)
 
 /**
- * Real Per-Provider Usage Screen (ZERO fake 60% quotas).
- * Separate dedicated sections for Antigravity CLI, Claude Code, and OpenCode
- * plus a Shared Linux Runtime Storage card at the bottom.
+ * Real Antigravity CLI Usage Screen (ZERO fake 60% quotas).
+ * Dedicated Antigravity CLI view plus a Shared Linux Runtime Storage card at the bottom.
  */
 @Composable
 fun UsageScreen(
@@ -89,11 +88,8 @@ fun UsageScreen(
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    var selectedTab by remember { mutableIntStateOf(0) }
-    val providerList = metrics.providers.ifEmpty {
-        AgentId.entries.map { ProviderUsageStats(agentId = it) }
-    }
-    val activeProvider = providerList.getOrElse(selectedTab) { providerList.first() }
+    val activeProvider = metrics.providers.firstOrNull { it.agentId == AgentId.AGY }
+        ?: ProviderUsageStats(agentId = AgentId.AGY)
 
     AmbientGlowBackground {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
@@ -126,61 +122,16 @@ fun UsageScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
-                    "Real per-provider telemetry persisted locally in SQLite. Zero hardcoded quotas.",
+                    "Real Antigravity CLI telemetry persisted locally in SQLite. Zero hardcoded quotas.",
                     color = c.textMuted,
                     fontSize = 13.sp
                 )
 
-                // Dedicated per-provider segmented switcher
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(c.chip, RoundedCornerShape(22.dp))
-                        .border(1.dp, c.border, RoundedCornerShape(22.dp))
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    providerList.forEachIndexed { idx, prov ->
-                        val active = idx == selectedTab
-                        val shortLabel = when (prov.agentId) {
-                            AgentId.AGY -> "Antigravity"
-                            AgentId.CLAUDE -> "Claude"
-                            AgentId.OPENCODE -> "OpenCode"
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = if (active) c.ctaFill.copy(alpha = 0.55f) else Color.Transparent,
-                            border = if (active) BorderStroke(1.dp, c.accent) else null,
-                            modifier = Modifier
-                                .weight(1f)
-                                .pressScaleAnimation(pressedScale = 0.96f)
-                                .clickable { selectedTab = idx }
-                        ) {
-                            Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                Text(
-                                    shortLabel,
-                                    color = if (active) c.textPrimary else c.textMuted,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Selected provider dedicated section (shimmer skeleton while loading + animated tab switch)
+                // Dedicated Antigravity CLI usage section (shimmer skeleton while loading)
                 if (isLoading) {
                     SapphireSkeletonList(count = 3)
                 } else {
-                    AnimatedContent(
-                        targetState = activeProvider,
-                        transitionSpec = { fadeIn() togetherWith fadeOut() },
-                        label = "providerUsageSwitch"
-                    ) { prov ->
-                        ProviderUsageSectionCard(stats = prov)
-                    }
+                    ProviderUsageSectionCard(stats = activeProvider)
                 }
 
                 // Shared Linux Runtime Storage card

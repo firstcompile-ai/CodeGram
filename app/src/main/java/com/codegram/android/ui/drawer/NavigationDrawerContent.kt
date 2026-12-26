@@ -351,8 +351,6 @@ private fun DrawerConversationCard(
         .takeIf { it.isNotBlank() && it != "workspace" }
     val agentBadgeLabel = when (conversation.agentId) {
         AgentId.AGY -> "Antigravity"
-        AgentId.CLAUDE -> "Claude"
-        AgentId.OPENCODE -> "OpenCode"
     }
 
     Surface(

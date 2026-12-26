@@ -304,7 +304,7 @@ class PRootLauncher(private val context: Context) {
         runCatching {
             envHint.writeText(
                 """
-                export PATH="/usr/local/bin:/root/.local/bin:/root/.opencode/bin:${'$'}PATH"
+                export PATH="/usr/local/bin:/root/.local/bin:${'$'}PATH"
                 export PS1='\[\033[01;32m\]root@codegram\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]# '
                 if [ -r /etc/group ] && [ -w /etc/group ]; then
                   for _cg_gid in $(id -G 2>/dev/null || true); do
@@ -418,7 +418,7 @@ class PRootLauncher(private val context: Context) {
             "DEBIAN_FRONTEND=noninteractive",
             "APT_LISTCHANGES_FRONTEND=none",
             "NEEDRESTART_MODE=a",
-            "PATH=/root/.local/bin:/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         )
         val toolchainEnv = resolveDetectedToolchainEnv()
         val mergedPathParts = mutableListOf<String>()

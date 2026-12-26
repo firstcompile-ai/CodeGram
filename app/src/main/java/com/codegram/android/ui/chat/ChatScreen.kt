@@ -198,7 +198,6 @@ fun ChatScreen(
     var showActionsSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showProjectPillPopup by remember { mutableStateOf(false) }
-    var showProviderMenu by remember { mutableStateOf(false) }
     var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var overflowExpanded by remember { mutableStateOf(false) }
     var userScrolledUp by remember { mutableStateOf(false) }
@@ -268,68 +267,21 @@ fun ChatScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Box {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = c.chip,
-                                    border = BorderStroke(1.dp, c.border),
-                                    modifier = Modifier
-                                        .pressScaleAnimation(pressedScale = 0.95f)
-                                        .clickable { showProviderMenu = true }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = activeAgentId.shortHeader,
-                                            color = c.textPrimary,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        CodeGramSvgIcon(
-                                            resId = R.drawable.ic_chevron_down,
-                                            contentDescription = "Switch provider",
-                                            size = 13.dp,
-                                            tint = c.textMuted
-                                        )
-                                    }
-                                }
-                                DropdownMenu(
-                                    expanded = showProviderMenu,
-                                    onDismissRequest = { showProviderMenu = false },
-                                    containerColor = if (c.isDark) Color(0xFF181A20) else c.card
-                                ) {
-                                    AgentId.entries.forEach { agent ->
-                                        val selected = agent == activeAgentId
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Text(
-                                                        text = agent.displayName,
-                                                        color = if (selected) c.accent else c.textPrimary,
-                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                        fontSize = 14.sp
-                                                    )
-                                                    if (selected) {
-                                                        CodeGramSvgIcon(R.drawable.ic_check, null, size = 15.dp, tint = c.accent)
-                                                    }
-                                                }
-                                            },
-                                            onClick = {
-                                                showProviderMenu = false
-                                                onSelectAgent(agent)
-                                            }
-                                        )
-                                    }
-                                }
-                            }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = c.chip,
+                            border = BorderStroke(1.dp, c.border)
+                        ) {
+                            Text(
+                                text = activeAgentId.shortHeader,
+                                color = c.textMuted,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
                         }
                         IconButton(onClick = onNewChat) {
                             CodeGramSvgIcon(R.drawable.ic_new_chat, "New chat", size = 22.dp, tint = c.textPrimary)

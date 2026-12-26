@@ -93,7 +93,7 @@ def _detect_java_and_android_env(env: dict[str, str]) -> None:
             except OSError:
                 pass
 
-    for extra in ("/usr/local/bin", "/root/.opencode/bin", "/root/.local/bin"):
+    for extra in ("/usr/local/bin", "/root/.local/bin"):
         _prepend_path(extra)
     env["PATH"] = ":".join(path_parts)
 

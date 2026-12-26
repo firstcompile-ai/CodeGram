@@ -37,7 +37,7 @@ sealed interface AuthVerifyOutcome {
  * Application-scoped persistent PTY OAuth session manager.
  *
  * Lives on CodeGramApp (never inside a Composable or ViewModel) so opening Chrome /
- * Custom Tabs for Google/Anthropic/OpenCode OAuth NEVER kills or respawns the live
+ * Custom Tabs for Google OAuth NEVER kills or respawns the live
  * PRoot PTY process waiting on stdin.
  */
 class PtyAuthManager(
@@ -241,8 +241,6 @@ class PtyAuthManager(
         val root = vaultRootProvider()
         val rels = when (agentId) {
             AgentId.AGY -> listOf("antigravity", "agy", "config/antigravity", "config/agy")
-            AgentId.CLAUDE -> listOf("claude", "config/claude")
-            AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode", "opencode_data")
         }
         return rels.map { File(root, it) }
     }
@@ -293,15 +291,6 @@ class PtyAuthManager(
             if (k.isEmpty()) return null
             return when (agentId) {
                 AgentId.AGY -> null
-                AgentId.CLAUDE -> if (k.startsWith("sk-ant-oat")) "CLAUDE_CODE_OAUTH_TOKEN" else "ANTHROPIC_API_KEY"
-                AgentId.OPENCODE -> when {
-                    k.startsWith("sk-ant-") -> "ANTHROPIC_API_KEY"
-                    k.startsWith("sk-or-") -> "OPENROUTER_API_KEY"
-                    k.startsWith("AIza") -> "GEMINI_API_KEY"
-                    k.startsWith("gsk_") -> "GROQ_API_KEY"
-                    k.startsWith("sk-") -> "OPENAI_API_KEY"
-                    else -> "OPENROUTER_API_KEY"
-                }
             }
         }
 

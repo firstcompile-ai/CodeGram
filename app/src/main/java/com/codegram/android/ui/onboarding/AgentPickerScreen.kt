@@ -80,14 +80,14 @@ fun AgentPickerScreen(
             ) {
                 Spacer(modifier = Modifier.height(26.dp))
                 Text(
-                    text = "Choose your coding agent",
+                    text = "Install Antigravity CLI",
                     color = c.textPrimary,
                     fontSize = 26.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Download one or more agents. You can switch anytime.",
+                    text = "Download Antigravity CLI (agy) to continue to Google sign-in.",
                     color = c.textMuted,
                     fontSize = 14.sp
                 )

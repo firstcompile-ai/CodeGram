@@ -2244,8 +2244,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
             val candidates = listOf(
                 File(launcher.authVault.vaultRoot, "agy/mcp.json") to "/root/.agy/mcp.json",
-                File(launcher.authVault.vaultRoot, "claude/mcp.json") to "/root/.claude/mcp.json",
-                File(launcher.authVault.vaultRoot, "config/opencode/opencode.json") to "/root/.config/opencode/opencode.json",
                 File(launcher.authVault.vaultRoot, "config/antigravity/mcp.json") to "/root/.config/antigravity/mcp.json",
                 File(launcher.authVault.vaultRoot, "antigravity/mcp.json") to "/root/.antigravity/mcp.json"
             )
@@ -2360,7 +2358,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun resolveMcpHostFile(guestPath: String): File? = when {
-        guestPath.startsWith("/root/.claude/") -> File(launcher.authVault.vaultRoot, "claude/" + guestPath.removePrefix("/root/.claude/"))
         guestPath.startsWith("/root/.agy/") -> File(launcher.authVault.vaultRoot, "agy/" + guestPath.removePrefix("/root/.agy/"))
         guestPath.startsWith("/root/.antigravity/") -> File(launcher.authVault.vaultRoot, "antigravity/" + guestPath.removePrefix("/root/.antigravity/"))
         guestPath.startsWith("/root/.config/") -> File(launcher.authVault.vaultRoot, "config/" + guestPath.removePrefix("/root/.config/"))
@@ -2530,8 +2527,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             if (_uiState.value.isRefreshingModels) {
                 val cmd = when (agentId) {
                     AgentId.AGY -> "export PATH=\"/root/.local/bin:/usr/local/bin:\$PATH\" && (agy models 2>/dev/null; agy --help 2>/dev/null | grep -i 'model' || true)"
-                    AgentId.CLAUDE -> "export PATH=\"/usr/local/bin:/root/.local/bin:\$PATH\" && claude --help 2>/dev/null | grep -i 'model' || true"
-                    AgentId.OPENCODE -> "export PATH=\"/root/.opencode/bin:/root/.local/bin:/usr/local/bin:\$PATH\" && opencode models 2>/dev/null || true"
                 }
                 val (_, out) = runCatching { launcher.runGuestCommand(cmd, inactivityTimeoutMs = 12_000L) }
                     .getOrDefault(-1 to "")

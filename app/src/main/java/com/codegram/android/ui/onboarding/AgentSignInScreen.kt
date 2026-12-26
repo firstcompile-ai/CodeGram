@@ -70,7 +70,7 @@ fun AgentSignInScreen(
     onStartOAuth: (android.content.Context) -> Unit,
     onVerifyCode: (String) -> Unit,
     onClearVerifyError: () -> Unit,
-    onSwitchAgent: () -> Unit,
+    onSwitchAgent: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -295,19 +295,11 @@ fun AgentSignInScreen(
                     }
                     @Suppress("UNUSED_EXPRESSION")
                     authLog
+                    @Suppress("UNUSED_EXPRESSION")
+                    onSwitchAgent
                 }
             }
-
-            Text(
-                text = "Switch agent",
-                color = c.textMuted,
-                fontSize = 14.5.sp,
-                textDecoration = TextDecoration.Underline,
-                modifier = Modifier
-                    .pressScaleAnimation()
-                    .clickable(onClick = onSwitchAgent)
-                    .padding(top = 12.dp, bottom = 24.dp, start = 8.dp, end = 8.dp)
-            )
+            Spacer(modifier = Modifier.height(24.dp))
             }
         }
     }

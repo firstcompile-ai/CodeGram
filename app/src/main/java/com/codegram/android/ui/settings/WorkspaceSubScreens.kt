@@ -427,7 +427,7 @@ fun McpPluginsScreen(
                 ) {
                     Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("Scoped Auth Vault Mounts", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                        val paths = listOf("/root/.config", "/root/.local/state", "/root/.antigravity", "/root/.agy", "/root/.claude")
+                        val paths = listOf("/root/.config", "/root/.local/state", "/root/.antigravity", "/root/.agy", "/root/.gemini")
                         paths.forEach { path ->
                             Text(
                                 text = path,

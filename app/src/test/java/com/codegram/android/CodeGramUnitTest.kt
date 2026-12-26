@@ -98,12 +98,13 @@ class CodeGramUnitTest {
     }
 
     @Test
-    fun agentRegistry_containsAllThreeAgents() {
-        assertEquals(3, AgentRegistry.all.size)
+    fun agentRegistry_containsAntigravityCliOnly() {
+        assertEquals(1, AgentRegistry.all.size)
         val ids = AgentRegistry.all.map { it.id }.toSet()
         assertTrue(ids.contains(AgentId.AGY))
-        assertTrue(ids.contains(AgentId.CLAUDE))
-        assertTrue(ids.contains(AgentId.OPENCODE))
+        // Non-destructive legacy SQLite fallback maps removed IDs safely to AGY
+        assertEquals(AgentId.AGY, AgentId.fromId("legacy_removed_agent_1"))
+        assertEquals(AgentId.AGY, AgentId.fromId("legacy_removed_agent_2"))
         AgentRegistry.all.forEach { spec ->
             assertTrue(spec.installCommand.isNotBlank())
             assertTrue(spec.verifyCommand.isNotBlank())
@@ -1382,20 +1383,11 @@ class CodeGramUnitTest {
         // CRLF payload flushed to live PTY stdin
         assertEquals("abc123\r\n", PtyAuthManager.buildPtyStdinPayload("abc123"))
 
-        // Real provider env var inference for Claude Code & OpenCode (never agy)
+        // Antigravity CLI uses Google OAuth only (never API-key env vars)
         assertNull(PtyAuthManager.inferProviderEnvVar(AgentId.AGY, "sk-ant-123"))
-        assertEquals("ANTHROPIC_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.CLAUDE, "sk-ant-api03-xyz"))
-        assertEquals("ANTHROPIC_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "sk-ant-api03-xyz"))
-        assertEquals("OPENROUTER_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "sk-or-v1-xyz"))
-        assertEquals("GEMINI_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "AIzaSyExampleKey12345"))
-        assertEquals("GROQ_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "gsk_example12345"))
-        assertEquals("OPENAI_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.OPENCODE, "sk-proj-example12345"))
 
-        // API key detection avoids false positives on OAuth URLs and agy codes
+        // API key detection avoids false positives on agy OAuth codes
         assertFalse(PtyAuthManager.looksLikeApiKey(AgentId.AGY, "sk-ant-123456789012345678901234567890"))
-        assertFalse(PtyAuthManager.looksLikeApiKey(AgentId.CLAUDE, "https://accounts.google.com/o/oauth2?code=abc123"))
-        assertTrue(PtyAuthManager.looksLikeApiKey(AgentId.CLAUDE, "sk-ant-api03-abcdefghijklmnopqrstuvwxyz"))
-        assertTrue(PtyAuthManager.looksLikeApiKey(AgentId.OPENCODE, "AIzaSyExampleKey1234567890"))
 
         // Completion & real error line parsers
         assertTrue(PtyAuthManager.isCompletionLine("Successfully authenticated as user@example.com"))
@@ -1603,10 +1595,10 @@ class CodeGramUnitTest {
 
     @Test
     fun authEnvInjectionAndBridgeRestart_encryptedKeysAndOAuthUrls() {
-        // OpenCode & Claude auth URL extraction includes provider domains
-        val openRouterUrl = SecretMasker.extractAuthUrl("Visit https://openrouter.ai/auth?callback=1 to continue")
-        assertNotNull(openRouterUrl)
-        assertTrue(openRouterUrl!!.startsWith("https://openrouter.ai/auth"))
+        // Google OAuth URL extraction works cleanly for Antigravity CLI
+        val googleUrl = SecretMasker.extractAuthUrl("Visit https://accounts.google.com/o/oauth2/auth?client_id=abc to continue")
+        assertNotNull(googleUrl)
+        assertTrue(googleUrl!!.startsWith("https://accounts.google.com/o/oauth2/auth"))
 
         // SettingsStore encrypts API keys via TokenCipher (never plaintext) and stores env var name
         val settingsSrc = resolveSource("com/codegram/android/data/SettingsStore.kt").readText()
@@ -1630,32 +1622,21 @@ class CodeGramUnitTest {
         assertTrue(signInSrc.contains("BoxWithConstraints"))
         assertTrue(signInSrc.contains("Open sign-in link in browser"))
         assertFalse(signInSrc.contains("Show auth log"))
+        assertFalse(signInSrc.contains("Switch agent"))
 
-        // Claude Code & OpenCode real auth & PRoot root execution fixes (agy untouched)
-        val claudeSpec = AgentRegistry.specFor(AgentId.CLAUDE)
-        assertTrue(claudeSpec.loginCommand.contains("claude auth login"))
-        assertTrue(claudeSpec.loginCommand.contains("claude setup-token"))
-        assertEquals("CLAUDE_CODE_OAUTH_TOKEN", PtyAuthManager.inferProviderEnvVar(AgentId.CLAUDE, "sk-ant-oat01-sampletoken"))
-        assertEquals("ANTHROPIC_API_KEY", PtyAuthManager.inferProviderEnvVar(AgentId.CLAUDE, "sk-ant-api03-samplekey"))
-
-        val ocSpec = AgentRegistry.specFor(AgentId.OPENCODE)
-        assertTrue(ocSpec.loginCommand.contains("opencode auth login"))
+        // Antigravity CLI login spec and Auth Vault remain intact
+        val agySpec = AgentRegistry.specFor(AgentId.AGY)
+        assertTrue(agySpec.loginCommand.contains("agy login"))
         val vaultSrc = resolveSource("com/codegram/android/runtime/AuthVaultManager.kt").readText()
-        assertTrue(vaultSrc.contains("/root/.local/share/opencode"))
-
-        val runnerSrc = File("src/main/assets/runtime/agent_stdio_runner.py")
-            .takeIf { it.exists() }
-            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")
-        val runnerText = runnerSrc.readText()
-        assertTrue(runnerText.contains("IS_SANDBOX"))
-        assertTrue(runnerText.contains("step_start"))
+        assertTrue(vaultSrc.contains("/root/.agy"))
+        assertTrue(vaultSrc.contains("/root/.gemini"))
     }
 
     @Test
     fun modelDiscovery_parsesRealCliModelsFormatsShortLabelAndPassesModelFlag() {
         val jsonArr = org.json.JSONArray()
             .put(org.json.JSONObject().put("id", "gemini-2.5-pro").put("label", "Gemini 2.5 Pro").put("description", "agy models"))
-            .put(org.json.JSONObject().put("id", "anthropic/claude-sonnet-4-5").put("label", "anthropic/claude-sonnet-4-5").put("description", "opencode models"))
+            .put(org.json.JSONObject().put("id", "google/gemini-2.5-flash").put("label", "google/gemini-2.5-flash").put("description", "agy models"))
         val fromJson = AgentModelDiscoveryParser.parseModelsFromJsonArray(jsonArr)
         assertEquals(2, fromJson.size)
 
@@ -1663,7 +1644,7 @@ class CodeGramUnitTest {
         assertEquals("default", options.first().id)
         assertEquals("gemini-2.5-pro", options[1].id)
         assertEquals("Gemini 2.5 Pro", AgentModelDiscoveryParser.shortModelDisplayName("gemini-2.5-pro", options))
-        assertEquals("Claude Sonnet 4 5", AgentModelDiscoveryParser.shortModelDisplayName("anthropic/claude-sonnet-4-5", options))
+        assertEquals("Gemini 2 5 Flash", AgentModelDiscoveryParser.shortModelDisplayName("google/gemini-2.5-flash", options))
         assertEquals("CLI Default", AgentModelDiscoveryParser.shortModelDisplayName("default", options))
 
         // Cache serialization round-trip preserves id, label, and description
@@ -1676,13 +1657,13 @@ class CodeGramUnitTest {
         // Plain CLI text parser handles tabs, bullets, and deduplicates
         val cliOut = """
             - gemini-2.5-pro	Gemini 2.5 Pro
-            * claude-sonnet-4-5  Claude Sonnet 4.5
+            * gemini-2.5-flash  Gemini 2.5 Flash
             - gemini-2.5-pro	Duplicate
         """.trimIndent()
         val fromText = AgentModelDiscoveryParser.parseCliModelsText(cliOut)
         assertEquals(2, fromText.size)
         assertEquals("gemini-2.5-pro", fromText[0].id)
-        assertEquals("claude-sonnet-4-5", fromText[1].id)
+        assertEquals("gemini-2.5-flash", fromText[1].id)
 
         // Runner supports discover_models, --model forwarding, and emits usage telemetry
         val runnerFile = File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
@@ -1743,10 +1724,9 @@ class CodeGramUnitTest {
     }
 
     @Test
-    fun usagePerProvider_isolatesAgyClaudeOpenCodeAndHasZeroFakeQuotas() {
+    fun usagePerProvider_showsAntigravityCliAndHasZeroFakeQuotas() {
         val installed = listOf(
-            InstalledAgent(AgentId.AGY, "1.2.3", isActive = true, authStatus = AuthStatus.SIGNED_IN, installedAt = 1L),
-            InstalledAgent(AgentId.CLAUDE, "2.0.0", isActive = false, authStatus = AuthStatus.API_KEY, installedAt = 2L)
+            InstalledAgent(AgentId.AGY, "1.2.3", isActive = true, authStatus = AuthStatus.SIGNED_IN, installedAt = 1L)
         )
         val rollups = mapOf(
             AgentId.AGY to AgentUsageRollup(
@@ -1757,19 +1737,10 @@ class CodeGramUnitTest {
                 lastContextPercent = 12,
                 quotaLabel = "80% left",
                 isEstimated = false
-            ),
-            AgentId.CLAUDE to AgentUsageRollup(
-                todayTurns = 2,
-                inputTokens = 500L,
-                outputTokens = 300L,
-                totalTokens = 800L,
-                lastContextPercent = 5,
-                quotaLabel = "",
-                isEstimated = true
             )
         )
-        val sessions = mapOf(AgentId.AGY to 3, AgentId.CLAUDE to 1, AgentId.OPENCODE to 0)
-        val labels = mapOf(AgentId.AGY to "Gemini 2.5 Pro", AgentId.CLAUDE to "Claude Sonnet 4.5", AgentId.OPENCODE to "CLI Default")
+        val sessions = mapOf(AgentId.AGY to 3)
+        val labels = mapOf(AgentId.AGY to "Gemini 2.5 Pro")
         val perProvider = UsageCalculator.computePerProvider(
             installedAgents = installed,
             rollups = rollups,
@@ -1778,11 +1749,9 @@ class CodeGramUnitTest {
             activeAgentId = AgentId.AGY,
             activeConversationMessages = emptyList()
         )
-        assertEquals(3, perProvider.size)
+        assertEquals(1, perProvider.size)
 
         val agy = perProvider.first { it.agentId == AgentId.AGY }
-        val claude = perProvider.first { it.agentId == AgentId.CLAUDE }
-        val opencode = perProvider.first { it.agentId == AgentId.OPENCODE }
 
         assertTrue(agy.isInstalled)
         assertEquals(4, agy.todayTurns)
@@ -1792,24 +1761,9 @@ class CodeGramUnitTest {
         assertEquals("80% left", agy.quotaLabel)
         assertFalse(agy.isEstimated)
 
-        assertTrue(claude.isInstalled)
-        assertEquals(2, claude.todayTurns)
-        assertEquals(500L, claude.inputTokens)
-        assertEquals(5, claude.contextPercent)
-        assertTrue(claude.isEstimated)
-
-        // Uninstalled agent reports honest 0s and never mixes with agy/claude
-        assertFalse(opencode.isInstalled)
-        assertEquals(0, opencode.todayTurns)
-        assertEquals(0L, opencode.totalTokens)
-        assertEquals(0, opencode.contextPercent)
-        assertEquals(0, opencode.totalSessions)
-
-        // UsageScreen has dedicated tabs per provider and zero fake hardcoded 60% quotas
+        // UsageScreen shows dedicated Antigravity CLI view and zero fake hardcoded 60% quotas
         val usageSrc = resolveSource("com/codegram/android/ui/settings/Phase4SettingsScreens.kt").readText()
         assertTrue(usageSrc.contains("Antigravity"))
-        assertTrue(usageSrc.contains("Claude"))
-        assertTrue(usageSrc.contains("OpenCode"))
         assertTrue(usageSrc.contains("Shared Linux Runtime Storage"))
         assertTrue(usageSrc.contains("Not installed"))
         assertFalse(
