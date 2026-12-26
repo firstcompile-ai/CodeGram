@@ -55,7 +55,7 @@ import com.codegram.android.ui.theme.CodeGramThemeTokens
  * Clean Navigation Drawer (ZERO fake "CG" badge, ZERO inline AGENTS block):
  *   - New Chat + Search + Filter pills (All | Active | Archived)
  *   - Premium OLED Recent History cards (PINNED & RECENT) with long-press actions
- *   - Bottom dedicated sections: Terminal, Git & CI, Permissions, MCP & AGENTS.md, Settings
+ *   - Bottom dedicated sections: Terminal, Git & CI, Permissions, MCP Servers, Settings
  *
  * Agent switching lives cleanly in the top Chat header and Settings -> Coding agents.
  */
