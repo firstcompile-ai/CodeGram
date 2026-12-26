@@ -71,13 +71,12 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             batch1: String = BATCH_1_PACKAGES,
             batch2: String = BATCH_2_PACKAGES
         ): String {
-            val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
-            return "rm -f /var/lib/dpkg/lock* /var/lib/apt/lists/lock /var/cache/apt/archives/lock && " +
-                "$envPrefix dpkg --configure -a --force-confdef --force-confold --force-unsafe-io && " +
-                "STDBUF=''; command -v stdbuf >/dev/null 2>&1 && STDBUF='stdbuf -oL -eL'; " +
-                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS update -qq && " +
-                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $batch1 && " +
-                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $batch2 && " +
+            return "export DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8; " +
+                "rm -f /var/lib/dpkg/lock* /var/lib/apt/lists/lock /var/cache/apt/archives/lock && " +
+                "dpkg --configure -a --force-confdef --force-confold --force-unsafe-io && " +
+                "apt-get $FAST_APT_FLAGS update -qq && " +
+                "apt-get $FAST_APT_FLAGS install -y --no-install-recommends $batch1 && " +
+                "apt-get $FAST_APT_FLAGS install -y --no-install-recommends $batch2 && " +
                 "apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*"
         }
 

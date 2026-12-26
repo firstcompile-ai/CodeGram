@@ -789,14 +789,22 @@ class CodeGramUnitTest {
         assertTrue(BaseLinuxInstaller.BATCH_2_PACKAGES.contains("jq"))
         assertTrue(BaseLinuxInstaller.BATCH_2_PACKAGES.contains("openssh-client"))
 
-        // Pre-heal stale locks + dpkg --configure -a + 2 apt-get install batches
+        // Pre-heal stale locks + dpkg --configure -a + 2 apt-get install batches (ZERO stdbuf!)
         val cmd = BaseLinuxInstaller.buildStage3AptCommand()
+        assertTrue("Stage 3 must export env cleanly at start", cmd.startsWith("export DEBIAN_FRONTEND=noninteractive "))
         assertTrue(cmd.contains("rm -f /var/lib/dpkg/lock*"))
         assertTrue(cmd.contains("dpkg --configure -a --force-confdef --force-confold --force-unsafe-io"))
-        assertTrue(cmd.contains("stdbuf -oL -eL"))
+        assertTrue(cmd.contains("&& apt-get "))
+        assertFalse("stdbuf must NEVER be used inside Android PRoot", cmd.contains("stdbuf"))
         assertTrue(cmd.contains(BaseLinuxInstaller.BATCH_1_PACKAGES))
         assertTrue(cmd.contains(BaseLinuxInstaller.BATCH_2_PACKAGES))
         assertFalse(cmd.contains("python3-pip"))
+
+        // Regression guard: zero stdbuf anywhere in main source files
+        val mainDir = File("src/main").takeIf { it.exists() } ?: File("app/src/main")
+        mainDir.walkTopDown().filter { it.isFile && it.extension in setOf("kt", "sh", "py") }.forEach { f ->
+            assertFalse("${f.name} must never reference stdbuf", f.readText().contains("stdbuf"))
+        }
 
         // Stage 4 verifies all 8 core developer binaries
         val installerSrc = resolveSource("com/codegram/android/runtime/BaseLinuxInstaller.kt").readText()
