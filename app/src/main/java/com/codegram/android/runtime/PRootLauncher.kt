@@ -183,14 +183,12 @@ class PRootLauncher(private val context: Context) {
         }.getOrDefault(false)
     }
 
-    fun ensureResolvConf() {
+    fun ensureResolvConf(forceWrite: Boolean = false) {
         val etcDir = File(rootfsDir, "etc")
         if (!etcDir.exists()) etcDir.mkdirs()
         val resolv = File(etcDir, "resolv.conf")
-        if (!resolv.exists() || resolv.length() == 0L) {
-            resolv.writeText(
-                "nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n"
-            )
+        if (forceWrite || !resolv.exists() || resolv.length() == 0L) {
+            resolv.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
         }
         val hosts = File(etcDir, "hosts")
         if (!hosts.exists() || hosts.length() == 0L) {
@@ -315,15 +313,32 @@ class PRootLauncher(private val context: Context) {
     }
 
     /**
+     * Quick filesystem mutation signature used by the activity-aware watchdog so
+     * healthy silent dpkg extraction/configuration is never falsely killed.
+     */
+    private fun quickRootfsActivityStamp(): Long {
+        val dpkgStatus = File(rootfsDir, "var/lib/dpkg/status")
+        val dpkgUpdates = File(rootfsDir, "var/lib/dpkg/updates")
+        val aptArchives = File(rootfsDir, "var/cache/apt/archives")
+        val m1 = if (dpkgStatus.exists()) dpkgStatus.lastModified() xor dpkgStatus.length() else 0L
+        val m2 = runCatching { dpkgUpdates.listFiles()?.size?.toLong() ?: 0L }.getOrDefault(0L)
+        val m3 = runCatching { aptArchives.listFiles()?.sumOf { it.length() } ?: 0L }.getOrDefault(0L)
+        return m1 xor (m2 shl 16) xor m3
+    }
+
+    /**
      * Runs a shell command inside PRoot with a per-command inactivity watchdog.
-     * If no stdout/stderr line arrives within [inactivityTimeoutMs], the child process
-     * is terminated cleanly instead of hanging forever.
+     * When [activityAware] is true, every 15s the watchdog also checks /var/lib/dpkg/status
+     * mtime and apt/dpkg directory activity; if mutating, it resets the idle timer instead
+     * of falsely killing a healthy install.
      */
     fun runGuestCommand(
         shellCommand: String,
         guestCwd: String = "/root/workspace",
         extraEnv: Map<String, String> = emptyMap(),
         inactivityTimeoutMs: Long = 90_000L,
+        activityAware: Boolean = false,
+        onActivityHeartbeat: ((String) -> Unit)? = null,
         onLine: ((String) -> Unit)? = null
     ): Pair<Int, String> {
         val shellBin = if (File(rootfsDir, "bin/bash").exists()) "/bin/bash" else "/bin/sh"
@@ -338,15 +353,26 @@ class PRootLauncher(private val context: Context) {
         activeCommandProcess = proc
         val sb = StringBuilder()
         val lastActivityMs = AtomicLong(System.currentTimeMillis())
+        val lastStamp = AtomicLong(if (activityAware) quickRootfsActivityStamp() else 0L)
         val timedOut = AtomicBoolean(false)
         val finished = AtomicBoolean(false)
 
         val watchdog = Thread {
+            var ticks = 0
             while (!finished.get()) {
                 try {
                     Thread.sleep(1_000L)
                 } catch (_: InterruptedException) {
                     return@Thread
+                }
+                ticks++
+                if (activityAware && !finished.get() && ticks % 15 == 0) {
+                    val currentStamp = quickRootfsActivityStamp()
+                    if (currentStamp != lastStamp.get()) {
+                        lastStamp.set(currentStamp)
+                        lastActivityMs.set(System.currentTimeMillis())
+                        onActivityHeartbeat?.invoke("Configuring packages...")
+                    }
                 }
                 if (!finished.get() && System.currentTimeMillis() - lastActivityMs.get() > inactivityTimeoutMs) {
                     timedOut.set(true)

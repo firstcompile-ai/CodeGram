@@ -60,13 +60,14 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
             inactivityTimeoutMs = 30_000L
         )
         if (checkCode != 0 || checkOut.contains("MISSING")) {
+            launcher.ensureResolvConf(forceWrite = true)
+            launcher.removeStaleAptLocks()
             BaseLinuxInstaller.writeDpkgNoDocConfig(launcher.rootfsDir)
-            val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
-            val essentialPackages =
-                "ca-certificates curl git python3 python3-pip xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
+            val repairCmd = BaseLinuxInstaller.buildStage3AptCommand(BaseLinuxInstaller.ESSENTIAL_PACKAGES)
             val (fixCode, fixOut) = launcher.runGuestCommand(
-                shellCommand = "$envPrefix apt-get ${BaseLinuxInstaller.FAST_APT_FLAGS} update -qq && $envPrefix apt-get ${BaseLinuxInstaller.FAST_APT_FLAGS} install -y --no-install-recommends $essentialPackages && apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*",
-                inactivityTimeoutMs = 120_000L
+                shellCommand = repairCmd,
+                inactivityTimeoutMs = BaseLinuxInstaller.STAGE3_APT_TIMEOUT_MS,
+                activityAware = true
             )
             if (fixCode != 0) {
                 return@withContext RepairReport(

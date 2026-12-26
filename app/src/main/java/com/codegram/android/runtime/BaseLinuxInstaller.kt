@@ -34,20 +34,72 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         const val IO_BUFFER_BYTES = 256 * 1024 // 256 KB buffered streams
         const val PROGRESS_THROTTLE_MS = 250L
         const val PROGRESS_THROTTLE_BYTES = 1024L * 1024L // 1 MB delta
+        const val STAGE3_APT_TIMEOUT_MS = 300_000L // 5 min activity-aware idle timeout
+
+        // Excludes bloated python3-pip wheel/bytecode compilation that stalls under PRoot ptrace.
+        const val ESSENTIAL_PACKAGES =
+            "ca-certificates curl git python3 xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
 
         const val FAST_APT_FLAGS =
             "-o APT::Sandbox::User=root " +
+                "-o Acquire::ForceIPv4=true " +
                 "-o Acquire::Languages=none " +
                 "-o Acquire::GzipIndexes=true " +
                 "-o Acquire::Queue-Mode=access " +
                 "-o Acquire::Retries=3 " +
-                "-o Acquire::http::Timeout=25 " +
-                "-o Acquire::https::Timeout=25 " +
+                "-o Acquire::http::Timeout=20 " +
+                "-o Acquire::https::Timeout=20 " +
                 "-o APT::Install-Recommends=false " +
                 "-o APT::Install-Suggests=false " +
+                "-o Dpkg::Use-Pty=0 " +
+                "-o Dpkg::Progress-Fancy=0 " +
+                "-o APT::Status-Fd=1 " +
                 "-o Dpkg::Options::=\"--force-confdef\" " +
                 "-o Dpkg::Options::=\"--force-confold\" " +
                 "-o Dpkg::Options::=\"--force-unsafe-io\""
+
+        /**
+         * Builds the hang-proof Stage 3 shell command:
+         *   1. Cleans stale dpkg/apt locks
+         *   2. Self-heals interrupted dpkg via dpkg --configure -a
+         *   3. Runs unbuffered apt-get update & install with ForceIPv4 + Status-Fd=1
+         *   4. Cleans apt caches afterwards
+         */
+        fun buildStage3AptCommand(packages: String = ESSENTIAL_PACKAGES): String {
+            val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
+            return "rm -f /var/lib/dpkg/lock* /var/lib/apt/lists/lock /var/cache/apt/archives/lock && " +
+                "$envPrefix dpkg --configure -a --force-confdef --force-confold --force-unsafe-io && " +
+                "STDBUF=''; command -v stdbuf >/dev/null 2>&1 && STDBUF='stdbuf -oL -eL'; " +
+                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS update -qq && " +
+                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $packages && " +
+                "apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*"
+        }
+
+        /**
+         * Parses real apt-get / dpkg / APT::Status-Fd=1 output lines into (statusLabel, percent 5..95).
+         */
+        fun parseStage3AptProgress(rawLine: String, stepCount: Int): Pair<String, Int>? {
+            val t = rawLine.trim()
+            if (t.startsWith("pmstatus:")) {
+                val parts = t.split(":", limit = 4)
+                if (parts.size >= 4) {
+                    val pctFloat = parts[2].toDoubleOrNull() ?: return null
+                    val scaled = (5 + (pctFloat * 0.90)).toInt().coerceIn(5, 95)
+                    return parts[3].trim().take(46) to scaled
+                }
+            }
+            val label = when {
+                t.startsWith("Unpacking ") -> t.substringBefore(" (").take(46)
+                t.startsWith("Setting up ") -> t.substringBefore(" (").take(46)
+                t.startsWith("Preparing to unpack ") -> "Preparing " + t.substringAfterLast('/').substringBefore('_').take(32)
+                t.startsWith("Get:") -> "Fetching " + t.substringAfter("http").substringAfter('/').substringAfter('/').take(32)
+                t.startsWith("Fetched ") -> t.take(46)
+                t.startsWith("Reading package lists") -> "Reading package lists"
+                else -> return null
+            }
+            val estimatedPct = (5 + (stepCount * 2)).coerceIn(5, 95)
+            return label to estimatedPct
+        }
 
         const val DPKG_NODOC_CONFIG =
             "path-exclude /usr/share/doc/*\n" +
@@ -419,24 +471,20 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             return@callbackFlow
         }
 
-        // Stage 3b: Single batched high-speed PRoot APT install (01_nodoc + Languages=none + unsafe-io + Queue-Mode=access)
+        // Stage 3b: Hang-proof PRoot APT install (ForceIPv4 + resolv.conf + dpkg --configure -a + Status-Fd=1 + 300s activity-aware watchdog)
+        launcher.ensureResolvConf(forceWrite = true)
+        launcher.removeStaleAptLocks()
         writeDpkgNoDocConfig(launcher.rootfsDir)
-        val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
-        val essentialPackages =
-            "ca-certificates curl git python3 python3-pip xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
-        val batchedAptCmd =
-            "$envPrefix apt-get $FAST_APT_FLAGS update -qq && " +
-                "$envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $essentialPackages && " +
-                "apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*"
+        val batchedAptCmd = buildStage3AptCommand(ESSENTIAL_PACKAGES)
 
         var lastLineEmitMs = 0L
         var stepLines = 0
         publish(
             SetupProgress(
                 stageIndex = 3,
-                stageTitle = "Stage 3 of 4 — Developer toolchain",
-                activeFile = "apt-get install (high-speed mode)",
-                percent = 66,
+                stageTitle = "Stage 3 of 4 — Installing packages",
+                activeFile = "Configuring apt & dpkg...",
+                percent = 65,
                 telemetryMode = TelemetryMode.DISK_INSTALL,
                 stages = stages.toList()
             )
@@ -444,21 +492,35 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
 
         val (aptCode, aptOutput) = launcher.runGuestCommand(
             shellCommand = batchedAptCmd,
-            inactivityTimeoutMs = 120_000L,
+            inactivityTimeoutMs = STAGE3_APT_TIMEOUT_MS,
+            activityAware = true,
+            onActivityHeartbeat = { msg ->
+                publish(
+                    SetupProgress(
+                        stageIndex = 3,
+                        stageTitle = "Stage 3 of 4 — Installing packages",
+                        activeFile = msg,
+                        percent = (65 + (stepLines * 0.6).toInt()).coerceIn(65, 94),
+                        telemetryMode = TelemetryMode.DISK_INSTALL,
+                        stages = stages.toList()
+                    )
+                )
+            },
             onLine = { rawLine ->
-                val parsed = summarizeAptLine(rawLine)
+                val parsed = parseStage3AptProgress(rawLine, stepLines + 1)
                 if (parsed != null) {
                     stepLines++
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastLineEmitMs >= PROGRESS_THROTTLE_MS) {
                         lastLineEmitMs = nowMs
-                        val delta = (stepLines / 3).coerceAtMost(26)
+                        val (label, rawPct) = parsed
+                        val mappedPct = (65 + ((rawPct - 5) * 29 / 90)).coerceIn(65, 94)
                         publish(
                             SetupProgress(
                                 stageIndex = 3,
-                                stageTitle = "Stage 3 of 4 — Developer toolchain",
-                                activeFile = parsed,
-                                percent = (66 + delta).coerceIn(66, 92),
+                                stageTitle = "Stage 3 of 4 — Installing packages",
+                                activeFile = label,
+                                percent = mappedPct,
                                 telemetryMode = TelemetryMode.DISK_INSTALL,
                                 stages = stages.toList()
                             )

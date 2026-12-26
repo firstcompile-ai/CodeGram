@@ -767,6 +767,66 @@ class CodeGramUnitTest {
     }
 
     @Test
+    fun stage3Apt_forceIpv4NoPipPreHealProgressAndActivityAwareWatchdog() {
+        // Force IPv4 + unbuffered Status-Fd + timeouts + unsafe-io
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::ForceIPv4=true"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::http::Timeout=20"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::https::Timeout=20"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::Retries=3"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::Languages=none"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Dpkg::Use-Pty=0"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Dpkg::Progress-Fancy=0"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o APT::Status-Fd=1"))
+        assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("--force-unsafe-io"))
+
+        // python3-pip excluded from Stage 3 mandatory packages
+        assertFalse(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("python3-pip"))
+        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("python3"))
+        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("git"))
+        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("ripgrep"))
+        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("curl"))
+
+        // Pre-heal stale locks + dpkg --configure -a before apt-get
+        val cmd = BaseLinuxInstaller.buildStage3AptCommand()
+        assertTrue(cmd.contains("rm -f /var/lib/dpkg/lock*"))
+        assertTrue(cmd.contains("dpkg --configure -a --force-confdef --force-confold --force-unsafe-io"))
+        assertTrue(cmd.contains("stdbuf -oL -eL"))
+        assertFalse(cmd.contains("python3-pip"))
+
+        // 300s (5-minute) activity-aware watchdog
+        assertEquals(300_000L, BaseLinuxInstaller.STAGE3_APT_TIMEOUT_MS)
+
+        // Stage 3 real line parser (Unpacking / Setting up / pmstatus -> >0%)
+        val unpack = BaseLinuxInstaller.parseStage3AptProgress("Unpacking git (1:2.43.0-1ubuntu7.1) ...", 5)
+        assertNotNull(unpack)
+        assertTrue(unpack!!.second > 0)
+        assertTrue(unpack.first.contains("Unpacking git"))
+
+        val setup = BaseLinuxInstaller.parseStage3AptProgress("Setting up python3 (3.12.3-0ubuntu2) ...", 10)
+        assertNotNull(setup)
+        assertTrue(setup!!.second > unpack.second)
+
+        val pm = BaseLinuxInstaller.parseStage3AptProgress("pmstatus:dpkg-exec:50.0000:Configuring git", 1)
+        assertNotNull(pm)
+        assertEquals(50, pm!!.second)
+
+        // PRootLauncher resolv.conf forceWrite + activity-aware watchdog + PROOT_NO_SECCOMP=1
+        val prootSrc = resolveSource("com/codegram/android/runtime/PRootLauncher.kt").readText()
+        assertTrue(prootSrc.contains("fun ensureResolvConf(forceWrite: Boolean = false)"))
+        assertTrue(prootSrc.contains("nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n"))
+        assertTrue(prootSrc.contains("activityAware: Boolean = false"))
+        assertTrue(prootSrc.contains("quickRootfsActivityStamp()"))
+        assertTrue(prootSrc.contains("PROOT_NO_SECCOMP"))
+        assertTrue(prootSrc.contains("Configuring packages..."))
+
+        // SoftRepairManager shares buildStage3AptCommand and never pulls python3-pip
+        val repairSrc = resolveSource("com/codegram/android/runtime/SoftRepairManager.kt").readText()
+        assertTrue(repairSrc.contains("ensureResolvConf(forceWrite = true)"))
+        assertTrue(repairSrc.contains("buildStage3AptCommand"))
+        assertFalse(repairSrc.contains("python3-pip"))
+    }
+
+    @Test
     fun baseLinuxInstaller_usesHighSpeedAptFlagsNoDocAndParallelBuffers() {
         assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::Languages=none"))
         assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o Acquire::GzipIndexes=true"))
