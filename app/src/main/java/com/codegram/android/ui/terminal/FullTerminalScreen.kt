@@ -100,6 +100,8 @@ fun FullTerminalScreen(
     getSelectedText: (tabId: String, startRow: Int, startCol: Int, endRow: Int, endCol: Int, scrollOffsetRows: Int) -> String =
         { id, _, _, _, _, _ -> getCopyText(id) },
     onResize: (tabId: String, cols: Int, rows: Int) -> Unit,
+    onLocalResizeReflow: (tabId: String, cols: Int, rows: Int, isDark: Boolean) -> TerminalScreenSnapshot? = { _, _, _, _ -> null },
+    onSendSigwinch: (tabId: String, cols: Int, rows: Int) -> Unit = { _, _, _ -> },
     onPaste: (String) -> Unit,
     onFontSizeChange: (Float) -> Unit,
     onToggleKeepAwake: (Boolean) -> Unit,
@@ -441,6 +443,12 @@ fun FullTerminalScreen(
                         view.onKeyInput = { code, ev -> onSendKeyEvent(code, ev) }
                         view.onResizeGrid = { cols, rows ->
                             if (tabId.isNotEmpty()) onResize(tabId, cols, rows)
+                        }
+                        view.onLocalResizeReflow = { cols, rows, dark ->
+                            if (tabId.isNotEmpty()) onLocalResizeReflow(tabId, cols, rows, dark) else null
+                        }
+                        view.onSendSigwinch = { cols, rows ->
+                            if (tabId.isNotEmpty()) onSendSigwinch(tabId, cols, rows)
                         }
                         view.onFontSizeChanged = { sp -> onFontSizeChange(sp) }
                         view.onScrollWheelAlt = { up, col, row -> onScrollWheelAlt(up, col, row) }

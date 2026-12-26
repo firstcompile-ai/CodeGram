@@ -2207,7 +2207,7 @@ class CodeGramUnitTest {
         assertEquals(listOf("TAB", "CTRL", "ALT", "LEFT", "DOWN", "RIGHT", "PGDN"), enc.EXTRA_KEYS_PAGE_1[1].map { it.id })
         assertEquals(listOf("~", "|", "\\", "_", "{", "}", "["), enc.EXTRA_KEYS_PAGE_2[0].map { it.id })
         assertEquals(listOf("]", "<", ">", "*", "&", "$", ";"), enc.EXTRA_KEYS_PAGE_2[1].map { it.id })
-        assertEquals(8f, enc.clampFontSizeSp(3f))
+        assertEquals(6f, enc.clampFontSizeSp(3f))
         assertEquals(26f, enc.clampFontSizeSp(40f))
         assertEquals(14f, enc.clampFontSizeSp(14f))
         val (cols, rows) = enc.computeGridSize(widthPx = 1080, heightPx = 1200, padHPx = 16f, padVPx = 12f, cellWidthPx = 20f, cellHeightPx = 40f)
@@ -2574,6 +2574,54 @@ class CodeGramUnitTest {
         assertTrue(screenSrc.contains("onEnsureActiveSession()"))
         assertTrue(screenSrc.contains("Restart Session"))
         assertTrue(screenSrc.contains("revision = liveRev"))
+    }
+
+    @Test
+    fun termuxPinchZoom_oneStepAccumulatorZeroClipReflowAndGestureIsolation() {
+        // 1. Authentic Termux 1-step accumulator (1.07f / 0.93f thresholds, 6sp..26sp clamp)
+        val acc = com.codegram.android.pty.TermuxPinchZoomAccumulator()
+        acc.onScaleBegin()
+        assertNull(acc.onScale(14f, 1.03f))
+        assertNull(acc.onScale(14f, 1.03f)) // 1.0609 < 1.07 -> still no jump
+        assertEquals(15f, acc.onScale(14f, 1.02f)) // crosses 1.07 -> steps +1sp only
+        // Extreme single factor still steps by EXACTLY 1 unit (zero jerky overshoot)
+        assertEquals(16f, acc.onScale(15f, 1.8f))
+        // Zoom out crosses 0.93f -> steps -1sp only
+        assertNull(acc.onScale(16f, 0.96f))
+        assertEquals(15f, acc.onScale(16f, 0.95f)) // 0.912 <= 0.93
+        // Clamps cleanly at 6sp and 26sp
+        assertNull(acc.onScale(6f, 0.8f))
+        assertNull(acc.onScale(26f, 1.2f))
+
+        // 2. Gesture isolation suppresses single-tap/keyboard-hide while scaling + 120ms cooldown
+        assertTrue(acc.shouldSuppressSingleFingerGestures(nowMs = 1000L, pointerCount = 1))
+        acc.onPointerCountChanged(pointerCount = 2, allPointersLifted = false, nowMs = 1010L)
+        assertTrue(acc.shouldSuppressSingleFingerGestures(nowMs = 1010L, pointerCount = 2))
+        acc.onScaleEnd(nowMs = 1100L)
+        acc.onPointerCountChanged(pointerCount = 1, allPointersLifted = true, nowMs = 1100L)
+        assertTrue("Cooldown must suppress tap immediately after lifting fingers", acc.shouldSuppressSingleFingerGestures(nowMs = 1180L, pointerCount = 1))
+        assertFalse("Gestures resume cleanly after 120ms cooldown", acc.shouldSuppressSingleFingerGestures(nowMs = 1230L, pointerCount = 1))
+
+        // 3. Zero-clip line reflow across 80 -> 38 -> 95 cols
+        val emu = com.codegram.android.pty.PtyTerminalEmulatorController(initialCols = 80, initialRows = 24)
+        val longLine = "CODEGRAM_REFLOW_" + "0123456789ABCDEF".repeat(4) // 80 chars total
+        emu.appendOutput(longLine + "\r\n")
+        assertTrue(emu.resize(38, 24))
+        val narrowed = emu.getPlainVisibleText().lines()
+        assertTrue("Every reflowed row at 38 cols must fit with zero right-edge clip", narrowed.all { it.length <= 38 })
+        val joinedNarrow = emu.getCopyableText()
+        assertTrue("Reflow must preserve all characters", joinedNarrow.contains("CODEGRAM_REFLOW_"))
+        assertTrue(emu.resize(95, 24))
+        val widened = emu.getPlainVisibleText().lines()
+        assertTrue("Every reflowed row at 95 cols must fit with zero right-edge clip", widened.all { it.length <= 95 })
+
+        // 4. NativeTermuxView wires 1-step accumulator, immediate local reflow, debounced SIGWINCH, and clipRect
+        val viewSrc = resolveSource("com/codegram/android/ui/terminal/NativeTermuxView.kt").readText()
+        assertTrue(viewSrc.contains("TermuxPinchZoomAccumulator"))
+        assertTrue(viewSrc.contains("scheduleDebouncedSigwinch"))
+        assertTrue(viewSrc.contains("80L"))
+        assertTrue(viewSrc.contains("flushPendingSigwinch()"))
+        assertTrue(viewSrc.contains("canvas.clipRect("))
     }
 
     private fun resolveSource(relJavaPath: String): File {

@@ -1129,13 +1129,30 @@ class CodeGramApp : Application() {
     }
 
     fun resizeTerminalTab(tabId: String, cols: Int, rows: Int) {
-        val safeCols = cols.coerceIn(10, 300)
-        val safeRows = rows.coerceIn(4, 200)
+        val safeCols = cols.coerceIn(20, 300)
+        val safeRows = rows.coerceIn(6, 200)
         val changed = terminalEmulators[tabId]?.resize(safeCols, safeRows) ?: false
         if (changed) {
             terminalSessions[tabId]?.resize(safeCols, safeRows)
             bumpTerminalRevision(tabId)
         }
+    }
+
+    /** Immediate local emulator soft-wrap reflow for zero-clip pinch-zoom frames. */
+    fun resizeTerminalLocalOnly(tabId: String, cols: Int, rows: Int, isDark: Boolean): com.codegram.android.pty.TerminalScreenSnapshot? {
+        val safeCols = cols.coerceIn(20, 300)
+        val safeRows = rows.coerceIn(6, 200)
+        val emu = terminalEmulators[tabId] ?: return null
+        emu.resize(safeCols, safeRows)
+        return emu.snapshot(scrollOffsetRows = 0, isDark = isDark)
+    }
+
+    /** Sends debounced kernel TIOCSWINSZ + SIGWINCH packet to the live PTY session. */
+    fun sendTerminalSigwinch(tabId: String, cols: Int, rows: Int) {
+        val safeCols = cols.coerceIn(20, 300)
+        val safeRows = rows.coerceIn(6, 200)
+        terminalSessions[tabId]?.resize(safeCols, safeRows)
+        bumpTerminalRevision(tabId)
     }
 
     fun selectTerminalTab(tabId: String) {

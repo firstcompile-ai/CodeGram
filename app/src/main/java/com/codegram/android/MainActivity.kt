@@ -1025,6 +1025,12 @@ class MainActivity : FragmentActivity() {
                                 viewModel.getTerminalSelectedText(tabId, sr, sc, er, ec, scroll)
                             },
                             onResize = { tabId, cols, rows -> viewModel.resizeTerminalTab(tabId, cols, rows) },
+                            onLocalResizeReflow = { tabId, cols, rows, dark ->
+                                viewModel.resizeTerminalLocalOnly(tabId, cols, rows, dark)
+                            },
+                            onSendSigwinch = { tabId, cols, rows ->
+                                viewModel.sendTerminalSigwinch(tabId, cols, rows)
+                            },
                             onPaste = { text -> viewModel.pasteIntoTerminal(text) },
                             onFontSizeChange = { viewModel.updateTerminalFontSize(it) },
                             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },

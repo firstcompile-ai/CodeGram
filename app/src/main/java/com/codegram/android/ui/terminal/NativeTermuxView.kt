@@ -24,6 +24,7 @@ import com.codegram.android.pty.TerminalImeHandler
 import com.codegram.android.pty.TerminalKeyEncoder
 import com.codegram.android.pty.TerminalModifierState
 import com.codegram.android.pty.TerminalScreenSnapshot
+import com.codegram.android.pty.TermuxPinchZoomAccumulator
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -53,6 +54,8 @@ class NativeTermuxView(context: Context) : View(context) {
     var onRequestClipboardPaste: () -> Unit = {}
     var onKeyInput: (keyCode: Int, event: KeyEvent) -> Boolean = { _, _ -> false }
     var onResizeGrid: (cols: Int, rows: Int) -> Unit = { _, _ -> }
+    var onLocalResizeReflow: (cols: Int, rows: Int, isDark: Boolean) -> TerminalScreenSnapshot? = { _, _, _ -> null }
+    var onSendSigwinch: (cols: Int, rows: Int) -> Unit = { _, _ -> }
     var onFontSizeChanged: (Float) -> Unit = {}
     var onScrollWheelAlt: (up: Boolean, col1Based: Int, row1Based: Int) -> Unit = { _, _, _ -> }
     var onSelectionChanged: (TerminalSelectionState) -> Unit = {}
@@ -98,7 +101,16 @@ class NativeTermuxView(context: Context) : View(context) {
 
     private val scroller = OverScroller(context)
     private var lastFlingY = 0
-    private var isScaling = false
+    private val pinchAccumulator = TermuxPinchZoomAccumulator()
+    private var pendingSigwinchCols = 0
+    private var pendingSigwinchRows = 0
+    private val sigwinchRunnable = Runnable {
+        if (pendingSigwinchCols > 0 && pendingSigwinchRows > 0) {
+            onSendSigwinch(pendingSigwinchCols, pendingSigwinchRows)
+            pendingSigwinchCols = 0
+            pendingSigwinchRows = 0
+        }
+    }
     private val imeHandler = TerminalImeHandler(
         onSendText = { text -> onTextInput(text) },
         onSendPaste = { text -> onPasteText(text) },
@@ -120,20 +132,24 @@ class NativeTermuxView(context: Context) : View(context) {
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                isScaling = true
+                pinchAccumulator.onScaleBegin()
+                parent?.requestDisallowInterceptTouchEvent(true)
+                scroller.forceFinished(true)
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val next = TerminalKeyEncoder.clampFontSizeSp(fontSizeSp * detector.scaleFactor)
-                if (abs(next - fontSizeSp) >= 0.05f) {
-                    applyFontSizeSp(next, notify = true)
-                }
+                val nextSp = pinchAccumulator.onScale(fontSizeSp, detector.scaleFactor) ?: return true
+                applyFontSizeSp(nextSp, notify = false, localReflowImmediate = true, debounceSigwinch = true)
                 return true
             }
 
             override fun onScaleEnd(detector: ScaleGestureDetector) {
-                isScaling = false
+                pinchAccumulator.onScaleEnd(SystemClock.uptimeMillis())
+                parent?.requestDisallowInterceptTouchEvent(false)
+                // Flush debounced SIGWINCH immediately on pinch release & persist final font size
+                flushPendingSigwinch()
+                onFontSizeChanged(fontSizeSp)
             }
         }
     )
@@ -147,6 +163,9 @@ class NativeTermuxView(context: Context) : View(context) {
             }
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (pinchAccumulator.shouldSuppressSingleFingerGestures(SystemClock.uptimeMillis(), e.pointerCount)) {
+                    return false
+                }
                 if (selection.active) {
                     clearSelection()
                 }
@@ -155,7 +174,7 @@ class NativeTermuxView(context: Context) : View(context) {
             }
 
             override fun onLongPress(e: MotionEvent) {
-                if (isScaling) return
+                if (pinchAccumulator.shouldSuppressSingleFingerGestures(SystemClock.uptimeMillis(), e.pointerCount)) return
                 val (r, c) = pixelToGrid(e.x, e.y)
                 val snap = snapshot ?: return
                 val startC = max(0, c - 2)
@@ -178,7 +197,9 @@ class NativeTermuxView(context: Context) : View(context) {
                 distanceX: Float,
                 distanceY: Float
             ): Boolean {
-                if (isScaling || selection.active) return false
+                if (pinchAccumulator.shouldSuppressSingleFingerGestures(SystemClock.uptimeMillis(), e2.pointerCount) || selection.active) {
+                    return false
+                }
                 scrollByPixels(distanceY, e2.x, e2.y)
                 return true
             }
@@ -189,7 +210,9 @@ class NativeTermuxView(context: Context) : View(context) {
                 velocityX: Float,
                 velocityY: Float
             ): Boolean {
-                if (isScaling || selection.active) return false
+                if (pinchAccumulator.shouldSuppressSingleFingerGestures(SystemClock.uptimeMillis(), e2.pointerCount) || selection.active) {
+                    return false
+                }
                 if (snapshot?.isAlternateBuffer == true) return false
                 lastFlingY = 0
                 scroller.fling(
@@ -217,6 +240,7 @@ class NativeTermuxView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         removeCallbacks(blinkRunnable)
+        removeCallbacks(sigwinchRunnable)
         super.onDetachedFromWindow()
     }
 
@@ -410,12 +434,60 @@ class NativeTermuxView(context: Context) : View(context) {
         invalidate()
     }
 
-    private fun applyFontSizeSp(sp: Float, notify: Boolean) {
+    private fun applyFontSizeSp(
+        sp: Float,
+        notify: Boolean,
+        localReflowImmediate: Boolean = false,
+        debounceSigwinch: Boolean = false
+    ) {
         fontSizeSp = TerminalKeyEncoder.clampFontSizeSp(sp)
         updateMetrics()
-        emitResizeIfChanged(width, height)
+        if (localReflowImmediate && width > 0 && height > 0) {
+            val (newCols, newRows) = TerminalKeyEncoder.computeGridSize(
+                widthPx = width,
+                heightPx = height,
+                padHPx = padHPx,
+                padVPx = padVPx,
+                cellWidthPx = cellWidthPx,
+                cellHeightPx = cellHeightPx
+            )
+            if (newCols != lastGridCols || newRows != lastGridRows) {
+                lastGridCols = newCols
+                lastGridRows = newRows
+                // Immediate true soft-wrap reflow on frame 0 so zero characters clip on the right edge
+                val reflowed = onLocalResizeReflow(newCols, newRows, isDark)
+                if (reflowed != null) {
+                    snapshot = reflowed
+                }
+                // Keep active cursor / prompt anchored smoothly at bottom of viewport
+                scrollOffsetRows = 0
+                if (debounceSigwinch) {
+                    scheduleDebouncedSigwinch(newCols, newRows)
+                } else {
+                    onSendSigwinch(newCols, newRows)
+                }
+            }
+        } else {
+            emitResizeIfChanged(width, height)
+        }
         if (notify) onFontSizeChanged(fontSizeSp)
         invalidate()
+    }
+
+    private fun scheduleDebouncedSigwinch(cols: Int, rows: Int) {
+        pendingSigwinchCols = cols
+        pendingSigwinchRows = rows
+        removeCallbacks(sigwinchRunnable)
+        postDelayed(sigwinchRunnable, 80L)
+    }
+
+    private fun flushPendingSigwinch() {
+        removeCallbacks(sigwinchRunnable)
+        if (pendingSigwinchCols > 0 && pendingSigwinchRows > 0) {
+            onSendSigwinch(pendingSigwinchCols, pendingSigwinchRows)
+            pendingSigwinchCols = 0
+            pendingSigwinchRows = 0
+        }
     }
 
     private fun updateMetrics() {
@@ -479,12 +551,21 @@ class NativeTermuxView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (selection.active) {
+        val now = SystemClock.uptimeMillis()
+        val allLifted = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
+        pinchAccumulator.onPointerCountChanged(event.pointerCount, allLifted, now)
+        if (event.pointerCount >= 2) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+        } else if (allLifted) {
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
+
+        if (selection.active && !pinchAccumulator.shouldSuppressSingleFingerGestures(now, event.pointerCount)) {
             val handled = handleSelectionTouch(event)
             if (handled) return true
         }
         scaleDetector.onTouchEvent(event)
-        if (!isScaling) {
+        if (!pinchAccumulator.shouldSuppressSingleFingerGestures(now, event.pointerCount)) {
             gestureDetector.onTouchEvent(event)
         }
         return true
@@ -585,12 +666,16 @@ class NativeTermuxView(context: Context) : View(context) {
             }
             return
         }
+        canvas.save()
+        canvas.clipRect(padHPx, 0f, (width - padHPx).coerceAtLeast(padHPx), height.toFloat())
         for (rowIdx in snap.lines.indices) {
             val topY = padVPx + rowIdx * cellHeightPx
             val baselineY = topY + baselineOffsetPx
             for (run in snap.lines[rowIdx]) {
+                if (run.startCol >= snap.cols) continue
                 val startX = padHPx + run.startCol * cellWidthPx
-                val wPx = run.colSpan * cellWidthPx
+                val safeSpan = min(run.colSpan, (snap.cols - run.startCol).coerceAtLeast(0))
+                val wPx = safeSpan * cellWidthPx
                 val safeFg = if (run.fgArgb == bgDefault) defaultFg else run.fgArgb
                 if (run.bgArgb != bgDefault) {
                     textPaint.color = run.bgArgb
@@ -609,6 +694,7 @@ class NativeTermuxView(context: Context) : View(context) {
                 canvas.drawText(run.text, startX, baselineY, textPaint)
             }
         }
+        canvas.restore()
         textPaint.typeface = Typeface.MONOSPACE
         textPaint.isUnderlineText = false
         textPaint.isStrikeThruText = false

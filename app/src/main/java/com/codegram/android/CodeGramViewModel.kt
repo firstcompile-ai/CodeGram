@@ -1655,6 +1655,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun sendTerminalExtraKey(key: String) = app.sendTerminalExtraKey(key)
     fun sendTerminalExtraKeyDoubleTap(key: String) = app.sendTerminalExtraKeyDoubleTap(key)
     fun resizeTerminalTab(tabId: String, cols: Int, rows: Int) = app.resizeTerminalTab(tabId, cols, rows)
+    fun resizeTerminalLocalOnly(
+        tabId: String,
+        cols: Int,
+        rows: Int,
+        isDark: Boolean
+    ): com.codegram.android.pty.TerminalScreenSnapshot? = app.resizeTerminalLocalOnly(tabId, cols, rows, isDark)
+    fun sendTerminalSigwinch(tabId: String, cols: Int, rows: Int) = app.sendTerminalSigwinch(tabId, cols, rows)
     fun getTerminalSnapshot(
         tabId: String,
         scrollOffsetRows: Int,

@@ -40,7 +40,7 @@ data class ExtraKeySpec(
  * live grid sizing, and OSC 52 / open-url IPC interception (zero localhost HTTP ports).
  */
 object TerminalKeyEncoder {
-    const val MIN_FONT_SIZE_SP = 8f
+    const val MIN_FONT_SIZE_SP = 6f
     const val MAX_FONT_SIZE_SP = 26f
     const val MAX_TRANSCRIPT_ROWS = 10_000
 
@@ -226,6 +226,76 @@ object TerminalKeyEncoder {
     fun encodeOsc52ReplyLine(clipboardText: String): String {
         val b64 = Base64.getEncoder().encodeToString(clipboardText.toByteArray(Charsets.UTF_8))
         return "$b64\n"
+    }
+}
+
+/**
+ * Authentic Termux 1-step progressive pinch-zoom accumulator + gesture cooldown guard.
+ * Eliminates jerky overshoot jumps and prevents lifting 2 fingers from dismissing Gboard.
+ */
+class TermuxPinchZoomAccumulator(
+    val minFontSizeSp: Float = TerminalKeyEncoder.MIN_FONT_SIZE_SP,
+    val maxFontSizeSp: Float = TerminalKeyEncoder.MAX_FONT_SIZE_SP,
+    val stepSp: Float = 1f,
+    val zoomInThreshold: Float = 1.07f,
+    val zoomOutThreshold: Float = 0.93f,
+    val cooldownMs: Long = 120L
+) {
+    var scaleFactorAccumulator: Float = 1.0f
+        private set
+    var isScaling: Boolean = false
+        private set
+    var multiTouchActive: Boolean = false
+        private set
+    private var cooldownUntilMs: Long = 0L
+
+    fun onScaleBegin() {
+        isScaling = true
+        scaleFactorAccumulator = 1.0f
+    }
+
+    /**
+     * Multiplies [detectorScaleFactor] into the accumulator and steps by AT MOST 1 unit
+     * when crossing 1.07f (zoom in) or 0.93f (zoom out), then resets accumulator to 1.0f.
+     * Returns the new clamped font size in sp if it changed, or null otherwise.
+     */
+    fun onScale(currentFontSizeSp: Float, detectorScaleFactor: Float): Float? {
+        if (!detectorScaleFactor.isFinite() || detectorScaleFactor <= 0f) return null
+        scaleFactorAccumulator *= detectorScaleFactor
+        val nextRaw = when {
+            scaleFactorAccumulator >= zoomInThreshold -> {
+                scaleFactorAccumulator = 1.0f
+                currentFontSizeSp + stepSp
+            }
+            scaleFactorAccumulator <= zoomOutThreshold -> {
+                scaleFactorAccumulator = 1.0f
+                currentFontSizeSp - stepSp
+            }
+            else -> return null
+        }
+        val clamped = nextRaw.coerceIn(minFontSizeSp, maxFontSizeSp)
+        return if (clamped != currentFontSizeSp) clamped else null
+    }
+
+    fun onScaleEnd(nowMs: Long) {
+        isScaling = false
+        scaleFactorAccumulator = 1.0f
+        cooldownUntilMs = nowMs + cooldownMs
+    }
+
+    fun onPointerCountChanged(pointerCount: Int, allPointersLifted: Boolean, nowMs: Long) {
+        if (pointerCount >= 2) {
+            multiTouchActive = true
+        } else if (allPointersLifted) {
+            if (multiTouchActive || isScaling) {
+                cooldownUntilMs = nowMs + cooldownMs
+            }
+            multiTouchActive = false
+        }
+    }
+
+    fun shouldSuppressSingleFingerGestures(nowMs: Long, pointerCount: Int = 1): Boolean {
+        return isScaling || multiTouchActive || pointerCount >= 2 || nowMs < cooldownUntilMs
     }
 }
 
