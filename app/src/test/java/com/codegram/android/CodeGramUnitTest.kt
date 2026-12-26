@@ -2727,7 +2727,7 @@ class CodeGramUnitTest {
         assertTrue(acpSrc.contains("\"type\": \"generated_image\""))
 
         // 3. Hardcoded CodingAgentSystemPromptEngine self-healing build loop & honest image-gen rules
-        val prompt = CodingAgentSystemPromptEngine.buildSystemPrompt(
+        val prompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
             agentId = AgentId.AGY,
             workspacePath = "/root/workspace"
         )
