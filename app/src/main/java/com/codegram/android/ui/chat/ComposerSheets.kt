@@ -10,13 +10,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,9 +59,10 @@ import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 /**
- * Sleek floating OLED popup card (#181A20, 20.dp corners) opened by the composer "+" button.
- * Contains strictly 6 100% real working items: Photos, Camera, Files, Browser, Mentions (@), Actions (>_).
+ * Full-width Material 3 OLED ModalBottomSheet opened by the composer "+" button.
+ * Contains strictly 6 100% real working actions in a crisp 3x2 CardView grid.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ComposerPlusPopup(
     onPhotos: () -> Unit,
@@ -70,9 +74,14 @@ fun ComposerPlusPopup(
     onDismiss: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    val cardBg = if (c.isDark) Color(0xFF181A20) else Color(0xFFFFFFFF)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetBg = if (c.isDark) Color(0xFF11131A) else c.card
+    val sheetBorder = if (c.isDark) Color(0xFF1F2636) else c.border
+    val tileBg = if (c.isDark) Color(0xFF161820) else c.chip
+    val tileBorder = if (c.isDark) Color(0xFF232B3E) else c.border
+
     val items = listOf(
-        Triple(R.drawable.ic_image_attach, "Photos", onPhotos),
+        Triple(R.drawable.ic_photo, "Photos", onPhotos),
         Triple(R.drawable.ic_camera, "Camera", onCamera),
         Triple(R.drawable.ic_file_code, "Files", onFiles),
         Triple(R.drawable.ic_globe, "Browser", onBrowser),
@@ -80,17 +89,71 @@ fun ComposerPlusPopup(
         Triple(R.drawable.ic_terminal, "Actions", onActions)
     )
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = cardBg,
-            border = BorderStroke(1.dp, if (c.isDark) Color(0xFF262C3D) else c.border),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = sheetBg,
+        contentColor = c.textPrimary,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
             Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(sheetBorder)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .width(38.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(if (c.isDark) Color(0xFF2E364A) else c.borderStrong)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 18.dp)
+                .padding(top = 4.dp, bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Compact header with circular X close button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Attach & Actions",
+                    color = c.textPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .pressScaleAnimation(pressedScale = 0.9f)
+                        .clip(CircleShape)
+                        .background(c.chip)
+                        .border(1.dp, tileBorder, CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CodeGramSvgIcon(R.drawable.ic_close, "Close", size = 15.dp, tint = c.textPrimary)
+                }
+            }
+
+            // Clean 3x2 uniform tactile OLED CardView grid
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items.chunked(3).forEach { rowItems ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -98,35 +161,35 @@ fun ComposerPlusPopup(
                     ) {
                         rowItems.forEach { (iconRes, label, action) ->
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (c.isDark) Color(0xFF11131A) else c.chip,
-                                border = BorderStroke(1.dp, c.border),
+                                shape = RoundedCornerShape(16.dp),
+                                color = tileBg,
+                                border = BorderStroke(1.dp, tileBorder),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .pressScaleAnimation(pressedScale = 0.94f)
+                                    .pressScaleAnimation(pressedScale = 0.95f)
                                     .clickable {
                                         onDismiss()
                                         action()
                                     }
                             ) {
                                 Column(
-                                    modifier = Modifier.padding(vertical = 14.dp, horizontal = 6.dp),
+                                    modifier = Modifier.padding(vertical = 16.dp, horizontal = 8.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    verticalArrangement = Arrangement.spacedBy(9.dp)
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(RoundedCornerShape(10.dp))
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
                                             .background(c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f)),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        CodeGramSvgIcon(iconRes, null, size = 18.dp, tint = c.accent)
+                                        CodeGramSvgIcon(iconRes, label, size = 20.dp, tint = c.accent)
                                     }
                                     Text(
                                         text = label,
                                         color = c.textPrimary,
-                                        fontSize = 12.sp,
+                                        fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1
                                     )

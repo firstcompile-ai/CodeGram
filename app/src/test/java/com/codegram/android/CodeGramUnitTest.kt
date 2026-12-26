@@ -284,9 +284,21 @@ class CodeGramUnitTest {
 
         val composerSheetsSrc = resolveSource("com/codegram/android/ui/chat/ComposerSheets.kt").readText()
         assertFalse("ComposerSheets must never render permission/shield icon", composerSheetsSrc.contains("ic_shield"))
+        val plusBlock = composerSheetsSrc.substringAfter("fun ComposerPlusPopup").substringBefore("fun BrowserUrlDialog")
+        assertTrue("ComposerPlusPopup must use ModalBottomSheet", plusBlock.contains("ModalBottomSheet("))
+        assertTrue("ComposerPlusPopup must skip partially expanded state", plusBlock.contains("skipPartiallyExpanded = true"))
+        assertFalse("ComposerPlusPopup must NOT use centered Dialog", plusBlock.contains("Dialog("))
+        assertTrue("ComposerPlusPopup must use ic_photo for Photos", plusBlock.contains("R.drawable.ic_photo"))
+        assertTrue("ComposerPlusPopup must have Attach & Actions header", plusBlock.contains("Attach & Actions"))
         listOf("Photos", "Camera", "Files", "Browser", "Mentions", "Actions").forEach { item ->
-            assertTrue("ComposerPlusPopup must contain '$item'", composerSheetsSrc.contains("\"$item\""))
+            assertTrue("ComposerPlusPopup must contain '$item'", plusBlock.contains("\"$item\""))
         }
+        val photoDrawable = File("src/main/res/drawable/ic_photo.xml").takeIf { it.exists() }
+            ?: File("app/src/main/res/drawable/ic_photo.xml")
+        assertTrue("ic_photo.xml must exist", photoDrawable.exists())
+        val photoXml = photoDrawable.readText()
+        assertTrue("ic_photo.xml must contain photo frame + mountain path", photoXml.contains("M5,3h14") && photoXml.contains("M21,15.5"))
+        assertFalse("ic_photo.xml must not use old refresh arrows", photoXml.contains("M21,12 A9,9"))
         assertTrue("SelectModelBottomSheet must support CLI refresh", composerSheetsSrc.contains("Refresh models from CLI"))
         assertTrue("SelectModelBottomSheet must support Effort drill-down", composerSheetsSrc.contains("Reasoning Effort"))
 
