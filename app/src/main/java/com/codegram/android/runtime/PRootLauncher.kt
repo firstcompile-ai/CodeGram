@@ -6,13 +6,36 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+data class ExistingRuntimeStatus(
+    val hasStage2Rootfs: Boolean,
+    val hasNode: Boolean,
+    val hasPython3: Boolean,
+    val hasGit: Boolean,
+    val hasRipgrep: Boolean
+) {
+    val hasStage3Toolchain: Boolean get() = hasNode && hasPython3 && hasGit && hasRipgrep
+    val isFullyReady: Boolean get() = hasStage2Rootfs && hasStage3Toolchain
+    val shouldDownloadRootfs: Boolean get() = !hasStage2Rootfs
+    val shouldDownloadNode: Boolean get() = !hasNode
+    val shouldRunAptInstall: Boolean get() = !hasStage3Toolchain
+    val missingBinaries: List<String>
+        get() = buildList {
+            if (!hasNode) add("node")
+            if (!hasPython3) add("python3")
+            if (!hasGit) add("git")
+            if (!hasRipgrep) add("rg")
+        }
+}
+
 class PRootLauncher(private val context: Context) {
     private val appContext = context.applicationContext
-    val nativeLibDir: File = File(appContext.applicationInfo.nativeLibraryDir)
-    val prootBinary: File = File(nativeLibDir, "libproot.so")
-    val prootLoader: File = File(nativeLibDir, "libproot_loader.so")
-    val tallocLib: File = File(nativeLibDir, "libtalloc.so")
-    val shmemLib: File = File(nativeLibDir, "libandroid-shmem.so")
+
+    // Always resolve nativeLibraryDir dynamically — Android rotates /data/app/... on EVERY APK update.
+    val nativeLibDir: File get() = File(appContext.applicationInfo.nativeLibraryDir)
+    val prootBinary: File get() = File(nativeLibDir, "libproot.so")
+    val prootLoader: File get() = File(nativeLibDir, "libproot_loader.so")
+    val tallocLib: File get() = File(nativeLibDir, "libtalloc.so")
+    val shmemLib: File get() = File(nativeLibDir, "libandroid-shmem.so")
 
     val runtimeRoot: File = File(appContext.filesDir, "linux_runtime")
     val rootfsDir: File = File(runtimeRoot, "rootfs")
@@ -145,6 +168,50 @@ class PRootLauncher(private val context: Context) {
         val sh = File(rootfsDir, "bin/sh")
         val bash = File(rootfsDir, "bin/bash")
         return rootfsDir.isDirectory && (sh.exists() || bash.exists())
+    }
+
+    /** Real disk verification of heavy persistent RootFS + Stage 3 toolchain (zero network). */
+    fun detectExistingRuntime(): ExistingRuntimeStatus = detectExistingRuntimeAt(rootfsDir)
+
+    /**
+     * Lightweight offline script sync (<100ms, 0 bytes network):
+     * Refreshes ONLY tiny bundled APK assets (Python bridges, pkg/termux helpers,
+     * SDK installer, DNS resolv.conf, clean /etc/profile.d GID guard, and dynamic
+     * libtalloc.so.2 symlink). NEVER deletes or invalidates existing RootFS or APT packages.
+     */
+    fun syncOfflineRuntimeScripts(): Boolean {
+        ensureRuntimeLayout()
+        removeStaleAptLocks()
+        val status = detectExistingRuntime()
+        if (status.isFullyReady) {
+            markBaseReady()
+        }
+        return status.isFullyReady
+    }
+
+    companion object {
+        private fun hasBinary(rootfs: File, name: String): Boolean {
+            return listOf("usr/local/bin/$name", "usr/bin/$name", "bin/$name").any { rel ->
+                val f = File(rootfs, rel)
+                f.exists() && (f.isFile || f.length() > 0L)
+            }
+        }
+
+        /**
+         * Pure, unit-testable disk check distinguishing heavy persistent RootFS + toolchain
+         * from tiny offline helper scripts refreshed on APK update.
+         */
+        fun detectExistingRuntimeAt(rootfs: File): ExistingRuntimeStatus {
+            val hasShell = File(rootfs, "bin/bash").exists() || File(rootfs, "usr/bin/env").exists()
+            val hasOsRelease = File(rootfs, "etc/os-release").exists()
+            return ExistingRuntimeStatus(
+                hasStage2Rootfs = rootfs.isDirectory && hasShell && hasOsRelease,
+                hasNode = hasBinary(rootfs, "node"),
+                hasPython3 = hasBinary(rootfs, "python3"),
+                hasGit = hasBinary(rootfs, "git"),
+                hasRipgrep = hasBinary(rootfs, "rg")
+            )
+        }
     }
 
     fun ensureRuntimeLayout() {

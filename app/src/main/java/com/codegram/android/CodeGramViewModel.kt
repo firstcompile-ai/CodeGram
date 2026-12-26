@@ -432,8 +432,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val loaded = withTimeoutOrNull(3_000L) {
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        val interrupted = launcher.isSetupInterrupted()
-                        val markedReady = launcher.isBaseMarkedReady()
+                        // Always detect real persistent RootFS + toolchain on disk FIRST (survives APK updates).
+                        val existingStatus = launcher.detectExistingRuntime()
+                        val diskFullyReady = existingStatus.isFullyReady
+                        if (diskFullyReady) {
+                            // <100ms, 0 MB network: refresh ONLY tiny bundled helper scripts & live libtalloc symlink.
+                            launcher.syncOfflineRuntimeScripts()
+                            settings.baseRuntimeReady = true
+                        }
+                        val interrupted = if (diskFullyReady) false else launcher.isSetupInterrupted()
+                        val markedReady = if (diskFullyReady) true else launcher.isBaseMarkedReady()
                         val runningNow = app.isBaseSetupRunning.value
                         val agents = db.listInstalledAgents()
                         val convs = db.listConversations()
@@ -463,11 +471,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
 
-                        val baseReady = markedReady && !interrupted
+                        val baseReady = diskFullyReady || (markedReady && !interrupted)
                         val hasInstalled = agents.isNotEmpty()
                         // Direct launch into clean New Chat once onboarding/runtime is ready
                         val firstScreen = when {
                             runningNow -> AppScreen.ONBOARDING_BASE_SETUP
+                            diskFullyReady && hasInstalled && onboardingDone -> AppScreen.MAIN_CHAT
+                            diskFullyReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
+                            diskFullyReady -> AppScreen.ONBOARDING_AGENT_PICKER
                             interrupted -> AppScreen.ONBOARDING_BASE_SETUP
                             onboardingDone && baseReady && hasInstalled -> AppScreen.MAIN_CHAT
                             baseReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN

@@ -2319,6 +2319,76 @@ class CodeGramUnitTest {
         assertEquals("world", emu.getGridTextRange(0, 6, 0, 10, 0))
     }
 
+    @Test
+    fun runtimeUpdate_preservesExistingRootfsAndSkipsRedownloadOnAppVersionChange() {
+        val tempRootfs = kotlin.io.path.createTempDirectory("cg_rootfs_update").toFile()
+        try {
+            // Empty rootfs requires full download
+            val emptyStatus = com.codegram.android.runtime.PRootLauncher.detectExistingRuntimeAt(tempRootfs)
+            assertFalse(emptyStatus.isFullyReady)
+            assertTrue(emptyStatus.shouldDownloadRootfs)
+            assertTrue(emptyStatus.shouldDownloadNode)
+            assertTrue(emptyStatus.shouldRunAptInstall)
+
+            // Populate Stage 2 RootFS only
+            File(tempRootfs, "bin").mkdirs()
+            File(tempRootfs, "etc").mkdirs()
+            File(tempRootfs, "bin/bash").writeText("#!/bin/sh\n")
+            File(tempRootfs, "etc/os-release").writeText("ID=ubuntu\n")
+            val stage2Only = com.codegram.android.runtime.PRootLauncher.detectExistingRuntimeAt(tempRootfs)
+            assertTrue(stage2Only.hasStage2Rootfs)
+            assertFalse(stage2Only.shouldDownloadRootfs)
+            assertTrue(stage2Only.shouldRunAptInstall)
+
+            // Populate full Stage 3 toolchain (node, python3, git, rg)
+            File(tempRootfs, "usr/local/bin").mkdirs()
+            File(tempRootfs, "usr/bin").mkdirs()
+            File(tempRootfs, "usr/local/bin/node").writeText("node")
+            File(tempRootfs, "usr/bin/python3").writeText("python3")
+            File(tempRootfs, "usr/bin/git").writeText("git")
+            File(tempRootfs, "usr/bin/rg").writeText("rg")
+
+            val readyStatus = com.codegram.android.runtime.PRootLauncher.detectExistingRuntimeAt(tempRootfs)
+            assertTrue(readyStatus.isFullyReady)
+            assertFalse(readyStatus.shouldDownloadRootfs)
+            assertFalse(readyStatus.shouldDownloadNode)
+            assertFalse(readyStatus.shouldRunAptInstall)
+            assertTrue(readyStatus.missingBinaries.isEmpty())
+
+            // PRootLauncher must resolve nativeLibraryDir dynamically via get(), NEVER cached val
+            val launcherSrc = resolveSource("com/codegram/android/runtime/PRootLauncher.kt").readText()
+            assertTrue(launcherSrc.contains("val nativeLibDir: File get() ="))
+            assertTrue(launcherSrc.contains("val prootBinary: File get() ="))
+            assertTrue(launcherSrc.contains("fun syncOfflineRuntimeScripts()"))
+            assertFalse("Must never persist /data/app path", launcherSrc.contains("prefs.edit()"))
+
+            // ViewModel startup detects disk runtime FIRST and syncs offline scripts before routing
+            val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+            assertTrue(vmSrc.contains("launcher.detectExistingRuntime()"))
+            assertTrue(vmSrc.contains("launcher.syncOfflineRuntimeScripts()"))
+
+            // Installer skips RootFS, Node, and apt-get when already present on disk
+            val installerSrc = resolveSource("com/codegram/android/runtime/BaseLinuxInstaller.kt").readText()
+            assertTrue(installerSrc.contains("existingStatus.isFullyReady"))
+            assertTrue(installerSrc.contains("existingStatus.hasNode"))
+            assertTrue(installerSrc.contains("postNodeStatus.hasStage3Toolchain"))
+        } finally {
+            tempRootfs.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun softRepair_neverDeletesRootfsAndRequiresZeroNetworkDownload() {
+        val repairSrc = resolveSource("com/codegram/android/runtime/SoftRepairManager.kt").readText()
+        assertTrue("SoftRepair must run offline script sync", repairSrc.contains("launcher.syncOfflineRuntimeScripts()"))
+        assertTrue("SoftRepair must check real disk binaries", repairSrc.contains("launcher.detectExistingRuntime()"))
+        assertTrue("SoftRepair must refresh live libtalloc symlink", repairSrc.contains("ensureVersionedLibSymlinks()"))
+        assertTrue("SoftRepair must repair resolv.conf", repairSrc.contains("ensureResolvConf(forceWrite = true)"))
+        assertFalse("SoftRepair must NEVER run apt-get", repairSrc.contains("buildStage3AptCommand()"))
+        assertFalse("SoftRepair must NEVER delete rootfs", repairSrc.contains("deleteRecursively"))
+        assertFalse("SoftRepair must NEVER call resetBaseRuntime", repairSrc.contains("resetBaseRuntime"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

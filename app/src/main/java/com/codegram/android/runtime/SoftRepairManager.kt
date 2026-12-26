@@ -10,8 +10,11 @@ data class RepairReport(
 )
 
 /**
- * Zero-redownload soft repair: fixes symlinks, DNS, Python bridges,
- * permissions, and missing minimal base packages without wiping RootFS or Auth Vault.
+ * Strictly 100% ZERO-DOWNLOAD soft repair:
+ * Refreshes live libtalloc.so.2 symlink, /etc/resolv.conf, /etc/hosts, bundled Python bridges,
+ * /usr/local/bin helper scripts + executable permissions, and /etc/profile.d GID guard.
+ *
+ * NEVER runs apt-get, NEVER downloads over the network, and NEVER deletes rootfs or Auth Vault.
  */
 class SoftRepairManager(private val launcher: PRootLauncher) {
 
@@ -27,18 +30,19 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
         }
 
         launcher.ensureVersionedLibSymlinks()
-        actions += "Refreshed libtalloc.so.2 symlink"
+        actions += "Refreshed libtalloc.so.2 symlink from live nativeLibraryDir"
 
-        launcher.ensureResolvConf()
-        actions += "Verified /etc/resolv.conf and /etc/hosts"
+        launcher.ensureResolvConf(forceWrite = true)
+        actions += "Repaired /etc/resolv.conf and /etc/hosts"
 
-        launcher.ensureBridgeAssets()
-        actions += "Synced pty_shell.py and agent_stdio_runner.py"
+        launcher.syncOfflineRuntimeScripts()
+        actions += "Synced offline bridge and /usr/local/bin helper scripts (0 MB download)"
 
         launcher.authVault.ensureDirectories()
         actions += "Verified scoped persistent Auth Vault directories"
 
-        if (!launcher.isRootfsReady()) {
+        val status = launcher.detectExistingRuntime()
+        if (!status.hasStage2Rootfs) {
             return@withContext RepairReport(
                 ok = false,
                 summary = "RootFS is not extracted yet. Run Base Linux Setup.",
@@ -46,36 +50,22 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
             )
         }
 
-        val (checkCode, checkOut) = launcher.runGuestCommand(
-            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && command -v node >/dev/null && command -v npm >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && command -v rg >/dev/null && command -v curl >/dev/null && command -v jq >/dev/null && command -v ssh >/dev/null && echo OK || echo MISSING",
-            inactivityTimeoutMs = 30_000L
-        )
-        if (checkCode != 0 || checkOut.contains("MISSING")) {
-            launcher.ensureResolvConf(forceWrite = true)
-            launcher.removeStaleAptLocks()
-            BaseLinuxInstaller.writeDpkgNoDocConfig(launcher.rootfsDir)
-            val repairCmd = BaseLinuxInstaller.buildStage3AptCommand()
-            val (fixCode, fixOut) = launcher.runGuestCommand(
-                shellCommand = repairCmd,
-                inactivityTimeoutMs = BaseLinuxInstaller.STAGE3_APT_TIMEOUT_MS,
-                activityAware = true
+        if (status.isFullyReady) {
+            launcher.markBaseReady()
+            actions += "Verified node, python3, git, and rg binaries on disk (0 MB download)"
+            RepairReport(
+                ok = true,
+                summary = "Environment healthy (${actions.size} offline checks passed)",
+                actionsTaken = actions
             )
-            if (fixCode != 0) {
-                return@withContext RepairReport(
-                    ok = false,
-                    summary = "Package repair failed: ${fixOut.lines().takeLast(2).joinToString(" ")}",
-                    actionsTaken = actions
-                )
-            }
-            actions += "Repaired developer toolchain and cleaned apt caches"
         } else {
-            actions += "Verified node, npm, python3, git, rg, jq, and curl binaries"
+            val missing = status.missingBinaries.joinToString(", ")
+            actions += "Detected missing toolchain binaries on disk: $missing"
+            RepairReport(
+                ok = false,
+                summary = "Offline repair complete; missing binaries: $missing. Open Setup to install only what is missing.",
+                actionsTaken = actions
+            )
         }
-
-        RepairReport(
-            ok = true,
-            summary = "Environment healthy (${actions.size} checks passed)",
-            actionsTaken = actions
-        )
     }
 }

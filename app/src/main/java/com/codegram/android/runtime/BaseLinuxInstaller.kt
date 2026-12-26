@@ -206,14 +206,18 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             trySend(progress)
         }
 
-        // Safe crash recovery
+        // Safe crash recovery — NEVER wipe an existing healthy RootFS unless resetFirst is explicitly requested.
         if (resetFirst) {
             launcher.resetBaseRuntime()
+            launcher.markSetupInProgress()
         } else {
             launcher.killOrphanPRootProcesses()
             launcher.removeStaleAptLocks()
+            val precheck = launcher.detectExistingRuntime()
+            if (!precheck.isFullyReady) {
+                launcher.markSetupInProgress()
+            }
         }
-        launcher.markSetupInProgress()
 
         // Stage 1: Verify native PRoot engine
         markStage(1, StageStatus.RUNNING)
@@ -246,34 +250,59 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         launcher.ensureVersionedLibSymlinks()
         markStage(1, StageStatus.DONE)
 
+        val existingStatus = if (resetFirst) {
+            ExistingRuntimeStatus(false, false, false, false, false)
+        } else {
+            launcher.detectExistingRuntime()
+        }
+
+        // Fast zero-download path: heavy RootFS + toolchain already present on disk.
+        if (!resetFirst && existingStatus.isFullyReady) {
+            launcher.syncOfflineRuntimeScripts()
+            markStage(2, StageStatus.DONE)
+            markStage(3, StageStatus.DONE)
+            markStage(4, StageStatus.DONE)
+            val diskBytes = launcher.computeRuntimeSizeBytes()
+            launcher.markBaseReady()
+            publish(
+                SetupProgress(
+                    stageIndex = 4,
+                    stageTitle = "Base Linux runtime ready",
+                    activeFile = "Existing RootFS preserved (0 MB download)",
+                    diskSizeBytes = diskBytes,
+                    percent = 100,
+                    telemetryMode = TelemetryMode.COMPLETE,
+                    stages = stages.toList(),
+                    completed = true
+                )
+            )
+            close()
+            awaitClose {}
+            return@callbackFlow
+        }
+
         // Stage 2: Parallel HTTP/2 downloads (Ubuntu RootFS + Node.js 22 LTS arm64) & 256 KB buffered extraction
         markStage(2, StageStatus.RUNNING)
         launcher.runtimeRoot.mkdirs()
         val rootfsArchive = File(launcher.runtimeRoot, "rootfs_download.tar.gz")
         val nodeArchive = File(launcher.runtimeRoot, "node_arm64.tar.xz")
 
-        val reusingExistingRootfs = !resetFirst && launcher.hasExtractedRootfsWithDpkg()
+        val reusingExistingRootfs = !resetFirst && (existingStatus.hasStage2Rootfs || launcher.hasExtractedRootfsWithDpkg())
         var nodeDownloadedParallel = false
 
         if (reusingExistingRootfs) {
             publish(
                 SetupProgress(
                     stageIndex = 2,
-                    stageTitle = "Stage 2 of 4 — Resuming RootFS",
-                    activeFile = "Running dpkg --configure -a",
-                    percent = 40,
+                    stageTitle = "Stage 2 of 4 — Reusing RootFS (0 MB download)",
+                    activeFile = "Syncing offline helper scripts...",
+                    percent = 44,
                     telemetryMode = TelemetryMode.DISK_INSTALL,
                     stages = stages.toList()
                 )
             )
-            launcher.ensureRuntimeLayout()
+            launcher.syncOfflineRuntimeScripts()
             writeDpkgNoDocConfig(launcher.rootfsDir)
-            launcher.removeStaleAptLocks()
-            val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
-            launcher.runGuestCommand(
-                shellCommand = "$envPrefix dpkg --configure -a --force-confdef --force-confold",
-                inactivityTimeoutMs = 60_000L
-            )
             markStage(2, StageStatus.DONE)
         } else {
             val rootfsBytes = AtomicLong(0L)
@@ -409,9 +438,20 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             }
         }
 
-        // Stage 3a: Extract pre-downloaded Node.js 22 LTS into /usr/local (256 KB buffered)
+        // Stage 3a: Skip Node.js download/extraction completely if already present on disk!
         markStage(3, StageStatus.RUNNING)
-        try {
+        if (!resetFirst && existingStatus.hasNode) {
+            publish(
+                SetupProgress(
+                    stageIndex = 3,
+                    stageTitle = "Stage 3 of 4 — Node.js ready (0 MB download)",
+                    activeFile = "Existing Node.js preserved",
+                    percent = 64,
+                    telemetryMode = TelemetryMode.DISK_INSTALL,
+                    stages = stages.toList()
+                )
+            )
+        } else try {
             if (!nodeDownloadedParallel || !nodeArchive.exists() || nodeArchive.length() == 0L) {
                 val (nodeFileName, nodeExpectedSha) = resolveLatestNode22Arm64()
                 downloadWithOkHttp(
@@ -476,7 +516,20 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             return@callbackFlow
         }
 
-        // Stage 3b: Hang-proof PRoot APT install (ForceIPv4 + resolv.conf + dpkg --configure -a + Status-Fd=1 + 300s activity-aware watchdog)
+        // Stage 3b: Skip apt-get completely if Stage 3 toolchain (node, python3, git, rg) already exists on disk!
+        val postNodeStatus = if (resetFirst) existingStatus else launcher.detectExistingRuntime()
+        if (!resetFirst && postNodeStatus.hasStage3Toolchain) {
+            publish(
+                SetupProgress(
+                    stageIndex = 3,
+                    stageTitle = "Stage 3 of 4 — Toolchain ready (0 MB download)",
+                    activeFile = "Existing python3, git, rg preserved",
+                    percent = 94,
+                    telemetryMode = TelemetryMode.DISK_INSTALL,
+                    stages = stages.toList()
+                )
+            )
+        } else {
         launcher.ensureResolvConf(forceWrite = true)
         launcher.removeStaleAptLocks()
         writeDpkgNoDocConfig(launcher.rootfsDir)
@@ -549,6 +602,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             )
             close()
             return@callbackFlow
+        }
         }
         markStage(3, StageStatus.DONE)
 
