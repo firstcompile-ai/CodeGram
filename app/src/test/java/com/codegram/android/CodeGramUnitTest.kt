@@ -3728,6 +3728,83 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("Building\\u2026"))
     }
 
+    @Test
+    fun liveThoughtPreview_parsingHeadingsHiddenAutoCollapseAndPersistence() {
+        // 1. Parse real thought_delta and thought_done NDJSON events
+        val deltaEv = com.codegram.android.pty.StdioAgentBridge.parseEventLine(
+            """{"type":"thought_delta","text":"**Checking Gradle error**\nReading log...","heading":"Checking Gradle error","elapsed_ms":1400,"timestamp_ms":1700000001400}"""
+        )
+        assertTrue(deltaEv is com.codegram.android.pty.AgentEvent.ThoughtDelta)
+        val td = deltaEv as com.codegram.android.pty.AgentEvent.ThoughtDelta
+        assertTrue(td.text.contains("Checking Gradle error"))
+        assertEquals("Checking Gradle error", td.heading)
+        assertEquals(1400L, td.elapsedMs)
+        assertEquals(1700000001400L, td.timestampMs)
+
+        val doneEv = com.codegram.android.pty.StdioAgentBridge.parseEventLine(
+            """{"type":"thought_done","duration_ms":2800,"timestamp_ms":1700000002800}"""
+        )
+        assertTrue(doneEv is com.codegram.android.pty.AgentEvent.ThoughtDone)
+        assertEquals(2800L, (doneEv as com.codegram.android.pty.AgentEvent.ThoughtDone).durationMs)
+
+        // 2. Real Markdown bold heading extraction (fallback to Thinking)
+        val logic = com.codegram.android.data.ThoughtDisplayLogic
+        assertEquals(
+            "Checking Gradle error",
+            logic.resolveHeaderLabel("First line\n**Checking Gradle error**\nDetails", "")
+        )
+        assertEquals("Thinking", logic.resolveHeaderLabel("Plain thought without heading", ""))
+
+        // 3. Zero thoughts emitted -> HIDDEN (never renders fake/empty box)
+        assertEquals(
+            com.codegram.android.data.ThoughtDisplayMode.HIDDEN,
+            logic.resolveMode(thoughtsText = "", answerContent = "", isStreaming = true)
+        )
+        assertEquals(
+            com.codegram.android.data.ThoughtDisplayMode.HIDDEN,
+            logic.resolveMode(thoughtsText = "   ", answerContent = "Hi!", isStreaming = false)
+        )
+
+        // 4. Live preview while streaming without answer -> auto-collapse when answer starts / finishes
+        assertEquals(
+            com.codegram.android.data.ThoughtDisplayMode.LIVE_PREVIEW,
+            logic.resolveMode(thoughtsText = "Analyzing...", answerContent = "", isStreaming = true)
+        )
+        assertEquals(
+            com.codegram.android.data.ThoughtDisplayMode.COLLAPSED,
+            logic.resolveMode(thoughtsText = "Analyzing...", answerContent = "Here is the fix:", isStreaming = true)
+        )
+        assertEquals(
+            com.codegram.android.data.ThoughtDisplayMode.COLLAPSED,
+            logic.resolveMode(thoughtsText = "Analyzing...", answerContent = "Done.", isStreaming = false)
+        )
+
+        assertEquals("2.8s", logic.formatLiveTimer(2_800L))
+        assertEquals("Thought for 3s", logic.formatThoughtToggleLabel(3_400L))
+        assertEquals("Thought for 1m 12s", logic.formatThoughtToggleLabel(72_000L))
+
+        // 5. SQLite columns & Python/UI wiring verification
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("put(\"thoughts_text\", msg.thoughtsText)"))
+        assertTrue(dbSrc.contains("put(\"thought_heading\", msg.currentThoughtHeading)"))
+        assertTrue(dbSrc.contains("put(\"thinking_duration_ms\", msg.thinkingDurationMs)"))
+
+        val acpSrc = (File("src/main/assets/runtime/agy_acp_client.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agy_acp_client.py")).readText()
+        assertTrue(acpSrc.contains("\"type\": \"thought_done\""))
+        assertTrue(acpSrc.contains("\"timestamp_ms\""))
+
+        val runnerSrc = (File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")).readText()
+        assertTrue(runnerSrc.contains("def _finalize_thought("))
+        assertTrue(runnerSrc.contains("\"type\": \"thought_done\""))
+
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("private fun LiveThoughtPreviewCard("))
+        assertTrue(chatSrc.contains("heightIn(max = 36.dp)"))
+        assertTrue(chatSrc.contains("Brush.verticalGradient("))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

@@ -759,10 +759,21 @@ class AgyAcpClient:
 
     def _finalize_active_thinking(self) -> None:
         tid = self._active_thinking_id
-        if not tid:
+        if not tid and not self._active_thinking_text:
             return
+        duration_ms = 0
+        if self._active_thinking_start > 0.0:
+            duration_ms = max(0, int((time.monotonic() - self._active_thinking_start) * 1000))
+        emitted_any = bool(self._active_thinking_text)
         self._active_thinking_id = None
         self._active_thinking_text = ""
+        self._active_thinking_start = 0.0
+        if emitted_any:
+            self.emit({
+                "type": "thought_done",
+                "duration_ms": duration_ms,
+                "timestamp_ms": int(time.time() * 1000),
+            })
 
     def _emit_thought_delta(self, raw_chunk: str, from_transcript: bool = False) -> None:
         if not raw_chunk:
@@ -792,6 +803,7 @@ class AgyAcpClient:
             "text": cleaned,
             "heading": self._active_thinking_heading,
             "elapsed_ms": elapsed_ms,
+            "timestamp_ms": int(time.time() * 1000),
         })
 
     def _emit_generated_image(self, local_path: str, alt: str = "", content_hash: str = "", source_path: str = "") -> None:
@@ -936,6 +948,7 @@ class AgyAcpClient:
             return
 
         if kind in ("tool_call", "tool_call_update"):
+            self._finalize_active_thinking()
             self._finalize_active_thinking()
             tid = str(update.get("toolCallId") or update.get("id") or "")
             if not tid:

@@ -8,6 +8,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -45,11 +46,14 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -61,6 +65,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -74,6 +79,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -120,6 +126,8 @@ import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.SmartScrollLogic
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TaskChecklistParser
+import com.codegram.android.data.ThoughtDisplayLogic
+import com.codegram.android.data.ThoughtDisplayMode
 import com.codegram.android.data.ToolStep
 import com.codegram.android.data.TurnActivityFormatter
 import com.codegram.android.data.UnifiedDiffParser
@@ -1816,6 +1824,273 @@ private fun UnifiedReasoningActivityCard(
 }
 
 @Composable
+private fun LiveThoughtPreviewCard(
+    message: ChatMessage,
+    mode: ThoughtDisplayMode,
+    onOpenTurnActivity: (List<ToolStep>) -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    var expanded by remember(message.id) { mutableStateOf(false) }
+    val isLive = mode == ThoughtDisplayMode.LIVE_PREVIEW
+
+    // Auto-collapse smoothly whenever answer text begins / turn completes
+    LaunchedEffect(mode) {
+        if (mode == ThoughtDisplayMode.COLLAPSED) {
+            expanded = false
+        }
+    }
+
+    val headerLabel = remember(message.thoughtsText, message.currentThoughtHeading) {
+        ThoughtDisplayLogic.resolveHeaderLabel(message.thoughtsText, message.currentThoughtHeading)
+    }
+    val realTools = remember(message.toolSteps) {
+        TurnActivityFormatter.realToolSteps(message.toolSteps)
+    }
+    val collapsedLabel = remember(message.thinkingDurationMs, realTools.size) {
+        val base = ThoughtDisplayLogic.formatThoughtToggleLabel(message.thinkingDurationMs)
+        if (realTools.isNotEmpty()) "$base · ${realTools.size} ${if (realTools.size == 1) "step" else "steps"}" else base
+    }
+
+    var liveElapsedMs by remember(message.id) { mutableLongStateOf(message.thinkingDurationMs.coerceAtLeast(0L)) }
+    LaunchedEffect(message.id, isLive) {
+        if (isLive) {
+            val origin = System.currentTimeMillis() - message.thinkingDurationMs.coerceAtLeast(0L)
+            while (true) {
+                liveElapsedMs = (System.currentTimeMillis() - origin).coerceAtLeast(0L)
+                kotlinx.coroutines.delay(100L)
+            }
+        } else {
+            liveElapsedMs = message.thinkingDurationMs.coerceAtLeast(0L)
+        }
+    }
+
+    val chevronAngle by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = tween(180),
+        label = "thoughtChevron"
+    )
+    val previewScroll = rememberScrollState()
+    LaunchedEffect(message.thoughtsText.length, isLive, expanded) {
+        if (isLive && !expanded) {
+            previewScroll.animateScrollTo(previewScroll.maxValue, tween(160))
+        }
+    }
+
+    val cardBg = if (c.isDark) Color(0xFF0E1320) else Color(0xFFF3F6FC)
+    val cardBorder = if (isLive) c.accent.copy(alpha = 0.42f) else c.border
+
+    AnimatedContent(
+        targetState = isLive,
+        transitionSpec = {
+            fadeIn(tween(200)) togetherWith fadeOut(tween(160))
+        },
+        label = "thoughtModeSwitch"
+    ) { liveMode ->
+        if (liveMode) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = cardBg,
+                border = BorderStroke(1.dp, cardBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { expanded = !expanded }
+            ) {
+                Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                    // Slim vertical accent bar on the left
+                    Box(
+                        modifier = Modifier
+                            .width(2.5.dp)
+                            .fillMaxHeight()
+                            .background(c.accent)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            LiveThoughtPulseSparkle(tint = c.accent)
+                            Text(
+                                text = headerLabel,
+                                color = c.textPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = ThoughtDisplayLogic.formatLiveTimer(liveElapsedMs),
+                                color = c.accent,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium
+                            )
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_chevron_right,
+                                contentDescription = if (expanded) "Collapse thought" else "Expand thought",
+                                size = 14.dp,
+                                tint = c.textMuted,
+                                modifier = Modifier.graphicsLayer { rotationZ = chevronAngle }
+                            )
+                        }
+
+                        if (!expanded) {
+                            // Sleek 2-line auto-scrolling live preview with subtle top fade
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 36.dp)
+                            ) {
+                                Text(
+                                    text = message.thoughtsText.trim(),
+                                    color = c.textMuted.copy(alpha = 0.88f),
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(previewScroll)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(10.dp)
+                                        .align(Alignment.TopCenter)
+                                        .background(
+                                            Brush.verticalGradient(
+                                                colors = listOf(cardBg, Color.Transparent)
+                                            )
+                                        )
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = expanded) {
+                            Text(
+                                text = message.thoughtsText.trim(),
+                                color = c.textMuted.copy(alpha = 0.92f),
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Auto-collapsed single-line toggle row once answer starts or turn completes
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 3.dp, horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_sparkle,
+                        contentDescription = null,
+                        size = 12.dp,
+                        tint = c.textMuted.copy(alpha = 0.82f)
+                    )
+                    Text(
+                        text = collapsedLabel,
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_chevron_right,
+                        contentDescription = if (expanded) "Hide thought" else "Show thought",
+                        size = 12.5.dp,
+                        tint = c.textMuted.copy(alpha = 0.7f),
+                        modifier = Modifier.graphicsLayer { rotationZ = chevronAngle }
+                    )
+                }
+
+                AnimatedVisibility(visible = expanded) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = cardBg,
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                            Box(
+                                modifier = Modifier
+                                    .width(2.5.dp)
+                                    .fillMaxHeight()
+                                    .background(c.accent.copy(alpha = 0.55f))
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = message.thoughtsText.trim(),
+                                    color = c.textMuted,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp
+                                )
+                                if (realTools.isNotEmpty()) {
+                                    Text(
+                                        text = "View ${realTools.size} tool ${if (realTools.size == 1) "step" else "steps"}",
+                                        color = c.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.clickable { onOpenTurnActivity(realTools) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveThoughtPulseSparkle(tint: Color) {
+    val infinite = rememberInfiniteTransition(label = "thoughtPulse")
+    val alpha by infinite.animateFloat(
+        initialValue = 0.5f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(720), RepeatMode.Reverse),
+        label = "tpAlpha"
+    )
+    val scale by infinite.animateFloat(
+        initialValue = 0.9f,
+        targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(tween(720), RepeatMode.Reverse),
+        label = "tpScale"
+    )
+    CodeGramSvgIcon(
+        resId = R.drawable.ic_sparkle,
+        contentDescription = null,
+        size = 13.5.dp,
+        tint = tint.copy(alpha = alpha),
+        modifier = Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+    )
+}
+
+@Composable
 private fun StreamingSparkleHeaderContent(label: String) {
     val c = CodeGramThemeTokens.colors
     val infinite = rememberInfiniteTransition(label = "compactThinking")
@@ -1876,6 +2151,9 @@ private fun AssistantTurnBlock(
     val showUnifiedCard = remember(message.thoughtsText, message.toolSteps, message.content, isStreaming) {
         ChatDisplayGuards.shouldShowUnifiedReasoningCard(message, isStreaming)
     }
+    val thoughtMode = remember(message.thoughtsText, message.content, isStreaming) {
+        ThoughtDisplayLogic.resolveMode(message.thoughtsText, message.content, isStreaming)
+    }
     val liveImageState = remember(message.toolSteps, message.attachments, message.currentThoughtHeading, message.content, userPrompt, isStreaming) {
         GeneratedImageExtractor.resolveLiveImageState(message, isStreaming, userPrompt)
     }
@@ -1913,8 +2191,15 @@ private fun AssistantTurnBlock(
             .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Minimal compact thinking indicator (no large card)
-        if (showUnifiedCard && !showImagePlaceholder) {
+        // Sleek 2-line live thought preview card (ONLY when CLI emits real thoughts)
+        if (thoughtMode != ThoughtDisplayMode.HIDDEN && !showImagePlaceholder) {
+            LiveThoughtPreviewCard(
+                message = message,
+                mode = thoughtMode,
+                onOpenTurnActivity = onOpenTurnActivity
+            )
+        } else if (showUnifiedCard && !showImagePlaceholder) {
+            // Minimal compact indicator when no thought text exists (e.g. tool-only or waiting)
             UnifiedReasoningActivityCard(
                 message = message,
                 isStreaming = isStreaming,

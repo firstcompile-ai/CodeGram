@@ -29,7 +29,12 @@ sealed interface AgentEvent {
     data class ThoughtDelta(
         val text: String,
         val heading: String = "",
-        val elapsedMs: Long = 0L
+        val elapsedMs: Long = 0L,
+        val timestampMs: Long = 0L
+    ) : AgentEvent
+    data class ThoughtDone(
+        val durationMs: Long = 0L,
+        val timestampMs: Long = 0L
     ) : AgentEvent
     data class ToolStart(
         val callId: String,
@@ -210,9 +215,14 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     if (raw.isEmpty()) null else AgentEvent.ThoughtDelta(
                         text = raw,
                         heading = obj.optString("heading", ""),
-                        elapsedMs = obj.optLong("elapsed_ms", 0L)
+                        elapsedMs = obj.optLong("elapsed_ms", 0L),
+                        timestampMs = obj.optLong("timestamp_ms", 0L)
                     )
                 }
+                "thought_done" -> AgentEvent.ThoughtDone(
+                    durationMs = obj.optLong("duration_ms", 0L),
+                    timestampMs = obj.optLong("timestamp_ms", 0L)
+                )
                 "tool_start" -> {
                     val cid = obj.optString("call_id", obj.optString("id"))
                     val tool = obj.optString("tool", "tool")

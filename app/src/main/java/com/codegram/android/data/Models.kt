@@ -815,6 +815,59 @@ object ThoughtHeadingParser {
     }
 }
 
+enum class ThoughtDisplayMode {
+    HIDDEN,
+    LIVE_PREVIEW,
+    COLLAPSED
+}
+
+/**
+ * Pure JVM-testable state machine for the 2-line live thought preview card.
+ * - Zero thoughts emitted by CLI -> [ThoughtDisplayMode.HIDDEN] (never renders fake/empty box).
+ * - Actively streaming thoughts before answer text starts -> [ThoughtDisplayMode.LIVE_PREVIEW].
+ * - First non-thought answer token starts OR turn finishes -> auto-collapses to [ThoughtDisplayMode.COLLAPSED].
+ */
+object ThoughtDisplayLogic {
+    fun resolveMode(
+        thoughtsText: String,
+        answerContent: String,
+        isStreaming: Boolean
+    ): ThoughtDisplayMode {
+        if (thoughtsText.isBlank()) return ThoughtDisplayMode.HIDDEN
+        return if (isStreaming && answerContent.isBlank()) {
+            ThoughtDisplayMode.LIVE_PREVIEW
+        } else {
+            ThoughtDisplayMode.COLLAPSED
+        }
+    }
+
+    fun resolveHeaderLabel(thoughtsText: String, currentHeading: String): String {
+        val explicit = currentHeading.trim()
+        if (explicit.isNotEmpty()) return explicit
+        return ThoughtHeadingParser.extractLatestHeading(thoughtsText).ifBlank { "Thinking" }
+    }
+
+    fun formatLiveTimer(durationMs: Long): String {
+        val ms = durationMs.coerceAtLeast(0L)
+        return if (ms >= 60_000L) {
+            "${ms / 60_000L}m ${(ms % 60_000L) / 1000L}s"
+        } else {
+            String.format(java.util.Locale.US, "%.1fs", ms / 1000.0)
+        }
+    }
+
+    fun formatThoughtToggleLabel(durationMs: Long): String {
+        val ms = durationMs.coerceAtLeast(0L)
+        if (ms < 500L) return if (ms > 0L) "Thought for <1s" else "Thought"
+        val totalSec = (ms / 1000L).coerceAtLeast(1L)
+        return if (totalSec >= 60L) {
+            "Thought for ${totalSec / 60L}m ${totalSec % 60L}s"
+        } else {
+            "Thought for ${totalSec}s"
+        }
+    }
+}
+
 object TurnActivityFormatter {
     fun realToolSteps(steps: List<ToolStep>): List<ToolStep> =
         steps.filterNot { it.kind == "thinking" || it.label.equals("Thinking", ignoreCase = true) }

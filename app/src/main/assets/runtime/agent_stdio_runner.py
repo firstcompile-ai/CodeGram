@@ -734,6 +734,7 @@ def _emit_thought_delta(text: str, usage_state: dict) -> None:
     started = usage_state.setdefault("thinking_started_at", time.monotonic())
     acc = usage_state.get("thoughts_acc", "") + cleaned
     usage_state["thoughts_acc"] = acc
+    usage_state["thought_active"] = True
     heading = _extract_thought_heading(acc) or usage_state.get("thought_heading", "")
     usage_state["thought_heading"] = heading
     emit({
@@ -741,6 +742,20 @@ def _emit_thought_delta(text: str, usage_state: dict) -> None:
         "text": cleaned,
         "heading": heading,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
+        "timestamp_ms": int(time.time() * 1000),
+    })
+
+
+def _finalize_thought(usage_state: dict) -> None:
+    if not usage_state.get("thought_active"):
+        return
+    started = usage_state.get("thinking_started_at", 0.0)
+    duration_ms = max(0, int((time.monotonic() - started) * 1000)) if started > 0.0 else 0
+    usage_state["thought_active"] = False
+    emit({
+        "type": "thought_done",
+        "duration_ms": duration_ms,
+        "timestamp_ms": int(time.time() * 1000),
     })
 
 
@@ -754,6 +769,7 @@ def _emit_token(txt: str, usage_state: dict) -> None:
         if before:
             cleaned_before = sanitize_output(before)
             if cleaned_before:
+                _finalize_thought(usage_state)
                 usage_state["output_chars"] += len(cleaned_before)
                 emit({"type": "token", "text": cleaned_before})
         thought_body = m.group(1)
@@ -764,6 +780,7 @@ def _emit_token(txt: str, usage_state: dict) -> None:
     if tail:
         cleaned = sanitize_output(tail)
         if cleaned:
+            _finalize_thought(usage_state)
             usage_state["output_chars"] += len(cleaned)
             emit({"type": "token", "text": cleaned})
 

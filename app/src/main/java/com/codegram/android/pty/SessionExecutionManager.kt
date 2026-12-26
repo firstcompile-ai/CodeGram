@@ -225,6 +225,12 @@ class SessionExecutionManager(
                             }
                             scheduleDebouncedPersist(handle)
                         }
+                        is AgentEvent.ThoughtDone -> {
+                            updateAssistant(handle) { msg ->
+                                msg.copy(thinkingDurationMs = maxOf(msg.thinkingDurationMs, event.durationMs))
+                            }
+                            flushAssistantNow(handle)
+                        }
                         is AgentEvent.ToolStart -> {
                             val step = ToolStep(
                                 id = event.callId,
