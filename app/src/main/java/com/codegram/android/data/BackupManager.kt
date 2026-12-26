@@ -101,7 +101,8 @@ object BackupManager {
         val convsArr = root.optJSONArray("conversations") ?: JSONArray()
         for (i in 0 until convsArr.length()) {
             val cObj = convsArr.optJSONObject(i) ?: continue
-            val convId = cObj.optString("id").ifBlank { continue }
+            val convId = cObj.optString("id")
+            if (convId.isBlank()) continue
             val conv = Conversation(
                 id = convId,
                 title = cObj.optString("title", "Imported chat"),
@@ -117,7 +118,8 @@ object BackupManager {
             val msgsArr = cObj.optJSONArray("messages") ?: JSONArray()
             for (j in 0 until msgsArr.length()) {
                 val mObj = msgsArr.optJSONObject(j) ?: continue
-                val msgId = mObj.optString("id").ifBlank { continue }
+                val msgId = mObj.optString("id")
+                if (msgId.isBlank()) continue
                 db.upsertMessage(
                     ChatMessage(
                         id = msgId,
@@ -137,7 +139,8 @@ object BackupManager {
         val rulesArr = root.optJSONArray("approval_rules") ?: JSONArray()
         for (i in 0 until rulesArr.length()) {
             val rObj = rulesArr.optJSONObject(i) ?: continue
-            val pattern = rObj.optString("pattern").ifBlank { continue }
+            val pattern = rObj.optString("pattern")
+            if (pattern.isBlank()) continue
             if (pattern !in existingRules) {
                 db.addApprovalRule(pattern, rObj.optString("scope", "session"))
                 ruleCount++
