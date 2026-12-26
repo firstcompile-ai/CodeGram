@@ -15,6 +15,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
@@ -343,10 +344,29 @@ class MainActivity : FragmentActivity() {
         super.onDestroy()
     }
 
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        val shouldNav = incoming.getBooleanExtra(
+            ForegroundRuntimeService.EXTRA_NAVIGATE_DOWNLOAD_SCREEN,
+            false
+        )
+        if (shouldNav) {
+            val target = incoming.getStringExtra(ForegroundRuntimeService.EXTRA_DOWNLOAD_TARGET)
+            viewModel.handleNotificationDownloadIntent(target)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         promptBiometricUnlockIfNeeded()
+        handleIncomingIntent(intent)
 
         setContent {
             val state by viewModel.uiState.collectAsState()
@@ -389,6 +409,16 @@ class MainActivity : FragmentActivity() {
                     return@CodeGramTheme
                 }
 
+                // System Back from notification-opened live download screen returns cleanly to Chat
+                // without interrupting the running background download.
+                BackHandler(
+                    enabled = state.openedFromNotificationToDownload &&
+                        (state.currentScreen == AppScreen.ONBOARDING_BASE_SETUP ||
+                            state.currentScreen == AppScreen.ONBOARDING_AGENT_PICKER)
+                ) {
+                    viewModel.returnToChatFromDownloadScreen()
+                }
+
                 when (state.currentScreen) {
                     AppScreen.ONBOARDING_WELCOME -> {
                         WelcomeScreen(onGetStarted = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) })
@@ -404,7 +434,13 @@ class MainActivity : FragmentActivity() {
                             onResetAndRetry = { viewModel.startBaseLinuxSetup(resetFirst = true) },
                             onSoftRepair = { viewModel.runSoftRepair() },
                             onDownloadInBackground = { continueDownloadInBackgroundInApp() },
-                            onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_WELCOME) }
+                            onBack = {
+                                if (state.openedFromNotificationToDownload) {
+                                    viewModel.returnToChatFromDownloadScreen()
+                                } else {
+                                    viewModel.navigateTo(AppScreen.ONBOARDING_WELCOME)
+                                }
+                            }
                         )
                     }
 
@@ -417,7 +453,13 @@ class MainActivity : FragmentActivity() {
                             onSelectAgent = { viewModel.selectActiveAgent(it) },
                             onDownloadInBackground = { continueDownloadInBackgroundInApp() },
                             onContinue = { viewModel.continueFromAgentPicker() },
-                            onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) }
+                            onBack = {
+                                if (state.openedFromNotificationToDownload) {
+                                    viewModel.returnToChatFromDownloadScreen()
+                                } else {
+                                    viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP)
+                                }
+                            }
                         )
                     }
 

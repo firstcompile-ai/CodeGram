@@ -165,16 +165,29 @@ class CodeGramApp : Application() {
     fun isAnyDownloadRunning(): Boolean =
         _isBaseSetupRunning.value || _agentInstalls.value.values.any { it.running }
 
-    fun cancelActiveDownloadsAndCleanup() {
+    fun cancelActiveDownloadsAndCleanup(userInitiated: Boolean = false) {
         backgroundDownloadExplicitlyRequested = false
         baseSetupJob?.cancel()
         baseSetupJob = null
         agentInstallJobs.values.forEach { it.cancel() }
         agentInstallJobs.clear()
         _isBaseSetupRunning.value = false
+        _baseSetupProgress.value = SetupProgress(
+            error = if (userInitiated) "Download cancelled — tap Retry to start again." else null
+        )
+        _agentInstalls.update { map ->
+            map.mapValues { (_, p) ->
+                if (p.running) p.copy(running = false, statusLine = "Cancelled", error = "Download cancelled") else p
+            }
+        }
+        if (userInitiated) {
+            _runtimeToast.value = "Download cancelled"
+        }
         appScope.launch {
             prootLauncher.killOrphanPRootProcesses()
             prootLauncher.removeStaleAptLocks()
+            runCatching { File(prootLauncher.runtimeRoot, "rootfs_download.tar.gz").delete() }
+            runCatching { File(prootLauncher.runtimeRoot, "node_arm64.tar.xz").delete() }
         }
     }
 
@@ -191,6 +204,8 @@ class CodeGramApp : Application() {
             try {
                 baseLinuxInstaller.install(resetFirst = resetFirst).collect { progress ->
                     _baseSetupProgress.value = progress
+                    val stagePrefix = ForegroundRuntimeService.formatStagePrefix(progress.stageTitle)
+                    val notifTitle = "$stagePrefix · ${progress.percent}%"
                     val notifBody = when (progress.telemetryMode) {
                         TelemetryMode.HTTP_DOWNLOAD ->
                             "${formatMb(progress.downloadedBytes)} / ${formatMb(progress.totalBytes)} · ${formatSpeedMbPerSec(progress.bytesPerSec)}"
@@ -201,9 +216,11 @@ class CodeGramApp : Application() {
                     if (!progress.completed && progress.error == null) {
                         ForegroundRuntimeService.updateProgress(
                             context = this@CodeGramApp,
-                            title = progress.stageTitle,
+                            title = notifTitle,
                             body = notifBody,
-                            percent = progress.percent
+                            percent = progress.percent,
+                            downloadTarget = ForegroundRuntimeService.TARGET_BASE_SETUP,
+                            showCancelAction = true
                         )
                     }
                     if (progress.completed) {
@@ -213,7 +230,8 @@ class CodeGramApp : Application() {
                         ForegroundRuntimeService.postCompletion(
                             context = this@CodeGramApp,
                             title = "CodeGram setup complete",
-                            body = "CodeGram setup complete — Tap to continue"
+                            body = "CodeGram setup complete — Tap to continue",
+                            downloadTarget = ForegroundRuntimeService.TARGET_BASE_SETUP
                         )
                         ForegroundRuntimeService.releaseWakeLock(this@CodeGramApp)
                     } else if (progress.error != null) {
@@ -251,9 +269,11 @@ class CodeGramApp : Application() {
                     if (progress.running) {
                         ForegroundRuntimeService.updateProgress(
                             context = this@CodeGramApp,
-                            title = "Installing ${agentId.displayName}",
+                            title = "Installing ${agentId.displayName} · ${progress.percent}%",
                             body = progress.statusLine,
-                            percent = progress.percent
+                            percent = progress.percent,
+                            downloadTarget = ForegroundRuntimeService.TARGET_AGENT_SETUP,
+                            showCancelAction = true
                         )
                     } else if (progress.error == null && progress.percent == 100) {
                         val existing = database.listInstalledAgents()
@@ -273,7 +293,8 @@ class CodeGramApp : Application() {
                         ForegroundRuntimeService.postCompletion(
                             context = this@CodeGramApp,
                             title = "${agentId.displayName} ready",
-                            body = "CodeGram setup complete — Tap to continue"
+                            body = "CodeGram setup complete — Tap to continue",
+                            downloadTarget = ForegroundRuntimeService.TARGET_AGENT_SETUP
                         )
                         onInstalled()
                     } else if (progress.error != null) {

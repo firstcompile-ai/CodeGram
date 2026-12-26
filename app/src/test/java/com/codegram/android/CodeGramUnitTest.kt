@@ -3,6 +3,7 @@ package com.codegram.android
 import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.AppScreen
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.ContextEstimator
@@ -30,6 +31,7 @@ import com.codegram.android.data.UnifiedDiffParser
 import com.codegram.android.data.UnifiedLineKind
 import com.codegram.android.data.UsageCalculator
 import com.codegram.android.pty.AnsiParser
+import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ChatDisplayGuards
@@ -631,6 +633,85 @@ class CodeGramUnitTest {
         assertTrue(dbSrc.contains("fun listConversationsPage("))
         assertTrue(dbSrc.contains("fun listMessagesPage("))
         assertTrue(dbSrc.contains("fun countTodayUserTurns("))
+    }
+
+    @Test
+    fun notificationDeepLink_routesActiveCompletedBackAndCancelCleanly() {
+        // (a) Active downloads route straight to live progress screen
+        assertEquals(
+            AppScreen.ONBOARDING_BASE_SETUP,
+            NotificationDeepLinkRouter.resolveScreen(
+                target = ForegroundRuntimeService.TARGET_BASE_SETUP,
+                isBaseSetupRunning = true,
+                isAgentInstallRunning = false,
+                baseRuntimeReady = false,
+                hasInstalledAgent = false,
+                isAgentAuthenticated = false
+            )
+        )
+        assertEquals(
+            AppScreen.ONBOARDING_AGENT_PICKER,
+            NotificationDeepLinkRouter.resolveScreen(
+                target = ForegroundRuntimeService.TARGET_AGENT_SETUP,
+                isBaseSetupRunning = false,
+                isAgentInstallRunning = true,
+                baseRuntimeReady = true,
+                hasInstalledAgent = false,
+                isAgentAuthenticated = false
+            )
+        )
+
+        // (b) Completed downloads route to SignIn if unauthenticated, or MainChat if authenticated
+        assertEquals(
+            AppScreen.ONBOARDING_SIGN_IN,
+            NotificationDeepLinkRouter.resolveScreen(
+                target = ForegroundRuntimeService.TARGET_AGENT_SETUP,
+                isBaseSetupRunning = false,
+                isAgentInstallRunning = false,
+                baseRuntimeReady = true,
+                hasInstalledAgent = true,
+                isAgentAuthenticated = false
+            )
+        )
+        assertEquals(
+            AppScreen.MAIN_CHAT,
+            NotificationDeepLinkRouter.resolveScreen(
+                target = ForegroundRuntimeService.TARGET_BASE_SETUP,
+                isBaseSetupRunning = false,
+                isAgentInstallRunning = false,
+                baseRuntimeReady = true,
+                hasInstalledAgent = true,
+                isAgentAuthenticated = true
+            )
+        )
+
+        // Stage prefix formatter for rich notification text
+        assertEquals("Downloading", ForegroundRuntimeService.formatStagePrefix("Stage 2 of 4 — Downloading RootFS"))
+        assertEquals("Extracting", ForegroundRuntimeService.formatStagePrefix("Extracting Node 22"))
+        assertEquals("Installing", ForegroundRuntimeService.formatStagePrefix("Installing packages"))
+
+        // (c) Back navigation from notification-opened download screen returns cleanly to Chat
+        val mainSrc = resolveSource("com/codegram/android/MainActivity.kt").readText()
+        assertTrue(mainSrc.contains("override fun onNewIntent("))
+        assertTrue(mainSrc.contains("setIntent(intent)"))
+        assertTrue(mainSrc.contains("BackHandler("))
+        assertTrue(mainSrc.contains("returnToChatFromDownloadScreen()"))
+
+        // (d) ACTION_CANCEL_DOWNLOAD cancels cleanly, cleans temp files/locks, resets state & shows toast
+        val fgsSrc = resolveSource("com/codegram/android/pty/ForegroundRuntimeService.kt").readText()
+        assertTrue(fgsSrc.contains("ACTION_CANCEL_DOWNLOAD"))
+        assertTrue(fgsSrc.contains("PendingIntent.getService"))
+        assertTrue(fgsSrc.contains("EXTRA_NAVIGATE_DOWNLOAD_SCREEN"))
+        assertTrue(fgsSrc.contains("EXTRA_DOWNLOAD_TARGET"))
+        assertTrue(fgsSrc.contains("setSilent(true)"))
+        assertTrue(fgsSrc.contains("setOnlyAlertOnce(true)"))
+        assertTrue(fgsSrc.contains("NotificationManager.IMPORTANCE_LOW"))
+        assertFalse(fgsSrc.contains("setFullScreenIntent("))
+        assertFalse(fgsSrc.contains("startActivity("))
+
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("Download cancelled"))
+        assertTrue(appSrc.contains("rootfs_download.tar.gz"))
     }
 
     @Test

@@ -43,6 +43,18 @@ class ForegroundRuntimeService : Service() {
                 runCatching { stopSelf() }
                 return START_NOT_STICKY
             }
+            ACTION_CANCEL_DOWNLOAD -> {
+                val app = application as? com.codegram.android.CodeGramApp
+                app?.cancelActiveDownloadsAndCleanup(userInitiated = true)
+                releaseWakeLock()
+                runCatching {
+                    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    manager.cancel(NOTIFICATION_ID)
+                }
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { stopSelf() }
+                return START_NOT_STICKY
+            }
             ACTION_RELEASE_WAKELOCK -> {
                 releaseWakeLock()
                 return START_STICKY
@@ -131,8 +143,14 @@ class ForegroundRuntimeService : Service() {
 
         const val ACTION_START = "com.codegram.android.action.START_RUNTIME"
         const val ACTION_STOP = "com.codegram.android.action.STOP_RUNTIME"
+        const val ACTION_CANCEL_DOWNLOAD = "com.codegram.android.action.CANCEL_DOWNLOAD"
         const val ACTION_ACQUIRE_WAKELOCK = "com.codegram.android.action.ACQUIRE_WAKELOCK"
         const val ACTION_RELEASE_WAKELOCK = "com.codegram.android.action.RELEASE_WAKELOCK"
+
+        const val EXTRA_NAVIGATE_DOWNLOAD_SCREEN = "extra_navigate_download_screen"
+        const val EXTRA_DOWNLOAD_TARGET = "extra_download_target"
+        const val TARGET_BASE_SETUP = "base_setup"
+        const val TARGET_AGENT_SETUP = "agent_setup"
 
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_BODY = "extra_body"
@@ -167,16 +185,48 @@ class ForegroundRuntimeService : Service() {
             }
         }
 
-        private fun openAppPendingIntent(context: Context): PendingIntent {
+        private fun openAppPendingIntent(context: Context, downloadTarget: String? = null): PendingIntent {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (!downloadTarget.isNullOrBlank()) {
+                    putExtra(EXTRA_NAVIGATE_DOWNLOAD_SCREEN, true)
+                    putExtra(EXTRA_DOWNLOAD_TARGET, downloadTarget)
+                }
+            }
+            val requestCode = when (downloadTarget) {
+                TARGET_BASE_SETUP -> 101
+                TARGET_AGENT_SETUP -> 102
+                else -> 0
             }
             return PendingIntent.getActivity(
                 context,
-                0,
+                requestCode,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+        }
+
+        private fun cancelDownloadPendingIntent(context: Context): PendingIntent {
+            val cancelIntent = Intent(context, ForegroundRuntimeService::class.java).apply {
+                action = ACTION_CANCEL_DOWNLOAD
+            }
+            return PendingIntent.getService(
+                context,
+                201,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        fun formatStagePrefix(stageTitle: String): String {
+            val lower = stageTitle.lowercase()
+            return when {
+                lower.contains("download") -> "Downloading"
+                lower.contains("extract") -> "Extracting"
+                lower.contains("install") -> "Installing"
+                lower.contains("verif") -> "Verifying"
+                else -> "Setting up"
+            }
         }
 
         internal fun buildRuntimeNotificationBuilder(
@@ -184,7 +234,8 @@ class ForegroundRuntimeService : Service() {
             title: String,
             body: String,
             progressPercent: Int,
-            contentIntent: PendingIntent? = null
+            contentIntent: PendingIntent? = null,
+            cancelActionIntent: PendingIntent? = null
         ): NotificationCompat.Builder {
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_terminal)
@@ -199,6 +250,9 @@ class ForegroundRuntimeService : Service() {
             if (progressPercent in 0..100) {
                 builder.setProgress(100, progressPercent, progressPercent == 0)
             }
+            if (cancelActionIntent != null) {
+                builder.addAction(R.drawable.ic_close, "Cancel", cancelActionIntent)
+            }
             return builder
         }
 
@@ -206,14 +260,17 @@ class ForegroundRuntimeService : Service() {
             context: Context,
             title: String,
             body: String,
-            progressPercent: Int
+            progressPercent: Int,
+            downloadTarget: String? = null,
+            showCancelAction: Boolean = false
         ): Notification {
             return buildRuntimeNotificationBuilder(
                 context = context,
                 title = title,
                 body = body,
                 progressPercent = progressPercent,
-                contentIntent = openAppPendingIntent(context)
+                contentIntent = openAppPendingIntent(context, downloadTarget),
+                cancelActionIntent = if (showCancelAction) cancelDownloadPendingIntent(context) else null
             ).build()
         }
 
@@ -232,20 +289,39 @@ class ForegroundRuntimeService : Service() {
             }
         }
 
-        fun updateProgress(context: Context, title: String, body: String, percent: Int) {
+        fun updateProgress(
+            context: Context,
+            title: String,
+            body: String,
+            percent: Int,
+            downloadTarget: String? = null,
+            showCancelAction: Boolean = false
+        ) {
             ensureChannels(context)
             try {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 manager.notify(
                     NOTIFICATION_ID,
-                    buildRuntimeNotification(context, title, body, percent.coerceIn(0, 100))
+                    buildRuntimeNotification(
+                        context = context,
+                        title = title,
+                        body = body,
+                        progressPercent = percent.coerceIn(0, 100),
+                        downloadTarget = downloadTarget,
+                        showCancelAction = showCancelAction
+                    )
                 )
             } catch (_: Throwable) {
                 // Never throw from progress notification updates.
             }
         }
 
-        fun postCompletion(context: Context, title: String, body: String) {
+        fun postCompletion(
+            context: Context,
+            title: String,
+            body: String,
+            downloadTarget: String? = null
+        ) {
             ensureChannels(context)
             try {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -257,7 +333,7 @@ class ForegroundRuntimeService : Service() {
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                     .setAutoCancel(true)
                     .setOnlyAlertOnce(true)
-                    .setContentIntent(openAppPendingIntent(context))
+                    .setContentIntent(openAppPendingIntent(context, downloadTarget))
                     .build()
                 manager.notify(COMPLETION_NOTIFICATION_ID, notif)
                 manager.notify(

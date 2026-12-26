@@ -175,8 +175,36 @@ data class MainUiState(
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
     val isLoadingUsage: Boolean = false,
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
-    val isLoadingPlugins: Boolean = false
+    val isLoadingPlugins: Boolean = false,
+    // Notification deep-link state
+    val openedFromNotificationToDownload: Boolean = false
 )
+
+object NotificationDeepLinkRouter {
+    fun resolveScreen(
+        target: String?,
+        isBaseSetupRunning: Boolean,
+        isAgentInstallRunning: Boolean,
+        baseRuntimeReady: Boolean,
+        hasInstalledAgent: Boolean,
+        isAgentAuthenticated: Boolean
+    ): AppScreen {
+        // While download is actively running, route straight to its live progress screen.
+        if (target == ForegroundRuntimeService.TARGET_BASE_SETUP && isBaseSetupRunning) {
+            return AppScreen.ONBOARDING_BASE_SETUP
+        }
+        if (target == ForegroundRuntimeService.TARGET_AGENT_SETUP && isAgentInstallRunning) {
+            return AppScreen.ONBOARDING_AGENT_PICKER
+        }
+        // When download already completed (or no active match), route based on real readiness/auth.
+        return when {
+            !baseRuntimeReady -> AppScreen.ONBOARDING_BASE_SETUP
+            !hasInstalledAgent -> AppScreen.ONBOARDING_AGENT_PICKER
+            !isAgentAuthenticated -> AppScreen.ONBOARDING_SIGN_IN
+            else -> AppScreen.MAIN_CHAT
+        }
+    }
+}
 
 class CodeGramViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as CodeGramApp
@@ -187,6 +215,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     private var authPtySession: DirectPtySession? = null
     private var devicePollJob: Job? = null
+    private var pendingDeepLinkTarget: String? = null
+    private var hasPendingDeepLink: Boolean = false
     private val verifyMachine = VerifyButtonStateMachine()
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -399,6 +429,53 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             app.ensureAgentBridgeObserver()
+            if (hasPendingDeepLink) {
+                val target = pendingDeepLinkTarget
+                hasPendingDeepLink = false
+                pendingDeepLinkTarget = null
+                applyNotificationDeepLink(target)
+            }
+        }
+    }
+
+    fun handleNotificationDownloadIntent(target: String?) {
+        if (_uiState.value.isBootstrapping) {
+            hasPendingDeepLink = true
+            pendingDeepLinkTarget = target
+            return
+        }
+        applyNotificationDeepLink(target)
+    }
+
+    private fun applyNotificationDeepLink(target: String?) {
+        val s = _uiState.value
+        val activeAgent = s.installedAgents.firstOrNull { it.isActive } ?: s.installedAgents.firstOrNull()
+        val isAuthed = (activeAgent != null && activeAgent.authStatus != AuthStatus.SIGNED_OUT) || settings.onboardingComplete
+        val isAgentRunning = s.agentInstalls.values.any { it.running }
+        val destination = NotificationDeepLinkRouter.resolveScreen(
+            target = target,
+            isBaseSetupRunning = s.isBaseSetupRunning,
+            isAgentInstallRunning = isAgentRunning,
+            baseRuntimeReady = s.baseRuntimeReady,
+            hasInstalledAgent = s.installedAgents.isNotEmpty(),
+            isAgentAuthenticated = isAuthed
+        )
+        val isLiveDownloadDest = (destination == AppScreen.ONBOARDING_BASE_SETUP && s.isBaseSetupRunning) ||
+            (destination == AppScreen.ONBOARDING_AGENT_PICKER && isAgentRunning)
+        _uiState.update {
+            it.copy(
+                currentScreen = destination,
+                openedFromNotificationToDownload = isLiveDownloadDest
+            )
+        }
+    }
+
+    fun returnToChatFromDownloadScreen() {
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.MAIN_CHAT,
+                openedFromNotificationToDownload = false
+            )
         }
     }
 
