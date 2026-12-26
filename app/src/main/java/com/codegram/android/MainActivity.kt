@@ -637,16 +637,15 @@ class MainActivity : FragmentActivity() {
                                             }
                                         }
                                     )
+                                },
+                                pendingApprovalSlot = {
+                                    state.pendingApproval?.let { req ->
+                                        InlinePermissionCard(
+                                            request = req,
+                                            onSelectOption = { optId -> viewModel.respondToApproval(optId) }
+                                        )
+                                    }
                                 }
-                            )
-                        }
-
-                        state.pendingApproval?.let { req ->
-                            ApprovalDialog(
-                                request = req,
-                                onAllowOnce = { viewModel.respondToApproval("allow_once") },
-                                onAllowSession = { viewModel.respondToApproval("allow_session") },
-                                onDeny = { viewModel.respondToApproval("deny") }
                             )
                         }
 
@@ -886,6 +885,13 @@ class MainActivity : FragmentActivity() {
                             onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
                             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
                             onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
+                            onCopyAgentDiagnostics = {
+                                viewModel.copyAgentDiagnostics { text ->
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Agent Diagnostics", text))
+                                    viewModel.showToast("Agent diagnostics copied")
+                                }
+                            },
                             updateStatusLabel = when (updateState) {
                                 is UpdateState.Checking -> "Checking GitHub Releases..."
                                 is UpdateState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"

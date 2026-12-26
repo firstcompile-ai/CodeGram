@@ -27,6 +27,11 @@ import threading
 import time
 import uuid
 
+_RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _RUNNER_DIR not in sys.path:
+    sys.path.insert(0, _RUNNER_DIR)
+from agy_acp_client import AgyAcpClient
+
 OUTPUT_LOCK = threading.Lock()
 ACTIVE_PROCS: dict[str, subprocess.Popen] = {}
 ACTIVE_LOCK = threading.Lock()
@@ -34,6 +39,25 @@ APPROVAL_WAITERS: dict[str, queue.Queue] = {}
 APPROVAL_LOCK = threading.Lock()
 SESSION_ALLOWED: set[str] = set()
 HELP_FLAG_CACHE: dict[str, str] = {}
+AGY_ACP_CLIENT: AgyAcpClient | None = None
+AGY_ACP_LOCK = threading.Lock()
+
+
+def get_agy_acp_client() -> AgyAcpClient | None:
+    global AGY_ACP_CLIENT
+    with AGY_ACP_LOCK:
+        if AGY_ACP_CLIENT is not None:
+            return AGY_ACP_CLIENT
+        binary = resolve_binary(AgyAdapter.binary_candidates)
+        if not binary:
+            return None
+        AGY_ACP_CLIENT = AgyAcpClient(
+            binary=binary,
+            env_builder=build_agent_env,
+            emit_fn=emit,
+            mask_fn=mask_secrets,
+        )
+        return AGY_ACP_CLIENT
 
 SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"sk-ant-[A-Za-z0-9_\-]{12,}"), "[REDACTED]"),
@@ -1184,6 +1208,20 @@ def execute_chat(msg: dict) -> None:
         })
         return
 
+    if agent_id == "agy":
+        _execute_agy_acp_turn(
+            session_id=session_id,
+            workspace=workspace,
+            prompt=prompt,
+            raw_attachments=raw_attachments,
+            approval_policy=approval_policy,
+            model_id=model_id,
+            effort=effort,
+            cli_session_id=cli_session_id,
+            turn_id=turn_id,
+        )
+        return
+
     risky = is_risky_prompt_command(prompt)
     if risky and approval_policy == "ask":
         decision = request_approval(risky, workspace, session_id, approval_policy)
@@ -1306,6 +1344,96 @@ def execute_chat(msg: dict) -> None:
     })
 
 
+def _execute_agy_acp_turn(
+    session_id: str,
+    workspace: str,
+    prompt: str,
+    raw_attachments: list[dict],
+    approval_policy: str,
+    model_id: str,
+    effort: str,
+    cli_session_id: str,
+    turn_id: str,
+) -> None:
+    """Runs `agy` via long-lived `agy acp --stdio` (no --print, no --dangerously-skip-permissions, no system wrapper)."""
+    client = get_agy_acp_client()
+    if client is None:
+        emit({"type": "error", "message": "Agent binary 'agy' is not installed in the Linux runtime."})
+        return
+
+    shadow = ShadowGit(workspace)
+    base_ref = shadow.snapshot(turn_id)
+    verified_attachments, _ = prepare_attachments(raw_attachments, workspace)
+
+    outcome = client.run_turn(
+        conv_id=session_id,
+        workspace=workspace,
+        prompt_text=prompt,
+        attachments=verified_attachments,
+        approval_policy=approval_policy,
+        model_id=model_id,
+        effort=effort,
+        resume_cli_sid=cli_session_id,
+    )
+
+    if base_ref:
+        for diff in shadow.compute_diffs(base_ref):
+            emit({"type": "diff", **diff})
+
+    u = outcome.get("usage") or {}
+    reported = bool(u.get("reported", False))
+    reported_ctx = bool(u.get("reported_context", False))
+    inp_tok = int(u.get("input_tokens", 0)) if reported else 0
+    out_tok = int(u.get("output_tokens", 0)) if reported else 0
+    tot_tok = int(u.get("total_tokens", 0)) if reported else 0
+    # Honest context reporting: NEVER guess 128000 for agy when server does not report it.
+    ctx_pct = int(u.get("context_percent", -1)) if reported_ctx else -1
+    emit({
+        "type": "usage",
+        "agent_id": "agy",
+        "model_id": model_id or "default",
+        "input_tokens": inp_tok,
+        "output_tokens": out_tok,
+        "total_tokens": tot_tok,
+        "context_percent": ctx_pct,
+        "quota_label": "" if reported_ctx else "Not reported",
+        "estimated": not reported,
+    })
+
+    if not outcome.get("ok"):
+        if outcome.get("cancelled"):
+            emit({"type": "stopped", "session_id": session_id, "killed": True})
+            return
+        emit({"type": "error", "message": str(outcome.get("error") or "agy acp turn failed.")})
+        return
+
+    emit({
+        "type": "done",
+        "turn_id": turn_id,
+        "shadow_git_ref": base_ref or "",
+    })
+
+
+def handle_get_diagnostics(msg: dict) -> None:
+    req_id = str(msg.get("request_id", ""))
+    client = get_agy_acp_client()
+    if client is None:
+        emit({
+            "type": "diagnostics",
+            "request_id": req_id,
+            "text": "agy binary not found in PRoot runtime.",
+        })
+        return
+    if not client.is_alive():
+        client.ensure_started("/root/workspace")
+    diag = client.get_diagnostics()
+    emit({
+        "type": "diagnostics",
+        "request_id": req_id,
+        "text": mask_secrets(json.dumps(diag, indent=2, ensure_ascii=False)),
+    })
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(line_buffering=True, encoding="utf-8", errors="replace")
@@ -1333,16 +1461,27 @@ def main() -> int:
         elif mtype == "probe_mcp":
             t = threading.Thread(target=probe_mcp_server, args=(msg,), daemon=True)
             t.start()
+        elif mtype == "get_diagnostics":
+            t = threading.Thread(target=handle_get_diagnostics, args=(msg,), daemon=True)
+            t.start()
         elif mtype == "approval_decision":
             req_id = str(msg.get("request_id", ""))
             decision = str(msg.get("decision", "deny"))
-            with APPROVAL_LOCK:
-                waiter = APPROVAL_WAITERS.get(req_id)
-            if waiter:
-                waiter.put(decision)
+            if req_id.startswith("acp-"):
+                client = get_agy_acp_client()
+                if client:
+                    client.answer_permission(req_id, decision)
+            else:
+                with APPROVAL_LOCK:
+                    waiter = APPROVAL_WAITERS.get(req_id)
+                if waiter:
+                    waiter.put(decision)
         elif mtype == "stop":
             sid = str(msg.get("session_id", "default"))
             killed = kill_process_group(sid)
+            client = AGY_ACP_CLIENT
+            if client:
+                killed = client.cancel_active() or killed
             emit({"type": "stopped", "session_id": sid, "killed": killed})
         elif mtype == "undo":
             workspace = str(msg.get("workspace", "/root/workspace"))
@@ -1357,6 +1496,8 @@ def main() -> int:
                 sids = list(ACTIVE_PROCS.keys())
             for sid in sids:
                 kill_process_group(sid)
+            if AGY_ACP_CLIENT:
+                AGY_ACP_CLIENT.shutdown()
             break
     return 0
 

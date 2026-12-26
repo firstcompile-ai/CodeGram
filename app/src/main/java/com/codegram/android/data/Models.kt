@@ -697,11 +697,19 @@ data class ChatMessage(
     val changedFileCount: Int get() = diffs.size
 }
 
+data class ApprovalOption(
+    val optionId: String,
+    val name: String,
+    val kind: String
+)
+
 data class ApprovalRequest(
     val requestId: String,
     val command: String,
     val cwd: String,
-    val agentName: String
+    val agentName: String,
+    val toolName: String = "",
+    val options: List<ApprovalOption> = emptyList()
 )
 
 data class ApprovalRule(

@@ -117,6 +117,15 @@ class CodeGramApp : Application() {
     private val _mcpProbeStatus = MutableStateFlow<Pair<String, String>?>(null)
     val mcpProbeStatus: StateFlow<Pair<String, String>?> = _mcpProbeStatus.asStateFlow()
 
+    private val _agentDiagnostics = MutableStateFlow<Pair<String, String>?>(null)
+    val agentDiagnostics: StateFlow<Pair<String, String>?> = _agentDiagnostics.asStateFlow()
+
+    @Volatile
+    private var pendingPersistJob: Job? = null
+
+    @Volatile
+    private var lastTokenPersistMs: Long = 0L
+
     @Volatile
     private var turnReceivedUsageEvent: Boolean = false
 
@@ -370,7 +379,9 @@ class CodeGramApp : Application() {
                             requestId = event.requestId,
                             command = event.command,
                             cwd = event.cwd,
-                            agentName = currentCodingAgentId.displayName
+                            agentName = currentCodingAgentId.displayName,
+                            toolName = event.toolName,
+                            options = event.options
                         )
                         _pendingApproval.value = req
                         ForegroundRuntimeService.postApprovalNeeded(
@@ -378,6 +389,9 @@ class CodeGramApp : Application() {
                             agentName = req.agentName,
                             commandPreview = req.command
                         )
+                    }
+                    is AgentEvent.Diagnostics -> {
+                        _agentDiagnostics.value = event.requestId to event.text
                     }
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
                     is AgentEvent.SessionId -> {
@@ -404,7 +418,7 @@ class CodeGramApp : Application() {
                     }
                     is AgentEvent.Usage -> {
                         turnReceivedUsageEvent = true
-                        _liveContextPercent.value = event.contextPercent.coerceIn(0, 100)
+                        _liveContextPercent.value = if (event.contextPercent >= 0) event.contextPercent.coerceIn(0, 100) else 0
                         val cid = _activeConversationId.value.orEmpty()
                         runCatching {
                             database.recordAgentUsage(
@@ -414,7 +428,7 @@ class CodeGramApp : Application() {
                                 inputTokens = event.inputTokens,
                                 outputTokens = event.outputTokens,
                                 totalTokens = event.totalTokens,
-                                contextPercent = event.contextPercent,
+                                contextPercent = event.contextPercent.coerceAtLeast(0),
                                 quotaLabel = event.quotaLabel,
                                 isEstimated = event.estimated
                             )
@@ -535,12 +549,17 @@ class CodeGramApp : Application() {
                 body = convTitle,
                 percent = 0
             )
-            val systemPrompt = CodingAgentSystemPromptEngine.buildSystemPrompt(
-                agentId = agentId,
-                workspacePath = workspace,
-                activeBranch = "main",
-                hasAllFilesAccess = prootLauncher.hasAllFilesAccess()
-            )
+            // Stop adding the [Internal System Engine] wrapper every turn for agy ACP.
+            val systemPrompt = if (agentId == AgentId.AGY) {
+                ""
+            } else {
+                CodingAgentSystemPromptEngine.buildSystemPrompt(
+                    agentId = agentId,
+                    workspacePath = workspace,
+                    activeBranch = settings.activeBranch.ifBlank { "main" },
+                    hasAllFilesAccess = prootLauncher.hasAllFilesAccess()
+                )
+            }
             val resumeCliSessionId = if (existing?.agentId == agentId) existing.cliSessionId else ""
             stdioAgentBridge.sendChat(
                 sessionId = convId,
@@ -567,7 +586,18 @@ class CodeGramApp : Application() {
     fun stopActiveTurn() {
         val convId = _activeConversationId.value ?: return
         _isStopping.value = true
+        _pendingApproval.value?.let { req ->
+            stdioAgentBridge.sendApprovalDecision(req.requestId, "__cancelled__")
+            _pendingApproval.value = null
+        }
         stdioAgentBridge.stop(convId)
+    }
+
+    fun requestAgentDiagnostics(agentId: AgentId = AgentId.AGY): String {
+        ensureAgentBridgeObserver()
+        val reqId = "diag-${UUID.randomUUID().toString().take(8)}"
+        stdioAgentBridge.requestDiagnostics(reqId, agentId, buildAgentEnv())
+        return reqId
     }
 
     fun reconnectAgentStream() {
@@ -607,12 +637,38 @@ class CodeGramApp : Application() {
         val id = currentAssistantMsgId ?: return
         _activeMessages.update { list ->
             list.map { msg ->
-                if (msg.id == id) {
-                    val next = msg.copy(content = msg.content + text)
-                    database.upsertMessage(next)
-                    next
-                } else msg
+                if (msg.id == id) msg.copy(content = msg.content + text) else msg
             }
+        }
+        // Step 1.5 lag fix: throttle SQLite writes to ~500ms during streaming; final flush always runs.
+        scheduleDebouncedMessagePersist(id)
+    }
+
+    private fun scheduleDebouncedMessagePersist(msgId: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastTokenPersistMs >= 500L) {
+            lastTokenPersistMs = now
+            appScope.launch {
+                val snap = _activeMessages.value.firstOrNull { it.id == msgId }
+                if (snap != null) runCatching { database.upsertMessage(snap) }
+            }
+            return
+        }
+        if (pendingPersistJob?.isActive == true) return
+        pendingPersistJob = appScope.launch {
+            kotlinx.coroutines.delay(500L)
+            lastTokenPersistMs = System.currentTimeMillis()
+            val snap = _activeMessages.value.firstOrNull { it.id == msgId }
+            if (snap != null) runCatching { database.upsertMessage(snap) }
+        }
+    }
+
+    private fun flushAssistantMessageNow(msgId: String) {
+        pendingPersistJob?.cancel()
+        pendingPersistJob = null
+        val snap = _activeMessages.value.firstOrNull { it.id == msgId }
+        if (snap != null) {
+            runCatching { database.upsertMessage(snap) }
         }
     }
 
@@ -666,13 +722,15 @@ class CodeGramApp : Application() {
                             }
                         } else msg.toolSteps
                         val next = msg.copy(content = content, toolSteps = updatedSteps, shadowGitRef = shadowRef)
+                        pendingPersistJob?.cancel()
+                        pendingPersistJob = null
                         database.upsertMessage(next)
                         next
                     } else msg
                 }
             }
         }
-        if (!turnReceivedUsageEvent && !wasStopped) {
+        if (!turnReceivedUsageEvent && !wasStopped && currentCodingAgentId != AgentId.AGY) {
             val inpTok = (currentTurnPromptChars / 4).coerceAtLeast(1)
             val outTok = (finalAssistantChars / 4).coerceAtLeast(0)
             val totTok = inpTok + outTok

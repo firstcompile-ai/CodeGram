@@ -879,6 +879,81 @@ class CodeGramUnitTest {
     }
 
     @Test
+    fun step1_authVaultGeminiMigrationAcpEnginePermissionsAnd500msFlush() {
+        // 1. AuthVaultManager /root/.gemini safe migration (real temp directory behavioral test)
+        val tmpRoot = java.nio.file.Files.createTempDirectory("cg_vault_test_").toFile()
+        try {
+            val rootfs = File(tmpRoot, "rootfs")
+            val legacyCli = File(rootfs, "root/.gemini/antigravity-cli")
+            legacyCli.mkdirs()
+            val legacyAuth = File(legacyCli, "state.json").apply {
+                writeText("{\"account\":\"ok\"}")
+                setLastModified(1_000_000L)
+            }
+            val vaultDir = File(tmpRoot, "vault")
+            val vault = com.codegram.android.runtime.AuthVaultManager(vaultDir)
+            assertTrue(vault.guestMountTargets().contains("/root/.gemini"))
+
+            val res1 = vault.migrateLegacyGeminiDir(rootfs)
+            assertTrue(res1.verified)
+            assertEquals(1, res1.copiedFiles)
+            assertTrue(vault.hasExistingCredentials(AgentId.AGY))
+            assertTrue("Source must remain intact after verified copy", legacyAuth.exists())
+
+            // Newer vault file MUST NOT be overwritten by older legacy source
+            val vaultAuth = File(vaultDir, "gemini/antigravity-cli/state.json")
+            vaultAuth.writeText("{\"account\":\"newer\"}")
+            vaultAuth.setLastModified(9_000_000L)
+            val res2 = vault.migrateLegacyGeminiDir(rootfs)
+            assertTrue(res2.verified)
+            assertEquals(0, res2.copiedFiles)
+            assertEquals(1, res2.skippedFiles)
+            assertEquals("{\"account\":\"newer\"}", vaultAuth.readText())
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+
+        // 2. ACP client source contracts: real protocol, no --dangerously-skip-permissions, symlink guard
+        val acpSrc = (File("src/main/assets/runtime/agy_acp_client.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agy_acp_client.py")).readText()
+        assertTrue(acpSrc.contains("\"acp\", \"--stdio\""))
+        assertTrue(acpSrc.contains("session/request_permission"))
+        assertTrue(acpSrc.contains("session/load"))
+        assertTrue(acpSrc.contains("session/set_config_option"))
+        assertTrue(acpSrc.contains("session/cancel"))
+        assertTrue(acpSrc.contains("os.path.realpath"))
+        assertTrue(acpSrc.contains("os.path.commonpath"))
+        assertTrue(acpSrc.contains("promptCapabilities"))
+        assertFalse(
+            "ACP client must NEVER pass --dangerously-skip-permissions",
+            acpSrc.lines().filterNot { it.trimStart().startsWith("#") || it.trimStart().startsWith("NO ") }.joinToString("\n")
+                .contains("\"--dangerously-skip-permissions\"")
+        )
+
+        // 3. Runner routes agy through ACP (no system wrapper, no 128000 guess, no 5-keyword approval for agy)
+        val runnerSrc = (File("src/main/assets/runtime/agent_stdio_runner.py").takeIf { it.exists() }
+            ?: File("app/src/main/assets/runtime/agent_stdio_runner.py")).readText()
+        assertTrue(runnerSrc.contains("def _execute_agy_acp_turn("))
+        assertTrue(runnerSrc.contains("def handle_get_diagnostics("))
+        assertTrue(runnerSrc.contains("if agent_id == \"agy\":"))
+        assertTrue(runnerSrc.contains("Not reported"))
+
+        // 4. Kotlin app: no system wrapper for agy, 500ms debounced SQLite flush, inline permission card, diagnostics
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("if (agentId == AgentId.AGY) {"))
+        assertTrue(appSrc.contains("scheduleDebouncedMessagePersist"))
+        assertTrue(appSrc.contains(">= 500L"))
+        assertTrue(appSrc.contains("fun requestAgentDiagnostics("))
+
+        val approvalSrc = resolveSource("com/codegram/android/ui/chat/ApprovalDialog.kt").readText()
+        assertTrue(approvalSrc.contains("fun InlinePermissionCard("))
+        assertTrue(approvalSrc.contains("serverOpts.forEach"))
+
+        val settingsSrc = resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText()
+        assertTrue(settingsSrc.contains("Copy agent diagnostics"))
+    }
+
+    @Test
     fun phase3_taskChecklistTurnActivityUnifiedDiffScrollCompactAndSafeStop() {
         // Task Checklist parser
         val planMd = """

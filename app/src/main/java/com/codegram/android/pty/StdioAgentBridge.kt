@@ -3,6 +3,7 @@ package com.codegram.android.pty
 import com.codegram.android.agents.CodingAgentSystemPromptEngine
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentModelDiscoveryParser
+import com.codegram.android.data.ApprovalOption
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.FileDiff
@@ -26,7 +27,14 @@ sealed interface AgentEvent {
     data class Token(val text: String) : AgentEvent
     data class Step(val toolStep: ToolStep) : AgentEvent
     data class Diff(val diff: FileDiff) : AgentEvent
-    data class Approval(val requestId: String, val command: String, val cwd: String) : AgentEvent
+    data class Approval(
+        val requestId: String,
+        val command: String,
+        val cwd: String,
+        val toolName: String = "",
+        val options: List<ApprovalOption> = emptyList()
+    ) : AgentEvent
+    data class Diagnostics(val requestId: String, val text: String) : AgentEvent
     data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
     data class SessionId(val sessionId: String, val cliSessionId: String, val agentId: AgentId) : AgentEvent
     data class Stopped(val sessionId: String, val killed: Boolean) : AgentEvent
@@ -183,11 +191,39 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 )
             }
             "approval_request" -> {
+                val optsArr = obj.optJSONArray("options")
+                val parsedOpts = if (optsArr != null) {
+                    buildList {
+                        for (i in 0 until optsArr.length()) {
+                            val o = optsArr.optJSONObject(i) ?: continue
+                            val oid = o.optString("option_id")
+                            if (oid.isNotBlank()) {
+                                add(
+                                    ApprovalOption(
+                                        optionId = oid,
+                                        name = o.optString("name", oid),
+                                        kind = o.optString("kind", "")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } else emptyList()
                 _events.emit(
                     AgentEvent.Approval(
                         requestId = obj.optString("request_id"),
                         command = obj.optString("command"),
-                        cwd = obj.optString("cwd")
+                        cwd = obj.optString("cwd"),
+                        toolName = obj.optString("tool_name", ""),
+                        options = parsedOpts
+                    )
+                )
+            }
+            "diagnostics" -> {
+                _events.emit(
+                    AgentEvent.Diagnostics(
+                        requestId = obj.optString("request_id"),
+                        text = obj.optString("text", "")
                     )
                 )
             }
@@ -353,6 +389,16 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 .put("type", "approval_decision")
                 .put("request_id", requestId)
                 .put("decision", decision)
+        )
+    }
+
+    fun requestDiagnostics(requestId: String, agentId: AgentId = AgentId.AGY, extraEnv: Map<String, String> = emptyMap()) {
+        ensureStarted(extraEnv.toMutableMap().apply { put("PYTHONUNBUFFERED", "1") })
+        writeJson(
+            JSONObject()
+                .put("type", "get_diagnostics")
+                .put("request_id", requestId)
+                .put("agent_id", agentId.id)
         )
     }
 

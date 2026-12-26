@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""Long-lived JSON-RPC stdio client for Antigravity CLI (`agy acp --stdio`).
+
+Verified directly against live `agy 1.6.4`:
+  - initialize -> agentCapabilities (loadSession, promptCapabilities.image, sessionCapabilities)
+  - session/new -> sessionId, models, modes, configOptions (model, thought_level, mode)
+  - session/load -> resume prior sessionId if advertised
+  - session/set_config_option -> set model / thought_level / mode
+  - session/prompt -> text + native base64 image blocks (ZERO [Internal System Engine] wrapper)
+  - session/update -> agent_message_chunk, tool_call, tool_call_update, usage_update
+  - session/request_permission -> server-provided options (allow_once / reject_once)
+  - session/cancel -> cancel active turn cleanly
+
+NO --dangerously-skip-permissions flag is ever passed.
+NO silent fallback to --print if ACP fails to start or authenticate.
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import json
+import mimetypes
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
+from typing import Callable
+
+
+DELETE_TOOL_RE = re.compile(r"(delete|remove|unlink|rmdir|rm_file)", re.IGNORECASE)
+SAFE_EDIT_TOOLS = frozenset({
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "edit_file",
+    "sed_file",
+    "notebook_edit",
+})
+SAFE_READ_TOOLS = frozenset({
+    "read_file",
+    "view_file",
+    "list_dir",
+    "grep_search",
+    "find_by_name",
+})
+PATH_PARAM_KEYS = ("Path", "TargetFile", "file_path", "path", "DirectoryPath", "SearchPath", "AbsolutePath")
+
+
+def _extract_paths(params: dict) -> list[str]:
+    paths: list[str] = []
+    if not isinstance(params, dict):
+        return paths
+    for key in PATH_PARAM_KEYS:
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+    return paths
+
+
+def is_path_inside_workspace(target_path: str, workspace: str) -> bool:
+    """Strictly resolves symlinks and relative segments; returns False on traversal/escape."""
+    if not target_path or not workspace:
+        return False
+    try:
+        real_ws = os.path.realpath(workspace)
+        candidate = target_path if os.path.isabs(target_path) else os.path.join(real_ws, target_path)
+        real_target = os.path.realpath(candidate)
+        return os.path.commonpath([real_ws, real_target]) == real_ws
+    except Exception:
+        return False
+
+
+def pick_option_id(options: list[dict], want_allow: bool) -> str | None:
+    if not isinstance(options, list):
+        return None
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        kind = str(opt.get("kind", "")).lower()
+        oid = str(opt.get("optionId", ""))
+        if want_allow and (kind.startswith("allow") or oid.lower() == "allow"):
+            return oid
+        if not want_allow and (kind.startswith("reject") or kind.startswith("deny") or oid.lower() in ("deny", "reject")):
+            return oid
+    return None
+
+
+def decide_permission_policy(
+    tool_call: dict,
+    options: list[dict],
+    workspace: str,
+    approval_policy: str,
+) -> tuple[str, str | None]:
+    """Returns ('auto_allow' | 'ask', option_id_if_auto)."""
+    if approval_policy == "auto":
+        allow_id = pick_option_id(options, want_allow=True)
+        return ("auto_allow", allow_id) if allow_id else ("ask", None)
+
+    # ASK (Request review) mode:
+    # Auto-allow ONLY non-destructive reads/edits strictly inside active workspace (realpaths + symlinks).
+    # Always ASK for commands, deletes, and anything outside workspace.
+    kind = str(tool_call.get("kind", "")).lower()
+    name = str(tool_call.get("name", "")).lower()
+    args = tool_call.get("args") or tool_call.get("rawInput") or {}
+
+    if kind == "execute" or name in ("run_command", "command_status", "send_command_input", "bash", "shell"):
+        return ("ask", None)
+    if DELETE_TOOL_RE.search(name) or kind == "delete":
+        return ("ask", None)
+
+    is_safe_op = kind in ("edit", "read", "search") or name in SAFE_EDIT_TOOLS or name in SAFE_READ_TOOLS
+    if not is_safe_op:
+        return ("ask", None)
+
+    paths = _extract_paths(args if isinstance(args, dict) else {})
+    if not paths:
+        # Without explicit verifiable target paths, require user approval.
+        return ("ask", None)
+    if all(is_path_inside_workspace(p, workspace) for p in paths):
+        allow_id = pick_option_id(options, want_allow=True)
+        if allow_id:
+            return ("auto_allow", allow_id)
+    return ("ask", None)
+
+
+def format_permission_preview(tool_call: dict, workspace: str) -> str:
+    args = tool_call.get("args") or tool_call.get("rawInput") or {}
+    if isinstance(args, dict):
+        for k in ("CommandLine", "command", "Path", "TargetFile", "file_path"):
+            val = args.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    title = str(tool_call.get("title") or tool_call.get("name") or "Tool action").strip()
+    return title or f"Action in {workspace}"
+
+
+def _split_model_and_effort(model_id: str, fallback_effort: str) -> tuple[str, str]:
+    mid = (model_id or "").strip()
+    eff = (fallback_effort or "").strip().lower()
+    m = re.match(r"^(.+?)-(xhigh|high|medium|low)$", mid, re.IGNORECASE)
+    if m:
+        return m.group(1), m.group(2).lower()
+    if eff == "extra":
+        eff = "xhigh"
+    return mid, eff
+
+
+def build_image_block(path: str, mime_type: str = "") -> dict | None:
+    if not path or path.startswith("content://") or not os.path.isfile(path):
+        return None
+    size_b = os.path.getsize(path)
+    if size_b <= 0 or size_b > 12 * 1024 * 1024:
+        return None
+    mime = (mime_type or "").strip() or (mimetypes.guess_type(path)[0] or "image/jpeg")
+    with open(path, "rb") as fh:
+        encoded = base64.b64encode(fh.read()).decode("ascii")
+    return {"type": "image", "mimeType": mime, "data": encoded}
+
+
+class AgyAcpClient:
+    def __init__(
+        self,
+        binary: str,
+        env_builder: Callable[[], dict[str, str]],
+        emit_fn: Callable[[dict], None],
+        mask_fn: Callable[[str], str],
+    ) -> None:
+        self.binary = binary
+        self.env_builder = env_builder
+        self.emit = emit_fn
+        self.mask = mask_fn
+
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=80)
+
+        self._next_id = 1
+        self._pending_rpcs: dict[int, queue.Queue] = {}
+        self._pending_lock = threading.Lock()
+
+        self.init_result: dict | None = None
+        self.load_session = False
+        self.supports_image = False
+        self._sessions_by_conv: dict[str, str] = {}
+        self._session_configs: dict[str, dict] = {}
+        self._active_turn_lock = threading.Lock()
+        self._active_conv_id: str | None = None
+        self._active_acp_sid: str | None = None
+        self._active_policy: str = "ask"
+        self._active_workspace: str = "/root/workspace"
+        self._active_usage: dict = {}
+        self._active_denied_count = 0
+        self._active_permission_waiters: dict[str, queue.Queue] = {}
+        self._perm_lock = threading.Lock()
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def get_stderr_tail(self) -> str:
+        return self.mask("".join(self._stderr_tail)).strip()[-4000:]
+
+    def get_diagnostics(self) -> dict:
+        ver = ""
+        try:
+            res = subprocess.run(
+                [self.binary, "--version"],
+                env=self.env_builder(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=8,
+            )
+            ver = (res.stdout or "").strip()
+        except Exception as exc:
+            ver = f"error: {exc}"
+        return {
+            "agent_id": "agy",
+            "version": self.mask(ver),
+            "acp_alive": self.is_alive(),
+            "initialize": json.loads(self.mask(json.dumps(self.init_result))) if self.init_result else None,
+            "last_stderr": self.get_stderr_tail(),
+        }
+
+    def ensure_started(self, cwd: str) -> tuple[bool, str]:
+        with self._lock:
+            if self.is_alive() and self.init_result is not None:
+                return True, ""
+            self._shutdown_locked()
+            self._stderr_tail.clear()
+            try:
+                proc = subprocess.Popen(
+                    [self.binary, "acp", "--stdio"],
+                    cwd=cwd if os.path.isdir(cwd) else "/root/workspace",
+                    env=self.env_builder(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+            except Exception as exc:
+                return False, self.mask(f"Failed to launch agy acp --stdio: {exc}")
+
+            self._proc = proc
+            self._reader_thread = threading.Thread(target=self._read_stdout_loop, args=(proc,), daemon=True)
+            self._stderr_thread = threading.Thread(target=self._read_stderr_loop, args=(proc,), daemon=True)
+            self._reader_thread.start()
+            self._stderr_thread.start()
+
+        resp, err = self._rpc(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": False, "writeTextFile": False},
+                    "terminal": False,
+                },
+                "clientInfo": {"name": "codegram", "version": "1.0.1"},
+            },
+            timeout=25.0,
+        )
+        if err or not isinstance(resp, dict):
+            detail = err or "empty initialize response"
+            stderr = self.get_stderr_tail()
+            msg = f"agy acp initialize failed: {detail}"
+            if stderr:
+                msg += f"\n{stderr}"
+            return False, self.mask(msg)
+
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            return False, self.mask(f"agy acp initialize returned unexpected payload: {resp}")
+
+        self.init_result = result
+        caps = result.get("agentCapabilities") or {}
+        if isinstance(caps, dict):
+            self.load_session = bool(caps.get("loadSession") or caps.get("load_session"))
+            pcaps = caps.get("promptCapabilities") or {}
+            if isinstance(pcaps, dict):
+                self.supports_image = bool(pcaps.get("image"))
+        return True, ""
+
+    def _send(self, payload: dict) -> bool:
+        proc = self._proc
+        if not proc or proc.poll() is not None or not proc.stdin:
+            return False
+        line = json.dumps(payload, ensure_ascii=False)
+        with self._write_lock:
+            try:
+                proc.stdin.write(line + "\n")
+                proc.stdin.flush()
+                return True
+            except OSError:
+                return False
+
+    def _rpc(self, method: str, params: dict, timeout: float = 120.0) -> tuple[dict | None, str]:
+        with self._pending_lock:
+            rid = self._next_id
+            self._next_id += 1
+            q: queue.Queue = queue.Queue()
+            self._pending_rpcs[rid] = q
+
+        if not self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}):
+            with self._pending_lock:
+                self._pending_rpcs.pop(rid, None)
+            return None, f"ACP stdin closed before sending {method}"
+
+        try:
+            resp = q.get(timeout=timeout)
+        except queue.Empty:
+            with self._pending_lock:
+                self._pending_rpcs.pop(rid, None)
+            return None, f"ACP request '{method}' timed out after {int(timeout)}s"
+
+        if resp is None:
+            return None, f"agy acp process exited during '{method}'"
+        if "error" in resp and resp["error"]:
+            err_obj = resp["error"]
+            if isinstance(err_obj, dict):
+                return resp, str(err_obj.get("message") or json.dumps(err_obj))
+            return resp, str(err_obj)
+        return resp, ""
+
+    def _read_stderr_loop(self, proc: subprocess.Popen) -> None:
+        if not proc.stderr:
+            return
+        for line in proc.stderr:
+            self._stderr_tail.append(self.mask(line))
+
+    def _read_stdout_loop(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stdout:
+                for raw in proc.stdout:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        self._stderr_tail.append(self.mask(line + "\n"))
+                        continue
+                    self._dispatch_incoming(obj)
+        finally:
+            # Unblock all waiting RPCs & permission prompts if the ACP process dies.
+            with self._pending_lock:
+                for q in self._pending_rpcs.values():
+                    q.put(None)
+                self._pending_rpcs.clear()
+            with self._perm_lock:
+                for q in self._active_permission_waiters.values():
+                    q.put("__cancelled__")
+                self._active_permission_waiters.clear()
+
+    def _dispatch_incoming(self, obj: dict) -> None:
+        method = obj.get("method")
+        if method == "session/update":
+            self._handle_session_update(obj.get("params") or {})
+            return
+        if method == "session/request_permission":
+            threading.Thread(
+                target=self._handle_permission_request,
+                args=(obj.get("id"), obj.get("params") or {}),
+                daemon=True,
+            ).start()
+            return
+        # RPC response
+        if "id" in obj and ("result" in obj or "error" in obj):
+            rid = obj.get("id")
+            with self._pending_lock:
+                q = self._pending_rpcs.pop(rid, None)
+            if q:
+                q.put(obj)
+
+    def _handle_session_update(self, params: dict) -> None:
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        kind = update.get("sessionUpdate", "")
+        if kind == "agent_message_chunk":
+            content = update.get("content") or {}
+            text = content.get("text") if isinstance(content, dict) else ""
+            if isinstance(text, str) and text:
+                cleaned = self.mask(text)
+                self._active_usage["output_chars"] = self._active_usage.get("output_chars", 0) + len(cleaned)
+                self.emit({"type": "token", "text": cleaned})
+            return
+
+        if kind in ("tool_call", "tool_call_update"):
+            tid = str(update.get("toolCallId") or update.get("id") or "")
+            name = str(update.get("name") or "")
+            title = str(update.get("title") or name or "Tool").strip()
+            status_raw = str(update.get("status") or "").lower()
+            status = when_status(status_raw)
+            raw_out = update.get("rawOutput")
+            exit_code = None
+            if isinstance(raw_out, dict) and "exit_code" in raw_out:
+                exit_code = raw_out.get("exit_code")
+            label = f"{name}: {title}" if name and name.lower() not in title.lower() else title
+            self.emit({
+                "type": "tool_step",
+                "id": tid or title[:32],
+                "label": self.mask(label[:96]),
+                "status": status,
+                "exit_code": exit_code,
+            })
+            return
+
+        if kind == "usage_update":
+            used = update.get("used")
+            size = update.get("size")
+            if isinstance(used, (int, float)) and isinstance(size, (int, float)) and size > 0:
+                self._active_usage["reported_context"] = True
+                self._active_usage["context_percent"] = min(100, max(0, int((used / size) * 100)))
+                self._active_usage["context_window"] = int(size)
+            meta_agy = ((update.get("_meta") or {}).get("antigravity") or {})
+            tu = meta_agy.get("turnUsage")
+            if isinstance(tu, dict):
+                self._record_turn_usage(tu)
+
+    def _record_turn_usage(self, tu: dict) -> None:
+        inp = int(tu.get("inputTokens") or tu.get("input_tokens") or 0)
+        out = int(tu.get("outputTokens") or tu.get("output_tokens") or 0)
+        tot = int(tu.get("totalTokens") or tu.get("total_tokens") or (inp + out))
+        if tot > 0:
+            self._active_usage["reported"] = True
+            self._active_usage["input_tokens"] = inp
+            self._active_usage["output_tokens"] = out
+            self._active_usage["total_tokens"] = tot
+
+    def _handle_permission_request(self, rpc_id, params: dict) -> None:
+        tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        options = params.get("options") if isinstance(params.get("options"), list) else []
+        workspace = self._active_workspace
+        decision_mode, auto_opt_id = decide_permission_policy(
+            tool_call, options, workspace, self._active_policy
+        )
+        if decision_mode == "auto_allow" and auto_opt_id:
+            self._send({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"outcome": {"outcome": "selected", "optionId": auto_opt_id}},
+            })
+            return
+
+        req_id = f"acp-{rpc_id}"
+        q: queue.Queue = queue.Queue()
+        with self._perm_lock:
+            self._active_permission_waiters[req_id] = q
+
+        preview = self.mask(format_permission_preview(tool_call, workspace))
+        self.emit({
+            "type": "approval_request",
+            "request_id": req_id,
+            "command": preview,
+            "cwd": workspace,
+            "tool_name": str(tool_call.get("name") or ""),
+            "options": [
+                {
+                    "option_id": str(o.get("optionId", "")),
+                    "name": str(o.get("name", "")),
+                    "kind": str(o.get("kind", "")),
+                }
+                for o in options if isinstance(o, dict)
+            ],
+        })
+
+        try:
+            answer = q.get(timeout=300)
+        except queue.Empty:
+            answer = "__cancelled__"
+        finally:
+            with self._perm_lock:
+                self._active_permission_waiters.pop(req_id, None)
+
+        if answer == "__cancelled__" or not answer:
+            self._active_denied_count += 1
+            self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "cancelled"}}})
+            return
+
+        # Support direct optionId OR legacy "allow_once"/"allow_session"/"deny".
+        chosen: str | None = None
+        valid_ids = {str(o.get("optionId", "")) for o in options if isinstance(o, dict)}
+        if answer in valid_ids:
+            chosen = answer
+        elif answer in ("allow_once", "allow_session", "allow"):
+            chosen = pick_option_id(options, want_allow=True)
+        elif answer in ("deny", "reject"):
+            chosen = pick_option_id(options, want_allow=False)
+
+        if not chosen:
+            self._active_denied_count += 1
+            self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "cancelled"}}})
+            return
+
+        chosen_kind = next(
+            (str(o.get("kind", "")).lower() for o in options if isinstance(o, dict) and str(o.get("optionId", "")) == chosen),
+            "",
+        )
+        if chosen_kind.startswith("reject") or chosen_kind.startswith("deny") or chosen.lower() in ("deny", "reject"):
+            self._active_denied_count += 1
+
+        self._send({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
+        })
+
+    def answer_permission(self, request_id: str, decision: str) -> bool:
+        with self._perm_lock:
+            q = self._active_permission_waiters.get(request_id)
+        if q:
+            q.put(decision)
+            return True
+        return False
+
+    def cancel_active(self) -> bool:
+        with self._perm_lock:
+            for q in self._active_permission_waiters.values():
+                q.put("__cancelled__")
+        sid = self._active_acp_sid
+        if sid and self.is_alive():
+            self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+            return True
+        return False
+
+    def _ensure_session(self, conv_id: str, workspace: str, resume_cli_sid: str) -> tuple[str | None, str]:
+        existing = self._sessions_by_conv.get(conv_id)
+        if existing:
+            return existing, ""
+        # Try session/load if advertised and caller supplied a prior CLI session ID
+        if resume_cli_sid and self.load_session:
+            resp, err = self._rpc(
+                "session/load",
+                {"sessionId": resume_cli_sid, "cwd": workspace, "mcpServers": []},
+                timeout=30.0,
+            )
+            if not err and isinstance(resp, dict) and isinstance(resp.get("result"), dict):
+                self._sessions_by_conv[conv_id] = resume_cli_sid
+                self._session_configs[resume_cli_sid] = resp["result"].get("configOptions") or []
+                return resume_cli_sid, ""
+
+        resp, err = self._rpc(
+            "session/new",
+            {"cwd": workspace, "mcpServers": []},
+            timeout=30.0,
+        )
+        if err or not isinstance(resp, dict) or not isinstance(resp.get("result"), dict):
+            stderr = self.get_stderr_tail()
+            msg = f"agy acp session/new failed: {err or resp}"
+            if stderr:
+                msg += f"\n{stderr}"
+            return None, self.mask(msg)
+
+        result = resp["result"]
+        sid = str(result.get("sessionId") or "").strip()
+        if not sid:
+            return None, "agy acp session/new returned no sessionId"
+        self._sessions_by_conv[conv_id] = sid
+        self._session_configs[sid] = result.get("configOptions") or []
+        self.emit({
+            "type": "session_id",
+            "session_id": conv_id,
+            "agent_id": "agy",
+            "cli_session_id": sid,
+        })
+        return sid, ""
+
+    def _apply_config(self, acp_sid: str, model_id: str, effort: str) -> None:
+        configs = self._session_configs.get(acp_sid) or []
+        if not isinstance(configs, list):
+            return
+        base_model, eff_val = _split_model_and_effort(model_id, effort)
+        for cfg in configs:
+            if not isinstance(cfg, dict):
+                continue
+            cid = str(cfg.get("id") or "")
+            current = str(cfg.get("currentValue") or "")
+            opts = cfg.get("options") or []
+            valid_vals = {str(o.get("value")) for o in opts if isinstance(o, dict)}
+            if cid == "model" and base_model and base_model != "default" and base_model in valid_vals and base_model != current:
+                self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "model", "value": base_model}, timeout=15.0)
+            elif cid == "thought_level" and eff_val and eff_val in valid_vals and eff_val != current:
+                self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "thought_level", "value": eff_val}, timeout=15.0)
+
+    def run_turn(
+        self,
+        conv_id: str,
+        workspace: str,
+        prompt_text: str,
+        attachments: list[dict],
+        approval_policy: str,
+        model_id: str,
+        effort: str,
+        resume_cli_sid: str,
+    ) -> dict:
+        with self._active_turn_lock:
+            ok, err = self.ensure_started(workspace)
+            if not ok:
+                return {"ok": False, "error": err, "usage": {}}
+
+            acp_sid, serr = self._ensure_session(conv_id, workspace, resume_cli_sid)
+            if not acp_sid:
+                return {"ok": False, "error": serr, "usage": {}}
+
+            self._apply_config(acp_sid, model_id, effort)
+
+            self._active_conv_id = conv_id
+            self._active_acp_sid = acp_sid
+            self._active_policy = approval_policy
+            self._active_workspace = workspace
+            self._active_denied_count = 0
+            self._active_usage = {
+                "reported": False,
+                "reported_context": False,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "output_chars": 0,
+                "context_percent": -1,
+                "context_window": 0,
+            }
+
+            blocks: list[dict] = []
+            text_for_cli = prompt_text
+            for att in attachments:
+                if not isinstance(att, dict):
+                    continue
+                gp = str(att.get("proot_path") or att.get("guest_path") or "").strip()
+                if not gp or gp.startswith("content://") or not os.path.isfile(gp):
+                    continue
+                if att.get("is_image") and self.supports_image:
+                    img_block = build_image_block(gp, str(att.get("mime_type", "")))
+                    if img_block:
+                        blocks.append(img_block)
+                        continue
+                # Non-image file or image fallback when server does not advertise image blocks
+                name = str(att.get("display_name") or os.path.basename(gp))
+                text_for_cli = f"[Attached file on disk: {gp} ({name})]\n{text_for_cli}"
+
+            blocks.append({"type": "text", "text": text_for_cli})
+
+            try:
+                resp, perr = self._rpc(
+                    "session/prompt",
+                    {"sessionId": acp_sid, "prompt": blocks},
+                    timeout=600.0,
+                )
+            finally:
+                self._active_conv_id = None
+                self._active_acp_sid = None
+
+            if perr or not isinstance(resp, dict):
+                stderr = self.get_stderr_tail()
+                msg = f"agy acp prompt failed: {perr or 'empty response'}"
+                if stderr:
+                    msg += f"\n{stderr}"
+                return {"ok": False, "error": self.mask(msg), "usage": dict(self._active_usage)}
+
+            result = resp.get("result") or {}
+            if isinstance(result, dict):
+                tu = result.get("usage")
+                if isinstance(tu, dict):
+                    self._record_turn_usage(tu)
+                stop_reason = str(result.get("stopReason") or "")
+            else:
+                stop_reason = ""
+
+            out_chars = self._active_usage.get("output_chars", 0)
+            if stop_reason == "cancelled":
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "error": "Turn cancelled (or permission denied) before response completed.",
+                    "usage": dict(self._active_usage),
+                }
+            if out_chars == 0:
+                if self._active_denied_count > 0:
+                    return {
+                        "ok": False,
+                        "error": "Permission denied — the command or action was not executed.",
+                        "usage": dict(self._active_usage),
+                    }
+                stderr = self.get_stderr_tail()
+                msg = "agy acp returned an empty response with no output."
+                if stderr:
+                    msg += f"\n{stderr}"
+                return {"ok": False, "error": self.mask(msg), "usage": dict(self._active_usage)}
+
+            return {"ok": True, "error": "", "usage": dict(self._active_usage)}
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._shutdown_locked()
+
+    def _shutdown_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self.init_result = None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def when_status(raw: str) -> str:
+    if raw in ("completed", "done", "succeeded"):
+        return "done"
+    if raw in ("failed", "error", "denied"):
+        return "error"
+    if raw in ("cancelled", "stopped"):
+        return "stopped"
+    return "running"

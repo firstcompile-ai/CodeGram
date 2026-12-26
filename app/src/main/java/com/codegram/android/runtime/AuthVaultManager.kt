@@ -13,25 +13,114 @@ import java.io.File
  *   /root/.antigravity
  *   /root/.agy
  *   /root/.claude
+ *   /root/.gemini
  *
  * Never bind-mounts /root/.local/share wholesale.
  */
-class AuthVaultManager(context: Context) {
-    val vaultRoot: File = File(context.applicationContext.filesDir, "agent_auth_vault")
+class AuthVaultManager(
+    val vaultRoot: File
+) {
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, "agent_auth_vault"))
 
     private val scopedMappings: List<Pair<String, String>> = listOf(
         "config" to "/root/.config",
         "local_state" to "/root/.local/state",
         "antigravity" to "/root/.antigravity",
         "agy" to "/root/.agy",
-        "claude" to "/root/.claude"
+        "claude" to "/root/.claude",
+        "gemini" to "/root/.gemini"
     )
+
+    @Volatile
+    private var geminiMigrated = false
 
     fun ensureDirectories() {
         if (!vaultRoot.exists()) vaultRoot.mkdirs()
         for ((localRel, _) in scopedMappings) {
             val dir = File(vaultRoot, localRel)
             if (!dir.exists()) dir.mkdirs()
+        }
+    }
+
+    /**
+     * Safely migrates existing rootfs `/root/.gemini` into the persistent Auth Vault BEFORE
+     * the first bind-mount.
+     *
+     * Safety invariants:
+     * - Never overwrites newer vault files with older/empty source files.
+     * - Never deletes source files before verifying every copied file exists with matching size.
+     * - Leaves source intact if any file fails to copy or verify.
+     */
+    fun migrateLegacyGeminiDir(rootfsDir: File): MigrationResult {
+        ensureDirectories()
+        val legacySrc = File(rootfsDir, "root/.gemini")
+        val vaultDest = File(vaultRoot, "gemini")
+        if (!legacySrc.exists() || !legacySrc.isDirectory) {
+            geminiMigrated = true
+            return MigrationResult(copiedFiles = 0, skippedFiles = 0, verified = true, note = "no legacy .gemini")
+        }
+        val sourceFiles = legacySrc.walkTopDown().filter { it.isFile }.toList()
+        if (sourceFiles.isEmpty()) {
+            geminiMigrated = true
+            return MigrationResult(copiedFiles = 0, skippedFiles = 0, verified = true, note = "legacy .gemini empty")
+        }
+
+        var copied = 0
+        var skipped = 0
+        for (srcFile in sourceFiles) {
+            val rel = srcFile.relativeTo(legacySrc).path
+            val dstFile = File(vaultDest, rel)
+            dstFile.parentFile?.mkdirs()
+            // Preserve newer or identical vault data — never clobber with older/empty data.
+            if (dstFile.exists() && dstFile.length() > 0L && dstFile.lastModified() >= srcFile.lastModified()) {
+                skipped++
+                continue
+            }
+            runCatching {
+                srcFile.inputStream().use { input ->
+                    dstFile.outputStream().use { output -> input.copyTo(output) }
+                }
+                dstFile.setLastModified(srcFile.lastModified())
+                copied++
+            }.onFailure {
+                return MigrationResult(
+                    copiedFiles = copied,
+                    skippedFiles = skipped,
+                    verified = false,
+                    note = "copy failed on $rel: ${it.message}"
+                )
+            }
+        }
+
+        // Verify every source file now exists in vault with non-zero/matching length before marking done.
+        for (srcFile in sourceFiles) {
+            val rel = srcFile.relativeTo(legacySrc).path
+            val dstFile = File(vaultDest, rel)
+            if (!dstFile.exists()) {
+                return MigrationResult(copied, skipped, verified = false, note = "verify missing $rel")
+            }
+            val dstNewer = dstFile.lastModified() > srcFile.lastModified()
+            if (!dstNewer && dstFile.length() != srcFile.length()) {
+                return MigrationResult(copied, skipped, verified = false, note = "verify size mismatch $rel")
+            }
+        }
+
+        geminiMigrated = true
+        return MigrationResult(
+            copiedFiles = copied,
+            skippedFiles = skipped,
+            verified = true,
+            note = "migrated $copied, preserved $skipped"
+        )
+    }
+
+    fun ensureLegacyGeminiMigratedOnce(rootfsDir: File) {
+        if (!geminiMigrated) {
+            synchronized(this) {
+                if (!geminiMigrated) {
+                    migrateLegacyGeminiDir(rootfsDir)
+                }
+            }
         }
     }
 
@@ -52,7 +141,14 @@ class AuthVaultManager(context: Context) {
     fun hasExistingCredentials(agentId: AgentId): Boolean {
         ensureDirectories()
         val dirsToCheck = when (agentId) {
-            AgentId.AGY -> listOf("antigravity", "agy", "config/antigravity", "config/agy")
+            AgentId.AGY -> listOf(
+                "gemini/antigravity-cli",
+                "gemini",
+                "antigravity",
+                "agy",
+                "config/antigravity",
+                "config/agy"
+            )
             AgentId.CLAUDE -> listOf("claude", "config/claude")
             AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode")
         }
@@ -64,7 +160,7 @@ class AuthVaultManager(context: Context) {
 
     fun clearAgentCredentials(agentId: AgentId) {
         val targets = when (agentId) {
-            AgentId.AGY -> listOf("antigravity", "agy", "config/antigravity", "config/agy")
+            AgentId.AGY -> listOf("gemini", "antigravity", "agy", "config/antigravity", "config/agy")
             AgentId.CLAUDE -> listOf("claude", "config/claude")
             AgentId.OPENCODE -> listOf("config/opencode", "local_state/opencode")
         }
@@ -76,6 +172,14 @@ class AuthVaultManager(context: Context) {
 
     fun clearAll() {
         vaultRoot.deleteRecursively()
+        geminiMigrated = false
         ensureDirectories()
     }
+
+    data class MigrationResult(
+        val copiedFiles: Int,
+        val skippedFiles: Int,
+        val verified: Boolean,
+        val note: String
+    )
 }

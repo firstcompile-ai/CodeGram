@@ -199,7 +199,7 @@ class PRootLauncher(private val context: Context) {
     fun ensureBridgeAssets() {
         val targetDir = File(rootfsDir, "opt/codegram")
         targetDir.mkdirs()
-        val assets = listOf("pty_shell.py", "agent_stdio_runner.py")
+        val assets = listOf("pty_shell.py", "agent_stdio_runner.py", "agy_acp_client.py")
         for (name in assets) {
             val outFile = File(targetDir, name)
             runCatching {
@@ -272,6 +272,7 @@ class PRootLauncher(private val context: Context) {
             "-b", "${tmpDir.absolutePath}:/dev/shm"
         )
         cmd.addAll(StoragePermissionHelper.storageBindMountArgs(hasAllFilesAccess()))
+        authVault.ensureLegacyGeminiMigratedOnce(rootfsDir)
         cmd.addAll(authVault.bindMountArgs())
         cmd += listOf("-w", guestCwd, "/usr/bin/env", "-i")
         cmd += listOf(

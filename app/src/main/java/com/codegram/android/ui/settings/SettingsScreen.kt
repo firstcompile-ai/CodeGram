@@ -78,6 +78,7 @@ fun SettingsScreen(
     onOpenSecurity: () -> Unit = {},
     updateStatusLabel: String = "Check for Updates",
     onCheckForUpdates: () -> Unit = {},
+    onCopyAgentDiagnostics: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -157,6 +158,13 @@ fun SettingsScreen(
                         title = "Background Battery Mode",
                         subtitle = if (isIgnoringBatteryOpt) "Unrestricted background allowed" else "Allow unrestricted background",
                         onClick = onRequestBatteryExemption
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_info,
+                        title = "Copy agent diagnostics",
+                        subtitle = "Redacted agy version, ACP initialize & stderr",
+                        onClick = onCopyAgentDiagnostics
                     )
                 }
 

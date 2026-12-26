@@ -1168,6 +1168,23 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun respondToApproval(decision: String) = app.respondToApproval(decision)
     fun undoMessageChanges(message: ChatMessage) = app.undoMessageChanges(message)
 
+    fun copyAgentDiagnostics(onReady: (String) -> Unit) {
+        val reqId = app.requestAgentDiagnostics(app.settings.activeAgentId)
+        viewModelScope.launch {
+            var waited = 0
+            while (waited < 40) {
+                val pair = app.agentDiagnostics.value
+                if (pair != null && pair.first == reqId) {
+                    onReady(pair.second)
+                    return@launch
+                }
+                kotlinx.coroutines.delay(150L)
+                waited++
+            }
+            onReady("Timed out waiting for agent diagnostics from PRoot runtime.")
+        }
+    }
+
     // --- Multi-Tab PTY Terminal ---
 
     fun openNewTerminalTab() = app.openNewTerminalTab()

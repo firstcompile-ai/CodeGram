@@ -174,7 +174,8 @@ fun ChatScreen(
     onDismissToast: () -> Unit,
     onSelectAgent: (AgentId) -> Unit = {},
     liveContextPercent: Int = 0,
-    workspaceSwitcherSlot: @Composable () -> Unit = {}
+    workspaceSwitcherSlot: @Composable () -> Unit = {},
+    pendingApprovalSlot: @Composable () -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
     val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
@@ -599,6 +600,9 @@ fun ChatScreen(
                         }
                     }
                 }
+
+                // Inline ACP permission card (survives screen changes, uses exact server options)
+                pendingApprovalSlot()
 
                 // Floating Project Pill directly above composer on the left
                 Row(
