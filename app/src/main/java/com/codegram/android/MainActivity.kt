@@ -813,8 +813,11 @@ class MainActivity : FragmentActivity() {
                                             isGitRepo = state.isCurrentProjectGitRepo,
                                             activeBranch = state.activeBranch,
                                             changedFilesCount = state.changedFilesCount,
+                                            hasGitHubRepo = state.githubRepoSlug.isNotBlank(),
+                                            liveBuildSnapshot = state.liveBuildSnapshot,
                                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                                             onOpenPreview = { viewModel.navigateTo(AppScreen.PREVIEW) },
+                                            onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
                                             onOpenGit = { viewModel.navigateTo(AppScreen.GIT) },
                                             onOpenFiles = { viewModel.navigateTo(AppScreen.FILES) }
                                         )
@@ -1029,6 +1032,39 @@ class MainActivity : FragmentActivity() {
                                 onSubmitAnswer = { opts, custom -> viewModel.submitInterviewAnswer(opts, custom) },
                                 onSkipAndBuildNow = { viewModel.skipInterviewAndBuildNow() },
                                 onDismiss = { viewModel.dismissInterview() }
+                            )
+                        }
+
+                        if (state.showBuildStatusSheet) {
+                            val snap = state.liveBuildSnapshot
+                            val artifactId = if (snap.runId > 0L) "${snap.repoSlug}:${snap.runId}" else ""
+                            val apkMeta = if (artifactId.isNotBlank()) {
+                                state.apkArtifacts[artifactId] ?: com.codegram.android.data.ApkArtifactMeta(
+                                    id = artifactId,
+                                    repoSlug = snap.repoSlug,
+                                    branch = snap.branch.ifBlank { "main" },
+                                    runId = snap.runId,
+                                    runNumber = snap.runNumber,
+                                    buildType = "debug",
+                                    fileName = com.codegram.android.data.GitHubCiAutomation.buildApkFileName(
+                                        snap.repoSlug,
+                                        "debug",
+                                        snap.runNumber
+                                    ),
+                                    htmlUrl = snap.htmlUrl
+                                )
+                            } else null
+                            com.codegram.android.ui.workspace.LiveBuildStatusSheet(
+                                snapshot = snap,
+                                isPolling = state.isPollingBuildStatus,
+                                apkMeta = apkMeta,
+                                apkDownloadPercent = if (artifactId.isNotBlank()) state.apkDownloadProgress[artifactId] else null,
+                                onRefresh = { viewModel.refreshBuildStatusOnce() },
+                                onFixWithAgy = { viewModel.fixFailedBuildWithAgy(it) },
+                                onDownloadApk = { viewModel.downloadApkArtifact(it) },
+                                onInstallApk = { installApkArtifact(it) },
+                                onOpenGitHubUrl = { openExternalUrl(it) },
+                                onDismiss = { viewModel.closeBuildStatusSheet() }
                             )
                         }
 

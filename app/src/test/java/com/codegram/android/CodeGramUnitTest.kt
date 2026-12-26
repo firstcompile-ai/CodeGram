@@ -4045,6 +4045,124 @@ class CodeGramUnitTest {
         assertTrue(readmeFile.readText().contains("Downloads/CodeGram/apks/"))
     }
 
+    @Test
+    fun githubLiveBuildMonitor_parsesRunsJobsStepsAndAutoFixes() = runBlocking {
+        val m = com.codegram.android.data.GitHubLiveBuildMonitor
+
+        // 1. Parse /actions/runs + /actions/runs/{id}/jobs JSON
+        val runJson = """
+            {"workflow_runs":[{"id":555001,"run_number":18,"name":"Android Debug Build","head_branch":"main","event":"push","created_at":"2026-12-26T15:00:00Z","status":"in_progress","conclusion":null,"head_sha":"abc123456","html_url":"https://github.com/owner/app/actions/runs/555001"}]}
+        """.trimIndent()
+        val parsedRun = m.parseLatestRunJson(runJson, "owner/app")
+        assertNotNull(parsedRun)
+        parsedRun!!
+        assertEquals(555001L, parsedRun.runId)
+        assertEquals(18, parsedRun.runNumber)
+        assertEquals("main", parsedRun.branch)
+        assertEquals(com.codegram.android.data.LiveBuildPhase.IN_PROGRESS, parsedRun.phase)
+
+        val jobsJson = """
+            {"jobs":[{"id":901,"name":"Build Signed Debug APK","status":"in_progress","conclusion":null,"steps":[
+              {"number":1,"name":"Checkout","status":"completed","conclusion":"success","started_at":"2026-12-26T15:00:00Z","completed_at":"2026-12-26T15:00:04Z"},
+              {"number":2,"name":"Gradle test","status":"in_progress","conclusion":null,"started_at":"2026-12-26T15:00:04Z","completed_at":null},
+              {"number":3,"name":"Upload APK","status":"queued","conclusion":null,"started_at":null,"completed_at":null},
+              {"number":4,"name":"Release","status":"completed","conclusion":"skipped","started_at":null,"completed_at":null},
+              {"number":5,"name":"Post Check","status":"completed","conclusion":"failure","started_at":"2026-12-26T15:00:05Z","completed_at":"2026-12-26T15:00:07Z"}
+            ]}]}
+        """.trimIndent()
+        val jobs = m.parseJobsAndStepsJson(jobsJson)
+        assertEquals(1, jobs.size)
+        val steps = jobs[0].steps
+        assertEquals(5, steps.size)
+        assertEquals(com.codegram.android.data.LiveStepStatus.SUCCESS, steps[0].status)
+        assertEquals(4L, steps[0].durationSec)
+        assertEquals(com.codegram.android.data.LiveStepStatus.IN_PROGRESS, steps[1].status)
+        assertEquals(com.codegram.android.data.LiveStepStatus.QUEUED, steps[2].status)
+        assertEquals(com.codegram.android.data.LiveStepStatus.SKIPPED, steps[3].status)
+        assertEquals(com.codegram.android.data.LiveStepStatus.FAILED, steps[4].status)
+
+        val fullSnap = parsedRun.copy(jobs = jobs)
+        assertEquals(5, fullSnap.totalSteps)
+        assertEquals(3, fullSnap.completedSteps)
+        assertEquals("Building · 3/5", fullSnap.chipLabel)
+        assertEquals("4s", m.formatStepDuration(4L))
+        assertEquals("1m 12s", m.formatStepDuration(72L))
+
+        // 2. 3-second polling constant + switch to newer run_id after fix push + clean stop
+        assertEquals(3_000L, m.POLL_INTERVAL_MS)
+        assertEquals(555002L, m.resolveActiveRunId(555001L, 555002L))
+
+        val queue = ArrayDeque(
+            listOf(
+                com.codegram.android.data.LiveBuildSnapshot(repoSlug = "owner/app", runId = 100L, runNumber = 1, status = "completed", conclusion = "failure"),
+                com.codegram.android.data.LiveBuildSnapshot(repoSlug = "owner/app", runId = 101L, runNumber = 2, status = "completed", conclusion = "success")
+            )
+        )
+        val updates = mutableListOf<Long>()
+        val fakeClient = object : com.codegram.android.data.LiveBuildApiClient {
+            override suspend fun fetchLatestRun(repoSlug: String) = queue.removeFirstOrNull()
+            override suspend fun fetchJobs(repoSlug: String, runId: Long) = listOf(
+                com.codegram.android.data.LiveBuildJob(
+                    id = runId + 10L,
+                    name = "Build",
+                    status = "completed",
+                    conclusion = if (runId == 100L) "failure" else "success",
+                    steps = listOf(
+                        com.codegram.android.data.LiveBuildStep(1, "Compile Kotlin", if (runId == 100L) com.codegram.android.data.LiveStepStatus.FAILED else com.codegram.android.data.LiveStepStatus.SUCCESS, "completed", if (runId == 100L) "failure" else "success")
+                    )
+                )
+            )
+            override suspend fun fetchFailedJobLog(repoSlug: String, jobId: Long) = "e: Unresolved reference foo"
+        }
+        val pollJob = m.startPollingLoop(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default),
+            client = fakeClient,
+            repoSlugProvider = { "owner/app" },
+            isAutoFixingProvider = { false },
+            shouldContinue = { snap -> snap != null && snap.runId == 100L },
+            pollIntervalMs = 5L,
+            onUpdate = { updates += it.runId }
+        )
+        pollJob.join()
+        assertEquals(listOf(100L, 101L), updates)
+
+        // 3. Auto-fix prompt carries failed job, failed step, and real error excerpt
+        val failedSnap = m.pollSnapshotOnce(
+            client = object : com.codegram.android.data.LiveBuildApiClient {
+                override suspend fun fetchLatestRun(repoSlug: String) =
+                    com.codegram.android.data.LiveBuildSnapshot(repoSlug = "owner/app", runId = 100L, runNumber = 1, branch = "main", status = "completed", conclusion = "failure", htmlUrl = "https://github.com/owner/app/actions/runs/100")
+                override suspend fun fetchJobs(repoSlug: String, runId: Long) = listOf(
+                    com.codegram.android.data.LiveBuildJob(
+                        id = 110L,
+                        name = "Build Debug",
+                        status = "completed",
+                        conclusion = "failure",
+                        steps = listOf(
+                            com.codegram.android.data.LiveBuildStep(1, "Compile Kotlin", com.codegram.android.data.LiveStepStatus.FAILED, "completed", "failure")
+                        )
+                    )
+                )
+                override suspend fun fetchFailedJobLog(repoSlug: String, jobId: Long) = "e: Unresolved reference foo"
+            },
+            repoSlug = "owner/app"
+        )
+        val fixPrompt = m.buildAutoFixPromptFromSnapshot(failedSnap)
+        assertTrue(fixPrompt.contains("Build Debug"))
+        assertTrue(fixPrompt.contains("Compile Kotlin"))
+        assertTrue(fixPrompt.contains("Unresolved reference foo"))
+
+        // UI replacement check: Preview ready chip replaced with Build Status chip
+        val stripSrc = resolveSource("com/codegram/android/ui/workspace/ContextualWorkspaceStrip.kt").readText()
+        assertFalse(stripSrc.contains("\"Preview ready\""))
+        assertTrue(stripSrc.contains("liveBuildSnapshot.chipLabel"))
+        assertTrue(stripSrc.contains("onOpenBuildStatus"))
+
+        val sheetSrc = resolveSource("com/codegram/android/ui/workspace/LiveBuildStatusSheet.kt").readText()
+        assertTrue(sheetSrc.contains("Refreshing every 3s"))
+        assertTrue(sheetSrc.contains("Fix with agy"))
+        assertTrue(sheetSrc.contains("Open on GitHub"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

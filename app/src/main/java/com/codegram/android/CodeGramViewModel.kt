@@ -180,6 +180,9 @@ data class MainUiState(
     val apkArtifacts: Map<String, com.codegram.android.data.ApkArtifactMeta> = emptyMap(),
     val apkDownloadProgress: Map<String, Int> = emptyMap(),
     val apkDownloadErrors: Map<String, String> = emptyMap(),
+    val showBuildStatusSheet: Boolean = false,
+    val liveBuildSnapshot: com.codegram.android.data.LiveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
+    val isPollingBuildStatus: Boolean = false,
     val showReviewChanges: Boolean = false,
     val reviewChangesSummary: UnifiedDiffSummary = UnifiedDiffSummary(emptyList(), 0, 0),
     val fullFileViewerPath: String? = null,
@@ -269,6 +272,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private var devicePollJob: Job? = null
     private var deviceCountdownJob: Job? = null
     private var liveQuotaFetchJob: Job? = null
+    private var liveBuildPollJob: Job? = null
     private var pendingDeepLinkTarget: String? = null
     private var hasPendingDeepLink: Boolean = false
     private val verifyMachine = VerifyButtonStateMachine()
@@ -650,6 +654,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.value = loaded
                 if (loaded.isGitHubAuthorized) {
                     syncAndRefreshGitHubSessionOnStartup()
+                }
+                if (loaded.githubRepoSlug.isNotBlank()) {
+                    startLiveBuildPolling()
                 }
             } else {
                 _uiState.value = MainUiState(
@@ -1840,6 +1847,91 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun downloadApkArtifact(meta: com.codegram.android.data.ApkArtifactMeta) {
         app.downloadApkArtifact(meta)
+    }
+
+    fun openBuildStatusSheet() {
+        _uiState.update { it.copy(showBuildStatusSheet = true) }
+        startLiveBuildPolling()
+    }
+
+    fun closeBuildStatusSheet() {
+        _uiState.update { it.copy(showBuildStatusSheet = false) }
+        if (!_uiState.value.liveBuildSnapshot.isActiveRun && !_uiState.value.liveBuildSnapshot.isAutoFixing) {
+            stopLiveBuildPolling()
+        }
+    }
+
+    fun refreshBuildStatusOnce() {
+        val slug = _uiState.value.githubRepoSlug
+        if (slug.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val client = com.codegram.android.data.GitHubLiveBuildMonitor.createRealClient { settings.githubToken }
+            val snap = runCatching {
+                com.codegram.android.data.GitHubLiveBuildMonitor.pollSnapshotOnce(
+                    client = client,
+                    repoSlug = slug,
+                    previousSnapshot = _uiState.value.liveBuildSnapshot,
+                    isAutoFixing = _uiState.value.isGenerating && _uiState.value.liveBuildSnapshot.isAutoFixing
+                )
+            }.getOrElse { err ->
+                _uiState.value.liveBuildSnapshot.copy(errorMessage = err.message ?: "Refresh failed")
+            }
+            _uiState.update { it.copy(liveBuildSnapshot = snap) }
+        }
+    }
+
+    fun fixFailedBuildWithAgy(snap: com.codegram.android.data.LiveBuildSnapshot) {
+        val prompt = com.codegram.android.data.GitHubLiveBuildMonitor.buildAutoFixPromptFromSnapshot(snap)
+        _uiState.update {
+            it.copy(
+                showBuildStatusSheet = false,
+                liveBuildSnapshot = it.liveBuildSnapshot.copy(isAutoFixing = true)
+            )
+        }
+        sendPrompt(prompt)
+        startLiveBuildPolling()
+    }
+
+    private fun startLiveBuildPolling() {
+        val slug = _uiState.value.githubRepoSlug
+        if (slug.isBlank()) return
+        liveBuildPollJob?.cancel()
+        _uiState.update { it.copy(isPollingBuildStatus = true) }
+        val client = com.codegram.android.data.GitHubLiveBuildMonitor.createRealClient { settings.githubToken }
+        liveBuildPollJob = com.codegram.android.data.GitHubLiveBuildMonitor.startPollingLoop(
+            scope = viewModelScope,
+            client = client,
+            repoSlugProvider = { _uiState.value.githubRepoSlug },
+            isAutoFixingProvider = {
+                _uiState.value.isGenerating && _uiState.value.liveBuildSnapshot.isAutoFixing
+            },
+            shouldContinue = { latest ->
+                _uiState.value.showBuildStatusSheet ||
+                    latest?.isActiveRun == true ||
+                    _uiState.value.liveBuildSnapshot.isAutoFixing
+            },
+            pollIntervalMs = com.codegram.android.data.GitHubLiveBuildMonitor.POLL_INTERVAL_MS,
+            onUpdate = { snap ->
+                _uiState.update { st ->
+                    val autoFixDone = st.liveBuildSnapshot.isAutoFixing &&
+                        snap.runId != st.liveBuildSnapshot.runId &&
+                        snap.runId > 0L
+                    st.copy(
+                        liveBuildSnapshot = if (autoFixDone) snap.copy(isAutoFixing = false) else snap
+                    )
+                }
+            }
+        ).also { job ->
+            job.invokeOnCompletion {
+                _uiState.update { it.copy(isPollingBuildStatus = false) }
+            }
+        }
+    }
+
+    private fun stopLiveBuildPolling() {
+        liveBuildPollJob?.cancel()
+        liveBuildPollJob = null
+        _uiState.update { it.copy(isPollingBuildStatus = false) }
     }
 
     fun downloadDeliverableFile(deliverable: com.codegram.android.data.DeliverableFile) {
