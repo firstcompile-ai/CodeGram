@@ -1,10 +1,11 @@
 package com.codegram.android.ui.settings
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -51,48 +53,77 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.data.AgentId
-import com.codegram.android.data.AuthStatus
+import com.codegram.android.data.AgyQuotaBucket
+import com.codegram.android.data.AgyQuotaParser
+import com.codegram.android.data.AgyQuotaSnapshot
+import com.codegram.android.data.AgyQuotaSource
 import com.codegram.android.data.LogoStyle
 import com.codegram.android.data.PluginToolItem
-import com.codegram.android.data.ProviderUsageStats
+import com.codegram.android.data.QuotaHealth
 import com.codegram.android.data.RealUsageMetrics
 import com.codegram.android.data.SmartErrorKind
 import com.codegram.android.data.SmartErrorState
 import com.codegram.android.data.ThemeMode
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
-import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.LocalCodeGramReduceMotion
 import com.codegram.android.ui.theme.SapphireSkeletonList
 import com.codegram.android.ui.theme.sapphireCardShimmer
 
 private val EmeraldRing = Color(0xFF10B981)
 private val AmberWarn = Color(0xFFF59E0B)
+private val RedLow = Color(0xFFEF4444)
+
+private fun QuotaHealth.toColor(): Color = when (this) {
+    QuotaHealth.HEALTHY -> EmeraldRing
+    QuotaHealth.MODERATE -> AmberWarn
+    QuotaHealth.LOW -> RedLow
+}
 
 /**
- * Real Antigravity CLI Usage Screen (ZERO fake 60% quotas).
- * Dedicated Antigravity CLI view plus a Shared Linux Runtime Storage card at the bottom.
+ * Minimal, 100% real-time Antigravity CLI (`agy`) Quota & Usage screen
+ * using the Hero Ring + Daily 5-Hour Bar layout.
  */
 @Composable
 fun UsageScreen(
     metrics: RealUsageMetrics,
+    agyQuota: AgyQuotaSnapshot?,
+    activeModelLabel: String,
     isLoading: Boolean,
     onRefresh: () -> Unit,
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    val activeProvider = metrics.providers.firstOrNull { it.agentId == AgentId.AGY }
-        ?: ProviderUsageStats(agentId = AgentId.AGY)
+    val agyStats = metrics.providers.firstOrNull { it.agentId == AgentId.AGY }
+    val contextPercent = agyStats?.contextPercent ?: metrics.contextPercent
+    val todayTurns = agyStats?.todayTurns ?: metrics.todayTurns
+    val inputTokens = agyStats?.inputTokens ?: 0L
+    val outputTokens = agyStats?.outputTokens ?: 0L
+
+    val hasQuotaData = agyQuota?.hasQuotaData == true
+    val source = agyQuota?.source
+    val (statusLabel, statusColor) = when {
+        isLoading && !hasQuotaData -> "Syncing" to c.accent
+        source == AgyQuotaSource.LIVE -> "Live CLI" to EmeraldRing
+        source == AgyQuotaSource.CACHED -> "Cached" to AmberWarn
+        source == AgyQuotaSource.SIGNED_OUT -> "Signed out" to RedLow
+        source == AgyQuotaSource.OFFLINE -> "Offline" to AmberWarn
+        source == AgyQuotaSource.ERROR -> "Unavailable" to RedLow
+        else -> "Syncing" to c.accent
+    }
 
     AmbientGlowBackground {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            // 1. Top Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -103,7 +134,25 @@ fun UsageScreen(
                 IconButton(onClick = onBack) {
                     CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
                 }
-                Text("Usage", color = c.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Usage", color = c.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(activeModelLabel.ifBlank { "Antigravity" }, color = c.textMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = statusColor.copy(alpha = if (c.isDark) 0.16f else 0.12f),
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(statusColor))
+                        Text(statusLabel, color = statusColor, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
+                Spacer(modifier = Modifier.width(2.dp))
                 IconButton(onClick = onRefresh, enabled = !isLoading) {
                     if (isLoading) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
@@ -118,242 +167,243 @@ fun UsageScreen(
                 modifier = Modifier
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    "Real Antigravity CLI telemetry persisted locally in SQLite. Zero hardcoded quotas.",
-                    color = c.textMuted,
-                    fontSize = 13.sp
-                )
-
-                // Dedicated Antigravity CLI usage section (shimmer skeleton while loading)
-                if (isLoading) {
-                    SapphireSkeletonList(count = 3)
-                } else {
-                    ProviderUsageSectionCard(stats = activeProvider)
-                }
-
-                // Shared Linux Runtime Storage card
-                UsageRingCard(
-                    title = "Shared Linux Runtime Storage",
-                    subtitle = "${formatMb(metrics.runtimeSizeBytes)} of 1.0 GB local budget",
-                    percent = metrics.runtimeDiskPercent,
-                    valueLabel = formatMb(metrics.runtimeSizeBytes)
-                )
-
-                // Overall quick summary
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = c.card,
-                    tonalElevation = 2.dp,
-                    border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(18.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("All Turns Today", color = c.textMuted, fontSize = 12.sp)
-                            Text(
-                                if (metrics.todayTurns > 0) "${metrics.todayTurns}" else "—",
-                                color = c.textPrimary,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                when {
+                    isLoading && !hasQuotaData -> {
+                        SapphireSkeletonList(count = 2)
+                    }
+                    hasQuotaData -> {
+                        val q = agyQuota!!
+                        q.weekly?.let { weekly ->
+                            HeroWeeklyQuotaCard(bucket = weekly, groupSubtitle = q.groupDescription.ifBlank { q.groupName })
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Est. Tokens", color = c.textMuted, fontSize = 12.sp)
-                            Text(
-                                if (metrics.todayEstimatedTokens > 0) "${metrics.todayEstimatedTokens}" else "—",
-                                color = EmeraldRing,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                        q.fiveHour?.let { fiveHour ->
+                            DailyFiveHourQuotaCard(bucket = fiveHour)
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Total Chats", color = c.textMuted, fontSize = 12.sp)
-                            Text(
-                                if (metrics.totalConversations > 0) "${metrics.totalConversations}" else "—",
-                                color = c.textPrimary,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                        val updatedLabel = AgyQuotaParser.formatLastUpdated(q.fetchedAtMs)
+                        if (updatedLabel.isNotBlank() || q.source == AgyQuotaSource.CACHED) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (q.source == AgyQuotaSource.CACHED) "Showing last verified snapshot" else "Antigravity CLI live quota",
+                                    color = c.textMuted,
+                                    fontSize = 11.5.sp
+                                )
+                                if (updatedLabel.isNotBlank()) {
+                                    Text(updatedLabel, color = c.textMuted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                                }
+                            }
                         }
                     }
+                    else -> {
+                        HonestQuotaUnavailableCard(
+                            source = agyQuota?.source ?: AgyQuotaSource.ERROR,
+                            message = agyQuota?.errorMessage.orEmpty().ifBlank { "Unable to fetch live quota from Antigravity CLI." },
+                            onRetry = onRefresh
+                        )
+                    }
                 }
+
+                CompactTelemetryRow(contextPercent = contextPercent, todayTurns = todayTurns, inputTokens = inputTokens, outputTokens = outputTokens)
+                RuntimeStorageRow(runtimeSizeBytes = metrics.runtimeSizeBytes)
             }
         }
     }
 }
 
 @Composable
-private fun ProviderUsageSectionCard(stats: ProviderUsageStats) {
+private fun HeroWeeklyQuotaCard(bucket: AgyQuotaBucket, groupSubtitle: String) {
     val c = CodeGramThemeTokens.colors
-    val statusText = when {
-        !stats.isInstalled -> "Not installed"
-        stats.authStatus == AuthStatus.SIGNED_IN -> "Signed in"
-        stats.authStatus == AuthStatus.API_KEY -> "API key active"
-        else -> "Sign-in required"
-    }
-    val statusColor = when {
-        !stats.isInstalled -> c.textMuted
-        stats.authStatus == AuthStatus.SIGNED_IN || stats.authStatus == AuthStatus.API_KEY -> EmeraldRing
-        else -> AmberWarn
-    }
+    val reduceMotion = LocalCodeGramReduceMotion.current
+    val health = bucket.health
+    val ringColor by animateColorAsState(
+        targetValue = health.toColor(),
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 450),
+        label = "weeklyRingColor"
+    )
+    val animatedFraction by animateFloatAsState(
+        targetValue = bucket.remainingPercent.coerceIn(0, 100) / 100f,
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 650),
+        label = "weeklyRingSweep"
+    )
+    val resetFormatted = remember(bucket.resetTimeIso) { AgyQuotaParser.formatResetTime(bucket.resetTimeIso) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = c.card,
-            border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .sapphireCardShimmer(cornerRadius = 16.dp)
-        ) {
-            Row(
-                modifier = Modifier.padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        stats.agentId.displayName,
-                        color = c.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        "Model: ${stats.activeModelLabel}",
-                        color = c.textMuted,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        "CLI Quota: ${stats.quotaLabel.ifBlank { "Not reported by CLI" }}",
-                        color = if (stats.quotaLabel.isNotBlank()) c.accent else c.textMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = statusColor.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f))
-                ) {
-                    Text(
-                        statusText,
-                        color = statusColor,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                }
-            }
-        }
-
-        UsageRingCard(
-            title = "Active Context Usage",
-            subtitle = if (stats.isEstimated) "Estimated from session text (chars / 4)" else "Reported directly by ${stats.agentId.displayName} CLI",
-            percent = stats.contextPercent,
-            valueLabel = "${stats.contextPercent}%"
-        )
-
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = c.card,
-            border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MetricTile(label = "Today's Turns", value = "${stats.todayTurns}", valueColor = c.textPrimary, modifier = Modifier.weight(1f))
-                    MetricTile(label = "Sessions", value = "${stats.totalSessions}", valueColor = c.textPrimary, modifier = Modifier.weight(1f))
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MetricTile(label = "Input Tokens", value = "${stats.inputTokens}", valueColor = EmeraldRing, modifier = Modifier.weight(1f))
-                    MetricTile(label = "Output Tokens", value = "${stats.outputTokens}", valueColor = c.accent, modifier = Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MetricTile(
-    label: String,
-    value: String,
-    valueColor: Color,
-    modifier: Modifier = Modifier
-) {
-    val c = CodeGramThemeTokens.colors
-    Column(
-        modifier = modifier
-            .background(c.diffBg, RoundedCornerShape(12.dp))
-            .border(1.dp, c.border, RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = c.card,
+        border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth().sapphireCardShimmer(cornerRadius = 18.dp)
     ) {
-        Text(label, color = c.textMuted, fontSize = 11.5.sp)
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(value, color = valueColor, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+        Row(modifier = Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.size(92.dp), contentAlignment = Alignment.Center) {
+                Canvas(modifier = Modifier.size(92.dp)) {
+                    val strokePx = 9.dp.toPx()
+                    drawArc(color = if (c.isDark) c.border else c.chip, startAngle = -90f, sweepAngle = 360f, useCenter = false, style = Stroke(width = strokePx, cap = StrokeCap.Round))
+                    drawArc(color = ringColor, startAngle = -90f, sweepAngle = animatedFraction * 360f, useCenter = false, style = Stroke(width = strokePx, cap = StrokeCap.Round))
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("${bucket.remainingPercent}%", color = c.textPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    Text("left", color = c.textMuted, fontSize = 10.5.sp)
+                }
+            }
+            Spacer(modifier = Modifier.width(18.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Weekly Quota", color = c.textPrimary, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = ringColor.copy(alpha = if (c.isDark) 0.16f else 0.12f),
+                        border = BorderStroke(1.dp, ringColor.copy(alpha = 0.45f))
+                    ) {
+                        Text(health.label, color = ringColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp), maxLines = 1)
+                    }
+                }
+                if (groupSubtitle.isNotBlank()) {
+                    Text(groupSubtitle, color = c.textMuted, fontSize = 12.5.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (resetFormatted.combined.isNotBlank()) {
+                    Text(resetFormatted.combined, color = c.textPrimary.copy(alpha = 0.85f), fontSize = 12.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun UsageRingCard(
-    title: String,
-    subtitle: String,
-    percent: Int,
-    valueLabel: String
-) {
+private fun DailyFiveHourQuotaCard(bucket: AgyQuotaBucket) {
     val c = CodeGramThemeTokens.colors
-    val sweep = (percent.coerceIn(0, 100) / 100f) * 360f
+    val reduceMotion = LocalCodeGramReduceMotion.current
+    val health = bucket.health
+    val barColor by animateColorAsState(
+        targetValue = health.toColor(),
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 450),
+        label = "fiveHourBarColor"
+    )
+    val animatedFill by animateFloatAsState(
+        targetValue = bucket.remainingPercent.coerceIn(0, 100) / 100f,
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 650),
+        label = "fiveHourBarFill"
+    )
+    val resetFormatted = remember(bucket.resetTimeIso) { AgyQuotaParser.formatResetTime(bucket.resetTimeIso) }
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = c.card,
         border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .sapphireCardShimmer(cornerRadius = 16.dp)
+        modifier = Modifier.fillMaxWidth().sapphireCardShimmer(cornerRadius = 16.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(18.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(modifier = Modifier.size(64.dp), contentAlignment = Alignment.Center) {
-                Canvas(modifier = Modifier.size(60.dp)) {
-                    drawArc(
-                        color = c.border,
-                        startAngle = -90f,
-                        sweepAngle = 360f,
-                        useCenter = false,
-                        style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-                    )
-                    drawArc(
-                        color = EmeraldRing,
-                        startAngle = -90f,
-                        sweepAngle = sweep,
-                        useCenter = false,
-                        style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-                    )
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Daily 5-Hour Limit", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = barColor.copy(alpha = if (c.isDark) 0.16f else 0.12f),
+                        border = BorderStroke(1.dp, barColor.copy(alpha = 0.45f))
+                    ) {
+                        Text(health.label, color = barColor, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp), maxLines = 1)
+                    }
+                    Text("${bucket.remainingPercent}% remaining", color = barColor, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                 }
-                Text(
-                    text = "$percent%",
-                    color = c.textPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                )
             }
-            Spacer(modifier = Modifier.width(16.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, color = c.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
-                Text(subtitle, color = c.textMuted, fontSize = 12.5.sp)
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(valueLabel, color = EmeraldRing, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+            Box(modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(999.dp)).background(if (c.isDark) c.border else c.chip)) {
+                Box(modifier = Modifier.fillMaxWidth(fraction = animatedFill.coerceIn(0f, 1f)).height(8.dp).clip(RoundedCornerShape(999.dp)).background(barColor))
             }
+            if (resetFormatted.countdown.isNotBlank() || resetFormatted.localTime.isNotBlank()) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = when (resetFormatted.countdown) {
+                            "Now" -> "Refreshes now"
+                            "" -> ""
+                            else -> "Refreshes in ${resetFormatted.countdown}"
+                        },
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(resetFormatted.localTime, color = c.textPrimary.copy(alpha = 0.85f), fontSize = 12.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HonestQuotaUnavailableCard(source: AgyQuotaSource, message: String, onRetry: () -> Unit) {
+    val c = CodeGramThemeTokens.colors
+    val iconRes = if (source == AgyQuotaSource.SIGNED_OUT) R.drawable.ic_lock else R.drawable.ic_warning
+    val tint = if (source == AgyQuotaSource.OFFLINE) AmberWarn else RedLow
+    val title = when (source) {
+        AgyQuotaSource.SIGNED_OUT -> "Signed out"
+        AgyQuotaSource.OFFLINE -> "Offline"
+        else -> "Quota unavailable"
+    }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = c.card,
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CodeGramSvgIcon(iconRes, null, size = 20.dp, tint = tint)
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(title, color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+            Text(message, color = c.textMuted, fontSize = 13.sp, lineHeight = 18.sp)
+            SapphirePillButton(text = "Retry", onClick = onRetry, height = 42.dp)
+        }
+    }
+}
+
+@Composable
+private fun CompactTelemetryRow(contextPercent: Int, todayTurns: Int, inputTokens: Long, outputTokens: Long) {
+    val c = CodeGramThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = c.card,
+        border = BorderStroke(1.dp, c.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            TelemetryCell("Context", "${contextPercent.coerceIn(0, 100)}%", Modifier.weight(1f))
+            Box(modifier = Modifier.width(1.dp).height(28.dp).background(c.border))
+            TelemetryCell("Turns", "$todayTurns", Modifier.weight(1f))
+            Box(modifier = Modifier.width(1.dp).height(28.dp).background(c.border))
+            TelemetryCell("In Tok", AgyQuotaParser.formatCompactTokens(inputTokens), Modifier.weight(1f))
+            Box(modifier = Modifier.width(1.dp).height(28.dp).background(c.border))
+            TelemetryCell("Out Tok", AgyQuotaParser.formatCompactTokens(outputTokens), Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun TelemetryCell(label: String, value: String, modifier: Modifier = Modifier) {
+    val c = CodeGramThemeTokens.colors
+    Column(modifier = modifier.padding(horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(label, color = c.textMuted, fontSize = 11.sp, maxLines = 1, textAlign = TextAlign.Center)
+        Text(value, color = c.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
+private fun RuntimeStorageRow(runtimeSizeBytes: Long) {
+    val c = CodeGramThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = c.card,
+        border = BorderStroke(1.dp, c.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Linux Runtime Storage", color = c.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(AgyQuotaParser.formatStorageSize(runtimeSizeBytes), color = c.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
         }
     }
 }

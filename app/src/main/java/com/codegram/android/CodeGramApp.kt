@@ -568,25 +568,27 @@ class CodeGramApp : Application() {
     private fun repairAssistantImageRefs(msg: ChatMessage): ChatMessage {
         val extracted = com.codegram.android.data.GeneratedImageExtractor.extract(msg.content)
         if (extracted.refs.isEmpty()) return msg
-        val newAtts = msg.attachments.toMutableList()
-        var changed = false
+        var newAtts = com.codegram.android.data.GeneratedImageExtractor.deduplicateImageAttachments(msg.attachments)
+        var changed = newAtts.size != msg.attachments.size
         for (ref in extracted.refs) {
             val copied = prootLauncher.copyToGeneratedImages(ref.guestPath, ref.alt) ?: continue
-            if (newAtts.none { it.hostPath == copied.absolutePath }) {
-                val mime = when (copied.extension.lowercase()) {
-                    "jpg", "jpeg" -> "image/jpeg"
-                    "webp" -> "image/webp"
-                    else -> "image/png"
-                }
-                newAtts += ChatAttachment(
-                    id = "gen-${UUID.randomUUID().toString().take(8)}",
-                    displayName = ref.alt.ifBlank { copied.name },
-                    guestPath = ref.guestPath,
-                    isImage = true,
-                    sizeBytes = copied.length(),
-                    hostPath = copied.absolutePath,
-                    mimeType = mime
-                )
+            val mime = when (copied.extension.lowercase()) {
+                "jpg", "jpeg" -> "image/jpeg"
+                "webp" -> "image/webp"
+                else -> "image/png"
+            }
+            val candidate = ChatAttachment(
+                id = "gen-${UUID.randomUUID().toString().take(8)}",
+                displayName = ref.alt.ifBlank { copied.name },
+                guestPath = ref.guestPath,
+                isImage = true,
+                sizeBytes = copied.length(),
+                hostPath = copied.absolutePath,
+                mimeType = mime
+            )
+            val merged = com.codegram.android.data.GeneratedImageExtractor.appendUniqueImageAttachment(newAtts, candidate)
+            if (merged.size != newAtts.size) {
+                newAtts = merged
                 changed = true
             }
         }
@@ -803,10 +805,13 @@ class CodeGramApp : Application() {
         )
         _activeMessages.update { list ->
             list.map { msg ->
-                if (msg.id == id && msg.attachments.none { it.hostPath == att.hostPath }) {
-                    val next = msg.copy(attachments = msg.attachments + att)
-                    runCatching { database.upsertMessage(next) }
-                    next
+                if (msg.id == id) {
+                    val deduped = com.codegram.android.data.GeneratedImageExtractor.appendUniqueImageAttachment(msg.attachments, att)
+                    if (deduped.size != msg.attachments.size) {
+                        val next = msg.copy(attachments = deduped)
+                        runCatching { database.upsertMessage(next) }
+                        next
+                    } else msg
                 } else msg
             }
         }

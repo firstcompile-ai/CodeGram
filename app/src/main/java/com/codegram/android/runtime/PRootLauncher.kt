@@ -438,13 +438,10 @@ class PRootLauncher(private val context: Context) {
         if (canonicalSrc.startsWith(canonicalGen + File.separator)) {
             return srcFile
         }
-        val safeBase = displayNameHint.ifBlank { srcFile.nameWithoutExtension }
-            .substringBeforeLast('.')
-            .replace(Regex("[^A-Za-z0-9_-]"), "_")
-            .take(36)
-            .ifBlank { "image" }
-        val hashSuffix = Integer.toHexString(canonicalSrc.hashCode() xor srcFile.length().toInt())
-        val destFile = File(generatedImagesDir, "${safeBase}_$hashSuffix.$ext")
+        val hashSuffix = com.codegram.android.data.GeneratedImageExtractor.computeSha256(srcFile)
+            .take(20)
+            .ifBlank { Integer.toHexString(canonicalSrc.hashCode() xor srcFile.length().toInt()) }
+        val destFile = File(generatedImagesDir, "$hashSuffix.$ext")
         return runCatching {
             if (!destFile.isFile || destFile.length() != srcFile.length()) {
                 srcFile.inputStream().use { inp ->

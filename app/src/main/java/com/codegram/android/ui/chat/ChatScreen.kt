@@ -1719,11 +1719,24 @@ private fun AssistantTurnBlock(
     val showUndo = remember(message.diffs, message.shadowGitRef) {
         ChatDisplayGuards.shouldShowUndoButton(message)
     }
-    val referencedFiles = remember(cleanDisplayContent, message.diffs) {
-        MarkdownParser.extractFilePaths(cleanDisplayContent, message.diffs)
+    // Single render source of truth: strictly deduplicated generated images
+    val generatedImages = remember(message.attachments) {
+        GeneratedImageExtractor.deduplicateImageAttachments(message.attachments)
+            .filter { it.isImage && it.hostPath.isNotBlank() }
     }
-    val diffTotals = remember(message.diffs) {
-        if (message.diffs.isNotEmpty()) UnifiedDiffParser.parseFromFileDiffs(message.diffs) else null
+    val nonImageDiffs = remember(message.diffs, generatedImages) {
+        message.diffs.filterNot { diff ->
+            GeneratedImageExtractor.isDuplicateOfImageAttachments(diff.file, generatedImages)
+        }
+    }
+    val referencedFiles = remember(cleanDisplayContent, nonImageDiffs, generatedImages) {
+        MarkdownParser.extractFilePaths(cleanDisplayContent, nonImageDiffs)
+            .filterNot { path ->
+                GeneratedImageExtractor.isDuplicateOfImageAttachments(path, generatedImages)
+            }
+    }
+    val diffTotals = remember(nonImageDiffs) {
+        if (nonImageDiffs.isNotEmpty()) UnifiedDiffParser.parseFromFileDiffs(nonImageDiffs) else null
     }
     val hasFailure = remember(message.toolSteps) { TurnActivityFormatter.hasFailure(message.toolSteps) }
 
@@ -1752,8 +1765,8 @@ private fun AssistantTurnBlock(
             GeminiImagePlaceholderCard(aspectRatio = 4f / 3f)
         }
 
-        // Compact inline Multi-File Edit Summary Card (tapping opens Review Changes)
-        if (message.hasFileChanges && diffTotals != null) {
+        // Compact inline Multi-File Edit Summary Card (excludes generated images rendered below)
+        if (nonImageDiffs.isNotEmpty() && diffTotals != null) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = if (c.isDark) Color(0xFF131824) else c.card,
@@ -1771,7 +1784,7 @@ private fun AssistantTurnBlock(
                     CodeGramSvgIcon(R.drawable.ic_code, null, size = 16.dp, tint = c.accent)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Edited ${message.changedFileCount} ${if (message.changedFileCount == 1) "file" else "files"}",
+                        text = "Edited ${nonImageDiffs.size} ${if (nonImageDiffs.size == 1) "file" else "files"}",
                         color = c.textPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -1791,10 +1804,7 @@ private fun AssistantTurnBlock(
             ThinkingPill()
         }
 
-        // Real generated image cards rendered directly inside the assistant chat bubble
-        val generatedImages = remember(message.attachments) {
-            message.attachments.filter { it.isImage && it.hostPath.isNotBlank() }
-        }
+        // Real generated image cards rendered directly inside the assistant chat bubble (deduplicated above)
         if (generatedImages.isNotEmpty()) {
             val ctx = LocalContext.current
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

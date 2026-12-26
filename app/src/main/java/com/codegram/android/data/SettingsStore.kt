@@ -60,6 +60,16 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_ACTIVE_BRANCH, "Default") ?: "Default"
         set(value) = prefs.edit().putString(KEY_ACTIVE_BRANCH, value.trim().ifBlank { "Default" }).apply()
 
+    var agyQuotaCacheJson: String
+        get() = prefs.getString(KEY_AGY_QUOTA_CACHE, "") ?: ""
+        set(value) {
+            if (value.isBlank()) {
+                prefs.edit().remove(KEY_AGY_QUOTA_CACHE).apply()
+            } else {
+                prefs.edit().putString(KEY_AGY_QUOTA_CACHE, value).apply()
+            }
+        }
+
     var githubOAuthClientId: String
         get() = prefs.getString(KEY_GITHUB_OAUTH_CLIENT_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_GITHUB_OAUTH_CLIENT_ID, value.trim()).apply()
@@ -164,7 +174,10 @@ class SettingsStore(context: Context) {
 
     /** Clears ONLY auth tokens & credentials; preserves chats, projects, and preferences. */
     fun clearAllAuthTokensOnly() {
-        val editor = prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).remove(KEY_PROFILE_NAME)
+        val editor = prefs.edit()
+            .remove(KEY_GITHUB_TOKEN_ENC)
+            .remove(KEY_PROFILE_NAME)
+            .remove(KEY_AGY_QUOTA_CACHE)
         AgentId.entries.forEach { agent ->
             editor.remove("api_key_enc_${agent.id}")
                 .remove("api_key_${agent.id}")
@@ -193,5 +206,6 @@ class SettingsStore(context: Context) {
         private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
         private const val KEY_PROFILE_NAME = "profile_display_name"
         private const val KEY_EFFORT_LEVEL = "effort_level"
+        private const val KEY_AGY_QUOTA_CACHE = "agy_quota_cache_json"
     }
 }

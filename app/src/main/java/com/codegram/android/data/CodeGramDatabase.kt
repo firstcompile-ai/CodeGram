@@ -24,8 +24,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         private const val TABLE_AGENT_USAGE = "agent_usage"
 
         fun encodeAttachments(list: List<ChatAttachment>): String {
+            val deduped = GeneratedImageExtractor.deduplicateImageAttachments(list)
             val arr = JSONArray()
-            for (att in list) {
+            for (att in deduped) {
                 arr.put(
                     JSONObject().apply {
                         put("id", att.id)
@@ -47,7 +48,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             if (json.isBlank()) return emptyList()
             return try {
                 val arr = JSONArray(json)
-                List(arr.length()) { idx ->
+                val raw = List(arr.length()) { idx ->
                     val o = arr.getJSONObject(idx)
                     ChatAttachment(
                         id = o.optString("id"),
@@ -61,6 +62,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                         height = o.optInt("height", 0)
                     )
                 }
+                GeneratedImageExtractor.deduplicateImageAttachments(raw)
             } catch (_: Exception) {
                 emptyList()
             }

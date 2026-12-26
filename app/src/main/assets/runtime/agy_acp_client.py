@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import hashlib
 import json
 import mimetypes
 import os
@@ -50,7 +51,22 @@ def _ensure_generated_dir() -> str:
     return GENERATED_IMAGES_DIR
 
 
-def save_generated_image_base64(b64_data: str, mime_type: str = "image/png", alt: str = "") -> tuple[str, str] | None:
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: str) -> str:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(8192), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def save_generated_image_base64(b64_data: str, mime_type: str = "image/png", alt: str = "") -> tuple[str, str, str] | None:
     if not b64_data:
         return None
     try:
@@ -64,36 +80,41 @@ def save_generated_image_base64(b64_data: str, mime_type: str = "image/png", alt
         elif "webp" in mt:
             ext = ".webp"
         out_dir = _ensure_generated_dir()
-        fname = f"{uuid.uuid4().hex}{ext}"
+        digest = _sha256_bytes(raw)
+        fname = f"{digest[:20]}{ext}"
         dest = os.path.join(out_dir, fname)
-        with open(dest, "wb") as fh:
-            fh.write(raw)
+        if not os.path.isfile(dest) or os.path.getsize(dest) != len(raw):
+            with open(dest, "wb") as fh:
+                fh.write(raw)
         if os.path.getsize(dest) <= 0:
             return None
-        return dest, (alt or fname)
+        return dest, (alt or fname), digest
     except Exception:
         return None
 
 
-def copy_generated_image_file(src_path: str, alt: str = "") -> tuple[str, str] | None:
+def copy_generated_image_file(src_path: str, alt: str = "") -> tuple[str, str, str] | None:
     if not src_path or not os.path.isfile(src_path):
         return None
     ext = os.path.splitext(src_path)[1].lower()
     if ext not in IMAGE_EXTS:
         return None
     try:
-        if os.path.getsize(src_path) <= 0:
+        src_size = os.path.getsize(src_path)
+        if src_size <= 0:
             return None
         real_src = os.path.realpath(src_path)
+        digest = _sha256_file(real_src)
         out_dir = _ensure_generated_dir()
         if os.path.realpath(out_dir) == os.path.dirname(real_src):
-            return real_src, (alt or os.path.basename(real_src))
-        fname = f"{uuid.uuid4().hex}{ext}"
+            return real_src, (alt or os.path.basename(real_src)), digest
+        fname = f"{digest[:20]}{ext}" if digest else os.path.basename(real_src)
         dest = os.path.join(out_dir, fname)
-        shutil.copy2(real_src, dest)
+        if not os.path.isfile(dest) or os.path.getsize(dest) != src_size:
+            shutil.copy2(real_src, dest)
         if os.path.getsize(dest) <= 0:
             return None
-        return dest, (alt or os.path.basename(real_src))
+        return dest, (alt or os.path.basename(real_src)), digest
     except Exception:
         return None
 
@@ -550,6 +571,8 @@ class AgyAcpClient:
         self._acp_emitted_thought_this_turn: bool = False
         self._seen_transcript_thoughts: set[str] = set()
         self._emitted_images: set[str] = set()
+        self._emitted_image_hashes: set[str] = set()
+        self._emitted_image_name_sizes: set[tuple[str, int]] = set()
         self._turn_started_wall: float = 0.0
         self._tool_states: dict[str, dict] = {}
 
@@ -771,17 +794,35 @@ class AgyAcpClient:
             "elapsed_ms": elapsed_ms,
         })
 
-    def _emit_generated_image(self, local_path: str, alt: str = "") -> None:
+    def _emit_generated_image(self, local_path: str, alt: str = "", content_hash: str = "", source_path: str = "") -> None:
         if not local_path or not os.path.isfile(local_path):
             return
+        try:
+            size_bytes = os.path.getsize(local_path)
+        except OSError:
+            return
+        if size_bytes <= 0:
+            return
         real = os.path.realpath(local_path)
-        if real in self._emitted_images:
+        src_real = os.path.realpath(source_path) if source_path else real
+        digest = content_hash or _sha256_file(real)
+        label = alt or os.path.basename(src_real)
+        name_size = (os.path.basename(label).lower(), size_bytes)
+        if real in self._emitted_images or src_real in self._emitted_images:
+            return
+        if digest and digest in self._emitted_image_hashes:
+            return
+        if name_size in self._emitted_image_name_sizes:
             return
         self._emitted_images.add(real)
+        self._emitted_images.add(src_real)
+        if digest:
+            self._emitted_image_hashes.add(digest)
+        self._emitted_image_name_sizes.add(name_size)
         self.emit({
             "type": "generated_image",
             "local_path": local_path,
-            "alt": alt or os.path.basename(local_path),
+            "alt": label,
         })
 
     def _scan_text_for_generated_images(self, text: str, allow_older: bool = False) -> None:
@@ -800,7 +841,7 @@ class AgyAcpClient:
                 if allow_older or os.path.getmtime(path) >= self._turn_started_wall - 10.0:
                     saved = copy_generated_image_file(path, alt or os.path.basename(path))
                     if saved:
-                        self._emit_generated_image(saved[0], saved[1])
+                        self._emit_generated_image(saved[0], saved[1], saved[2], source_path=path)
             except OSError:
                 continue
 
@@ -818,7 +859,7 @@ class AgyAcpClient:
                     str(inner.get("alt") or inner.get("name") or "Generated image"),
                 )
                 if saved:
-                    self._emit_generated_image(saved[0], saved[1])
+                    self._emit_generated_image(saved[0], saved[1], saved[2])
 
     def _scan_workspace_new_images(self, workspace: str) -> None:
         for root_dir in (workspace, "/tmp"):
@@ -837,7 +878,7 @@ class AgyAcpClient:
                         if os.path.getmtime(full) >= self._turn_started_wall - 1.0:
                             saved = copy_generated_image_file(full, fname)
                             if saved:
-                                self._emit_generated_image(saved[0], saved[1])
+                                self._emit_generated_image(saved[0], saved[1], saved[2], source_path=full)
                     except OSError:
                         continue
 
@@ -870,7 +911,7 @@ class AgyAcpClient:
                     str(content.get("alt") or "Generated image"),
                 )
                 if saved:
-                    self._emit_generated_image(saved[0], saved[1])
+                    self._emit_generated_image(saved[0], saved[1], saved[2])
                 return
             text = content.get("text") if isinstance(content, dict) else ""
             if isinstance(text, str) and text:
@@ -1228,6 +1269,8 @@ class AgyAcpClient:
             self._acp_emitted_thought_this_turn = False
             self._seen_transcript_thoughts.clear()
             self._emitted_images.clear()
+            self._emitted_image_hashes.clear()
+            self._emitted_image_name_sizes.clear()
             self._turn_started_wall = time.time()
             self._tool_states.clear()
             self._active_usage = {

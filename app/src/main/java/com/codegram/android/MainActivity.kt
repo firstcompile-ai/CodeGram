@@ -23,24 +23,30 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -382,8 +388,7 @@ class MainActivity : FragmentActivity() {
             val state by viewModel.uiState.collectAsState()
             val updateMgr = (application as CodeGramApp).updateManager
             val updateState by updateMgr.state.collectAsState()
-            val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-            val scope = rememberCoroutineScope()
+            var isMenuOpen by remember { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
                 updateMgr.checkForUpdates(manual = false)
@@ -584,43 +589,7 @@ class MainActivity : FragmentActivity() {
                         val selectedModelLabel = com.codegram.android.data.AgentModelDiscoveryParser
                             .shortModelDisplayName(state.selectedModelId, state.availableModels)
 
-                        ModalNavigationDrawer(
-                            drawerState = drawerState,
-                            drawerContent = {
-                                NavigationDrawerContent(
-                                    searchQuery = state.searchQuery,
-                                    filter = state.conversationFilter,
-                                    conversations = state.conversations,
-                                    installedAgents = state.installedAgents,
-                                    activeAgentId = state.activeAgentId,
-                                    activeTerminalCount = state.runningTerminalJobs,
-                                    onSearchChange = { viewModel.updateSearchQuery(it) },
-                                    onFilterChange = { viewModel.setConversationFilter(it) },
-                                    onNewChat = {
-                                        scope.launch { drawerState.close() }
-                                        viewModel.startNewChat()
-                                    },
-                                    onSelectAgent = { agent ->
-                                        viewModel.selectActiveAgent(agent)
-                                    },
-                                    onOpenConversation = { conv ->
-                                        scope.launch { drawerState.close() }
-                                        viewModel.openConversation(conv)
-                                    },
-                                    onConversationLongPress = { conv ->
-                                        viewModel.openConversationActions(conv)
-                                    },
-                                    onNavigate = { target ->
-                                        scope.launch { drawerState.close() }
-                                        when (target) {
-                                            AppScreen.GITHUB_BUILDER -> viewModel.openGitCiSheet()
-                                            AppScreen.MCP_PLUGINS -> viewModel.openMcpAgentsSheet()
-                                            else -> viewModel.navigateTo(target)
-                                        }
-                                    }
-                                )
-                            }
-                        ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
                             ChatScreen(
                                 activeAgentId = state.activeAgentId,
                                 activeConversationTitle = activeConv?.title,
@@ -646,7 +615,7 @@ class MainActivity : FragmentActivity() {
                                 modelDiscoveryError = state.modelDiscoveryError,
                                 workspaceFiles = state.workspaceFiles,
                                 onDraftChange = { viewModel.updateDraft(it) },
-                                onOpenDrawer = { scope.launch { drawerState.open() } },
+                                onOpenDrawer = { isMenuOpen = true },
                                 onNewChat = { viewModel.startNewChat() },
                                 onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                                 onOpenFilesSection = { viewModel.navigateTo(AppScreen.FILES) },
@@ -759,6 +728,56 @@ class MainActivity : FragmentActivity() {
                                     }
                                 }
                             )
+
+                            BackHandler(enabled = isMenuOpen) { isMenuOpen = false }
+                            AnimatedVisibility(
+                                visible = isMenuOpen,
+                                enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 4 },
+                                exit = fadeOut(tween(160)) + slideOutHorizontally(tween(200)) { -it / 4 }
+                            ) {
+                                NavigationDrawerContent(
+                                    searchQuery = state.searchQuery,
+                                    filter = state.conversationFilter,
+                                    conversations = state.conversations,
+                                    activeTerminalCount = state.runningTerminalJobs,
+                                    activeConversationId = state.activeConversationId,
+                                    generatingConversationId = if (state.isGenerating) state.activeConversationId else null,
+                                    onSearchChange = { viewModel.updateSearchQuery(it) },
+                                    onFilterChange = { viewModel.setConversationFilter(it) },
+                                    onNewChat = {
+                                        isMenuOpen = false
+                                        viewModel.startNewChat()
+                                    },
+                                    onOpenConversation = { conv ->
+                                        isMenuOpen = false
+                                        viewModel.openConversation(conv)
+                                    },
+                                    onConversationLongPress = { conv ->
+                                        viewModel.openConversationActions(conv)
+                                    },
+                                    onOpenFiles = {
+                                        isMenuOpen = false
+                                        viewModel.navigateTo(AppScreen.FILES)
+                                    },
+                                    onOpenGit = {
+                                        isMenuOpen = false
+                                        viewModel.navigateTo(AppScreen.GIT)
+                                    },
+                                    onOpenPreview = {
+                                        isMenuOpen = false
+                                        viewModel.navigateTo(AppScreen.PREVIEW)
+                                    },
+                                    onNavigate = { target ->
+                                        isMenuOpen = false
+                                        when (target) {
+                                            AppScreen.GITHUB_BUILDER -> viewModel.openGitCiSheet()
+                                            AppScreen.MCP_PLUGINS -> viewModel.openMcpAgentsSheet()
+                                            else -> viewModel.navigateTo(target)
+                                        }
+                                    },
+                                    onClose = { isMenuOpen = false }
+                                )
+                            }
                         }
 
                         if (state.showProjectSheet || state.showFolderPicker) {
@@ -1118,10 +1137,18 @@ class MainActivity : FragmentActivity() {
                     }
 
                     AppScreen.SETTINGS_USAGE -> {
+                        val agyModelLabel = state.usageMetrics.providers
+                            .firstOrNull { it.agentId == com.codegram.android.data.AgentId.AGY }
+                            ?.activeModelLabel
+                            ?.takeIf { it.isNotBlank() }
+                            ?: com.codegram.android.data.AgentModelDiscoveryParser
+                                .shortModelDisplayName(state.selectedModelId, state.availableModels)
                         UsageScreen(
                             metrics = state.usageMetrics,
+                            agyQuota = state.agyQuota,
+                            activeModelLabel = agyModelLabel,
                             isLoading = state.isLoadingUsage,
-                            onRefresh = { viewModel.refreshUsageMetrics() },
+                            onRefresh = { viewModel.refreshUsageMetrics(fetchLiveQuota = true) },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
                     }

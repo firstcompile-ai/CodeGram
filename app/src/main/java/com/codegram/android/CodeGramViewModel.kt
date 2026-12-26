@@ -13,6 +13,9 @@ import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
 import com.codegram.android.data.AgentModelDiscoveryParser
 import com.codegram.android.data.AgentUsageRollup
+import com.codegram.android.data.AgyQuotaParser
+import com.codegram.android.data.AgyQuotaSnapshot
+import com.codegram.android.data.AgyQuotaSource
 import com.codegram.android.data.AppScreen
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ApprovalRequest
@@ -179,6 +182,7 @@ data class MainUiState(
     val biometricLockEnabled: Boolean = false,
     val showSectionTabs: Boolean = false,
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
+    val agyQuota: AgyQuotaSnapshot? = null,
     val isLoadingUsage: Boolean = false,
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
     val isLoadingPlugins: Boolean = false,
@@ -249,6 +253,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private val launcher get() = app.prootLauncher
 
     private var devicePollJob: Job? = null
+    private var liveQuotaFetchJob: Job? = null
     private var pendingDeepLinkTarget: String? = null
     private var hasPendingDeepLink: Boolean = false
     private val verifyMachine = VerifyButtonStateMachine()
@@ -437,7 +442,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.usageUpdatedTick.collect { tick ->
                 if (tick > 0L) {
-                    refreshUsageMetrics()
+                    refreshUsageMetrics(fetchLiveQuota = false)
                 }
             }
         }
@@ -672,7 +677,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             refreshBatteryOptAndCrashState()
         }
         if (screen == AppScreen.SETTINGS_USAGE) {
-            refreshUsageMetrics()
+            refreshUsageMetrics(fetchLiveQuota = true)
         }
         if (screen == AppScreen.SETTINGS_PLUGINS) {
             refreshPluginTools()
@@ -1092,9 +1097,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun refreshUsageMetrics() {
+    fun refreshUsageMetrics(fetchLiveQuota: Boolean = _uiState.value.currentScreen == AppScreen.SETTINGS_USAGE) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isLoadingUsage = true) }
+            val cachedQuota = AgyQuotaParser.deserialize(settings.agyQuotaCacheJson)
+            if (fetchLiveQuota) {
+                _uiState.update { state ->
+                    state.copy(
+                        isLoadingUsage = true,
+                        agyQuota = state.agyQuota ?: cachedQuota
+                    )
+                }
+            }
             val runtimeBytes = launcher.computeRuntimeSizeBytes()
             val cal = java.util.Calendar.getInstance().apply {
                 set(java.util.Calendar.HOUR_OF_DAY, 0)
@@ -1149,12 +1162,104 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 totalConversations = totalConvs,
                 providers = providers
             )
-            _uiState.update {
-                it.copy(
-                    isLoadingUsage = false,
-                    usageMetrics = metrics,
-                    baseRuntimeSizeBytes = runtimeBytes
+            val effectiveMetrics = if (_uiState.value.activeAgentId == AgentId.AGY && _uiState.value.liveContextPercent > 0) {
+                metrics.copy(
+                    contextPercent = maxOf(metrics.contextPercent, _uiState.value.liveContextPercent),
+                    providers = metrics.providers.map { p ->
+                        if (p.agentId == AgentId.AGY) {
+                            p.copy(contextPercent = maxOf(p.contextPercent, _uiState.value.liveContextPercent))
+                        } else p
+                    }
                 )
+            } else metrics
+
+            _uiState.update { state ->
+                state.copy(
+                    usageMetrics = effectiveMetrics,
+                    baseRuntimeSizeBytes = runtimeBytes,
+                    agyQuota = state.agyQuota ?: cachedQuota,
+                    isLoadingUsage = if (fetchLiveQuota) state.isLoadingUsage else false
+                )
+            }
+            if (fetchLiveQuota) {
+                fetchLiveAgyQuota(cachedQuota)
+            }
+        }
+    }
+
+    private fun fetchLiveAgyQuota(cachedFallback: AgyQuotaSnapshot?) {
+        if (liveQuotaFetchJob?.isActive == true) return
+        liveQuotaFetchJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (!launcher.isRootfsReady()) {
+                    _uiState.update {
+                        it.copy(
+                            isLoadingUsage = false,
+                            agyQuota = AgyQuotaSnapshot(
+                                source = AgyQuotaSource.ERROR,
+                                errorMessage = "Linux runtime is not installed yet."
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                val (exitCode, output) = runCatching {
+                    launcher.runGuestCommand(
+                        shellCommand = "agy usage --json",
+                        extraEnv = app.buildAgentEnv(),
+                        inactivityTimeoutMs = 30_000L
+                    )
+                }.getOrElse { e ->
+                    -1 to (e.message ?: "Failed to execute agy usage --json")
+                }
+                val parsed = AgyQuotaParser.parse(output, exitCode)
+                if (parsed != null) {
+                    settings.agyQuotaCacheJson = AgyQuotaParser.serialize(parsed)
+                    runCatching { db.updateAgentAuthStatus(AgentId.AGY, AuthStatus.SIGNED_IN) }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingUsage = false,
+                            agyQuota = parsed
+                        )
+                    }
+                } else {
+                    val failureSource = AgyQuotaParser.classifyFailure(output, exitCode)
+                    val friendlyError = AgyQuotaParser.friendlyErrorMessage(failureSource, output)
+                    if (failureSource == AgyQuotaSource.SIGNED_OUT) {
+                        settings.agyQuotaCacheJson = ""
+                        _uiState.update {
+                            it.copy(
+                                isLoadingUsage = false,
+                                agyQuota = AgyQuotaSnapshot(
+                                    source = AgyQuotaSource.SIGNED_OUT,
+                                    errorMessage = friendlyError
+                                )
+                            )
+                        }
+                    } else if (cachedFallback != null && cachedFallback.hasQuotaData) {
+                        _uiState.update {
+                            it.copy(
+                                isLoadingUsage = false,
+                                agyQuota = cachedFallback.copy(
+                                    source = AgyQuotaSource.CACHED,
+                                    errorMessage = friendlyError
+                                )
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isLoadingUsage = false,
+                                agyQuota = AgyQuotaSnapshot(
+                                    source = failureSource,
+                                    errorMessage = friendlyError
+                                )
+                            )
+                        }
+                    }
+                }
+            } finally {
+                liveQuotaFetchJob = null
             }
         }
     }

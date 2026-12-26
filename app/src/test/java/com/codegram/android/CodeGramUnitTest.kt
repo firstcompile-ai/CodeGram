@@ -343,18 +343,20 @@ class CodeGramUnitTest {
         assertFalse("Drawer must not render fake CG monogram badge", drawerSrc.contains("CgMonogramBadge"))
         assertTrue(drawerSrc.contains("ConversationFilter"))
         assertFalse("Inline AGENTS block must be removed from Drawer", drawerSrc.contains("\"AGENTS\""))
-        assertFalse("Raw IDLE / ACTIVE header must be renamed to RECENT", drawerSrc.contains("\"IDLE / ACTIVE\""))
-        assertTrue(drawerSrc.contains("\"PINNED\""))
-        assertTrue(drawerSrc.contains("\"RECENT\""))
-        assertTrue("Selected chat OLED card fill must be #141B2D", drawerSrc.contains("0xFF141B2D"))
-        assertTrue("Selected chat OLED card border must be #263B6B", drawerSrc.contains("0xFF263B6B"))
-        assertTrue("Inactive chat OLED card fill must be #101218", drawerSrc.contains("0xFF101218"))
-        assertTrue("Inactive chat OLED card border must be #1A1E2A", drawerSrc.contains("0xFF1A1E2A"))
+        assertFalse("Raw IDLE / ACTIVE header must be removed", drawerSrc.contains("\"IDLE / ACTIVE\""))
+        assertTrue("Full-screen menu must use OLED-Black #000000", drawerSrc.contains("0xFF000000"))
+        assertTrue("Full-screen menu must contain Files link", drawerSrc.contains("\"Files\""))
+        assertTrue("Full-screen menu must contain Git link", drawerSrc.contains("\"Git\""))
+        assertTrue("Full-screen menu must contain Preview link", drawerSrc.contains("\"Preview\""))
+        assertTrue("Full-screen menu must contain More inline expander", drawerSrc.contains("\"More\""))
+        assertTrue("Full-screen menu must contain floating Chat button", drawerSrc.contains("\"Chat\""))
+        assertFalse("Redundant Antigravity badge must be removed from chat rows", drawerSrc.contains("\"Antigravity\""))
         assertTrue(drawerSrc.contains("AppScreen.TERMINAL"))
         assertTrue(drawerSrc.contains("activeTerminalCount"))
         assertTrue(drawerSrc.contains("Git & CI"))
         assertTrue(drawerSrc.contains("Permissions"))
         assertTrue(drawerSrc.contains("MCP Servers"))
+        assertTrue(drawerSrc.contains("Usage"))
         assertFalse(drawerSrc.contains("MCP & AGENTS.md"))
         assertTrue(drawerSrc.contains("Settings"))
 
@@ -591,9 +593,11 @@ class CodeGramUnitTest {
         assertFalse(settingsSrc.contains("Export Local Backup"))
         assertFalse(settingsSrc.contains("Import Local Backup"))
 
-        // #7 Usage shows honest "Not reported by CLI" when quota absent
+        // #7 Usage uses Hero Ring + Daily 5-Hour Bar for real-time agy quota (zero fake clutter)
         val usageSrc = resolveSource("com/codegram/android/ui/settings/Phase4SettingsScreens.kt").readText()
-        assertTrue(usageSrc.contains("Not reported by CLI"))
+        assertFalse(usageSrc.contains("Not reported by CLI"))
+        assertTrue(usageSrc.contains("Weekly Quota"))
+        assertTrue(usageSrc.contains("Daily 5-Hour Limit"))
 
         // #11 GitHub repo creation gated behind auth & POST /user/repos implemented
         val ghSrc = resolveSource("com/codegram/android/data/GitHubRestClient.kt").readText()
@@ -1816,13 +1820,19 @@ class CodeGramUnitTest {
         assertEquals("80% left", agy.quotaLabel)
         assertFalse(agy.isEstimated)
 
-        // UsageScreen shows dedicated Antigravity CLI view and zero fake hardcoded 60% quotas
-        val usageSrc = resolveSource("com/codegram/android/ui/settings/Phase4SettingsScreens.kt").readText()
-        assertTrue(usageSrc.contains("Antigravity"))
-        assertTrue(usageSrc.contains("Shared Linux Runtime Storage"))
-        assertTrue(usageSrc.contains("Not installed"))
+        // UsageScreen uses minimal agy-only Hero Ring + Daily 5-Hour Bar with zero fake/redundant clutter
+        val phase4Src = resolveSource("com/codegram/android/ui/settings/Phase4SettingsScreens.kt").readText()
+        val usageScreenSrc = phase4Src.substringAfter("fun UsageScreen(").substringBefore("fun ManagePluginsScreen(")
+        assertTrue(usageScreenSrc.contains("Weekly Quota"))
+        assertTrue(usageScreenSrc.contains("Daily 5-Hour Limit"))
+        assertTrue(usageScreenSrc.contains("Linux Runtime Storage"))
+        assertFalse(usageScreenSrc.contains("Not reported by CLI"))
+        assertFalse(usageScreenSrc.contains("of 1.0 GB local budget"))
+        assertFalse(usageScreenSrc.contains("All Turns Today"))
+        assertFalse(usageScreenSrc.contains("Est. Tokens"))
+        assertFalse(usageScreenSrc.contains("Total Chats"))
         assertFalse(
-            usageSrc.lines()
+            usageScreenSrc.lines()
                 .filterNot { it.trimStart().startsWith("*") || it.trimStart().startsWith("//") || it.trimStart().startsWith("/*") }
                 .any { it.contains("60%") }
         )
@@ -2863,6 +2873,158 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("Image file not found"))
         assertTrue(chatSrc.contains("Thinking\\u2026"))
         assertFalse(chatSrc.contains("Toast.makeText"))
+    }
+
+    @Test
+    fun agyQuotaParser_parsesRealOutputWithLeadingErrorLogLine() {
+        val raw = """
+            ERROR: logging before google.Init: I1226 11:37:55.123456 1234 timezone.go:42] Initialized Android local timezone Asia/Kolkata
+            {"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t56%\t2026-12-28T17:22:18Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Quota description","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Helium, Gemini Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"weekly desc","window":"weekly","remaining_fraction":0.5570166707038879,"reset_time":"2026-12-28T17:22:18Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"5h desc","window":"5h","remaining_fraction":0.9628321528434753,"reset_time":"2026-12-26T14:51:22Z"}]}]}}}
+        """.trimIndent()
+
+        val snap = com.codegram.android.data.AgyQuotaParser.parse(raw, exitCode = 0, nowMs = 1_798_285_000_000L)
+        assertNotNull(snap)
+        snap!!
+        assertEquals(com.codegram.android.data.AgyQuotaSource.LIVE, snap.source)
+        assertEquals("Gemini Models", snap.groupName)
+        assertEquals("Gemini Helium, Gemini Hydrogen", snap.groupDescription)
+        assertEquals(56, snap.weekly!!.remainingPercent)
+        assertEquals("2026-12-28T17:22:18Z", snap.weekly!!.resetTimeIso)
+        assertEquals(96, snap.fiveHour!!.remainingPercent)
+        assertEquals("2026-12-26T14:51:22Z", snap.fiveHour!!.resetTimeIso)
+
+        val serialized = com.codegram.android.data.AgyQuotaParser.serialize(snap)
+        val restored = com.codegram.android.data.AgyQuotaParser.deserialize(serialized)
+        assertNotNull(restored)
+        assertEquals(com.codegram.android.data.AgyQuotaSource.CACHED, restored!!.source)
+        assertEquals(56, restored.weekly!!.remainingPercent)
+        assertEquals(96, restored.fiveHour!!.remainingPercent)
+        assertEquals(1_798_285_000_000L, restored.fetchedAtMs)
+
+        assertEquals(
+            com.codegram.android.data.AgyQuotaSource.SIGNED_OUT,
+            com.codegram.android.data.AgyQuotaParser.classifyFailure("Error: not logged in, please sign in", 1)
+        )
+        assertEquals(
+            com.codegram.android.data.AgyQuotaSource.OFFLINE,
+            com.codegram.android.data.AgyQuotaParser.classifyFailure("dial tcp: lookup failed: network is unreachable", 1)
+        )
+    }
+
+    @Test
+    fun agyQuotaHealth_exactDynamicColorThresholds() {
+        val healthy = com.codegram.android.data.QuotaHealth.HEALTHY
+        val moderate = com.codegram.android.data.QuotaHealth.MODERATE
+        val low = com.codegram.android.data.QuotaHealth.LOW
+        assertEquals(0xFF10B981L, healthy.colorHex)
+        assertEquals("Healthy", healthy.label)
+        assertEquals(0xFFF59E0BL, moderate.colorHex)
+        assertEquals("Moderate", moderate.label)
+        assertEquals(0xFFEF4444L, low.colorHex)
+        assertEquals("Low", low.label)
+        assertEquals(healthy, com.codegram.android.data.QuotaHealth.fromRemainingPercent(100))
+        assertEquals(healthy, com.codegram.android.data.QuotaHealth.fromRemainingPercent(41))
+        assertEquals(moderate, com.codegram.android.data.QuotaHealth.fromRemainingPercent(40))
+        assertEquals(moderate, com.codegram.android.data.QuotaHealth.fromRemainingPercent(21))
+        assertEquals(low, com.codegram.android.data.QuotaHealth.fromRemainingPercent(20))
+        assertEquals(low, com.codegram.android.data.QuotaHealth.fromRemainingPercent(0))
+    }
+
+    @Test
+    fun agyQuotaParser_formatsIsoResetTimeTokensAndStorage() {
+        val zone = java.time.ZoneId.of("UTC")
+        val now = java.time.Instant.parse("2026-12-26T16:38:00Z")
+        val weekly = com.codegram.android.data.AgyQuotaParser.formatResetTime("2026-12-28T02:31:00Z", now, zone)
+        assertEquals("1d 9h", weekly.countdown)
+        assertEquals("Dec 28, 2:31 AM", weekly.localTime)
+        assertEquals("1d 9h \u00B7 Dec 28, 2:31 AM", weekly.combined)
+
+        val fiveHour = com.codegram.android.data.AgyQuotaParser.formatResetTime("2026-12-26T19:01:00Z", now, zone)
+        assertEquals("2h 23m", fiveHour.countdown)
+        assertEquals("Today, 7:01 PM", fiveHour.localTime)
+        assertEquals("2h 23m \u00B7 Today, 7:01 PM", fiveHour.combined)
+
+        assertEquals("Tomorrow, 1:00 AM", com.codegram.android.data.AgyQuotaParser.formatResetTime("2026-12-27T01:00:00Z", now, zone).localTime)
+        assertEquals("Now", com.codegram.android.data.AgyQuotaParser.formatResetTime("2026-12-26T16:00:00Z", now, zone).countdown)
+        assertEquals("4.5k", com.codegram.android.data.AgyQuotaParser.formatCompactTokens(4_500L))
+        assertEquals("136k", com.codegram.android.data.AgyQuotaParser.formatCompactTokens(136_200L))
+        assertEquals("1.46 GB", com.codegram.android.data.AgyQuotaParser.formatStorageSize((1.46 * 1024 * 1024 * 1024).toLong()))
+    }
+
+    @Test
+    fun generatedImageDedup_fiveFormatsResultInExactlyOneAndTwoDifferentSurvive() {
+        val tempRoot = Files.createTempDirectory("cg_img_dedup").toFile()
+        try {
+            val rootfsDir = File(tempRoot, "linux_runtime/rootfs").apply { mkdirs() }
+            val workspaceDir = File(tempRoot, "workspace").apply { mkdirs() }
+            val carFile = File(rootfsDir, "root/coastal_sports_car.jpg").apply {
+                parentFile?.mkdirs()
+                writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4))
+            }
+            val copiedSameBytes = File(tempRoot, "uuid_copy_1234.jpg").apply {
+                writeBytes(carFile.readBytes())
+            }
+            val ext = com.codegram.android.data.GeneratedImageExtractor
+            val canon1 = ext.canonicalizePath("coastal_sports_car.jpg", "/root", rootfsDir, workspaceDir)
+            val canon2 = ext.canonicalizePath("./coastal_sports_car.jpg", "/root", rootfsDir, workspaceDir)
+            val canon3 = ext.canonicalizePath("/root/coastal_sports_car.jpg", "/root", rootfsDir, workspaceDir)
+            val canon4 = ext.canonicalizePath("file:///root/coastal_sports_car.jpg", "/root", rootfsDir, workspaceDir)
+            val canon5 = ext.canonicalizePath("${tempRoot.absolutePath}/proot-rootfs/root/coastal_sports_car.jpg", "/root", rootfsDir, workspaceDir)
+            assertEquals(carFile.canonicalPath, canon1)
+            assertEquals(canon1, canon2)
+            assertEquals(canon1, canon3)
+            assertEquals(canon1, canon4)
+            assertEquals(canon1, canon5)
+
+            var list = emptyList<com.codegram.android.data.ChatAttachment>()
+            list = ext.appendUniqueImageAttachment(list, com.codegram.android.data.ChatAttachment("1", "coastal_sports_car.jpg", "/root/coastal_sports_car.jpg", true, carFile.length(), canon1, "image/jpeg"))
+            list = ext.appendUniqueImageAttachment(list, com.codegram.android.data.ChatAttachment("2", "coastal_sports_car.jpg", "./coastal_sports_car.jpg", true, carFile.length(), canon2, "image/jpeg"))
+            list = ext.appendUniqueImageAttachment(list, com.codegram.android.data.ChatAttachment("3", "coastal_sports_car.jpg", "/root/coastal_sports_car.jpg", true, carFile.length(), canon3, "image/jpeg"))
+            list = ext.appendUniqueImageAttachment(list, com.codegram.android.data.ChatAttachment("4", "uuid_copy_1234.jpg", "/root/.codegram_generated_images/uuid_copy_1234.jpg", true, copiedSameBytes.length(), copiedSameBytes.canonicalPath, "image/jpeg"))
+            list = ext.appendUniqueImageAttachment(list, com.codegram.android.data.ChatAttachment("5", "coastal_sports_car.jpg", "file:///root/coastal_sports_car.jpg", true, carFile.length(), canon4, "image/jpeg"))
+            assertEquals(1, list.size)
+
+            // Two genuinely different images both survive
+            val secondFile = File(workspaceDir, "mountain_cabin.png").apply {
+                writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 9, 8, 7, 6, 5, 4))
+            }
+            list = ext.appendUniqueImageAttachment(list, com.codegram.android.data.ChatAttachment("6", "mountain_cabin.png", "/root/workspace/mountain_cabin.png", true, secondFile.length(), secondFile.canonicalPath, "image/png"))
+            assertEquals(2, list.size)
+
+            // Layer 3 duplicate suppression catches diff/file-chip paths matching generated images
+            assertTrue(ext.isDuplicateOfImageAttachments("./coastal_sports_car.jpg", list, "/root", rootfsDir, workspaceDir))
+            assertFalse(ext.isDuplicateOfImageAttachments("MainActivity.kt", list, "/root", rootfsDir, workspaceDir))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun menuHistoryLogic_filtersAllActiveArchivedSearchAndCollapses() {
+        val convs = listOf(
+            com.codegram.android.data.Conversation("1", "Fix Gradle Build", AgentId.AGY, "/root/workspace/CodeGram", pinned = false, archived = false, createdAt = 1L, updatedAt = 10L),
+            com.codegram.android.data.Conversation("2", "Usage Screen Hero Ring", AgentId.AGY, "/root/workspace/CodeGram", pinned = true, archived = false, createdAt = 2L, updatedAt = 20L),
+            com.codegram.android.data.Conversation("3", "Old Archived Chat", AgentId.AGY, "/root/workspace/Legacy", pinned = false, archived = true, createdAt = 3L, updatedAt = 30L)
+        )
+        assertEquals(3, com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ALL, "").size)
+        assertEquals(listOf("1", "2"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ACTIVE, "").map { it.id })
+        assertEquals(listOf("3"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ARCHIVED, "").map { it.id })
+        assertEquals(listOf("2"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ALL, "hero ring").map { it.id })
+        assertEquals(listOf("3"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ALL, "legacy").map { it.id })
+        assertTrue(com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ACTIVE, "archived").isEmpty())
+
+        var menu = com.codegram.android.data.HistoryMenuState()
+        assertTrue(menu.historyExpanded)
+        assertFalse(menu.moreExpanded)
+        assertFalse(menu.searchOpen)
+        menu = menu.toggleHistory()
+        assertFalse(menu.historyExpanded)
+        menu = menu.toggleMore()
+        assertTrue(menu.moreExpanded)
+        menu = menu.toggleSearch()
+        assertTrue(menu.searchOpen)
+        menu = menu.closeSearch()
+        assertFalse(menu.searchOpen)
     }
 
     private fun resolveSource(relJavaPath: String): File {

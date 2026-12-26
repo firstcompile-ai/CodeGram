@@ -148,4 +148,151 @@ object GeneratedImageExtractor {
             step.status == StepStatus.RUNNING && isImageGenerationTool(step)
         }
     }
+
+    /**
+     * Layer 1: Normalizes any image reference (relative, `./`, PRoot guest `/root/...`,
+     * `file://`, or host `proot-rootfs`/`linux_runtime/rootfs` path) to a canonical path.
+     */
+    fun canonicalizePath(
+        rawPath: String,
+        activeWorkspaceGuestPath: String = "/root/workspace",
+        rootfsDir: java.io.File? = null,
+        workspaceDir: java.io.File? = null
+    ): String {
+        var cleaned = rawPath.trim().trim('"', '\'', '`')
+        if (cleaned.isEmpty()) return ""
+        if (cleaned.startsWith("file://", ignoreCase = true)) {
+            cleaned = decodePercentPath(cleaned.substring(7))
+        }
+        cleaned = cleaned.replace('\\', '/')
+        val guestOrHost = if (!cleaned.startsWith("/")) {
+            val base = activeWorkspaceGuestPath.trim().trimEnd('/').ifBlank { "/root/workspace" }
+            "$base/${cleaned.removePrefix("./")}"
+        } else {
+            cleaned
+        }
+        val mapped = when {
+            workspaceDir != null && (guestOrHost == "/root/workspace" || guestOrHost.startsWith("/root/workspace/")) -> {
+                val rel = guestOrHost.removePrefix("/root/workspace").removePrefix("/")
+                if (rel.isEmpty()) workspaceDir else java.io.File(workspaceDir, rel)
+            }
+            rootfsDir != null && (guestOrHost.contains("/proot-rootfs/") || guestOrHost.contains("/linux_runtime/rootfs/")) -> {
+                val marker = if (guestOrHost.contains("/proot-rootfs/")) "/proot-rootfs/" else "/linux_runtime/rootfs/"
+                val rel = guestOrHost.substringAfter(marker)
+                java.io.File(rootfsDir, rel)
+            }
+            rootfsDir != null && (guestOrHost.startsWith("/root/") || guestOrHost.startsWith("/tmp/")) -> {
+                java.io.File(rootfsDir, guestOrHost.removePrefix("/"))
+            }
+            else -> java.io.File(guestOrHost)
+        }
+        return runCatching { mapped.canonicalPath }.getOrElse {
+            val parts = ArrayDeque<String>()
+            for (seg in mapped.path.replace('\\', '/').split('/')) {
+                when {
+                    seg.isEmpty() || seg == "." -> continue
+                    seg == ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                    else -> parts.addLast(seg)
+                }
+            }
+            "/" + parts.joinToString("/")
+        }
+    }
+
+    fun computeSha256(file: java.io.File): String {
+        if (!file.isFile || !file.canRead()) return ""
+        return runCatching {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { inp ->
+                val buf = ByteArray(8192)
+                var n = inp.read(buf)
+                while (n > 0) {
+                    md.update(buf, 0, n)
+                    n = inp.read(buf)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }
+        }.getOrDefault("")
+    }
+
+    /**
+     * Layer 2: Returns true when two image attachments represent the exact same generated file
+     * by canonical host path, canonical guest path, SHA-256 content hash, OR (fileName, sizeBytes).
+     */
+    fun isSameImageAttachment(a: ChatAttachment, b: ChatAttachment): Boolean {
+        if (!a.isImage || !b.isImage) return false
+        val aHost = canonicalizePath(a.hostPath).lowercase(java.util.Locale.US)
+        val bHost = canonicalizePath(b.hostPath).lowercase(java.util.Locale.US)
+        if (aHost.isNotEmpty() && bHost.isNotEmpty() && aHost == bHost) return true
+
+        val aGuest = canonicalizePath(a.guestPath).lowercase(java.util.Locale.US)
+        val bGuest = canonicalizePath(b.guestPath).lowercase(java.util.Locale.US)
+        if (aGuest.isNotEmpty() && bGuest.isNotEmpty() && aGuest == bGuest) return true
+
+        val aName = a.displayName.ifBlank { a.hostPath.substringAfterLast('/') }.lowercase(java.util.Locale.US)
+        val bName = b.displayName.ifBlank { b.hostPath.substringAfterLast('/') }.lowercase(java.util.Locale.US)
+        if (aName.isNotEmpty() && aName == bName && a.sizeBytes > 0L && b.sizeBytes > 0L && a.sizeBytes == b.sizeBytes) {
+            return true
+        }
+
+        if (a.hostPath.isNotBlank() && b.hostPath.isNotBlank()) {
+            val fA = java.io.File(a.hostPath)
+            val fB = java.io.File(b.hostPath)
+            if (fA.isFile && fB.isFile && fA.length() > 0L && fA.length() == fB.length()) {
+                val hA = computeSha256(fA)
+                val hB = computeSha256(fB)
+                if (hA.isNotEmpty() && hA == hB) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Layer 2: Appends [candidate] strictly once into [existing] (keeping non-image attachments intact).
+     */
+    fun appendUniqueImageAttachment(existing: List<ChatAttachment>, candidate: ChatAttachment): List<ChatAttachment> {
+        if (!candidate.isImage) return existing + candidate
+        if (existing.any { isSameImageAttachment(it, candidate) }) return existing
+        return existing + candidate
+    }
+
+    /**
+     * Layer 2: Deduplicates all image attachments inside a message while preserving order
+     * and all non-image attachments.
+     */
+    fun deduplicateImageAttachments(list: List<ChatAttachment>): List<ChatAttachment> {
+        val out = mutableListOf<ChatAttachment>()
+        for (att in list) {
+            if (!att.isImage) {
+                out += att
+            } else if (out.none { isSameImageAttachment(it, att) }) {
+                out += att
+            }
+        }
+        return out
+    }
+
+    /**
+     * Layer 3: True if [rawPath] points to a file already rendered in [imageAttachments].
+     */
+    fun isDuplicateOfImageAttachments(
+        rawPath: String,
+        imageAttachments: List<ChatAttachment>,
+        activeWorkspaceGuestPath: String = "/root/workspace",
+        rootfsDir: java.io.File? = null,
+        workspaceDir: java.io.File? = null
+    ): Boolean {
+        if (rawPath.isBlank() || imageAttachments.isEmpty()) return false
+        val canon = canonicalizePath(rawPath, activeWorkspaceGuestPath, rootfsDir, workspaceDir).lowercase(java.util.Locale.US)
+        val base = rawPath.substringBefore('?').substringBefore('#').substringAfterLast('/').lowercase(java.util.Locale.US)
+        return imageAttachments.any { att ->
+            if (!att.isImage) return@any false
+            val attHost = canonicalizePath(att.hostPath, activeWorkspaceGuestPath, rootfsDir, workspaceDir).lowercase(java.util.Locale.US)
+            val attGuest = canonicalizePath(att.guestPath, activeWorkspaceGuestPath, rootfsDir, workspaceDir).lowercase(java.util.Locale.US)
+            val attName = att.displayName.ifBlank { att.hostPath.substringAfterLast('/') }.lowercase(java.util.Locale.US)
+            val attGuestBase = att.guestPath.substringAfterLast('/').lowercase(java.util.Locale.US)
+            (canon.isNotEmpty() && (canon == attHost || canon == attGuest)) ||
+                (base.isNotEmpty() && (base == attName || base == attGuestBase))
+        }
+    }
 }
