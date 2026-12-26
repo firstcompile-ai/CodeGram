@@ -205,14 +205,21 @@ private fun SettingsNavRow(
             .fillMaxWidth()
             .pressScaleAnimation(pressedScale = 0.985f)
             .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        CodeGramSvgIcon(iconRes, null, size = 19.dp, tint = c.accent)
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .background(c.accent.copy(alpha = if (c.isDark) 0.12f else 0.10f), RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            CodeGramSvgIcon(iconRes, null, size = 18.dp, tint = c.accent)
+        }
         Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, color = c.textMuted, fontSize = 12.sp)
+            Text(subtitle, color = c.textMuted, fontSize = 12.5.sp, lineHeight = 16.sp)
         }
         if (trailingBusy) {
             CircularProgressIndicator(modifier = Modifier.size(16.dp), color = c.accent, strokeWidth = 2.dp)

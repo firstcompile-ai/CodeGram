@@ -369,24 +369,90 @@ class PRootLauncher(private val context: Context) {
      * Maps a guest PRoot path (/sdcard/... or /root/workspace/...) to its real host File.
      */
     fun resolveHostFile(guestPath: String): File? {
-        val clean = guestPath.trim()
+        val clean = guestPath.trim().removePrefix("file://").substringBefore('?').substringBefore('#')
+        if (clean.contains("..")) return null
         return when {
             clean == "/sdcard" -> File("/storage/emulated/0")
-            clean.startsWith("/sdcard/") -> {
-                val rel = clean.removePrefix("/sdcard/")
-                if (rel.contains("..")) null else File("/storage/emulated/0", rel)
-            }
+            clean.startsWith("/sdcard/") -> File("/storage/emulated/0", clean.removePrefix("/sdcard/"))
             clean == "/root/workspace" -> workspaceDir
-            clean.startsWith("/root/workspace/") -> {
-                val rel = clean.removePrefix("/root/workspace/")
-                if (rel.contains("..")) null else File(workspaceDir, rel)
-            }
+            clean.startsWith("/root/workspace/") -> File(workspaceDir, clean.removePrefix("/root/workspace/"))
             clean.startsWith("/root/.codegram_generated_images/") -> {
-                val rel = clean.removePrefix("/root/.codegram_generated_images/")
-                if (rel.contains("..")) null else File(generatedImagesDir, rel)
+                File(generatedImagesDir, clean.removePrefix("/root/.codegram_generated_images/"))
+            }
+            clean.startsWith("/root/.gemini/") -> {
+                val rel = clean.removePrefix("/root/.gemini/")
+                File(authVault.vaultRoot, "gemini/$rel").takeIf { it.exists() }
+                    ?: File(rootfsDir, "root/.gemini/$rel").takeIf { it.exists() }
+                    ?: File(authVault.vaultRoot, "gemini/$rel")
+            }
+            clean.startsWith("/root/.agy/") -> {
+                val rel = clean.removePrefix("/root/.agy/")
+                File(authVault.vaultRoot, "agy/$rel").takeIf { it.exists() }
+                    ?: File(rootfsDir, "root/.agy/$rel").takeIf { it.exists() }
+                    ?: File(authVault.vaultRoot, "agy/$rel")
+            }
+            clean.startsWith("/root/.antigravity/") -> {
+                val rel = clean.removePrefix("/root/.antigravity/")
+                File(authVault.vaultRoot, "antigravity/$rel").takeIf { it.exists() }
+                    ?: File(rootfsDir, "root/.antigravity/$rel").takeIf { it.exists() }
+                    ?: File(authVault.vaultRoot, "antigravity/$rel")
+            }
+            clean.startsWith("/root/.config/") -> {
+                val rel = clean.removePrefix("/root/.config/")
+                File(authVault.vaultRoot, "config/$rel").takeIf { it.exists() }
+                    ?: File(rootfsDir, "root/.config/$rel").takeIf { it.exists() }
+            }
+            clean.startsWith("/root/.local/state/") -> {
+                val rel = clean.removePrefix("/root/.local/state/")
+                File(authVault.vaultRoot, "local_state/$rel").takeIf { it.exists() }
+                    ?: File(rootfsDir, "root/.local/state/$rel").takeIf { it.exists() }
+            }
+            clean.startsWith("/") -> {
+                // Direct host file inside app private storage (already copied)
+                val direct = File(clean)
+                if (clean.startsWith(appContext.filesDir.absolutePath) && direct.isFile) {
+                    direct
+                } else {
+                    File(rootfsDir, clean.removePrefix("/")).takeIf { it.isFile }
+                }
             }
             else -> null
         }
+    }
+
+    /**
+     * Copies a real image file from anywhere inside the PRoot rootfs or Auth Vault bind-mounts
+     * into private Android storage (`filesDir/generated_images/`), ensuring Android can always
+     * read, preview, share, and persist it across app restarts without ever referencing `/root/...`.
+     */
+    fun copyToGeneratedImages(guestPath: String, displayNameHint: String = ""): File? {
+        val srcFile = resolveHostFile(guestPath) ?: return null
+        if (!srcFile.isFile || srcFile.length() <= 0L) return null
+        val ext = srcFile.extension.lowercase().let {
+            if (it in setOf("jpg", "jpeg", "png", "webp")) it else "png"
+        }
+        generatedImagesDir.mkdirs()
+        // If already stored inside filesDir/generated_images/, return directly without duplicating.
+        val canonicalGen = runCatching { generatedImagesDir.canonicalPath }.getOrDefault(generatedImagesDir.absolutePath)
+        val canonicalSrc = runCatching { srcFile.canonicalPath }.getOrDefault(srcFile.absolutePath)
+        if (canonicalSrc.startsWith(canonicalGen + File.separator)) {
+            return srcFile
+        }
+        val safeBase = displayNameHint.ifBlank { srcFile.nameWithoutExtension }
+            .substringBeforeLast('.')
+            .replace(Regex("[^A-Za-z0-9_-]"), "_")
+            .take(36)
+            .ifBlank { "image" }
+        val hashSuffix = Integer.toHexString(canonicalSrc.hashCode() xor srcFile.length().toInt())
+        val destFile = File(generatedImagesDir, "${safeBase}_$hashSuffix.$ext")
+        return runCatching {
+            if (!destFile.isFile || destFile.length() != srcFile.length()) {
+                srcFile.inputStream().use { inp ->
+                    destFile.outputStream().use { out -> inp.copyTo(out) }
+                }
+            }
+            if (destFile.isFile && destFile.length() > 0L) destFile else null
+        }.getOrNull()
     }
 
     fun buildProcessBuilder(

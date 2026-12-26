@@ -548,12 +548,49 @@ class CodeGramApp : Application() {
         val targetId = conv.id
         _activeConversationId.value = targetId
         appScope.launch {
-            val loaded = database.listMessages(targetId)
+            val rawLoaded = database.listMessages(targetId)
+            val repaired = rawLoaded.map { msg ->
+                if (msg.role == "assistant") repairAssistantImageRefs(msg) else msg
+            }
             // Guard against stale async reload overwriting a newer active chat or in-flight stream.
             if (_activeConversationId.value == targetId && !_isGenerating.value) {
-                _activeMessages.value = loaded
+                _activeMessages.value = repaired
             }
         }
+    }
+
+    private fun repairAssistantImageRefs(msg: ChatMessage): ChatMessage {
+        val extracted = com.codegram.android.data.GeneratedImageExtractor.extract(msg.content)
+        if (extracted.refs.isEmpty()) return msg
+        val newAtts = msg.attachments.toMutableList()
+        var changed = false
+        for (ref in extracted.refs) {
+            val copied = prootLauncher.copyToGeneratedImages(ref.guestPath, ref.alt) ?: continue
+            if (newAtts.none { it.hostPath == copied.absolutePath }) {
+                val mime = when (copied.extension.lowercase()) {
+                    "jpg", "jpeg" -> "image/jpeg"
+                    "webp" -> "image/webp"
+                    else -> "image/png"
+                }
+                newAtts += ChatAttachment(
+                    id = "gen-${UUID.randomUUID().toString().take(8)}",
+                    displayName = ref.alt.ifBlank { copied.name },
+                    guestPath = ref.guestPath,
+                    isImage = true,
+                    sizeBytes = copied.length(),
+                    hostPath = copied.absolutePath,
+                    mimeType = mime
+                )
+                changed = true
+            }
+        }
+        val cleaned = if (changed) extracted.cleanedText else msg.content
+        if (changed || cleaned != msg.content) {
+            val next = msg.copy(content = cleaned, attachments = newAtts)
+            runCatching { database.upsertMessage(next) }
+            return next
+        }
+        return msg
     }
 
     fun clearRuntimeToast() {
@@ -741,10 +778,7 @@ class CodeGramApp : Application() {
 
     private fun appendAssistantGeneratedImage(guestPath: String, alt: String) {
         val id = currentAssistantMsgId ?: return
-        val hostFile = prootLauncher.resolveHostFile(guestPath)
-            ?: File(guestPath).takeIf { it.isFile }
-            ?: File(prootLauncher.rootfsDir, guestPath.removePrefix("/")).takeIf { it.isFile }
-            ?: return
+        val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
         if (!hostFile.exists() || hostFile.length() <= 0L) return
         val ext = hostFile.extension.lowercase()
         val mime = when (ext) {
@@ -801,9 +835,26 @@ class CodeGramApp : Application() {
 
     private fun appendAssistantToken(text: String) {
         val id = currentAssistantMsgId ?: return
+        var extractedToCopy: List<com.codegram.android.data.GeneratedImageExtractor.ExtractedImageRef> = emptyList()
         _activeMessages.update { list ->
             list.map { msg ->
-                if (msg.id == id) msg.copy(content = msg.content + text) else msg
+                if (msg.id == id) {
+                    val combined = msg.content + text
+                    val ext = com.codegram.android.data.GeneratedImageExtractor.extract(combined)
+                    if (ext.refs.isNotEmpty()) {
+                        extractedToCopy = ext.refs
+                        msg.copy(content = ext.cleanedText)
+                    } else {
+                        msg.copy(content = combined)
+                    }
+                } else msg
+            }
+        }
+        if (extractedToCopy.isNotEmpty()) {
+            appScope.launch {
+                extractedToCopy.forEach { ref ->
+                    appendAssistantGeneratedImage(ref.guestPath, ref.alt)
+                }
             }
         }
         // Step 1.5 lag fix: throttle SQLite writes to ~500ms during streaming; final flush always runs.
@@ -907,7 +958,8 @@ class CodeGramApp : Application() {
                                 } else step
                             }
                         } else msg.toolSteps
-                        val next = msg.copy(content = content, toolSteps = updatedSteps, shadowGitRef = shadowRef)
+                        val rawNext = msg.copy(content = content, toolSteps = updatedSteps, shadowGitRef = shadowRef)
+                        val next = repairAssistantImageRefs(rawNext)
                         pendingPersistJob?.cancel()
                         pendingPersistJob = null
                         database.upsertMessage(next)

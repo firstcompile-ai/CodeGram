@@ -144,29 +144,42 @@ fun UsageScreen(
 
                 // Overall quick summary
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = c.card,
+                    tonalElevation = 2.dp,
                     border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.7f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier.padding(18.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("All Turns Today", color = c.textMuted, fontSize = 12.sp)
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text("${metrics.todayTurns}", color = c.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                if (metrics.todayTurns > 0) "${metrics.todayTurns}" else "—",
+                                color = c.textPrimary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("Est. Tokens", color = c.textMuted, fontSize = 12.sp)
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text("${metrics.todayEstimatedTokens}", color = EmeraldRing, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                if (metrics.todayEstimatedTokens > 0) "${metrics.todayEstimatedTokens}" else "—",
+                                color = EmeraldRing,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("Total Chats", color = c.textMuted, fontSize = 12.sp)
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text("${metrics.totalConversations}", color = c.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                if (metrics.totalConversations > 0) "${metrics.totalConversations}" else "—",
+                                color = c.textPrimary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }

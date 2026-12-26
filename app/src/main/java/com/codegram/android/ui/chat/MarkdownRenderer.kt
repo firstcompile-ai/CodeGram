@@ -436,29 +436,32 @@ object SyntaxHighlighter {
 fun ThinkingPill() {
     val c = CodeGramThemeTokens.colors
     val infinite = rememberInfiniteTransition(label = "thinkingDots")
-    val dot1 by infinite.animateFloat(0.3f, 1f, infiniteRepeatable(tween(550), RepeatMode.Reverse), label = "d1")
-    val dot2 by infinite.animateFloat(0.3f, 1f, infiniteRepeatable(tween(550, delayMillis = 150), RepeatMode.Reverse), label = "d2")
-    val dot3 by infinite.animateFloat(0.3f, 1f, infiniteRepeatable(tween(550, delayMillis = 300), RepeatMode.Reverse), label = "d3")
+    val dot1 by infinite.animateFloat(0.28f, 1f, infiniteRepeatable(tween(520), RepeatMode.Reverse), label = "d1")
+    val dot2 by infinite.animateFloat(0.28f, 1f, infiniteRepeatable(tween(520, delayMillis = 140), RepeatMode.Reverse), label = "d2")
+    val dot3 by infinite.animateFloat(0.28f, 1f, infiniteRepeatable(tween(520, delayMillis = 280), RepeatMode.Reverse), label = "d3")
+    val sparkleAlpha by infinite.animateFloat(0.55f, 1f, infiniteRepeatable(tween(820), RepeatMode.Reverse), label = "sp")
 
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = c.card,
-        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f))
+    Row(
+        modifier = Modifier.padding(vertical = 3.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Text(
-                text = "Thinking",
-                color = c.accent,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Box(Modifier.size(5.dp).alpha(dot1).clip(CircleShape).background(c.accent))
-            Box(Modifier.size(5.dp).alpha(dot2).clip(CircleShape).background(c.accent))
-            Box(Modifier.size(5.dp).alpha(dot3).clip(CircleShape).background(c.accent))
+        com.codegram.android.ui.components.CodeGramSvgIcon(
+            resId = com.codegram.android.R.drawable.ic_sparkle,
+            contentDescription = null,
+            size = 13.dp,
+            tint = c.textMuted.copy(alpha = sparkleAlpha)
+        )
+        Text(
+            text = "Thinking\u2026",
+            color = c.textMuted,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(3.5.dp).alpha(dot1).clip(CircleShape).background(c.textMuted))
+            Box(Modifier.size(3.5.dp).alpha(dot2).clip(CircleShape).background(c.textMuted))
+            Box(Modifier.size(3.5.dp).alpha(dot3).clip(CircleShape).background(c.textMuted))
         }
     }
 }

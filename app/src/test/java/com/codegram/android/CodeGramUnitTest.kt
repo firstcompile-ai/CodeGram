@@ -2778,6 +2778,66 @@ class CodeGramUnitTest {
         assertTrue(cardSrc.contains("Review"))
     }
 
+    @Test
+    fun imageGeneration_linkExtractionPlaceholderGalleryAndCompactThinking() {
+        val ext = com.codegram.android.data.GeneratedImageExtractor
+
+        // 1. Detects and strips markdown file:// link from visible text (exact user bug report)
+        val raw1 = "Here is your car:\n- [car_123.jpg](file:///root/.gemini/antigravity-cli/brain/abc123/car_123.jpg)\nEnjoy!"
+        val res1 = ext.extract(raw1)
+        assertEquals(1, res1.refs.size)
+        assertEquals("/root/.gemini/antigravity-cli/brain/abc123/car_123.jpg", res1.refs[0].guestPath)
+        assertEquals("car_123.jpg", res1.refs[0].alt)
+        assertFalse(res1.cleanedText.contains("file://"))
+        assertFalse(res1.cleanedText.contains("car_123.jpg"))
+        assertTrue(res1.cleanedText.contains("Here is your car:"))
+        assertTrue(res1.cleanedText.contains("Enjoy!"))
+
+        // 2. Detects markdown image link, bare file:// URL with %20, and bare /root path; ignores https://
+        val raw2 = "![Sports Car](/root/.codegram_generated_images/sports.png)\n" +
+            "file:///tmp/my%20car.webp\n" +
+            "/root/workspace/out.jpeg\n" +
+            "Reference: https://example.com/photo.png"
+        val res2 = ext.extract(raw2)
+        assertEquals(3, res2.refs.size)
+        assertEquals("/root/.codegram_generated_images/sports.png", res2.refs[0].guestPath)
+        assertEquals("/tmp/my car.webp", res2.refs[1].guestPath)
+        assertEquals("/root/workspace/out.jpeg", res2.refs[2].guestPath)
+        assertTrue(res2.cleanedText.contains("https://example.com/photo.png"))
+
+        // 3. Gemini-style placeholder shows ONLY while image tool is running and before image arrives
+        val runningImgMsg = ChatMessage(
+            id = "m1",
+            conversationId = "c1",
+            role = "assistant",
+            content = "",
+            toolSteps = listOf(ToolStep("t1", "Generating car image", StepStatus.RUNNING, kind = "generate_image"))
+        )
+        assertTrue(ext.shouldShowImagePlaceholder(runningImgMsg, isStreaming = true))
+        assertFalse(ext.shouldShowImagePlaceholder(runningImgMsg, isStreaming = false))
+        val doneImgMsg = runningImgMsg.copy(
+            attachments = listOf(ChatAttachment("a1", "car.png", "/root/.codegram_generated_images/car.png", isImage = true, hostPath = "/files/generated_images/car.png"))
+        )
+        assertFalse(ext.shouldShowImagePlaceholder(doneImgMsg, isStreaming = true))
+
+        // 4. PRootLauncher resolves /root/.gemini via AuthVault + copies into filesDir/generated_images
+        val prootSrc = resolveSource("com/codegram/android/runtime/PRootLauncher.kt").readText()
+        assertTrue(prootSrc.contains("clean.startsWith(\"/root/.gemini/\")"))
+        assertTrue(prootSrc.contains("fun copyToGeneratedImages("))
+
+        // 5. ChatScreen wires Gemini placeholder, Crossfade, MediaStore Q+, legacy Android 8/9 permission, SnackbarHost & compact thinking
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("fun GeminiImagePlaceholderCard("))
+        assertTrue(chatSrc.contains("Creating image"))
+        assertTrue(chatSrc.contains("Crossfade("))
+        assertTrue(chatSrc.contains("SnackbarHost("))
+        assertTrue(chatSrc.contains("WRITE_EXTERNAL_STORAGE"))
+        assertTrue(chatSrc.contains("MediaScannerConnection.scanFile"))
+        assertTrue(chatSrc.contains("Image file not found"))
+        assertTrue(chatSrc.contains("Thinking\\u2026"))
+        assertFalse(chatSrc.contains("Toast.makeText"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

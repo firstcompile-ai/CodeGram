@@ -28,12 +28,20 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Callable
 
 GENERATED_IMAGES_DIR = "/root/.codegram_generated_images"
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
-IMAGE_PATH_RE = re.compile(r"(/(?:[^\s'\"<>()\[\]]+\.(?:png|jpg|jpeg|webp)))", re.IGNORECASE)
+MD_IMAGE_LINK_RE = re.compile(
+    r"!?\[([^\]]*)\]\(\s*(?:file://)?(/[^)\s#?]+\.(?:png|jpg|jpeg|webp))(?:[?#][^)\s]*)?\s*\)",
+    re.IGNORECASE,
+)
+IMAGE_PATH_RE = re.compile(
+    r"(?:file://)?(/(?:root|tmp|sdcard|storage|home|var)/[^\s'\"<>()\[\]#?]+\.(?:png|jpg|jpeg|webp))(?:[?#][^\s'\"<>()\[\]]*)?",
+    re.IGNORECASE,
+)
 FULL_ACCESS_MODES = frozenset({"full_access", "auto", "turbo", "yolo"})
 
 
@@ -776,14 +784,25 @@ class AgyAcpClient:
             "alt": alt or os.path.basename(local_path),
         })
 
-    def _scan_text_for_generated_images(self, text: str) -> None:
+    def _scan_text_for_generated_images(self, text: str, allow_older: bool = False) -> None:
         if not text:
             return
+        candidates: list[tuple[str, str]] = []
+        for m in MD_IMAGE_LINK_RE.finditer(text):
+            candidates.append((m.group(2), m.group(1)))
         for match in IMAGE_PATH_RE.findall(text):
-            if os.path.isfile(match) and os.path.getmtime(match) >= self._turn_started_wall - 2.0:
-                saved = copy_generated_image_file(match)
-                if saved:
-                    self._emit_generated_image(saved[0], saved[1])
+            candidates.append((match, ""))
+        for raw_path, alt in candidates:
+            path = urllib.parse.unquote(raw_path).split("?", 1)[0].split("#", 1)[0].strip()
+            if not path or ".." in path or not os.path.isfile(path):
+                continue
+            try:
+                if allow_older or os.path.getmtime(path) >= self._turn_started_wall - 10.0:
+                    saved = copy_generated_image_file(path, alt or os.path.basename(path))
+                    if saved:
+                        self._emit_generated_image(saved[0], saved[1])
+            except OSError:
+                continue
 
     def _scan_content_list_for_images(self, items) -> None:
         if not isinstance(items, list):
@@ -857,8 +876,8 @@ class AgyAcpClient:
             if isinstance(text, str) and text:
                 cleaned = self.mask(text)
                 self._active_usage["output_chars"] = self._active_usage.get("output_chars", 0) + len(cleaned)
+                self._scan_text_for_generated_images(cleaned, allow_older=True)
                 self.emit({"type": "token", "text": cleaned})
-                self._scan_text_for_generated_images(cleaned)
             return
 
         if kind == "plan":
