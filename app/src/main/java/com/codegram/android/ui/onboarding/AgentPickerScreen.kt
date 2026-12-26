@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +39,7 @@ import com.codegram.android.data.AgentSpec
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.ui.components.OnboardingProgressHeader
 import com.codegram.android.ui.components.SapphirePillButton
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
@@ -211,7 +214,7 @@ private fun AgentPickerCard(
                             shape = RoundedCornerShape(20.dp),
                             color = c.userBubble,
                             border = BorderStroke(1.dp, c.borderStrong),
-                            modifier = Modifier.clickable(onClick = onDownload)
+                            modifier = Modifier.pressScaleAnimation().clickable(onClick = onDownload)
                         ) {
                             Text(
                                 text = "Download",
@@ -230,9 +233,14 @@ private fun AgentPickerCard(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     val pct = (progress?.percent ?: 0).coerceIn(0, 100)
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = c.accent,
+                        strokeWidth = 2.dp
+                    )
                     Box(
                         modifier = Modifier
                             .weight(1f)

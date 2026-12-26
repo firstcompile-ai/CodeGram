@@ -39,6 +39,7 @@ import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatMb
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
@@ -141,6 +142,7 @@ fun SettingsScreen(
                             Row(modifier = Modifier.padding(2.dp)) {
                                 Box(
                                     modifier = Modifier
+                                        .pressScaleAnimation()
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (isDarkTheme) c.ctaFill else Color.Transparent)
                                         .clickable { onToggleTheme(true) }
@@ -155,6 +157,7 @@ fun SettingsScreen(
                                 }
                                 Box(
                                     modifier = Modifier
+                                        .pressScaleAnimation()
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (!isDarkTheme) c.ctaFill else Color.Transparent)
                                         .clickable { onToggleTheme(false) }
@@ -232,7 +235,7 @@ fun SettingsScreen(
                                         shape = RoundedCornerShape(20.dp),
                                         color = c.userBubble,
                                         border = BorderStroke(1.dp, c.borderStrong),
-                                        modifier = Modifier.clickable { onDownloadAgent(spec.id) }
+                                        modifier = Modifier.pressScaleAnimation().clickable { onDownloadAgent(spec.id) }
                                     ) {
                                         Text(
                                             text = "Download",
@@ -290,6 +293,7 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .pressScaleAnimation(enabled = !isRepairRunning, pressedScale = 0.985f)
                             .clickable(enabled = !isRepairRunning, onClick = onSoftRepair)
                             .padding(horizontal = 18.dp, vertical = 15.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -420,6 +424,7 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .pressScaleAnimation(pressedScale = 0.985f)
                             .clickable(onClick = onExportBackup)
                             .padding(horizontal = 18.dp, vertical = 15.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -435,6 +440,7 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .pressScaleAnimation(pressedScale = 0.985f)
                             .clickable(onClick = onImportBackup)
                             .padding(horizontal = 18.dp, vertical = 15.dp),
                         verticalAlignment = Alignment.CenterVertically,

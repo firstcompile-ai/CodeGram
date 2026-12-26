@@ -33,6 +33,7 @@ import com.codegram.android.R
 import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 /**
@@ -126,6 +127,7 @@ fun ApprovalDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
+                            .pressScaleAnimation()
                             .clip(RoundedCornerShape(28.dp))
                             .background(c.userBubble)
                             .clickable(onClick = onAllowSession),
@@ -145,6 +147,7 @@ fun ApprovalDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
+                            .pressScaleAnimation()
                             .clip(RoundedCornerShape(28.dp))
                             .border(1.2.dp, c.danger, RoundedCornerShape(28.dp))
                             .clickable(onClick = onDeny),

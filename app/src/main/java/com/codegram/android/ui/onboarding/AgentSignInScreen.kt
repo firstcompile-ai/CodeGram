@@ -1,5 +1,6 @@
 package com.codegram.android.ui.onboarding
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,6 +23,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,22 +36,32 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.data.AgentId
+import com.codegram.android.ui.components.AnimatedAsyncPillButton
+import com.codegram.android.ui.components.AsyncButtonState
+import com.codegram.android.ui.components.CodeGramMotion
 import com.codegram.android.ui.components.OnboardingProgressHeader
-import com.codegram.android.ui.components.SapphirePillButton
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import kotlin.math.roundToInt
 
 @Composable
 fun AgentSignInScreen(
     activeAgentId: AgentId,
     authStatusMessage: String?,
+    verifyButtonState: AsyncButtonState,
+    verifyError: String?,
+    authShakeTrigger: Int,
+    oauthLaunching: Boolean,
     onStartOAuth: (android.content.Context) -> Unit,
     onVerifyCode: (String) -> Unit,
+    onClearVerifyError: () -> Unit,
     onSwitchAgent: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -56,6 +69,14 @@ fun AgentSignInScreen(
     val context = LocalContext.current
     val spec = AgentRegistry.specFor(activeAgentId)
     var codeInput by remember(activeAgentId) { mutableStateOf("") }
+    val shakeOffset = remember { Animatable(0f) }
+
+    LaunchedEffect(authShakeTrigger) {
+        if (authShakeTrigger > 0) {
+            shakeOffset.snapTo(18f)
+            shakeOffset.animateTo(0f, animationSpec = CodeGramMotion.shakeSpring)
+        }
+    }
 
     AmbientGlowBackground {
         Column(
@@ -126,9 +147,11 @@ fun AgentSignInScreen(
 
                     Spacer(modifier = Modifier.height(28.dp))
 
-                    // ONE sapphire primary OAuth button
-                    SapphirePillButton(
-                        text = spec.primaryActionLabel,
+                    // ONE sapphire primary OAuth button with inline spinner while opening browser
+                    AnimatedAsyncPillButton(
+                        idleText = spec.primaryActionLabel,
+                        loadingText = "Opening browser...",
+                        state = if (oauthLaunching) AsyncButtonState.LOADING else AsyncButtonState.IDLE,
                         onClick = { onStartOAuth(context) },
                         height = 52.dp,
                         leadingIcon = if (activeAgentId == AgentId.AGY) R.drawable.ic_google_g else R.drawable.ic_terminal,
@@ -163,13 +186,15 @@ fun AgentSignInScreen(
 
                     Spacer(modifier = Modifier.height(20.dp))
 
-                    // Clean rounded Authorization code input field
+                    // Clean rounded Authorization code input field with damped-spring shake on error
+                    val inputBorder = if (!verifyError.isNullOrBlank()) c.danger else c.border
                     Box(
                         modifier = Modifier
+                            .offset { IntOffset(shakeOffset.value.roundToInt(), 0) }
                             .fillMaxWidth()
                             .height(50.dp)
                             .background(c.diffBg, RoundedCornerShape(10.dp))
-                            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                            .border(1.dp, inputBorder, RoundedCornerShape(10.dp))
                             .padding(horizontal = 16.dp),
                         contentAlignment = Alignment.CenterStart
                     ) {
@@ -182,7 +207,10 @@ fun AgentSignInScreen(
                         }
                         BasicTextField(
                             value = codeInput,
-                            onValueChange = { codeInput = it },
+                            onValueChange = {
+                                codeInput = it
+                                if (!verifyError.isNullOrBlank()) onClearVerifyError()
+                            },
                             singleLine = true,
                             textStyle = TextStyle(
                                 color = c.textPrimary,
@@ -195,14 +223,35 @@ fun AgentSignInScreen(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // ONE matching sapphire Verify pill
-                    SapphirePillButton(
-                        text = "Verify",
+                    // ONE matching sapphire Verify pill with Idle -> Verifying -> Verified / Error states
+                    AnimatedAsyncPillButton(
+                        idleText = "Verify",
+                        loadingText = "Verifying...",
+                        successText = "Verified",
+                        errorText = "Retry Verify",
+                        state = verifyButtonState,
                         onClick = { onVerifyCode(codeInput) },
                         height = 50.dp
                     )
 
-                    if (!authStatusMessage.isNullOrBlank()) {
+                    if (!verifyError.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = c.danger.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, c.danger.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = verifyError,
+                                color = c.danger,
+                                fontSize = 12.5.sp,
+                                textAlign = TextAlign.Center,
+                                lineHeight = 17.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    } else if (!authStatusMessage.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
                             text = authStatusMessage,
@@ -223,6 +272,7 @@ fun AgentSignInScreen(
                 fontSize = 14.5.sp,
                 textDecoration = TextDecoration.Underline,
                 modifier = Modifier
+                    .pressScaleAnimation()
                     .clickable(onClick = onSwitchAgent)
                     .padding(8.dp)
             )

@@ -27,7 +27,11 @@ import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.pty.PtyEvent
 import com.codegram.android.runtime.RepairReport
+import com.codegram.android.ui.components.AsyncButtonState
+import com.codegram.android.ui.components.BackgroundBannerState
+import com.codegram.android.ui.components.VerifyButtonStateMachine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -64,6 +68,12 @@ data class MainUiState(
     val pendingApproval: ApprovalRequest? = null,
     val authStatusMessage: String? = null,
     val authInProgress: Boolean = false,
+    val oauthLaunching: Boolean = false,
+    val verifyButtonState: AsyncButtonState = AsyncButtonState.IDLE,
+    val verifyError: String? = null,
+    val authShakeTrigger: Int = 0,
+    val showBannerReadyFlash: Boolean = false,
+    val bannerExpanded: Boolean = false,
     val oauthUrlDetected: String? = null,
     val terminalTabs: List<TerminalTabState> = emptyList(),
     val activeTerminalTabId: String? = null,
@@ -81,6 +91,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private val launcher get() = app.prootLauncher
 
     private var authPtySession: DirectPtySession? = null
+    private val verifyMachine = VerifyButtonStateMachine()
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -93,6 +104,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private fun observeAppState() {
         viewModelScope.launch {
             app.baseSetupProgress.collect { progress ->
+                val justCompleted = progress.completed && !_uiState.value.baseRuntimeReady
                 _uiState.update { state ->
                     val advance = progress.completed && state.currentScreen == AppScreen.ONBOARDING_BASE_SETUP
                     state.copy(
@@ -100,8 +112,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         needsSetupRecovery = if (progress.completed) false else state.needsSetupRecovery,
                         baseRuntimeReady = if (progress.completed) true else state.baseRuntimeReady,
                         baseRuntimeSizeBytes = if (progress.diskSizeBytes > 0L) progress.diskSizeBytes else state.baseRuntimeSizeBytes,
+                        showBannerReadyFlash = if (justCompleted) true else state.showBannerReadyFlash,
                         currentScreen = if (advance) AppScreen.ONBOARDING_AGENT_PICKER else state.currentScreen
                     )
+                }
+                if (justCompleted) {
+                    viewModelScope.launch {
+                        delay(2_600L)
+                        _uiState.update { it.copy(showBannerReadyFlash = false) }
+                    }
                 }
             }
         }
@@ -317,6 +336,45 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         app.backgroundDownloadExplicitlyRequested = true
     }
 
+    /**
+     * In-app background download flow: NEVER minimizes the app.
+     * Keeps ForegroundRuntimeService running silently and jumps immediately to Main Chat.
+     */
+    fun backgroundDownloadToChat() {
+        app.backgroundDownloadExplicitlyRequested = true
+        ForegroundRuntimeService.start(app, acquireWakeLock = true)
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.MAIN_CHAT,
+                bannerExpanded = false,
+                statusToast = "Downloading in background — progress shown above"
+            )
+        }
+    }
+
+    fun toggleBannerExpanded() {
+        _uiState.update { it.copy(bannerExpanded = !it.bannerExpanded) }
+    }
+
+    fun clearVerifyError() {
+        if (verifyMachine.state == AsyncButtonState.ERROR) {
+            verifyMachine.resetToIdle()
+            _uiState.update {
+                it.copy(verifyButtonState = verifyMachine.state, verifyError = null)
+            }
+        }
+    }
+
+    fun currentBannerState(): BackgroundBannerState {
+        val s = _uiState.value
+        return BackgroundBannerState.compute(
+            isBaseSetupRunning = s.isBaseSetupRunning,
+            setupProgress = s.setupProgress,
+            agentInstalls = s.agentInstalls,
+            showReadyFlash = s.showBannerReadyFlash
+        )
+    }
+
     // --- Onboarding Step 3 / Agents Manager ---
 
     fun installAgent(agentId: AgentId) {
@@ -399,7 +457,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 authInProgress = true,
-                authStatusMessage = "Starting direct PTY login for ${agentId.displayName}...",
+                oauthLaunching = true,
+                authStatusMessage = "Opening browser for ${agentId.displayName}...",
+                verifyError = null,
                 oauthUrlDetected = null
             )
         }
@@ -416,6 +476,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             _uiState.update {
                                 it.copy(
                                     oauthUrlDetected = maybeUrl,
+                                    oauthLaunching = false,
                                     authStatusMessage = "Complete sign-in in browser, then paste the authorization code below."
                                 )
                             }
@@ -428,14 +489,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         }
                     }
                     is PtyEvent.Exited -> {
-                        _uiState.update { it.copy(authInProgress = false) }
+                        _uiState.update { it.copy(authInProgress = false, oauthLaunching = false) }
                         if (ev.code == 0 || launcher.authVault.hasExistingCredentials(agentId)) {
                             completeAgentSignIn(AuthStatus.SIGNED_IN)
                         }
                     }
                     is PtyEvent.Error -> {
                         _uiState.update {
-                            it.copy(authInProgress = false, authStatusMessage = ev.message)
+                            it.copy(
+                                authInProgress = false,
+                                oauthLaunching = false,
+                                authStatusMessage = ev.message
+                            )
                         }
                     }
                 }
@@ -445,11 +510,28 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun submitAuthCodeOrKey(rawInput: String) {
-        val trimmed = rawInput.trim()
-        if (trimmed.isEmpty()) {
-            _uiState.update { it.copy(authStatusMessage = "Paste your authorization code or callback URL.") }
+        if (!verifyMachine.startVerify(rawInput)) {
+            if (verifyMachine.state == AsyncButtonState.ERROR) {
+                _uiState.update {
+                    it.copy(
+                        verifyButtonState = verifyMachine.state,
+                        verifyError = verifyMachine.errorMessage,
+                        authShakeTrigger = it.authShakeTrigger + 1
+                    )
+                }
+            }
             return
         }
+
+        _uiState.update {
+            it.copy(
+                verifyButtonState = AsyncButtonState.LOADING,
+                verifyError = null,
+                authStatusMessage = null
+            )
+        }
+
+        val trimmed = rawInput.trim()
         val agentId = _uiState.value.activeAgentId
         val spec = AgentRegistry.specFor(agentId)
 
@@ -458,24 +540,47 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
         if (looksLikeApiKey && spec.envKeyName != null) {
             settings.setApiKey(agentId, trimmed)
-            completeAgentSignIn(AuthStatus.API_KEY)
+            viewModelScope.launch {
+                verifyMachine.markSuccess()
+                _uiState.update { it.copy(verifyButtonState = AsyncButtonState.SUCCESS) }
+                delay(360L)
+                completeAgentSignIn(AuthStatus.API_KEY)
+            }
             return
         }
 
         val code = SecretMasker.extractOAuthCode(trimmed)
         val liveSession = authPtySession
         if (liveSession != null && liveSession.isRunning) {
-            _uiState.update { it.copy(authStatusMessage = "Verifying authorization code via PTY...") }
             liveSession.sendInput(code + "\r")
             viewModelScope.launch(Dispatchers.IO) {
-                kotlinx.coroutines.delay(1800)
+                delay(1_800L)
                 if (launcher.authVault.hasExistingCredentials(agentId) || !liveSession.isRunning) {
+                    verifyMachine.markSuccess()
+                    _uiState.update { it.copy(verifyButtonState = AsyncButtonState.SUCCESS) }
+                    delay(360L)
                     completeAgentSignIn(AuthStatus.SIGNED_IN)
+                } else {
+                    val err = "Invalid or expired code. Double-check the authorization code and try again."
+                    verifyMachine.markError(err)
+                    _uiState.update {
+                        it.copy(
+                            verifyButtonState = AsyncButtonState.ERROR,
+                            verifyError = err,
+                            authShakeTrigger = it.authShakeTrigger + 1
+                        )
+                    }
                 }
             }
         } else {
+            val err = "Tap '${spec.primaryActionLabel}' first to start the live PTY sign-in session."
+            verifyMachine.markError(err)
             _uiState.update {
-                it.copy(authStatusMessage = "Tap '${spec.primaryActionLabel}' first to start the live PKCE PTY session.")
+                it.copy(
+                    verifyButtonState = AsyncButtonState.ERROR,
+                    verifyError = err,
+                    authShakeTrigger = it.authShakeTrigger + 1
+                )
             }
         }
     }
@@ -487,9 +592,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             settings.onboardingComplete = true
             authPtySession?.close()
             authPtySession = null
+            verifyMachine.resetToIdle()
             _uiState.update {
                 it.copy(
                     authInProgress = false,
+                    oauthLaunching = false,
+                    verifyButtonState = AsyncButtonState.IDLE,
+                    verifyError = null,
                     authStatusMessage = null,
                     installedAgents = db.listInstalledAgents(),
                     currentScreen = AppScreen.MAIN_CHAT
@@ -558,6 +667,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun sendPrompt(rawPrompt: String) {
+        if (!_uiState.value.baseRuntimeReady && _uiState.value.isBaseSetupRunning) {
+            val pct = _uiState.value.setupProgress.percent
+            _uiState.update {
+                it.copy(statusToast = "Linux runtime is still installing ($pct%). Try again once ready.")
+            }
+            return
+        }
         val attached = _uiState.value.attachments
         _uiState.update { it.copy(attachments = emptyList(), currentScreen = AppScreen.MAIN_CHAT) }
         app.sendCodingPrompt(rawPrompt, attached, _uiState.value.activeAgentId)

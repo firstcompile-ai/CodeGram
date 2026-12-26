@@ -66,10 +66,13 @@ import com.codegram.android.data.FileDiff
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.ToolStep
+import com.codegram.android.data.SetupProgress
+import com.codegram.android.ui.components.BackgroundBannerState
 import com.codegram.android.ui.components.CgMonogramBadge
 import com.codegram.android.ui.components.ChatTerminalTogglePill
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatDurationSec
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
@@ -81,6 +84,12 @@ fun ChatScreen(
     attachments: List<ChatAttachment>,
     isGenerating: Boolean,
     statusToast: String?,
+    bannerState: BackgroundBannerState = BackgroundBannerState(),
+    setupProgress: SetupProgress = SetupProgress(),
+    bannerExpanded: Boolean = false,
+    onToggleBanner: () -> Unit = {},
+    onOpenSetupDetails: () -> Unit = {},
+    onRetrySetup: () -> Unit = {},
     onOpenDrawer: () -> Unit,
     onNewChat: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -210,6 +219,16 @@ fun ChatScreen(
                 CgMonogramBadge(onClick = onOpenSettings, size = 34.dp)
                 Spacer(modifier = Modifier.width(8.dp))
             }
+
+            // Slim live In-App Download Progress Banner below top bar
+            InAppDownloadBanner(
+                banner = bannerState,
+                setupProgress = setupProgress,
+                expanded = bannerExpanded,
+                onToggleExpand = onToggleBanner,
+                onOpenDetails = onOpenSetupDetails,
+                onRetry = onRetrySetup
+            )
 
             if (messages.isEmpty()) {
                 // Main Chat Home matching screen-05.png 1:1
@@ -438,6 +457,7 @@ fun ChatScreen(
                 Box(
                     modifier = Modifier
                         .size(38.dp)
+                        .pressScaleAnimation()
                         .clip(CircleShape)
                         .background(if (isGenerating) c.danger else c.ctaFill)
                         .clickable {
@@ -473,6 +493,7 @@ private fun StarterPromptRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .pressScaleAnimation(pressedScale = 0.98f)
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 4.dp),
@@ -577,7 +598,7 @@ private fun AssistantTurnBlock(
                         shape = RoundedCornerShape(10.dp),
                         color = c.card,
                         border = BorderStroke(1.dp, c.borderStrong),
-                        modifier = Modifier.clickable(onClick = onUndo)
+                        modifier = Modifier.pressScaleAnimation().clickable(onClick = onUndo)
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),

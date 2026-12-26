@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,7 +66,7 @@ fun CgMonogramBadge(
         .clip(CircleShape)
         .background(c.tealBadgeBg)
         .border(1.dp, c.tealBadgeText.copy(alpha = 0.28f), CircleShape)
-    val mod = if (onClick != null) base.clickable(onClick = onClick) else base
+    val mod = if (onClick != null) base.pressScaleAnimation().clickable(onClick = onClick) else base
     Box(modifier = mod, contentAlignment = Alignment.Center) {
         Text(
             text = "CG",
@@ -92,10 +94,12 @@ fun SapphirePillButton(
     } else {
         Brush.horizontalGradient(listOf(c.ctaDisabled, c.ctaDisabled))
     }
+    val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
+            .pressScaleAnimation(enabled = enabled, interactionSource = interactionSource)
             .clip(RoundedCornerShape(32.dp))
             .background(bgBrush)
             .border(
@@ -103,7 +107,12 @@ fun SapphirePillButton(
                 color = if (enabled) c.accent.copy(alpha = 0.45f) else c.border,
                 shape = RoundedCornerShape(32.dp)
             )
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                onClick = onClick
+            ),
         contentAlignment = Alignment.Center
     ) {
         Row(
@@ -238,7 +247,7 @@ fun ChatTerminalTogglePill(
                 shape = RoundedCornerShape(20.dp),
                 color = chatBg,
                 border = chatBorder,
-                modifier = Modifier.clickable(onClick = onSelectChat)
+                modifier = Modifier.pressScaleAnimation().clickable(onClick = onSelectChat)
             ) {
                 Text(
                     text = "Chat",
@@ -254,7 +263,7 @@ fun ChatTerminalTogglePill(
                 shape = RoundedCornerShape(20.dp),
                 color = termBg,
                 border = termBorder,
-                modifier = Modifier.clickable(onClick = onSelectTerminal)
+                modifier = Modifier.pressScaleAnimation().clickable(onClick = onSelectTerminal)
             ) {
                 Text(
                     text = "Terminal",

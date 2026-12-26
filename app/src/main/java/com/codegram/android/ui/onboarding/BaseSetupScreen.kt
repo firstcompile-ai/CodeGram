@@ -45,6 +45,7 @@ import com.codegram.android.ui.components.OnboardingProgressHeader
 import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.formatSpeedMbPerSec
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
@@ -381,6 +382,7 @@ fun DownloadInBackgroundPill(
         modifier = modifier
             .fillMaxWidth()
             .height(48.dp)
+            .pressScaleAnimation()
             .clip(RoundedCornerShape(28.dp))
             .background(Color(0xFF242733))
             .border(1.dp, c.borderStrong, RoundedCornerShape(28.dp))

@@ -52,6 +52,7 @@ import com.codegram.android.data.TerminalTabState
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.ui.components.ChatTerminalTogglePill
 import com.codegram.android.ui.components.CodeGramSvgIcon
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
@@ -372,6 +373,7 @@ fun FullTerminalScreen(
                     val highlighted = (id == "CTRL" && ctrlActive) || (id == "ALT" && altActive)
                     Box(
                         modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.92f)
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (highlighted) c.ctaFill else c.drawerBg)
                             .clickable { onExtraKey(id) }

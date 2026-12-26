@@ -3,8 +3,13 @@ package com.codegram.android
 import com.codegram.android.agents.AgentRegistry
 import com.codegram.android.agents.SecretMasker
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.TelemetryMode
 import com.codegram.android.pty.AnsiParser
 import com.codegram.android.runtime.BaseLinuxInstaller
+import com.codegram.android.ui.components.AsyncButtonState
+import com.codegram.android.ui.components.BackgroundBannerState
+import com.codegram.android.ui.components.VerifyButtonStateMachine
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,6 +116,72 @@ class CodeGramUnitTest {
                 src.contains("setFullScreenIntent(")
             )
         }
+    }
+
+    @Test
+    fun verifyButtonStateMachine_transitionsAndBlocksDoubleTaps() {
+        val machine = VerifyButtonStateMachine()
+        assertEquals(AsyncButtonState.IDLE, machine.state)
+
+        // Blank token enters ERROR cleanly
+        assertFalse(machine.startVerify("   "))
+        assertEquals(AsyncButtonState.ERROR, machine.state)
+        assertNotNull(machine.errorMessage)
+
+        // Valid token enters LOADING; second immediate tap is blocked
+        assertTrue(machine.startVerify("4/0TestAuthCode"))
+        assertEquals(AsyncButtonState.LOADING, machine.state)
+        assertFalse("Double-tap while LOADING must be blocked", machine.startVerify("4/0TestAuthCode"))
+
+        // Error path allows retry cleanly
+        machine.markError("Expired code")
+        assertEquals(AsyncButtonState.ERROR, machine.state)
+        assertTrue(machine.startVerify("4/0RetryAuthCode"))
+        assertEquals(AsyncButtonState.LOADING, machine.state)
+
+        // Success path blocks subsequent taps
+        machine.markSuccess()
+        assertEquals(AsyncButtonState.SUCCESS, machine.state)
+        assertFalse("Tap while SUCCESS must be blocked", machine.startVerify("4/0Another"))
+    }
+
+    @Test
+    fun backgroundDownload_staysInAppAndExposesLiveBannerState() {
+        val mainActivitySrc = resolveSource("com/codegram/android/MainActivity.kt").readText()
+        assertFalse(
+            "Download in background must NEVER call moveTaskToBack(true)",
+            mainActivitySrc.contains("moveTaskToBack(")
+        )
+
+        val activeProgress = SetupProgress(
+            stageIndex = 2,
+            stageTitle = "Stage 2 of 4 — Downloading RootFS",
+            downloadedBytes = 15L * 1024L * 1024L,
+            totalBytes = 30L * 1024L * 1024L,
+            bytesPerSec = 4L * 1024L * 1024L,
+            percent = 64,
+            telemetryMode = TelemetryMode.HTTP_DOWNLOAD
+        )
+        val banner = BackgroundBannerState.compute(
+            isBaseSetupRunning = true,
+            setupProgress = activeProgress,
+            agentInstalls = emptyMap(),
+            showReadyFlash = false
+        )
+        assertTrue(banner.visible)
+        assertEquals(64, banner.percent)
+        assertTrue(banner.telemetryLine.contains("64%"))
+        assertTrue(banner.telemetryLine.contains("4.0 MB/s"))
+
+        val readyBanner = BackgroundBannerState.compute(
+            isBaseSetupRunning = false,
+            setupProgress = activeProgress.copy(completed = true, percent = 100),
+            agentInstalls = emptyMap(),
+            showReadyFlash = true
+        )
+        assertTrue(readyBanner.visible)
+        assertTrue(readyBanner.isReadyFlash)
+        assertEquals("Runtime ready", readyBanner.title)
     }
 
     private fun resolveSource(relJavaPath: String): File {

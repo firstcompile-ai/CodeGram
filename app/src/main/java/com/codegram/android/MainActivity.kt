@@ -13,6 +13,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
+import com.codegram.android.ui.components.BackgroundBannerState
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -71,9 +72,7 @@ class MainActivity : ComponentActivity() {
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        if (pendingMinimizeAfterPermission.compareAndSet(true, false)) {
-            moveToBackgroundCleanly()
-        }
+        pendingMinimizeAfterPermission.set(false)
     }
 
     private val imagePickerLauncher = registerForActivityResult(
@@ -114,22 +113,12 @@ class MainActivity : ComponentActivity() {
         }.getOrNull()
     }
 
-    private fun moveToBackgroundCleanly() {
-        runCatching {
-            if (!ForegroundRuntimeService.isRunning) {
-                ForegroundRuntimeService.start(this, acquireWakeLock = true)
-            }
-            Toast.makeText(
-                this,
-                "Downloading in background — check notification bar",
-                Toast.LENGTH_SHORT
-            ).show()
-            moveTaskToBack(true)
-        }
-    }
-
-    private fun minimizeWithBackgroundNotification() {
-        viewModel.markExplicitBackgroundDownload()
+    /**
+     * In-app background download flow: NEVER minimizes the app or calls finish().
+     * Navigates immediately to Main Chat while ForegroundRuntimeService continues
+     * silently with an IMPORTANCE_LOW live progress notification.
+     */
+    private fun continueDownloadInBackgroundInApp() {
         if (!ForegroundRuntimeService.isRunning) {
             ForegroundRuntimeService.start(this, acquireWakeLock = true)
         }
@@ -140,17 +129,12 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted && !notificationPermissionRequestedOnce) {
                 notificationPermissionRequestedOnce = true
-                pendingMinimizeAfterPermission.set(true)
                 runCatching {
                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }.onFailure {
-                    pendingMinimizeAfterPermission.set(false)
-                    moveToBackgroundCleanly()
                 }
-                return
             }
         }
-        moveToBackgroundCleanly()
+        viewModel.backgroundDownloadToChat()
     }
 
     private fun requestBatteryOptimizationExemption() {
@@ -247,7 +231,7 @@ class MainActivity : ComponentActivity() {
                             onStartOrRetry = { viewModel.startBaseLinuxSetup(resetFirst = false) },
                             onResetAndRetry = { viewModel.startBaseLinuxSetup(resetFirst = true) },
                             onSoftRepair = { viewModel.runSoftRepair() },
-                            onDownloadInBackground = { minimizeWithBackgroundNotification() },
+                            onDownloadInBackground = { continueDownloadInBackgroundInApp() },
                             onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_WELCOME) }
                         )
                     }
@@ -259,7 +243,7 @@ class MainActivity : ComponentActivity() {
                             installProgress = state.agentInstalls,
                             onDownloadAgent = { viewModel.installAgent(it) },
                             onSelectAgent = { viewModel.selectActiveAgent(it) },
-                            onDownloadInBackground = { minimizeWithBackgroundNotification() },
+                            onDownloadInBackground = { continueDownloadInBackgroundInApp() },
                             onContinue = { viewModel.continueFromAgentPicker() },
                             onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) }
                         )
@@ -269,8 +253,13 @@ class MainActivity : ComponentActivity() {
                         AgentSignInScreen(
                             activeAgentId = state.activeAgentId,
                             authStatusMessage = state.authStatusMessage,
+                            verifyButtonState = state.verifyButtonState,
+                            verifyError = state.verifyError,
+                            authShakeTrigger = state.authShakeTrigger,
+                            oauthLaunching = state.oauthLaunching,
                             onStartOAuth = { ctx -> viewModel.launchAgentOAuth(ctx) },
                             onVerifyCode = { input -> viewModel.submitAuthCodeOrKey(input) },
+                            onClearVerifyError = { viewModel.clearVerifyError() },
                             onSwitchAgent = { viewModel.navigateTo(AppScreen.ONBOARDING_AGENT_PICKER) },
                             onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_AGENT_PICKER) }
                         )
@@ -301,6 +290,12 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         ) {
+                            val bannerState = BackgroundBannerState.compute(
+                                isBaseSetupRunning = state.isBaseSetupRunning,
+                                setupProgress = state.setupProgress,
+                                agentInstalls = state.agentInstalls,
+                                showReadyFlash = state.showBannerReadyFlash
+                            )
                             ChatScreen(
                                 activeAgentId = state.activeAgentId,
                                 installedAgents = state.installedAgents,
@@ -308,6 +303,12 @@ class MainActivity : ComponentActivity() {
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
                                 statusToast = state.statusToast,
+                                bannerState = bannerState,
+                                setupProgress = state.setupProgress,
+                                bannerExpanded = state.bannerExpanded,
+                                onToggleBanner = { viewModel.toggleBannerExpanded() },
+                                onOpenSetupDetails = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) },
+                                onRetrySetup = { viewModel.startBaseLinuxSetup(resetFirst = false) },
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                 onNewChat = { viewModel.startNewChat() },
                                 onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
