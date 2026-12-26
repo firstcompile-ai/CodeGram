@@ -118,15 +118,24 @@ data class SetupStage(
     val status: StageStatus = StageStatus.PENDING
 )
 
+enum class TelemetryMode {
+    HTTP_DOWNLOAD,
+    DISK_INSTALL,
+    VERIFYING,
+    COMPLETE
+}
+
 data class SetupProgress(
     val stageIndex: Int = 1,
     val totalStages: Int = 4,
-    val stageTitle: String = "Checking ARM64 PRoot engine",
+    val stageTitle: String = "Stage 1 of 4 — Verifying PRoot engine",
     val activeFile: String = "",
     val downloadedBytes: Long = 0L,
-    val totalBytes: Long = 350L * 1024L * 1024L,
+    val totalBytes: Long = 0L,
+    val diskSizeBytes: Long = 0L,
     val bytesPerSec: Long = 0L,
     val percent: Int = 0,
+    val telemetryMode: TelemetryMode = TelemetryMode.VERIFYING,
     val stages: List<SetupStage> = defaultBaseStages(),
     val error: String? = null,
     val completed: Boolean = false
@@ -135,8 +144,8 @@ data class SetupProgress(
         fun defaultBaseStages(): List<SetupStage> = listOf(
             SetupStage(1, "ARM64 PRoot engine verified"),
             SetupStage(2, "Linux RootFS extracted"),
-            SetupStage(3, "Installing Node.js, Python 3, Git"),
-            SetupStage(4, "Verify environment")
+            SetupStage(3, "Node.js 22, Python 3 & Git"),
+            SetupStage(4, "Environment verified")
         )
     }
 }

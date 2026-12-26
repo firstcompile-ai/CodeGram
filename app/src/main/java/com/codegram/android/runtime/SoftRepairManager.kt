@@ -11,9 +11,18 @@ data class RepairReport(
 
 /**
  * Zero-redownload soft repair: fixes symlinks, DNS, Python bridges,
- * permissions, and missing base packages without wiping RootFS or Auth Vault.
+ * permissions, and missing minimal base packages without wiping RootFS or Auth Vault.
  */
 class SoftRepairManager(private val launcher: PRootLauncher) {
+
+    private val aptFlags =
+        "-o APT::Sandbox::User=root " +
+            "-o Acquire::Retries=3 " +
+            "-o Acquire::http::Timeout=25 " +
+            "-o Acquire::https::Timeout=25 " +
+            "-o Dpkg::Options::=\"--force-confdef\" " +
+            "-o Dpkg::Options::=\"--force-confold\" " +
+            "-o Dpkg::Options::=\"--force-unsafe-io\""
 
     suspend fun repair(): RepairReport = withContext(Dispatchers.IO) {
         val actions = mutableListOf<String>()
@@ -47,11 +56,14 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
         }
 
         val (checkCode, checkOut) = launcher.runGuestCommand(
-            "command -v node >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && echo OK || echo MISSING"
+            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && command -v node >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && command -v curl >/dev/null && echo OK || echo MISSING",
+            inactivityTimeoutMs = 30_000L
         )
         if (checkCode != 0 || checkOut.contains("MISSING")) {
+            val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
             val (fixCode, fixOut) = launcher.runGuestCommand(
-                "apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates curl git python3 nodejs npm"
+                shellCommand = "$envPrefix apt-get $aptFlags update -qq && $envPrefix apt-get $aptFlags install -y --no-install-recommends ca-certificates curl git python3 xz-utils && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /tmp/*",
+                inactivityTimeoutMs = 90_000L
             )
             if (fixCode != 0) {
                 return@withContext RepairReport(
@@ -60,9 +72,9 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
                     actionsTaken = actions
                 )
             }
-            actions += "Reinstalled missing base packages"
+            actions += "Repaired minimal core packages and cleaned caches"
         } else {
-            actions += "Verified node, python3, and git binaries"
+            actions += "Verified node, python3, git, and curl binaries"
         }
 
         RepairReport(

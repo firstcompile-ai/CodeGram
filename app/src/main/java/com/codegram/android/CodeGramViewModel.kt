@@ -75,7 +75,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private val launcher = app.prootLauncher
     private val bridge = app.stdioAgentBridge
 
-    private var baseSetupJob: Job? = null
     private var authPtySession: DirectPtySession? = null
     private var terminalPtySession: DirectPtySession? = null
     private var currentAssistantMsgId: String? = null
@@ -87,6 +86,40 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     init {
         loadInitialState()
         observeAgentBridge()
+        observeBackgroundInstalls()
+    }
+
+    private fun observeBackgroundInstalls() {
+        viewModelScope.launch {
+            app.baseSetupProgress.collect { progress ->
+                _uiState.update { state ->
+                    val advance = progress.completed && state.currentScreen == AppScreen.ONBOARDING_BASE_SETUP
+                    state.copy(
+                        setupProgress = progress,
+                        baseRuntimeReady = if (progress.completed) true else state.baseRuntimeReady,
+                        baseRuntimeSizeBytes = if (progress.diskSizeBytes > 0L) progress.diskSizeBytes else state.baseRuntimeSizeBytes,
+                        currentScreen = if (advance) AppScreen.ONBOARDING_AGENT_PICKER else state.currentScreen
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.isBaseSetupRunning.collect { running ->
+                _uiState.update { it.copy(isBaseSetupRunning = running) }
+            }
+        }
+        viewModelScope.launch {
+            app.agentInstalls.collect { installs ->
+                _uiState.update { state ->
+                    val refreshed = db.listInstalledAgents()
+                    state.copy(
+                        agentInstalls = installs,
+                        installedAgents = refreshed,
+                        activeAgentId = refreshed.firstOrNull { it.isActive }?.agentId ?: state.activeAgentId
+                    )
+                }
+            }
+        }
     }
 
     private fun loadInitialState() {
@@ -96,6 +129,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         val activeAgent = agents.firstOrNull { it.isActive }?.agentId ?: settings.activeAgentId
         val convs = db.listConversations()
         val firstScreen = when {
+            app.isBaseSetupRunning.value -> AppScreen.ONBOARDING_BASE_SETUP
             settings.onboardingComplete && baseReady && hasInstalled -> AppScreen.MAIN_CHAT
             baseReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
             baseReady -> AppScreen.ONBOARDING_AGENT_PICKER
@@ -174,59 +208,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     // --- Onboarding Step 2: Base Linux Runtime Setup ---
 
     fun startBaseLinuxSetup() {
-        if (_uiState.value.isBaseSetupRunning) return
-        ForegroundRuntimeService.start(app)
-        baseSetupJob = viewModelScope.launch {
-            _uiState.update { it.copy(isBaseSetupRunning = true, setupProgress = SetupProgress()) }
-            app.baseLinuxInstaller.install().collect { progress ->
-                _uiState.update {
-                    it.copy(
-                        setupProgress = progress,
-                        isBaseSetupRunning = !progress.completed && progress.error == null,
-                        baseRuntimeReady = if (progress.completed) true else it.baseRuntimeReady,
-                        baseRuntimeSizeBytes = if (progress.completed) progress.totalBytes else it.baseRuntimeSizeBytes
-                    )
-                }
-                if (progress.completed) {
-                    settings.baseRuntimeReady = true
-                    _uiState.update { it.copy(currentScreen = AppScreen.ONBOARDING_AGENT_PICKER) }
-                }
-            }
-        }
+        app.startBaseLinuxSetup()
     }
 
     // --- Onboarding Step 3 / Agents Manager: Real On-Demand Agent Installer ---
 
     fun installAgent(agentId: AgentId) {
-        if (_uiState.value.agentInstalls[agentId]?.running == true) return
-        ForegroundRuntimeService.start(app)
-        viewModelScope.launch {
-            app.agentInstaller.installAgent(agentId).collect { progress ->
-                _uiState.update { state ->
-                    state.copy(agentInstalls = state.agentInstalls + (agentId to progress))
-                }
-                if (!progress.running && progress.error == null && progress.percent == 100) {
-                    val makeActive = _uiState.value.installedAgents.isEmpty() || _uiState.value.activeAgentId == agentId
-                    val hasAuth = launcher.authVault.hasExistingCredentials(agentId) || settings.getApiKey(agentId).isNotBlank()
-                    val record = InstalledAgent(
-                        agentId = agentId,
-                        version = progress.statusLine,
-                        isActive = makeActive,
-                        authStatus = if (hasAuth) AuthStatus.SIGNED_IN else AuthStatus.SIGNED_OUT,
-                        installedAt = System.currentTimeMillis()
-                    )
-                    db.upsertInstalledAgent(record)
-                    if (makeActive) settings.activeAgentId = agentId
-                    val refreshed = db.listInstalledAgents()
-                    _uiState.update {
-                        it.copy(
-                            installedAgents = refreshed,
-                            activeAgentId = if (makeActive) agentId else it.activeAgentId,
-                            statusToast = "${agentId.displayName} installed (${progress.statusLine})"
-                        )
-                    }
-                    refreshRuntimeSize()
-                }
+        app.startAgentInstall(agentId) {
+            refreshRuntimeSize()
+            _uiState.update {
+                it.copy(
+                    installedAgents = db.listInstalledAgents(),
+                    statusToast = "${agentId.displayName} installed"
+                )
             }
         }
     }

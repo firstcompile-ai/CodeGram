@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.agents.AgentRegistry
@@ -46,11 +47,13 @@ fun AgentPickerScreen(
     installProgress: Map<AgentId, AgentInstallProgress>,
     onDownloadAgent: (AgentId) -> Unit,
     onSelectAgent: (AgentId) -> Unit,
+    onDownloadInBackground: () -> Unit,
     onContinue: () -> Unit,
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     val installedIds = installedAgents.map { it.agentId }.toSet()
+    val anyDownloading = installProgress.values.any { it.running }
 
     AmbientGlowBackground {
         Column(
@@ -103,6 +106,14 @@ fun AgentPickerScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(20.dp))
+            }
+
+            if (anyDownloading) {
+                DownloadInBackgroundPill(
+                    onClick = onDownloadInBackground,
+                    modifier = Modifier.padding(horizontal = 20.dp)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
             }
 
             SapphirePillButton(
@@ -242,6 +253,17 @@ private fun AgentPickerCard(
                         color = c.textMuted,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace
+                    )
+                }
+                if (progress?.statusLine?.isNotBlank() == true) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = progress.statusLine,
+                        color = c.textMuted,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             } else if (progress?.error != null) {

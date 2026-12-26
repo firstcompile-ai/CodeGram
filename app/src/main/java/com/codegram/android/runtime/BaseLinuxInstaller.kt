@@ -2,21 +2,24 @@ package com.codegram.android.runtime
 
 import android.system.Os
 import com.codegram.android.data.SetupProgress
-import com.codegram.android.data.SetupStage
 import com.codegram.android.data.StageStatus
+import com.codegram.android.data.TelemetryMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.ArrayDeque
 
 class BaseLinuxInstaller(private val launcher: PRootLauncher) {
 
@@ -40,9 +43,18 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         )
     )
 
-    private val estimatedTotalBytes = 350L * 1024L * 1024L
+    private val nodeDistBase = "https://nodejs.org/dist/latest-v22.x"
 
-    fun install(): Flow<SetupProgress> = flow {
+    private val aptFlags =
+        "-o APT::Sandbox::User=root " +
+            "-o Acquire::Retries=3 " +
+            "-o Acquire::http::Timeout=25 " +
+            "-o Acquire::https::Timeout=25 " +
+            "-o Dpkg::Options::=\"--force-confdef\" " +
+            "-o Dpkg::Options::=\"--force-confold\" " +
+            "-o Dpkg::Options::=\"--force-unsafe-io\""
+
+    fun install(): Flow<SetupProgress> = callbackFlow {
         val stages = SetupProgress.defaultBaseStages().toMutableList()
 
         fun markStage(idx: Int, status: StageStatus) {
@@ -52,116 +64,84 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             }
         }
 
+        fun publish(progress: SetupProgress) {
+            trySend(progress)
+        }
+
         // Stage 1: Verify native PRoot engine
         markStage(1, StageStatus.RUNNING)
-        emit(
+        publish(
             SetupProgress(
                 stageIndex = 1,
-                stageTitle = "Stage 1 of 4 — Verifying ARM64 PRoot engine",
+                stageTitle = "Stage 1 of 4 — Verifying PRoot engine",
                 activeFile = "jniLibs/arm64-v8a/libproot.so",
-                downloadedBytes = 0L,
-                totalBytes = estimatedTotalBytes,
                 percent = 3,
+                telemetryMode = TelemetryMode.VERIFYING,
                 stages = stages.toList()
             )
         )
 
         if (!launcher.areNativeBinariesReady()) {
             markStage(1, StageStatus.ERROR)
-            emit(
+            publish(
                 SetupProgress(
                     stageIndex = 1,
                     stageTitle = "Stage 1 of 4 — PRoot engine missing",
                     activeFile = launcher.prootBinary.name,
+                    telemetryMode = TelemetryMode.VERIFYING,
                     stages = stages.toList(),
                     error = "ARM64 libproot.so or libproot_loader.so is missing from native libraries."
                 )
             )
-            return@flow
+            close()
+            return@callbackFlow
         }
         launcher.ensureVersionedLibSymlinks()
         markStage(1, StageStatus.DONE)
 
-        // Stage 2: Download with mirror fallback + SHA-256 check + extract RootFS
+        // Stage 2: Download minimal glibc ARM64 RootFS (~30 MB) + SHA-256 + extract
         markStage(2, StageStatus.RUNNING)
         val archiveFile = File(launcher.runtimeRoot, "rootfs_download.tar.gz")
         launcher.runtimeRoot.mkdirs()
 
         var downloadSucceeded = false
         var lastError = "All Ubuntu ARM64 mirrors failed."
-        var rootfsBytes = 0L
 
         for (mirror in mirrors) {
             try {
-                emit(
+                publish(
                     SetupProgress(
                         stageIndex = 2,
-                        stageTitle = "Stage 2 of 4 — Downloading Linux RootFS",
+                        stageTitle = "Stage 2 of 4 — Downloading RootFS",
                         activeFile = mirror.name,
-                        downloadedBytes = 0L,
-                        totalBytes = estimatedTotalBytes,
-                        percent = 8,
+                        percent = 6,
+                        telemetryMode = TelemetryMode.VERIFYING,
                         stages = stages.toList()
                     )
                 )
 
-                val expectedSha = fetchExpectedSha256(mirror.sha256Url, mirror.name)
-                val conn = (URL(mirror.url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    instanceFollowRedirects = true
+                val expectedSha = fetchSha256ForFile(mirror.sha256Url, mirror.name)
+                downloadFileWithProgress(
+                    url = mirror.url,
+                    destination = archiveFile,
+                    expectedSha256 = expectedSha
+                ) { readBytes, totalBytes, rollingSpeed ->
+                    val clampedRead = readBytes.coerceAtMost(totalBytes)
+                    val pct = (6 + (clampedRead.toDouble() / totalBytes * 24.0)).toInt().coerceIn(6, 30)
+                    publish(
+                        SetupProgress(
+                            stageIndex = 2,
+                            stageTitle = "Stage 2 of 4 — Downloading RootFS",
+                            activeFile = mirror.name,
+                            downloadedBytes = clampedRead,
+                            totalBytes = totalBytes,
+                            bytesPerSec = rollingSpeed,
+                            percent = pct,
+                            telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
+                            stages = stages.toList()
+                        )
+                    )
                 }
-                conn.connect()
-                if (conn.responseCode !in 200..299) {
-                    throw IllegalStateException("HTTP ${conn.responseCode} from ${mirror.url}")
-                }
-                val contentLength = conn.contentLengthLong.takeIf { it > 0L } ?: (32L * 1024L * 1024L)
-                val digest = MessageDigest.getInstance("SHA-256")
-                val startNs = System.nanoTime()
-                var readTotal = 0L
-                var lastEmitMs = 0L
-
-                conn.inputStream.use { input ->
-                    FileOutputStream(archiveFile).use { output ->
-                        val buffer = ByteArray(32 * 1024)
-                        while (true) {
-                            val n = input.read(buffer)
-                            if (n <= 0) break
-                            output.write(buffer, 0, n)
-                            digest.update(buffer, 0, n)
-                            readTotal += n
-                            val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastEmitMs > 180L) {
-                                lastEmitMs = nowMs
-                                val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.1)
-                                val speed = (readTotal / elapsedSec).toLong()
-                                val pct = (8 + (readTotal.toDouble() / contentLength * 24.0)).toInt().coerceIn(8, 32)
-                                emit(
-                                    SetupProgress(
-                                        stageIndex = 2,
-                                        stageTitle = "Stage 2 of 4 — Downloading Linux RootFS",
-                                        activeFile = mirror.name,
-                                        downloadedBytes = readTotal,
-                                        totalBytes = contentLength,
-                                        bytesPerSec = speed,
-                                        percent = pct,
-                                        stages = stages.toList()
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-                conn.disconnect()
-
-                if (expectedSha != null) {
-                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                        archiveFile.delete()
-                        throw SecurityException("SHA-256 mismatch for ${mirror.name}")
-                    }
-                }
-                rootfsBytes = readTotal
                 downloadSucceeded = true
                 break
             } catch (e: Exception) {
@@ -172,189 +152,455 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
 
         if (!downloadSucceeded) {
             markStage(2, StageStatus.ERROR)
-            emit(
+            publish(
                 SetupProgress(
                     stageIndex = 2,
                     stageTitle = "Stage 2 of 4 — Download failed",
                     activeFile = "rootfs_download.tar.gz",
+                    telemetryMode = TelemetryMode.VERIFYING,
                     stages = stages.toList(),
                     error = lastError
                 )
             )
-            return@flow
+            close()
+            return@callbackFlow
         }
 
-        // Extract tarball preserving symlinks and executable permissions
+        // Extract RootFS tarball preserving symlinks & executable modes
         try {
             launcher.rootfsDir.mkdirs()
-            var extractedCount = 0
-            var lastEmitMs = 0L
-            TarArchiveInputStream(
-                GzipCompressorInputStream(BufferedInputStream(archiveFile.inputStream()))
-            ).use { tar ->
-                var entry: TarArchiveEntry? = tar.nextEntry
-                while (entry != null) {
-                    val cleanName = entry.name.removePrefix("./").removePrefix("/")
-                    if (cleanName.isNotEmpty() && !cleanName.contains("..")) {
-                        val target = File(launcher.rootfsDir, cleanName)
-                        when {
-                            entry.isDirectory -> target.mkdirs()
-                            entry.isSymbolicLink -> {
-                                target.parentFile?.mkdirs()
-                                runCatching {
-                                    if (target.exists()) target.delete()
-                                    Os.symlink(entry.linkName, target.absolutePath)
-                                }
-                            }
-                            entry.isLink -> {
-                                target.parentFile?.mkdirs()
-                                val linkTarget = File(launcher.rootfsDir, entry.linkName.removePrefix("./"))
-                                if (linkTarget.exists()) {
-                                    runCatching {
-                                        if (target.exists()) target.delete()
-                                        Os.link(linkTarget.absolutePath, target.absolutePath)
-                                    }
-                                }
-                            }
-                            else -> {
-                                target.parentFile?.mkdirs()
-                                FileOutputStream(target).use { out ->
-                                    tar.copyTo(out)
-                                }
-                                runCatching { Os.chmod(target.absolutePath, entry.mode and 0x1FF) }
-                            }
-                        }
-                        extractedCount++
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastEmitMs > 220L) {
-                            lastEmitMs = nowMs
-                            val pct = (32 + (extractedCount / 180.0).coerceAtMost(18.0)).toInt().coerceIn(32, 50)
-                            emit(
-                                SetupProgress(
-                                    stageIndex = 2,
-                                    stageTitle = "Stage 2 of 4 — Extracting Linux RootFS",
-                                    activeFile = "rootfs/$cleanName",
-                                    downloadedBytes = rootfsBytes,
-                                    totalBytes = estimatedTotalBytes,
-                                    percent = pct,
-                                    stages = stages.toList()
-                                )
-                            )
-                        }
-                    }
-                    entry = tar.nextEntry
-                }
+            extractTarArchive(
+                archiveFile = archiveFile,
+                destinationDir = launcher.rootfsDir,
+                isXz = false,
+                stripTopComponents = 0
+            ) { extractedCount, cleanName ->
+                val diskBytes = launcher.computeRuntimeSizeBytes()
+                val pct = (30 + (extractedCount / 220.0).coerceAtMost(14.0)).toInt().coerceIn(30, 44)
+                publish(
+                    SetupProgress(
+                        stageIndex = 2,
+                        stageTitle = "Stage 2 of 4 — Extracting RootFS",
+                        activeFile = "rootfs/$cleanName",
+                        diskSizeBytes = diskBytes,
+                        percent = pct,
+                        telemetryMode = TelemetryMode.DISK_INSTALL,
+                        stages = stages.toList()
+                    )
+                )
             }
             archiveFile.delete()
             launcher.ensureRuntimeLayout()
             markStage(2, StageStatus.DONE)
         } catch (e: Exception) {
             markStage(2, StageStatus.ERROR)
-            emit(
+            publish(
                 SetupProgress(
                     stageIndex = 2,
                     stageTitle = "Stage 2 of 4 — Extraction failed",
                     activeFile = "rootfs_download.tar.gz",
+                    telemetryMode = TelemetryMode.DISK_INSTALL,
                     stages = stages.toList(),
                     error = e.message ?: "RootFS extraction error."
                 )
             )
-            return@flow
+            close()
+            return@callbackFlow
         }
 
-        // Stage 3: Install shared Node.js 22 LTS, npm, Python 3, Git inside PRoot
+        // Stage 3a: Install ONLY minimal apt packages with hang-proof PRoot flags
         markStage(3, StageStatus.RUNNING)
-        val pkgSteps = listOf(
-            "Updating package lists" to "apt-get update -qq",
-            "Installing core utilities" to "apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-pip gnupg xz-utils bash",
-            "Installing Node.js 22 LTS & npm" to "apt-get install -y --no-install-recommends nodejs npm || (curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y --no-install-recommends nodejs)"
+        val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
+        val aptCommands = listOf(
+            "Updating package lists" to "$envPrefix apt-get $aptFlags update -qq",
+            "Installing core tools" to "$envPrefix apt-get $aptFlags install -y --no-install-recommends ca-certificates curl git python3 xz-utils"
         )
-        var currentPct = 52
-        for ((label, cmd) in pkgSteps) {
-            emit(
+
+        var lastLineEmitMs = 0L
+        var activePct = 46
+        for ((stepLabel, cmd) in aptCommands) {
+            publish(
                 SetupProgress(
                     stageIndex = 3,
-                    stageTitle = "Stage 3 of 4 — Installing Node.js, Python 3, Git",
-                    activeFile = label,
-                    downloadedBytes = launcher.computeRuntimeSizeBytes().coerceAtLeast(rootfsBytes),
-                    totalBytes = estimatedTotalBytes,
-                    percent = currentPct,
+                    stageTitle = "Stage 3 of 4 — Core tools",
+                    activeFile = stepLabel,
+                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                    percent = activePct,
+                    telemetryMode = TelemetryMode.DISK_INSTALL,
                     stages = stages.toList()
                 )
             )
-            val (code, output) = launcher.runGuestCommand(cmd)
+
+            var stepLines = 0
+            val (code, output) = launcher.runGuestCommand(
+                shellCommand = cmd,
+                inactivityTimeoutMs = 90_000L,
+                onLine = { rawLine ->
+                    val parsed = summarizeAptLine(rawLine)
+                    if (parsed != null) {
+                        stepLines++
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastLineEmitMs > 300L) {
+                            lastLineEmitMs = nowMs
+                            val delta = (stepLines / 4).coerceAtMost(14)
+                            publish(
+                                SetupProgress(
+                                    stageIndex = 3,
+                                    stageTitle = "Stage 3 of 4 — Core tools",
+                                    activeFile = parsed,
+                                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                                    percent = (activePct + delta).coerceIn(46, 68),
+                                    telemetryMode = TelemetryMode.DISK_INSTALL,
+                                    stages = stages.toList()
+                                )
+                            )
+                        }
+                    }
+                }
+            )
             if (code != 0) {
                 markStage(3, StageStatus.ERROR)
-                emit(
+                publish(
                     SetupProgress(
                         stageIndex = 3,
-                        stageTitle = "Stage 3 of 4 — Package install failed",
-                        activeFile = label,
+                        stageTitle = "Stage 3 of 4 — Install failed",
+                        activeFile = stepLabel,
+                        diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                        telemetryMode = TelemetryMode.DISK_INSTALL,
                         stages = stages.toList(),
-                        error = output.lines().takeLast(4).joinToString(" ").ifBlank { "Exit code $code" }
+                        error = output.lines().takeLast(3).joinToString(" ").ifBlank { "Exit code $code" }
                     )
                 )
-                return@flow
+                close()
+                return@callbackFlow
             }
-            currentPct += 13
+            activePct += 10
         }
+
+        // Stage 3b: Download official Node.js 22 LTS linux-arm64.tar.xz (~30 MB) via Kotlin HTTP
+        val nodeArchive = File(launcher.runtimeRoot, "node_arm64.tar.xz")
+        try {
+            val (nodeFileName, nodeExpectedSha) = resolveLatestNode22Arm64()
+            val nodeUrl = "$nodeDistBase/$nodeFileName"
+
+            downloadFileWithProgress(
+                url = nodeUrl,
+                destination = nodeArchive,
+                expectedSha256 = nodeExpectedSha
+            ) { readBytes, totalBytes, rollingSpeed ->
+                val clampedRead = readBytes.coerceAtMost(totalBytes)
+                val pct = (68 + (clampedRead.toDouble() / totalBytes * 18.0)).toInt().coerceIn(68, 86)
+                publish(
+                    SetupProgress(
+                        stageIndex = 3,
+                        stageTitle = "Stage 3 of 4 — Node.js 22 LTS",
+                        activeFile = nodeFileName,
+                        downloadedBytes = clampedRead,
+                        totalBytes = totalBytes,
+                        bytesPerSec = rollingSpeed,
+                        percent = pct,
+                        telemetryMode = TelemetryMode.HTTP_DOWNLOAD,
+                        stages = stages.toList()
+                    )
+                )
+            }
+
+            // Extract directly into /usr/local inside rootfs (strip leading node-v22.x-linux-arm64/)
+            val usrLocalDir = File(launcher.rootfsDir, "usr/local")
+            usrLocalDir.mkdirs()
+            extractTarArchive(
+                archiveFile = nodeArchive,
+                destinationDir = usrLocalDir,
+                isXz = true,
+                stripTopComponents = 1
+            ) { extractedCount, cleanName ->
+                val pct = (86 + (extractedCount / 400.0).coerceAtMost(6.0)).toInt().coerceIn(86, 92)
+                publish(
+                    SetupProgress(
+                        stageIndex = 3,
+                        stageTitle = "Stage 3 of 4 — Extracting Node.js",
+                        activeFile = "usr/local/$cleanName",
+                        diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                        percent = pct,
+                        telemetryMode = TelemetryMode.DISK_INSTALL,
+                        stages = stages.toList()
+                    )
+                )
+            }
+            nodeArchive.delete()
+        } catch (e: Exception) {
+            nodeArchive.delete()
+            markStage(3, StageStatus.ERROR)
+            publish(
+                SetupProgress(
+                    stageIndex = 3,
+                    stageTitle = "Stage 3 of 4 — Node.js failed",
+                    activeFile = "node-v22-linux-arm64.tar.xz",
+                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                    telemetryMode = TelemetryMode.DISK_INSTALL,
+                    stages = stages.toList(),
+                    error = e.message ?: "Failed to download Node.js 22 LTS ARM64."
+                )
+            )
+            close()
+            return@callbackFlow
+        }
+
+        // Stage 3c: Immediately clean apt/doc/man/tmp bloat
+        publish(
+            SetupProgress(
+                stageIndex = 3,
+                stageTitle = "Stage 3 of 4 — Cleaning cache",
+                activeFile = "Removing apt archives & docs",
+                diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                percent = 93,
+                telemetryMode = TelemetryMode.DISK_INSTALL,
+                stages = stages.toList()
+            )
+        )
+        launcher.runGuestCommand(
+            shellCommand = "rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /tmp/*",
+            inactivityTimeoutMs = 45_000L
+        )
         markStage(3, StageStatus.DONE)
 
-        // Stage 4: Real verification commands
+        // Stage 4: Real health verification
         markStage(4, StageStatus.RUNNING)
-        emit(
+        publish(
             SetupProgress(
                 stageIndex = 4,
-                stageTitle = "Stage 4 of 4 — Verifying environment",
+                stageTitle = "Stage 4 of 4 — Verifying tools",
                 activeFile = "node -v && python3 --version && git --version",
-                downloadedBytes = launcher.computeRuntimeSizeBytes(),
-                totalBytes = launcher.computeRuntimeSizeBytes().coerceAtLeast(estimatedTotalBytes),
-                percent = 94,
+                diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                percent = 96,
+                telemetryMode = TelemetryMode.VERIFYING,
                 stages = stages.toList()
             )
         )
         val (verifyCode, verifyOut) = launcher.runGuestCommand(
-            "node -v && python3 --version && git --version"
+            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && node -v && npm -v && python3 --version && git --version",
+            inactivityTimeoutMs = 30_000L
         )
         if (verifyCode != 0) {
             markStage(4, StageStatus.ERROR)
-            emit(
+            publish(
                 SetupProgress(
                     stageIndex = 4,
-                    stageTitle = "Stage 4 of 4 — Verification failed",
+                    stageTitle = "Stage 4 of 4 — Check failed",
                     activeFile = "healthcheck",
+                    diskSizeBytes = launcher.computeRuntimeSizeBytes(),
+                    telemetryMode = TelemetryMode.VERIFYING,
                     stages = stages.toList(),
-                    error = verifyOut.ifBlank { "Runtime check exited with code $verifyCode" }
+                    error = verifyOut.ifBlank { "Verification exited with code $verifyCode" }
                 )
             )
-            return@flow
+            close()
+            return@callbackFlow
         }
 
-        val finalSize = launcher.computeRuntimeSizeBytes()
+        val finalDiskBytes = launcher.computeRuntimeSizeBytes()
         markStage(4, StageStatus.DONE)
-        emit(
+        publish(
             SetupProgress(
                 stageIndex = 4,
                 stageTitle = "Base Linux runtime ready",
-                activeFile = verifyOut.replace("\n", "  "),
-                downloadedBytes = finalSize,
-                totalBytes = finalSize,
+                activeFile = verifyOut.lines().filter { it.isNotBlank() }.joinToString("  "),
+                diskSizeBytes = finalDiskBytes,
                 percent = 100,
+                telemetryMode = TelemetryMode.COMPLETE,
                 stages = stages.toList(),
                 completed = true
             )
         )
+        close()
+        awaitClose {}
     }.flowOn(Dispatchers.IO)
 
-    private fun fetchExpectedSha256(shaUrl: String, fileName: String): String? {
+    private fun downloadFileWithProgress(
+        url: String,
+        destination: File,
+        expectedSha256: String?,
+        onProgress: (readBytes: Long, totalBytes: Long, rollingBytesPerSec: Long) -> Unit
+    ) {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 25_000
+            instanceFollowRedirects = true
+        }
+        try {
+            conn.connect()
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("HTTP ${conn.responseCode} from $url")
+            }
+            val contentLength = conn.contentLengthLong
+            if (contentLength <= 0L) {
+                throw IllegalStateException("Server did not return Content-Length for $url")
+            }
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            val window = ArrayDeque<Pair<Long, Long>>()
+            var readTotal = 0L
+            var lastEmitMs = 0L
+
+            conn.inputStream.use { input ->
+                FileOutputStream(destination).use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n <= 0) break
+                        output.write(buffer, 0, n)
+                        digest.update(buffer, 0, n)
+                        readTotal += n
+
+                        val nowMs = System.currentTimeMillis()
+                        window.addLast(nowMs to readTotal)
+                        while (window.size > 2 && nowMs - window.first().first > 1_000L) {
+                            window.removeFirst()
+                        }
+                        if (nowMs - lastEmitMs > 180L) {
+                            lastEmitMs = nowMs
+                            val oldest = window.first()
+                            val dtSec = ((nowMs - oldest.first) / 1000.0).coerceAtLeast(0.1)
+                            val dBytes = (readTotal - oldest.second).coerceAtLeast(0L)
+                            val rollingSpeed = (dBytes / dtSec).toLong()
+                            onProgress(readTotal.coerceAtMost(contentLength), contentLength, rollingSpeed)
+                        }
+                    }
+                }
+            }
+
+            if (expectedSha256 != null) {
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                    destination.delete()
+                    throw SecurityException("SHA-256 mismatch for ${destination.name}")
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun extractTarArchive(
+        archiveFile: File,
+        destinationDir: File,
+        isXz: Boolean,
+        stripTopComponents: Int,
+        onEntry: (extractedCount: Int, cleanName: String) -> Unit
+    ) {
+        val buffered = BufferedInputStream(archiveFile.inputStream())
+        val decompressed = if (isXz) XZCompressorInputStream(buffered) else GzipCompressorInputStream(buffered)
+        var extractedCount = 0
+        var lastEmitMs = 0L
+
+        TarArchiveInputStream(decompressed).use { tar ->
+            var entry: TarArchiveEntry? = tar.nextEntry
+            while (entry != null) {
+                var cleanName = entry.name.removePrefix("./").removePrefix("/")
+                if (stripTopComponents > 0) {
+                    val parts = cleanName.split("/")
+                    cleanName = if (parts.size > stripTopComponents) {
+                        parts.drop(stripTopComponents).joinToString("/")
+                    } else ""
+                }
+                if (cleanName.isNotEmpty() && !cleanName.contains("..")) {
+                    val target = File(destinationDir, cleanName)
+                    when {
+                        entry.isDirectory -> target.mkdirs()
+                        entry.isSymbolicLink -> {
+                            target.parentFile?.mkdirs()
+                            runCatching {
+                                if (target.exists() || isSymlink(target)) target.delete()
+                                Os.symlink(entry.linkName, target.absolutePath)
+                            }
+                        }
+                        entry.isLink -> {
+                            target.parentFile?.mkdirs()
+                            var linkRel = entry.linkName.removePrefix("./").removePrefix("/")
+                            if (stripTopComponents > 0) {
+                                val lp = linkRel.split("/")
+                                linkRel = if (lp.size > stripTopComponents) lp.drop(stripTopComponents).joinToString("/") else ""
+                            }
+                            val linkTarget = File(destinationDir, linkRel)
+                            if (linkTarget.exists()) {
+                                runCatching {
+                                    if (target.exists()) target.delete()
+                                    Os.link(linkTarget.absolutePath, target.absolutePath)
+                                }
+                            }
+                        }
+                        else -> {
+                            target.parentFile?.mkdirs()
+                            FileOutputStream(target).use { out ->
+                                tar.copyTo(out)
+                            }
+                            runCatching { Os.chmod(target.absolutePath, entry.mode and 0x1FF) }
+                        }
+                    }
+                    extractedCount++
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastEmitMs > 260L) {
+                        lastEmitMs = nowMs
+                        onEntry(extractedCount, cleanName)
+                    }
+                }
+                entry = tar.nextEntry
+            }
+        }
+    }
+
+    private fun isSymlink(file: File): Boolean {
+        return runCatching {
+            val lstat = Os.lstat(file.absolutePath)
+            android.system.OsConstants.S_ISLNK(lstat.st_mode)
+        }.getOrDefault(false)
+    }
+
+    private fun resolveLatestNode22Arm64(): Pair<String, String> {
+        val conn = (URL("$nodeDistBase/SHASUMS256.txt").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 15_000
+        }
+        try {
+            val match = conn.inputStream.bufferedReader().useLines { lines ->
+                lines.firstOrNull { it.trim().endsWith("linux-arm64.tar.xz") }?.trim()
+            } ?: throw IllegalStateException("Could not find Node.js 22 ARM64 tarball in SHASUMS256.txt")
+            val parts = match.split(Regex("\\s+"))
+            if (parts.size < 2) {
+                throw IllegalStateException("Malformed SHASUMS256.txt entry: $match")
+            }
+            return parts[1] to parts[0]
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchSha256ForFile(shaUrl: String, fileName: String): String? {
         return runCatching {
             val conn = (URL(shaUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 10_000
                 readTimeout = 10_000
             }
-            conn.inputStream.bufferedReader().useLines { lines ->
-                lines.firstOrNull { it.endsWith(fileName) }?.trim()?.substringBefore(' ')
+            try {
+                conn.inputStream.bufferedReader().useLines { lines ->
+                    lines.firstOrNull { it.trim().endsWith(fileName) }?.trim()?.substringBefore(' ')
+                }
+            } finally {
+                conn.disconnect()
             }
         }.getOrNull()
+    }
+
+    private fun summarizeAptLine(line: String): String? {
+        val t = line.trim()
+        return when {
+            t.startsWith("Unpacking ") -> t.substringBefore(" (").take(46)
+            t.startsWith("Setting up ") -> t.substringBefore(" (").take(46)
+            t.startsWith("Preparing to unpack ") -> "Preparing " + t.substringAfterLast('/').substringBefore('_').take(32)
+            t.startsWith("Get:") -> "Fetching " + t.substringAfter("http").substringAfter('/').substringAfter('/').take(32)
+            t.startsWith("Fetched ") -> t.take(46)
+            t.startsWith("Reading package lists") -> "Reading package lists"
+            else -> null
+        }
     }
 }

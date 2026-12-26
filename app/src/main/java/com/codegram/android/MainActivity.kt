@@ -1,10 +1,15 @@
 package com.codegram.android
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.rememberDrawerState
@@ -31,6 +36,26 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val viewModel: CodeGramViewModel by viewModels()
 
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        moveTaskToBack(true)
+    }
+
+    private fun minimizeWithBackgroundNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        moveTaskToBack(true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -52,7 +77,10 @@ class MainActivity : ComponentActivity() {
                         BaseSetupScreen(
                             progress = state.setupProgress,
                             isRunning = state.isBaseSetupRunning,
+                            isRepairRunning = state.isRepairRunning,
                             onStartOrRetry = { viewModel.startBaseLinuxSetup() },
+                            onSoftRepair = { viewModel.runSoftRepair() },
+                            onDownloadInBackground = { minimizeWithBackgroundNotification() },
                             onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_WELCOME) }
                         )
                     }
@@ -64,6 +92,7 @@ class MainActivity : ComponentActivity() {
                             installProgress = state.agentInstalls,
                             onDownloadAgent = { viewModel.installAgent(it) },
                             onSelectAgent = { viewModel.selectActiveAgent(it) },
+                            onDownloadInBackground = { minimizeWithBackgroundNotification() },
                             onContinue = { viewModel.continueFromAgentPicker() },
                             onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_BASE_SETUP) }
                         )

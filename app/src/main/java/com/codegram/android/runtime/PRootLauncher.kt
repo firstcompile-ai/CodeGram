@@ -3,6 +3,8 @@ package com.codegram.android.runtime
 import android.content.Context
 import android.system.Os
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class PRootLauncher(private val context: Context) {
     private val appContext = context.applicationContext
@@ -138,6 +140,8 @@ class PRootLauncher(private val context: Context) {
             "LANG=C.UTF-8",
             "TMPDIR=/tmp",
             "DEBIAN_FRONTEND=noninteractive",
+            "APT_LISTCHANGES_FRONTEND=none",
+            "NEEDRESTART_MODE=a",
             "PATH=/root/.local/bin:/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         )
         for ((k, v) in extraEnv) {
@@ -158,34 +162,87 @@ class PRootLauncher(private val context: Context) {
 
     fun computeRuntimeSizeBytes(): Long {
         if (!runtimeRoot.exists()) return 0L
-        return runtimeRoot.walkTopDown()
-            .filter { it.isFile && !isSymlink(it) }
-            .sumOf { it.length() }
+        return runCatching {
+            runtimeRoot.walkTopDown()
+                .filter { it.isFile && !isSymlink(it) }
+                .sumOf { it.length() }
+        }.getOrDefault(0L)
     }
 
+    /**
+     * Runs a shell command inside PRoot with a per-command inactivity watchdog.
+     * If no stdout/stderr line arrives within [inactivityTimeoutMs], the child process
+     * is terminated cleanly instead of hanging forever.
+     */
     fun runGuestCommand(
         shellCommand: String,
         guestCwd: String = "/root/workspace",
         extraEnv: Map<String, String> = emptyMap(),
+        inactivityTimeoutMs: Long = 90_000L,
         onLine: ((String) -> Unit)? = null
     ): Pair<Int, String> {
+        val shellBin = if (File(rootfsDir, "bin/bash").exists()) "/bin/bash" else "/bin/sh"
+        val shellFlag = if (shellBin.endsWith("bash")) "-lc" else "-c"
         val pb = buildProcessBuilder(
-            guestCommand = listOf("/bin/bash", "-lc", shellCommand),
+            guestCommand = listOf(shellBin, shellFlag, shellCommand),
             guestCwd = guestCwd,
             extraEnv = extraEnv,
             mergeStderr = true
         )
         val proc = pb.start()
         val sb = StringBuilder()
-        proc.inputStream.bufferedReader().use { reader ->
-            var line = reader.readLine()
-            while (line != null) {
-                sb.appendLine(line)
-                onLine?.invoke(line)
-                line = reader.readLine()
+        val lastActivityMs = AtomicLong(System.currentTimeMillis())
+        val timedOut = AtomicBoolean(false)
+        val finished = AtomicBoolean(false)
+
+        val watchdog = Thread {
+            while (!finished.get()) {
+                try {
+                    Thread.sleep(1_000L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!finished.get() && System.currentTimeMillis() - lastActivityMs.get() > inactivityTimeoutMs) {
+                    timedOut.set(true)
+                    proc.destroy()
+                    try {
+                        Thread.sleep(1_500L)
+                    } catch (_: InterruptedException) {
+                        // ignore
+                    }
+                    if (proc.isAlive) proc.destroyForcibly()
+                    return@Thread
+                }
             }
+        }.apply {
+            isDaemon = true
+            name = "codegram-proot-watchdog"
+            start()
         }
-        val code = proc.waitFor()
-        return code to sb.toString().trim()
+
+        try {
+            proc.inputStream.bufferedReader().use { reader ->
+                var line = reader.readLine()
+                while (line != null) {
+                    lastActivityMs.set(System.currentTimeMillis())
+                    sb.appendLine(line)
+                    onLine?.invoke(line)
+                    line = reader.readLine()
+                }
+            }
+            val code = proc.waitFor()
+            if (timedOut.get()) {
+                return -124 to "Timed out after ${inactivityTimeoutMs / 1000}s with no output. Tap Retry to resume."
+            }
+            return code to sb.toString().trim()
+        } catch (e: Exception) {
+            if (timedOut.get()) {
+                return -124 to "Timed out after ${inactivityTimeoutMs / 1000}s with no output. Tap Retry to resume."
+            }
+            return -1 to (e.message ?: "PRoot command failed")
+        } finally {
+            finished.set(true)
+            watchdog.interrupt()
+        }
     }
 }
