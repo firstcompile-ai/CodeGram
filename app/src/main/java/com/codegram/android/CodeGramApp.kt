@@ -589,6 +589,19 @@ class CodeGramApp : Application() {
                     is AgentEvent.Token -> appendAssistantToken(event.text)
                     is AgentEvent.GeneratedImage -> appendAssistantGeneratedImage(event.localPath, event.alt)
                     is AgentEvent.ThoughtDelta -> appendAssistantThought(event.text, event.heading, event.elapsedMs)
+                    is AgentEvent.ThoughtDone -> {
+                        val id = currentAssistantMsgId
+                        if (id != null) {
+                            _activeMessages.update { list ->
+                                list.map { msg ->
+                                    if (msg.id == id) {
+                                        msg.copy(thinkingDurationMs = maxOf(msg.thinkingDurationMs, event.durationMs))
+                                    } else msg
+                                }
+                            }
+                            flushAssistantMessageNow(id)
+                        }
+                    }
                     is AgentEvent.ToolStart -> {
                         val step = ToolStep(
                             id = event.callId,
