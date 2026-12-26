@@ -503,7 +503,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val statusMap = out.lines()
                 .mapNotNull { line ->
                     val parts = line.split("|", limit = 3)
-                    if (parts.size == 3) parts[1] to (parts[0] == "OK" to parts[2].take(36)) else null
+                    if (parts.size == 3) parts[1] to ((parts[0] == "OK") to parts[2].take(36)) else null
                 }
                 .toMap()
             val updated = RealPluginsCatalog.baseTools().map { item ->

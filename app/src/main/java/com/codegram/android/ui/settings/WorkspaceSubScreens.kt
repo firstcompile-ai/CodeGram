@@ -51,7 +51,7 @@ import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 @Composable
-private fun SubScreenHeader(title: String, onBack: () -> Unit) {
+internal fun SubScreenHeader(title: String, onBack: () -> Unit) {
     val c = CodeGramThemeTokens.colors
     Row(
         modifier = Modifier
