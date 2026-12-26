@@ -33,6 +33,7 @@ data class TerminalScreenSnapshot(
     val isAlternateBuffer: Boolean,
     val defaultBgArgb: Int,
     val defaultFgArgb: Int,
+    val cursorArgb: Int,
     val lines: List<List<TerminalStyledRun>>
 )
 
@@ -117,6 +118,10 @@ class PtyTerminalEmulatorController(
         emulator.isAlternateBufferActive
     }
 
+    fun isMouseTrackingActive(): Boolean = synchronized(lock) {
+        emulator.isMouseTrackingActive
+    }
+
     fun isCursorKeysApplicationMode(): Boolean = synchronized(lock) {
         emulator.isCursorKeysApplicationMode
     }
@@ -127,6 +132,45 @@ class PtyTerminalEmulatorController(
 
     fun getCopyableText(): String = synchronized(lock) {
         emulator.screen.transcriptText.orEmpty()
+    }
+
+    /** Extracts exact text between two character-grid coordinates in the current viewport/scrollback. */
+    fun getGridTextRange(
+        startRow: Int,
+        startCol: Int,
+        endRow: Int,
+        endCol: Int,
+        scrollOffsetRows: Int
+    ): String = synchronized(lock) {
+        val screen = emulator.screen
+        val totalCols = emulator.mColumns
+        val totalRows = emulator.mRows
+        val transcript = if (emulator.isAlternateBufferActive) 0 else screen.activeTranscriptRows
+        val clampedScroll = scrollOffsetRows.coerceIn(0, transcript)
+
+        var r1 = startRow.coerceIn(0, totalRows - 1)
+        var c1 = startCol.coerceIn(0, totalCols - 1)
+        var r2 = endRow.coerceIn(0, totalRows - 1)
+        var c2 = endCol.coerceIn(0, totalCols - 1)
+        if (r1 > r2 || (r1 == r2 && c1 > c2)) {
+            val tr = r1; val tc = c1
+            r1 = r2; c1 = c2; r2 = tr; c2 = tc
+        }
+
+        val sb = StringBuilder()
+        for (row in r1..r2) {
+            val externalRow = row - clampedScroll
+            val internalRow = screen.externalToInternalRow(externalRow)
+            val lineObj = screen.allocateFullLineIfNecessary(internalRow)
+            val rawLine = String(lineObj.mText, 0, lineObj.spaceUsed)
+            val from = if (row == r1) c1.coerceAtMost(rawLine.length) else 0
+            val to = if (row == r2) (c2 + 1).coerceAtMost(rawLine.length) else rawLine.length
+            if (from < to) {
+                sb.append(rawLine.substring(from, to).trimEnd())
+            }
+            if (row < r2) sb.append('\n')
+        }
+        sb.toString()
     }
 
     fun getPlainVisibleText(): String = synchronized(lock) {
@@ -144,8 +188,9 @@ class PtyTerminalEmulatorController(
     }
 
     fun snapshot(scrollOffsetRows: Int, isDark: Boolean): TerminalScreenSnapshot {
-        val defaultFg = if (isDark) 0xFFE8EAED.toInt() else 0xFF1A1D24.toInt()
-        val defaultBg = if (isDark) 0xFF000000.toInt() else 0xFFF8FAFC.toInt()
+        val defaultFg = if (isDark) 0xFFE6EDF3.toInt() else 0xFF111827.toInt()
+        val defaultBg = if (isDark) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        val cursorColor = if (isDark) 0xFF60A5FA.toInt() else 0xFF1D4ED8.toInt()
         val palette = synchronized(lock) { emulator.mColors.mCurrentColors.copyOf() }
 
         synchronized(lock) {
@@ -237,13 +282,14 @@ class PtyTerminalEmulatorController(
                 isAlternateBuffer = alt,
                 defaultBgArgb = defaultBg,
                 defaultFgArgb = defaultFg,
+                cursorArgb = cursorColor,
                 lines = lines
             )
         }
     }
 
     companion object {
-        const val DEFAULT_TRANSCRIPT_ROWS = 2000
+        const val DEFAULT_TRANSCRIPT_ROWS = TerminalKeyEncoder.MAX_TRANSCRIPT_ROWS
 
         /** Resolves Termux indexed (0..258) or 24-bit ARGB (0xFF000000 mask) colors safely for Dark & Light mode. */
         fun resolveTermuxColor(
@@ -252,8 +298,9 @@ class PtyTerminalEmulatorController(
             isDark: Boolean,
             isFg: Boolean
         ): Int {
-            val defaultFg = if (isDark) 0xFFE8EAED.toInt() else 0xFF1A1D24.toInt()
-            val defaultBg = if (isDark) 0xFF000000.toInt() else 0xFFF8FAFC.toInt()
+            val defaultFg = if (isDark) 0xFFE6EDF3.toInt() else 0xFF111827.toInt()
+            val defaultBg = if (isDark) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+            val cursorCol = if (isDark) 0xFF60A5FA.toInt() else 0xFF1D4ED8.toInt()
             // 24-bit truecolor encoded by Termux has high byte 0xFF000000 set.
             if ((colorCode and 0xFF000000.toInt()) == 0xFF000000.toInt()) {
                 return colorCode
@@ -261,7 +308,7 @@ class PtyTerminalEmulatorController(
             return when (colorCode) {
                 TextStyle.COLOR_INDEX_FOREGROUND -> defaultFg
                 TextStyle.COLOR_INDEX_BACKGROUND -> defaultBg
-                TextStyle.COLOR_INDEX_CURSOR -> 0xFF3B82F6.toInt()
+                TextStyle.COLOR_INDEX_CURSOR -> cursorCol
                 in 0..15 -> if (isDark) {
                     DARK_ANSI_16[colorCode]
                 } else {

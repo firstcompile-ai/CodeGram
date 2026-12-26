@@ -98,8 +98,34 @@ def _detect_java_and_android_env(env: dict[str, str]) -> None:
     env["PATH"] = ":".join(path_parts)
 
 
+def _register_unmapped_android_gids() -> None:
+    """Register unmapped Android supplemental GIDs in /etc/group to silence `groups:` warnings."""
+    group_path = "/etc/group"
+    try:
+        gids = set(os.getgroups())
+        gids.add(os.getgid())
+    except OSError:
+        return
+    try:
+        existing_gids: set[int] = set()
+        if os.path.exists(group_path):
+            with open(group_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.strip().split(":")
+                    if len(parts) >= 3 and parts[2].isdigit():
+                        existing_gids.add(int(parts[2]))
+        missing = sorted(g for g in gids if g not in existing_gids and g >= 0)
+        if missing:
+            with open(group_path, "a", encoding="utf-8") as f:
+                for gid in missing:
+                    f.write(f"aid_{gid}:x:{gid}:\n")
+    except OSError:
+        pass
+
+
 def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int:
     os.makedirs(cwd, exist_ok=True)
+    _register_unmapped_android_gids()
     master_fd, slave_fd = pty.openpty()
     set_winsize(slave_fd, rows, cols)
 
@@ -108,6 +134,7 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
     env.setdefault("COLORTERM", "truecolor")
     env.setdefault("HOME", "/root")
     env.setdefault("LANG", "C.UTF-8")
+    env.setdefault("PS1", r"\[\033[01;32m\]root@codegram\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]# ")
     env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     _detect_java_and_android_env(env)
 

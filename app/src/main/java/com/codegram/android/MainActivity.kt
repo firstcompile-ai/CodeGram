@@ -1012,6 +1012,9 @@ class MainActivity : FragmentActivity() {
                             keepScreenAwake = state.keepScreenAwake,
                             getSnapshot = { tabId, scroll, dark -> viewModel.getTerminalSnapshot(tabId, scroll, dark) },
                             getCopyText = { tabId -> viewModel.getTerminalCopyText(tabId) },
+                            getSelectedText = { tabId, sr, sc, er, ec, scroll ->
+                                viewModel.getTerminalSelectedText(tabId, sr, sc, er, ec, scroll)
+                            },
                             onResize = { tabId, cols, rows -> viewModel.resizeTerminalTab(tabId, cols, rows) },
                             onPaste = { text -> viewModel.pasteIntoTerminal(text) },
                             onFontSizeChange = { viewModel.updateTerminalFontSize(it) },
@@ -1024,10 +1027,14 @@ class MainActivity : FragmentActivity() {
                             onNewTab = { viewModel.openNewTerminalTab() },
                             onSelectTab = { viewModel.selectTerminalTab(it) },
                             onCloseTab = { viewModel.closeTerminalTab(it) },
+                            onRenameTab = { tabId, name -> viewModel.renameTerminalTab(tabId, name) },
                             onReconnect = { viewModel.reconnectTerminal() },
                             onClear = { viewModel.clearTerminal() },
                             onSendInput = { viewModel.sendTerminalInput(it) },
-                            onExtraKey = { viewModel.sendTerminalExtraKey(it) }
+                            onSendKeyEvent = { code, ev -> viewModel.sendTerminalKeyEvent(code, ev) },
+                            onScrollWheelAlt = { up, col, row -> viewModel.sendTerminalScrollWheelAlt(up, col, row) },
+                            onExtraKey = { viewModel.sendTerminalExtraKey(it) },
+                            onExtraKeyDoubleTap = { viewModel.sendTerminalExtraKeyDoubleTap(it) }
                         )
                     }
 

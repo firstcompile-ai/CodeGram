@@ -1,18 +1,16 @@
 package com.codegram.android.ui.terminal
 
-import android.graphics.Paint
-import android.graphics.Typeface
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import android.view.KeyEvent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,45 +26,39 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.codegram.android.R
 import com.codegram.android.data.TerminalTabState
+import com.codegram.android.data.ToolStep
+import com.codegram.android.pty.TerminalKeyEncoder
+import com.codegram.android.pty.TerminalModifierState
 import com.codegram.android.pty.TerminalScreenSnapshot
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.WorkspaceTab
@@ -76,9 +68,15 @@ import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 /**
- * Full Interactive Multi-Tab Linux PTY Terminal backed by the Apache-2.0 Termux
- * TerminalEmulator (real VT100 / xterm-256color / truecolor / alt-buffer / vim / top / resize).
+ * 100% Native Termux-Equivalent Multi-Session Direct-Typing PTY Terminal:
+ *  - ZERO bottom text input box (tap terminal viewport -> soft keyboard types straight into PTY)
+ *  - Auto-matched OLED Dark (#000000 / #E6EDF3 / #60A5FA) & Light (#FFFFFF / #111827 / #1D4ED8)
+ *  - Classic 2-Row Swipeable Termux Extra-Keys Bar (Page 1 & Page 2) with sticky/lockable CTRL/ALT
+ *  - 2-Finger Pinch-to-Zoom (8sp..26sp) + live SIGWINCH resize
+ *  - Long-press Text Selection Handles + floating Copy / Paste / Select All / Cancel pill
+ *  - Named multi-sessions (create, switch, rename, close) with live OSC foreground titles
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FullTerminalScreen(
     tabs: List<TerminalTabState>,
@@ -87,6 +85,8 @@ fun FullTerminalScreen(
     keepScreenAwake: Boolean,
     getSnapshot: (tabId: String, scrollOffsetRows: Int, isDark: Boolean) -> TerminalScreenSnapshot?,
     getCopyText: (tabId: String) -> String,
+    getSelectedText: (tabId: String, startRow: Int, startCol: Int, endRow: Int, endCol: Int, scrollOffsetRows: Int) -> String =
+        { id, _, _, _, _, _ -> getCopyText(id) },
     onResize: (tabId: String, cols: Int, rows: Int) -> Unit,
     onPaste: (String) -> Unit,
     onFontSizeChange: (Float) -> Unit,
@@ -97,63 +97,49 @@ fun FullTerminalScreen(
     onSelectWorkspaceTab: (WorkspaceTab) -> Unit = { tab ->
         if (tab == WorkspaceTab.CHAT) onSwitchToChat()
     },
-    agentToolSteps: List<com.codegram.android.data.ToolStep> = emptyList(),
+    agentToolSteps: List<ToolStep> = emptyList(),
     onNewTab: () -> Unit,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
+    onRenameTab: (tabId: String, newName: String) -> Unit = { _, _ -> },
     onReconnect: () -> Unit,
     onClear: () -> Unit,
     onSendInput: (String) -> Unit,
-    onExtraKey: (String) -> Unit
+    onSendKeyEvent: (keyCode: Int, event: KeyEvent) -> Boolean = { _, _ -> false },
+    onScrollWheelAlt: (up: Boolean, col1Based: Int, row1Based: Int) -> Unit = { up, _, _ ->
+        onSendInput(if (up) "\u001B[A" else "\u001B[B")
+    },
+    onExtraKey: (String) -> Unit,
+    onExtraKeyDoubleTap: (String) -> Unit = onExtraKey
 ) {
     val c = CodeGramThemeTokens.colors
-    val density = LocalDensity.current
     val clipboard = LocalClipboardManager.current
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
     val tabId = activeTab?.id.orEmpty()
     val revision = activeTab?.outputRevision ?: 0
-    val ctrlActive = activeTab?.ctrlActive == true
-    val altActive = activeTab?.altActive == true
-    var commandLine by remember { mutableStateOf("") }
-    var scrollOffsetRows by remember(tabId) { mutableIntStateOf(0) }
-    var dragRemainderPx by remember { mutableFloatStateOf(0f) }
-    var canvasSizePx by remember { mutableStateOf(IntSize.Zero) }
-
-    val fontPx = with(density) { fontSizeSp.sp.toPx() }
-    val textPaint = remember(fontPx) {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = fontPx
-        }
+    val ctrlState = when {
+        activeTab?.ctrlLocked == true -> TerminalModifierState.LOCKED
+        activeTab?.ctrlActive == true -> TerminalModifierState.ARMED
+        else -> TerminalModifierState.OFF
     }
-    val cellWidthPx = remember(textPaint) { textPaint.measureText("M").coerceAtLeast(6f) }
-    val fontMetrics = remember(textPaint) { textPaint.fontMetrics }
-    val cellHeightPx = remember(fontMetrics) {
-        (fontMetrics.descent - fontMetrics.ascent + fontMetrics.leading).coerceAtLeast(10f)
+    val altState = when {
+        activeTab?.altLocked == true -> TerminalModifierState.LOCKED
+        activeTab?.altActive == true -> TerminalModifierState.ARMED
+        else -> TerminalModifierState.OFF
     }
 
-    val padHPx = with(density) { 8.dp.toPx() }
-    val padVPx = with(density) { 6.dp.toPx() }
+    var nativeViewRef by remember { mutableStateOf<NativeTermuxView?>(null) }
+    var selectionState by remember(tabId) { mutableStateOf(TerminalSelectionState()) }
+    var renameTargetTab by remember { mutableStateOf<TerminalTabState?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var lastCtrlTapMs by remember { mutableLongStateOf(0L) }
+    var lastAltTapMs by remember { mutableLongStateOf(0L) }
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { TerminalKeyEncoder.EXTRA_KEY_PAGES.size })
 
-    LaunchedEffect(tabId, canvasSizePx, cellWidthPx, cellHeightPx) {
-        if (tabId.isNotEmpty() && canvasSizePx.width > 0 && canvasSizePx.height > 0) {
-            val cols = ((canvasSizePx.width - padHPx * 2f) / cellWidthPx).toInt().coerceIn(20, 260)
-            val rows = ((canvasSizePx.height - padVPx * 2f) / cellHeightPx).toInt().coerceIn(6, 160)
-            onResize(tabId, cols, rows)
-        }
+    val currentScrollRows = nativeViewRef?.currentScrollOffsetRows() ?: 0
+    val snapshot = remember(tabId, revision, currentScrollRows, c.isDark) {
+        if (tabId.isNotEmpty()) getSnapshot(tabId, currentScrollRows, c.isDark) else null
     }
-
-    val snapshot = remember(tabId, revision, scrollOffsetRows, c.isDark) {
-        if (tabId.isNotEmpty()) getSnapshot(tabId, scrollOffsetRows, c.isDark) else null
-    }
-
-    val cursorBlink = rememberInfiniteTransition(label = "ptyCursor")
-    val cursorAlpha by cursorBlink.animateFloat(
-        initialValue = 0.85f,
-        targetValue = 0.15f,
-        animationSpec = infiniteRepeatable(tween(550), RepeatMode.Reverse),
-        label = "cursorAlpha"
-    )
 
     AmbientGlowBackground(terminalSurface = true) {
         Column(
@@ -188,7 +174,7 @@ fun FullTerminalScreen(
                     border = BorderStroke(1.dp, c.borderStrong)
                 ) {
                     Text(
-                        text = "$cwdLabel · xterm-256",
+                        text = "$cwdLabel · ${fontSizeSp.toInt()}sp",
                         color = c.textMuted,
                         fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
@@ -229,7 +215,7 @@ fun FullTerminalScreen(
                 }
                 IconButton(
                     onClick = {
-                        scrollOffsetRows = 0
+                        nativeViewRef?.resetScrollToBottom()
                         onClear()
                     },
                     modifier = Modifier.size(34.dp)
@@ -238,11 +224,11 @@ fun FullTerminalScreen(
                 }
             }
 
-            // Compact Workspace Switcher (hidden unless "Show section tabs" is ON)
-            androidx.compose.animation.AnimatedVisibility(
+            // Optional Workspace Switcher (hidden unless "Show section tabs" is ON)
+            AnimatedVisibility(
                 visible = showSectionTabs,
-                enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
-                exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
             ) {
                 WorkspaceTabBar(
                     activeTab = WorkspaceTab.TERMINAL,
@@ -313,7 +299,7 @@ fun FullTerminalScreen(
                 }
             }
 
-            // Multi-tab bar (+ new tab, switch, close)
+            // Named Multi-Session tab bar (+ create, switch, long-press rename, close)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -329,17 +315,30 @@ fun FullTerminalScreen(
                         shape = RoundedCornerShape(12.dp),
                         color = if (selected) c.userBubble else c.chip,
                         border = BorderStroke(1.dp, if (selected) c.accent.copy(alpha = 0.7f) else c.border),
-                        modifier = Modifier.clickable {
-                            scrollOffsetRows = 0
-                            onSelectTab(tab.id)
-                        }
+                        modifier = Modifier.combinedClickable(
+                            onClick = {
+                                nativeViewRef?.resetScrollToBottom()
+                                onSelectTab(tab.id)
+                            },
+                            onLongClick = {
+                                renameTargetTab = tab
+                                renameDraft = tab.displayTitle
+                            }
+                        )
                     ) {
                         Row(
                             modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (tab.isConnected) Color(0xFF22C55E) else c.textMuted.copy(alpha = 0.4f))
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = tab.title,
+                                text = tab.displayTitle,
                                 color = if (selected) c.textPrimary else c.textMuted,
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace
@@ -348,7 +347,7 @@ fun FullTerminalScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 CodeGramSvgIcon(
                                     resId = R.drawable.ic_close,
-                                    contentDescription = "Close tab",
+                                    contentDescription = "Close session",
                                     size = 13.dp,
                                     tint = c.textMuted,
                                     modifier = Modifier.clickable { onCloseTab(tab.id) }
@@ -362,7 +361,7 @@ fun FullTerminalScreen(
                     color = c.chip,
                     border = BorderStroke(1.dp, c.borderStrong),
                     modifier = Modifier.clickable {
-                        scrollOffsetRows = 0
+                        nativeViewRef?.resetScrollToBottom()
                         onNewTab()
                     }
                 ) {
@@ -370,7 +369,7 @@ fun FullTerminalScreen(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CodeGramSvgIcon(resId = R.drawable.ic_plus, contentDescription = "New tab", size = 14.dp, tint = c.textPrimary)
+                        CodeGramSvgIcon(resId = R.drawable.ic_plus, contentDescription = "New session", size = 14.dp, tint = c.textPrimary)
                     }
                 }
             }
@@ -382,240 +381,270 @@ fun FullTerminalScreen(
                     .background(c.border.copy(alpha = 0.65f))
             )
 
-            // Hardware-accelerated VT100/xterm-256color Canvas renderer (60fps, vim/top/npm compatible)
-            val canvasBg = if (c.isDark) Color(0xFF000000) else Color(0xFFF8FAFC)
-            val accentColor = c.accent
+            // 100% Native Direct-Typing Termux Viewport (ZERO bottom input box!)
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(canvasBg)
-                    .onSizeChanged { canvasSizePx = it }
-                    .pointerInput(fontSizeSp) {
-                        detectTransformGestures { _, _, zoom, _ ->
-                            if (zoom != 1f) {
-                                onFontSizeChange((fontSizeSp * zoom).coerceIn(9f, 22f))
-                            }
-                        }
-                    }
-                    .pointerInput(tabId, snapshot?.isAlternateBuffer, snapshot?.activeTranscriptRows, cellHeightPx) {
-                        detectDragGestures(
-                            onDragEnd = { dragRemainderPx = 0f },
-                            onDragCancel = { dragRemainderPx = 0f }
-                        ) { _, dragAmount ->
-                            dragRemainderPx += dragAmount.y
-                            val rowsDelta = (dragRemainderPx / cellHeightPx).toInt()
-                            if (rowsDelta != 0) {
-                                dragRemainderPx -= rowsDelta * cellHeightPx
-                                val isAlt = snapshot?.isAlternateBuffer == true
-                                if (isAlt) {
-                                    // Translate swipe inside vim/less/top to arrow key steps.
-                                    val key = if (rowsDelta > 0) "UP" else "DOWN"
-                                    repeat(kotlin.math.abs(rowsDelta).coerceAtMost(3)) { onExtraKey(key) }
-                                } else {
-                                    val maxScroll = snapshot?.activeTranscriptRows ?: 0
-                                    scrollOffsetRows = (scrollOffsetRows + rowsDelta).coerceIn(0, maxScroll)
-                                }
-                            }
-                        }
-                    }
+                    .background(if (c.isDark) Color(0xFF000000) else Color(0xFFFFFFFF))
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val snap = snapshot ?: return@Canvas
-                    val baselineOffset = -fontMetrics.ascent
-                    drawIntoCanvas { canvas ->
-                        val nc = canvas.nativeCanvas
-                        val defaultBg = snap.defaultBgArgb
-                        for (rowIdx in snap.lines.indices) {
-                            val topY = padVPx + rowIdx * cellHeightPx
-                            val baseLineY = topY + baselineOffset
-                            for (run in snap.lines[rowIdx]) {
-                                val startX = padHPx + run.startCol * cellWidthPx
-                                val widthPx = run.colSpan * cellWidthPx
-                                if (run.bgArgb != defaultBg) {
-                                    textPaint.color = run.bgArgb
-                                    nc.drawRect(startX, topY, startX + widthPx, topY + cellHeightPx, textPaint)
-                                }
-                                val tfStyle = when {
-                                    run.bold && run.italic -> Typeface.BOLD_ITALIC
-                                    run.bold -> Typeface.BOLD
-                                    run.italic -> Typeface.ITALIC
-                                    else -> Typeface.NORMAL
-                                }
-                                textPaint.typeface = Typeface.create(Typeface.MONOSPACE, tfStyle)
-                                textPaint.color = if (run.dim) {
-                                    (run.fgArgb and 0x00FFFFFF) or (0x99 shl 24)
-                                } else {
-                                    run.fgArgb
-                                }
-                                textPaint.isUnderlineText = run.underline
-                                textPaint.isStrikeThruText = run.strikethrough
-                                nc.drawText(run.text, startX, baseLineY, textPaint)
-                            }
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        NativeTermuxView(ctx).also { v ->
+                            nativeViewRef = v
+                            v.post { v.focusAndShowKeyboard() }
                         }
-                        textPaint.typeface = Typeface.MONOSPACE
-                        textPaint.isUnderlineText = false
-                        textPaint.isStrikeThruText = false
-                    }
-                    if (snapshot.cursorVisible) {
-                        val cx = padHPx + snapshot.cursorCol * cellWidthPx
-                        val cy = padVPx + snapshot.cursorRow * cellHeightPx
-                        drawRect(
-                            color = accentColor.copy(alpha = cursorAlpha),
-                            topLeft = Offset(cx, cy),
-                            size = Size(cellWidthPx.coerceAtLeast(6f), cellHeightPx)
+                    },
+                    update = { view ->
+                        nativeViewRef = view
+                        view.onTextInput = { text -> onSendInput(text) }
+                        view.onKeyInput = { code, ev -> onSendKeyEvent(code, ev) }
+                        view.onResizeGrid = { cols, rows ->
+                            if (tabId.isNotEmpty()) onResize(tabId, cols, rows)
+                        }
+                        view.onFontSizeChanged = { sp -> onFontSizeChange(sp) }
+                        view.onScrollWheelAlt = { up, col, row -> onScrollWheelAlt(up, col, row) }
+                        view.onSelectionChanged = { st -> selectionState = st }
+                        view.getCtrlState = { ctrlState }
+                        view.getAltState = { altState }
+                        view.updateState(
+                            newSnapshot = if (tabId.isNotEmpty()) {
+                                getSnapshot(tabId, view.currentScrollOffsetRows(), c.isDark)
+                            } else snapshot,
+                            newFontSizeSp = fontSizeSp,
+                            darkTheme = c.isDark,
+                            requestedScrollOffset = view.currentScrollOffsetRows()
                         )
                     }
-                }
-                if (scrollOffsetRows > 0) {
+                )
+
+                // Floating Selection Action Pill (Copy | Paste | Select All | Cancel)
+                if (selectionState.active) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = c.card.copy(alpha = 0.92f),
-                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (c.isDark) Color(0xFF141B2D) else c.card,
+                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.7f)),
+                        shadowElevation = 6.dp,
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(10.dp)
-                            .clickable { scrollOffsetRows = 0 }
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
                     ) {
-                        Text(
-                            text = "Jump to bottom ($scrollOffsetRows)",
-                            color = c.accent,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
-
-            // Direct keyboard input line sent verbatim to live PTY stdin
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .background(c.card.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "$",
-                    color = c.accent,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Box(modifier = Modifier.weight(1f)) {
-                    if (commandLine.isEmpty()) {
-                        Text(
-                            text = "Type command or input...",
-                            color = c.textMuted.copy(alpha = 0.7f),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp
-                        )
-                    }
-                    BasicTextField(
-                        value = commandLine,
-                        onValueChange = { commandLine = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = c.textPrimary,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp
-                        ),
-                        cursorBrush = SolidColor(c.accent),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = {
-                            scrollOffsetRows = 0
-                            onSendInput(commandLine + "\r")
-                            commandLine = ""
-                        }),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Text(
-                    text = "RET",
-                    color = c.accent,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
-                            scrollOffsetRows = 0
-                            onSendInput(commandLine + "\r")
-                            commandLine = ""
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SelectionActionChip("Copy", c.accent) {
+                                val text = getSelectedText(
+                                    tabId,
+                                    selectionState.startRow,
+                                    selectionState.startCol,
+                                    selectionState.endRow,
+                                    selectionState.endCol,
+                                    nativeViewRef?.currentScrollOffsetRows() ?: 0
+                                )
+                                if (text.isNotEmpty()) {
+                                    clipboard.setText(AnnotatedString(text))
+                                }
+                                nativeViewRef?.clearSelection()
+                            }
+                            SelectionActionChip("Paste", c.textPrimary) {
+                                val pasted = clipboard.getText()?.text.orEmpty()
+                                if (pasted.isNotEmpty()) onPaste(pasted)
+                                nativeViewRef?.clearSelection()
+                            }
+                            SelectionActionChip("All", c.textPrimary) {
+                                nativeViewRef?.selectAllVisible()
+                            }
+                            SelectionActionChip("Cancel", c.textMuted) {
+                                nativeViewRef?.clearSelection()
+                            }
                         }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
+                    }
+                }
             }
 
-            // Extra-Keys Bar (SVG vector icons for arrows — ZERO Unicode arrows / emojis)
+            // Classic 2-Row Swipeable Termux Extra-Keys Bar docked cleanly above IME
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
                     .background(c.border.copy(alpha = 0.75f))
             )
-            data class ExtraKeyItem(val id: String, val label: String = "", val iconRes: Int = 0)
-            val keys = listOf(
-                ExtraKeyItem("ESC", "ESC"),
-                ExtraKeyItem("TAB", "TAB"),
-                ExtraKeyItem("CTRL", "CTRL"),
-                ExtraKeyItem("ALT", "ALT"),
-                ExtraKeyItem("UP", iconRes = R.drawable.ic_arrow_up),
-                ExtraKeyItem("DOWN", iconRes = R.drawable.ic_arrow_down),
-                ExtraKeyItem("LEFT", iconRes = R.drawable.ic_arrow_left),
-                ExtraKeyItem("RIGHT", iconRes = R.drawable.ic_arrow_right),
-                ExtraKeyItem("/", "/"),
-                ExtraKeyItem("-", "-"),
-                ExtraKeyItem("|", "|"),
-                ExtraKeyItem("~", "~"),
-                ExtraKeyItem("^C", "^C"),
-                ExtraKeyItem("^D", "^D")
-            )
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.drawerBg)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(top = 4.dp, bottom = 5.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                keys.forEach { item ->
-                    val highlighted = (item.id == "CTRL" && ctrlActive) || (item.id == "ALT" && altActive)
-                    Box(
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxWidth()
+                ) { pageIdx ->
+                    val rows = TerminalKeyEncoder.EXTRA_KEY_PAGES[pageIdx]
+                    Column(
                         modifier = Modifier
-                            .pressScaleAnimation(pressedScale = 0.92f)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (highlighted) c.ctaFill else c.drawerBg)
-                            .clickable {
-                                scrollOffsetRows = 0
-                                onExtraKey(item.id)
-                            }
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (item.iconRes != 0) {
-                            CodeGramSvgIcon(
-                                resId = item.iconRes,
-                                contentDescription = item.id,
-                                size = 15.dp,
-                                tint = if (highlighted) Color.White else c.textPrimary.copy(alpha = 0.9f)
-                            )
-                        } else {
-                            Text(
-                                text = item.label,
-                                color = if (highlighted) Color.White else c.textPrimary.copy(alpha = 0.88f),
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Medium
-                            )
+                        rows.forEach { keyRow ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                keyRow.forEach { keySpec ->
+                                    val modState = when (keySpec.id) {
+                                        "CTRL" -> ctrlState
+                                        "ALT" -> altState
+                                        else -> TerminalModifierState.OFF
+                                    }
+                                    val isArmed = modState == TerminalModifierState.ARMED
+                                    val isLocked = modState == TerminalModifierState.LOCKED
+                                    val bg = when {
+                                        isLocked -> c.accent
+                                        isArmed -> c.accent.copy(alpha = 0.25f)
+                                        c.isDark -> Color(0xFF10131C)
+                                        else -> c.chip
+                                    }
+                                    val borderCol = when {
+                                        isLocked -> c.accent
+                                        isArmed -> c.accent.copy(alpha = 0.75f)
+                                        else -> c.border.copy(alpha = 0.55f)
+                                    }
+                                    val fg = when {
+                                        isLocked -> Color.White
+                                        isArmed -> c.accent
+                                        else -> c.textPrimary
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(7.dp),
+                                        color = bg,
+                                        border = BorderStroke(1.dp, borderCol),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(34.dp)
+                                            .pressScaleAnimation(pressedScale = 0.92f)
+                                            .clickable {
+                                                nativeViewRef?.resetScrollToBottom()
+                                                val now = System.currentTimeMillis()
+                                                when (keySpec.id) {
+                                                    "CTRL" -> {
+                                                        if (now - lastCtrlTapMs < 320L) {
+                                                            onExtraKeyDoubleTap("CTRL")
+                                                            lastCtrlTapMs = 0L
+                                                        } else {
+                                                            onExtraKey("CTRL")
+                                                            lastCtrlTapMs = now
+                                                        }
+                                                    }
+                                                    "ALT" -> {
+                                                        if (now - lastAltTapMs < 320L) {
+                                                            onExtraKeyDoubleTap("ALT")
+                                                            lastAltTapMs = 0L
+                                                        } else {
+                                                            onExtraKey("ALT")
+                                                            lastAltTapMs = now
+                                                        }
+                                                    }
+                                                    else -> onExtraKey(keySpec.id)
+                                                }
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            if (keySpec.isArrow) {
+                                                val arrowRes = when (keySpec.id) {
+                                                    "UP" -> R.drawable.ic_arrow_up
+                                                    "DOWN" -> R.drawable.ic_arrow_down
+                                                    "LEFT" -> R.drawable.ic_arrow_left
+                                                    else -> R.drawable.ic_arrow_right
+                                                }
+                                                CodeGramSvgIcon(
+                                                    resId = arrowRes,
+                                                    contentDescription = keySpec.id,
+                                                    size = 15.dp,
+                                                    tint = fg
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = if (isLocked && (keySpec.id == "CTRL" || keySpec.id == "ALT")) {
+                                                        "${keySpec.label}*"
+                                                    } else keySpec.label,
+                                                    color = fg,
+                                                    fontSize = if (keySpec.label.length >= 4) 10.sp else 12.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = if (modState.isActive) FontWeight.Bold else FontWeight.Medium,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    repeat(TerminalKeyEncoder.EXTRA_KEY_PAGES.size) { idx ->
+                        val active = pagerState.currentPage == idx
+                        Box(
+                            modifier = Modifier
+                                .height(4.dp)
+                                .width(if (active) 16.dp else 6.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (active) c.accent else c.borderStrong)
+                        )
                     }
                 }
             }
         }
     }
+
+    renameTargetTab?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTargetTab = null },
+            containerColor = c.card,
+            title = { Text("Rename Session", color = c.textPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    singleLine = true,
+                    placeholder = { Text("e.g. gradle-build") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val trimmed = renameDraft.trim()
+                    if (trimmed.isNotEmpty()) {
+                        onRenameTab(target.id, trimmed)
+                    }
+                    renameTargetTab = null
+                }) { Text("Save", color = c.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTargetTab = null }) { Text("Cancel", color = c.textMuted) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SelectionActionChip(label: String, color: Color, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = color,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+    )
 }

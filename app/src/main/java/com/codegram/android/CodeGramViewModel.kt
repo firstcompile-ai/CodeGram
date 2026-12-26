@@ -1216,7 +1216,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateTerminalFontSize(sizeSp: Float) {
-        val clamped = sizeSp.coerceIn(10f, 22f)
+        val clamped = com.codegram.android.pty.TerminalKeyEncoder.clampFontSizeSp(sizeSp)
         settings.terminalFontSizeSp = clamped
         _uiState.update { it.copy(terminalFontSizeSp = clamped) }
     }
@@ -1679,10 +1679,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun openNewTerminalTab() = app.openNewTerminalTab()
     fun selectTerminalTab(tabId: String) = app.selectTerminalTab(tabId)
     fun closeTerminalTab(tabId: String) = app.closeTerminalTab(tabId)
+    fun renameTerminalTab(tabId: String, newName: String) = app.renameTerminalTab(tabId, newName)
     fun reconnectTerminal() = app.reconnectActiveTerminal()
     fun clearTerminal() = app.clearActiveTerminal()
     fun sendTerminalInput(text: String) = app.sendTerminalInput(text)
+    fun sendTerminalKeyEvent(keyCode: Int, event: android.view.KeyEvent): Boolean = app.sendTerminalKeyEvent(keyCode, event)
+    fun sendTerminalScrollWheelAlt(up: Boolean, col1Based: Int, row1Based: Int) = app.sendTerminalScrollWheelAlt(up, col1Based, row1Based)
     fun sendTerminalExtraKey(key: String) = app.sendTerminalExtraKey(key)
+    fun sendTerminalExtraKeyDoubleTap(key: String) = app.sendTerminalExtraKeyDoubleTap(key)
     fun resizeTerminalTab(tabId: String, cols: Int, rows: Int) = app.resizeTerminalTab(tabId, cols, rows)
     fun getTerminalSnapshot(
         tabId: String,
@@ -1690,6 +1694,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         isDark: Boolean
     ): com.codegram.android.pty.TerminalScreenSnapshot? = app.getTerminalSnapshot(tabId, scrollOffsetRows, isDark)
     fun getTerminalCopyText(tabId: String): String = app.getTerminalCopyText(tabId)
+    fun getTerminalSelectedText(
+        tabId: String,
+        startRow: Int,
+        startCol: Int,
+        endRow: Int,
+        endCol: Int,
+        scrollOffsetRows: Int
+    ): String = app.getTerminalSelectedText(tabId, startRow, startCol, endRow, endCol, scrollOffsetRows)
     fun pasteIntoTerminal(text: String) = app.pasteIntoActiveTerminal(text)
 
     // --- Settings, Soft-Repair, Backup & Restore ---

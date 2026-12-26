@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Termux-compatible clipboard setter bridged via PTY OSC 52 (zero localhost HTTP ports).
+set -euo pipefail
+
+if [ "$#" -gt 0 ]; then
+  payload="$(printf '%s' "$*" | base64 | tr -d '\r\n')"
+else
+  payload="$(base64 | tr -d '\r\n')"
+fi
+
+if [ -w /dev/tty ]; then
+  printf '\033]52;c;%s\007' "$payload" > /dev/tty
+else
+  printf '\033]52;c;%s\007' "$payload"
+fi

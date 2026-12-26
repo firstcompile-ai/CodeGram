@@ -47,6 +47,20 @@ class CodeGramWorkspaceService : Service() {
                 stopAndCleanup()
                 return START_NOT_STICKY
             }
+            ACTION_EXIT_TERMINAL -> {
+                val app = application as? CodeGramApp
+                app?.exitAllTerminalSessions()
+                stopAndCleanup()
+                return START_NOT_STICKY
+            }
+            ACTION_ACQUIRE_WAKELOCK -> {
+                acquireWakeLock()
+                isWakeLockHeld = wakeLock?.isHeld == true
+            }
+            ACTION_RELEASE_WAKELOCK -> {
+                releaseWakeLock()
+                isWakeLockHeld = false
+            }
             ACTION_STOP_IF_IDLE -> {
                 val app = application as? CodeGramApp
                 if (app == null || !app.hasActiveWorkspaceWork()) {
@@ -56,23 +70,36 @@ class CodeGramWorkspaceService : Service() {
             }
         }
 
+        val sessionCount = intent?.getIntExtra(EXTRA_TERMINAL_SESSION_COUNT, lastTerminalSessionCount)
+            ?: lastTerminalSessionCount
+        lastTerminalSessionCount = sessionCount.coerceAtLeast(0)
+
+        val defaultTitle = if (lastTerminalSessionCount > 0) {
+            val suffix = if (lastTerminalSessionCount == 1) "1 session" else "$lastTerminalSessionCount sessions"
+            "CodeGram Terminal ($suffix)"
+        } else {
+            "CodeGram workspace active"
+        }
         val statusTitle = intent?.getStringExtra(EXTRA_STATUS_TITLE)
             ?.takeIf { it.isNotBlank() }
-            ?: "CodeGram workspace active"
+            ?: defaultTitle
         val statusDetail = intent?.getStringExtra(EXTRA_STATUS_DETAIL)
             ?.takeIf { it.isNotBlank() }
-            ?: "Keeping active coding, terminal, and build tasks running"
+            ?: if (isWakeLockHeld) "Wake lock held" else "Keeping active coding, terminal, and build tasks running"
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
 
         if (intent?.getBooleanExtra(EXTRA_HOLD_WAKELOCK, false) == true) {
             acquireWakeLock()
         }
+        isWakeLockHeld = wakeLock?.isHeld == true
 
         val notification = buildWorkspaceNotification(
             context = this,
             title = statusTitle,
             detail = statusDetail,
-            progressPercent = progress
+            progressPercent = progress,
+            wakeLockHeld = isWakeLockHeld,
+            terminalMode = lastTerminalSessionCount > 0
         )
 
         try {
@@ -140,6 +167,14 @@ class CodeGramWorkspaceService : Service() {
             private set
 
         @Volatile
+        var isWakeLockHeld: Boolean = false
+            private set
+
+        @Volatile
+        var lastTerminalSessionCount: Int = 0
+            private set
+
+        @Volatile
         var lastStatusTitle: String = ""
             private set
 
@@ -154,12 +189,16 @@ class CodeGramWorkspaceService : Service() {
         const val ACTION_UPDATE = "com.codegram.android.workspace.ACTION_UPDATE"
         const val ACTION_STOP = "com.codegram.android.workspace.ACTION_STOP"
         const val ACTION_STOP_IF_IDLE = "com.codegram.android.workspace.ACTION_STOP_IF_IDLE"
+        const val ACTION_ACQUIRE_WAKELOCK = "com.codegram.android.workspace.ACTION_ACQUIRE_WAKELOCK"
+        const val ACTION_RELEASE_WAKELOCK = "com.codegram.android.workspace.ACTION_RELEASE_WAKELOCK"
+        const val ACTION_EXIT_TERMINAL = "com.codegram.android.workspace.ACTION_EXIT_TERMINAL"
 
         const val EXTRA_STATUS_TITLE = "extra_status_title"
         const val EXTRA_STATUS_DETAIL = "extra_status_detail"
         const val EXTRA_PROGRESS = "extra_progress"
         const val EXTRA_HOLD_WAKELOCK = "extra_hold_wakelock"
         const val EXTRA_USER_REQUESTED_STOP = "extra_user_requested_stop"
+        const val EXTRA_TERMINAL_SESSION_COUNT = "extra_terminal_session_count"
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -206,11 +245,42 @@ class CodeGramWorkspaceService : Service() {
             )
         }
 
+        private fun wakeLockToggleIntent(context: Context, currentlyHeld: Boolean): PendingIntent {
+            val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
+                action = if (currentlyHeld) ACTION_RELEASE_WAKELOCK else ACTION_ACQUIRE_WAKELOCK
+            }
+            return PendingIntent.getService(
+                context,
+                303,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        private fun exitTerminalIntent(context: Context): PendingIntent {
+            val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
+                action = ACTION_EXIT_TERMINAL
+            }
+            return PendingIntent.getService(
+                context,
+                304,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        fun formatTerminalNotificationTitle(sessionCount: Int): String {
+            val n = sessionCount.coerceAtLeast(1)
+            return if (n == 1) "CodeGram Terminal (1 session)" else "CodeGram Terminal ($n sessions)"
+        }
+
         fun buildWorkspaceNotification(
             context: Context,
             title: String,
             detail: String,
-            progressPercent: Int = -1
+            progressPercent: Int = -1,
+            wakeLockHeld: Boolean = false,
+            terminalMode: Boolean = false
         ): Notification {
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_terminal)
@@ -222,11 +292,65 @@ class CodeGramWorkspaceService : Service() {
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(openAppIntent(context))
-                .addAction(R.drawable.ic_stop_square, "Stop", stopActionIntent(context))
+            if (terminalMode) {
+                builder.addAction(
+                    R.drawable.ic_battery,
+                    if (wakeLockHeld) "Release Wakelock" else "Acquire Wakelock",
+                    wakeLockToggleIntent(context, wakeLockHeld)
+                )
+                builder.addAction(
+                    R.drawable.ic_close,
+                    "Exit",
+                    exitTerminalIntent(context)
+                )
+            } else {
+                builder.addAction(R.drawable.ic_stop_square, "Stop", stopActionIntent(context))
+            }
             if (progressPercent in 0..100) {
                 builder.setProgress(100, progressPercent, progressPercent == 0)
             }
             return builder.build()
+        }
+
+        fun updateTerminalNotification(
+            context: Context,
+            sessionCount: Int,
+            wakeLockHeld: Boolean = isWakeLockHeld
+        ) {
+            ensureChannel(context)
+            val title = formatTerminalNotificationTitle(sessionCount)
+            val detail = if (wakeLockHeld) "Wake lock held" else "Tap to open terminal"
+            lastTerminalSessionCount = sessionCount.coerceAtLeast(0)
+            lastStatusTitle = title
+            lastStatusDetail = detail
+            val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
+                action = if (wakeLockHeld) ACTION_ACQUIRE_WAKELOCK else ACTION_UPDATE
+                putExtra(EXTRA_STATUS_TITLE, title)
+                putExtra(EXTRA_STATUS_DETAIL, detail)
+                putExtra(EXTRA_PROGRESS, -1)
+                putExtra(EXTRA_TERMINAL_SESSION_COUNT, sessionCount.coerceAtLeast(1))
+                putExtra(EXTRA_HOLD_WAKELOCK, wakeLockHeld)
+            }
+            runCatching {
+                if (isRunning) {
+                    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    manager.notify(
+                        NOTIFICATION_ID,
+                        buildWorkspaceNotification(
+                            context = context,
+                            title = title,
+                            detail = detail,
+                            progressPercent = -1,
+                            wakeLockHeld = wakeLockHeld,
+                            terminalMode = true
+                        )
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
         }
 
         fun startOrUpdate(

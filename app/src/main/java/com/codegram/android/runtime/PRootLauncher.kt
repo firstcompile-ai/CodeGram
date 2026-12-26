@@ -213,24 +213,42 @@ class PRootLauncher(private val context: Context) {
         }
         // Provision idempotent on-demand ARM64 Android SDK installer (never run during onboarding).
         val usrLocalBin = File(rootfsDir, "usr/local/bin").apply { mkdirs() }
-        val sdkInstaller = File(usrLocalBin, "codegram-install-android-sdk")
-        runCatching {
-            appContext.assets.open("runtime/codegram-install-android-sdk").use { input ->
-                sdkInstaller.outputStream().use { output ->
-                    input.copyTo(output)
+        val helperScripts = listOf(
+            "codegram-install-android-sdk",
+            "pkg",
+            "termux-clipboard-set",
+            "termux-clipboard-get",
+            "termux-open-url"
+        )
+        for (name in helperScripts) {
+            val outScript = File(usrLocalBin, name)
+            runCatching {
+                appContext.assets.open("runtime/$name").use { input ->
+                    outScript.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
                 }
+                outScript.setExecutable(true, false)
             }
-            sdkInstaller.setExecutable(true, false)
         }
-        // Write lightweight environment guide for agent discovery without wrapping prompts.
+        // Write clean Termux-style shell profile (prompt + GID silence safety net).
         val profileDir = File(rootfsDir, "etc/profile.d").apply { mkdirs() }
         val envHint = File(profileDir, "codegram-workspace.sh")
-        if (!envHint.exists()) {
-            runCatching {
-                envHint.writeText(
-                    "export PATH=\"/usr/local/bin:/root/.local/bin:/root/.opencode/bin:\$PATH\"\n"
-                )
-            }
+        runCatching {
+            envHint.writeText(
+                """
+                export PATH="/usr/local/bin:/root/.local/bin:/root/.opencode/bin:${'$'}PATH"
+                export PS1='\[\033[01;32m\]root@codegram\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]# '
+                if [ -r /etc/group ] && [ -w /etc/group ]; then
+                  for _cg_gid in $(id -G 2>/dev/null || true); do
+                    if ! grep -q ":${'$'}_cg_gid:" /etc/group 2>/dev/null; then
+                      echo "aid_${'$'}_cg_gid:x:${'$'}_cg_gid:" >> /etc/group 2>/dev/null || true
+                    fi
+                  done
+                  unset _cg_gid
+                fi
+                """.trimIndent() + "\n"
+            )
         }
     }
 

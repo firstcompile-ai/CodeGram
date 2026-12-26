@@ -2200,6 +2200,106 @@ class CodeGramUnitTest {
         assertTrue(mainSrc.contains("ContextualWorkspaceStrip"))
     }
 
+    @Test
+    fun nativeTermuxTerminal_keyEncoderExtraKeysSessionsOscHelpersAndWakelock() {
+        val enc = com.codegram.android.pty.TerminalKeyEncoder
+        val off = com.codegram.android.pty.TerminalModifierState.OFF
+        val armed = com.codegram.android.pty.TerminalModifierState.ARMED
+        val locked = com.codegram.android.pty.TerminalModifierState.LOCKED
+
+        // 1. Direct keystroke & sticky/lockable CTRL/ALT escape-sequence generation
+        assertEquals("\u0003", enc.encodeTextInput("c", armed, off))
+        assertEquals("\u0004", enc.encodeTextInput("d", locked, off))
+        assertEquals("\u000C", enc.encodeTextInput("l", armed, off))
+        assertEquals("\u0012", enc.encodeTextInput("r", armed, off))
+        assertEquals("\u001A", enc.encodeTextInput("z", armed, off))
+        assertEquals("\u001Bx", enc.encodeTextInput("x", off, armed))
+        assertEquals(off, armed.consumeAfterKey())
+        assertEquals(locked, locked.consumeAfterKey())
+        assertEquals(locked, off.nextOnDoubleTap())
+
+        // Arrows, HOME, END, PGUP, PGDN (normal & DECCKM app-cursor modes)
+        assertEquals("\u001B[A", enc.encodeExtraKey("UP", appCursor = false))
+        assertEquals("\u001BOA", enc.encodeExtraKey("UP", appCursor = true))
+        assertEquals("\u001B[H", enc.encodeExtraKey("HOME", appCursor = false))
+        assertEquals("\u001BOH", enc.encodeExtraKey("HOME", appCursor = true))
+        assertEquals("\u001B[F", enc.encodeExtraKey("END", appCursor = false))
+        assertEquals("\u001BOF", enc.encodeExtraKey("END", appCursor = true))
+        assertEquals("\u001B[5~", enc.encodeExtraKey("PGUP", appCursor = false))
+        assertEquals("\u001B[6~", enc.encodeExtraKey("PGDN", appCursor = false))
+        assertEquals("\u001B[<64;10;5M", enc.encodeSgrMouseWheel(up = true, col1Based = 10, row1Based = 5))
+
+        // 2. Classic 2-Row Extra-Keys Page 1 / Page 2 layout + font-size clamp + grid math
+        assertEquals(2, enc.EXTRA_KEY_PAGES.size)
+        assertEquals(listOf("ESC", "/", "-", "HOME", "UP", "END", "PGUP"), enc.EXTRA_KEYS_PAGE_1[0].map { it.id })
+        assertEquals(listOf("TAB", "CTRL", "ALT", "LEFT", "DOWN", "RIGHT", "PGDN"), enc.EXTRA_KEYS_PAGE_1[1].map { it.id })
+        assertEquals(listOf("~", "|", "\\", "_", "{", "}", "["), enc.EXTRA_KEYS_PAGE_2[0].map { it.id })
+        assertEquals(listOf("]", "<", ">", "*", "&", "$", ";"), enc.EXTRA_KEYS_PAGE_2[1].map { it.id })
+        assertEquals(8f, enc.clampFontSizeSp(3f))
+        assertEquals(26f, enc.clampFontSizeSp(40f))
+        assertEquals(14f, enc.clampFontSizeSp(14f))
+        val (cols, rows) = enc.computeGridSize(widthPx = 1080, heightPx = 1200, padHPx = 16f, padVPx = 12f, cellWidthPx = 20f, cellHeightPx = 40f)
+        assertEquals(52, cols)
+        assertEquals(29, rows)
+
+        // 3. Direct-typing view & zero bottom input box invariant
+        val termScreenSrc = resolveSource("com/codegram/android/ui/terminal/FullTerminalScreen.kt").readText()
+        assertFalse("Must remove bottom input box", termScreenSrc.contains("Type command or input"))
+        assertTrue("Must embed NativeTermuxView", termScreenSrc.contains("NativeTermuxView"))
+        assertTrue("Must support swipeable HorizontalPager extra keys", termScreenSrc.contains("HorizontalPager"))
+        val nativeViewSrc = resolveSource("com/codegram/android/ui/terminal/NativeTermuxView.kt").readText()
+        assertTrue(nativeViewSrc.contains("BaseInputConnection"))
+        assertTrue(nativeViewSrc.contains("ScaleGestureDetector"))
+        assertTrue(nativeViewSrc.contains("showSoftInput"))
+
+        // 4. Named sessions & displayTitle
+        val s1 = com.codegram.android.data.TerminalTabState(id = "s1", title = "bash 1", customTitle = "gradle-build")
+        val s2 = com.codegram.android.data.TerminalTabState(id = "s2", title = "agy", customTitle = "")
+        assertEquals("gradle-build", s1.displayTitle)
+        assertEquals("agy", s2.displayTitle)
+
+        // 5. OSC 52 clipboard & OSC 777 open-url interception (zero localhost HTTP ports)
+        var copied = ""
+        var getCalled = false
+        var openedUrl = ""
+        val osc = com.codegram.android.pty.TermuxOscInterceptor(
+            onClipboardSet = { copied = it },
+            onClipboardGet = { getCalled = true },
+            onOpenUrl = { openedUrl = it }
+        )
+        val b64 = java.util.Base64.getEncoder().encodeToString("hello termux".toByteArray(Charsets.UTF_8))
+        val filtered = osc.filter("before\u001B]52;c;$b64\u0007\u001B]52;c;?\u0007\u001B]777;codegram-open-url;https://example.com\u0007after")
+        assertEquals("beforeafter", filtered)
+        assertEquals("hello termux", copied)
+        assertTrue(getCalled)
+        assertEquals("https://example.com", openedUrl)
+
+        // 6. Clean /etc/group startup GID fix & Termux helper scripts provisioned
+        val ptySrc = File("src/main/assets/runtime/pty_shell.py").takeIf { it.exists() } ?: File("app/src/main/assets/runtime/pty_shell.py")
+        assertTrue(ptySrc.readText().contains("_register_unmapped_android_gids"))
+        for (helper in listOf("pkg", "termux-clipboard-set", "termux-clipboard-get", "termux-open-url")) {
+            val f = File("src/main/assets/runtime/$helper").takeIf { it.exists() } ?: File("app/src/main/assets/runtime/$helper")
+            assertTrue("Missing helper script: $helper", f.exists())
+            assertFalse("Helper must not use localhost HTTP ports: $helper", f.readText().contains("localhost"))
+        }
+
+        // 7. CodeGramWorkspaceService Wakelock & Exit notification contract
+        val svcSrc = resolveSource("com/codegram/android/pty/CodeGramWorkspaceService.kt").readText()
+        assertTrue(svcSrc.contains("ACTION_ACQUIRE_WAKELOCK"))
+        assertTrue(svcSrc.contains("ACTION_RELEASE_WAKELOCK"))
+        assertTrue(svcSrc.contains("ACTION_EXIT_TERMINAL"))
+        assertTrue(svcSrc.contains("Acquire Wakelock"))
+        assertTrue(svcSrc.contains("Release Wakelock"))
+        assertEquals("CodeGram Terminal (1 session)", com.codegram.android.pty.CodeGramWorkspaceService.formatTerminalNotificationTitle(1))
+        assertEquals("CodeGram Terminal (3 sessions)", com.codegram.android.pty.CodeGramWorkspaceService.formatTerminalNotificationTitle(3))
+
+        // 8. 10,000-line scrollback & grid selection extraction
+        val emu = com.codegram.android.pty.PtyTerminalEmulatorController(initialCols = 40, initialRows = 8)
+        assertEquals(10_000, com.codegram.android.pty.PtyTerminalEmulatorController.DEFAULT_TRANSCRIPT_ROWS)
+        emu.appendOutput("hello world\r\nsecond line")
+        assertEquals("world", emu.getGridTextRange(0, 6, 0, 10, 0))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

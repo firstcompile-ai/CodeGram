@@ -83,8 +83,8 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE, value).apply()
 
     var terminalFontSizeSp: Float
-        get() = prefs.getFloat(KEY_TERMINAL_FONT_SIZE, 13f).coerceIn(10f, 22f)
-        set(value) = prefs.edit().putFloat(KEY_TERMINAL_FONT_SIZE, value.coerceIn(10f, 22f)).apply()
+        get() = prefs.getFloat(KEY_TERMINAL_FONT_SIZE, 13f).coerceIn(8f, 26f)
+        set(value) = prefs.edit().putFloat(KEY_TERMINAL_FONT_SIZE, value.coerceIn(8f, 26f)).apply()
 
     var profileDisplayName: String
         get() = prefs.getString(KEY_PROFILE_NAME, "") ?: ""

@@ -72,6 +72,7 @@ class CodeGramApp : Application() {
     private val agentInstallJobs = mutableMapOf<AgentId, Job>()
     private val terminalSessions = java.util.concurrent.ConcurrentHashMap<String, DirectPtySession>()
     private val terminalEmulators = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.PtyTerminalEmulatorController>()
+    private val terminalOscInterceptors = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.TermuxOscInterceptor>()
     private var terminalTabCounter = 1
     private var bridgeObserverStarted = false
 
@@ -979,6 +980,49 @@ class CodeGramApp : Application() {
             ?: _terminalTabs.value.firstOrNull { it.id == tabId }?.output.orEmpty()
     }
 
+    fun getTerminalSelectedText(
+        tabId: String,
+        startRow: Int,
+        startCol: Int,
+        endRow: Int,
+        endCol: Int,
+        scrollOffsetRows: Int
+    ): String {
+        return terminalEmulators[tabId]
+            ?.getGridTextRange(startRow, startCol, endRow, endCol, scrollOffsetRows)
+            .orEmpty()
+    }
+
+    fun renameTerminalTab(tabId: String, newName: String) {
+        val clean = newName.trim().take(28)
+        if (clean.isEmpty()) return
+        _terminalTabs.update { list ->
+            list.map { if (it.id == tabId) it.copy(customTitle = clean) else it }
+        }
+    }
+
+    fun exitAllTerminalSessions() {
+        terminalSessions.values.forEach { runCatching { it.close() } }
+        terminalSessions.clear()
+        terminalEmulators.clear()
+        terminalOscInterceptors.clear()
+        _terminalTabs.value = emptyList()
+        _activeTerminalTabId.value = null
+        CodeGramWorkspaceService.stop(this)
+    }
+
+    private fun refreshTerminalForegroundNotification() {
+        val count = _terminalTabs.value.size
+        if (count > 0) {
+            CodeGramWorkspaceService.updateTerminalNotification(
+                context = this,
+                sessionCount = count
+            )
+        } else {
+            CodeGramWorkspaceService.stopIfIdle(this)
+        }
+    }
+
     fun pasteIntoActiveTerminal(text: String) {
         if (text.isEmpty()) return
         val id = _activeTerminalTabId.value ?: return
@@ -1014,6 +1058,7 @@ class CodeGramApp : Application() {
     fun closeTerminalTab(tabId: String) {
         terminalSessions.remove(tabId)?.close()
         terminalEmulators.remove(tabId)
+        terminalOscInterceptors.remove(tabId)
         val remaining = _terminalTabs.value.filterNot { it.id == tabId }
         _terminalTabs.value = remaining
         if (remaining.isEmpty()) {
@@ -1022,6 +1067,7 @@ class CodeGramApp : Application() {
         } else if (_activeTerminalTabId.value == tabId) {
             _activeTerminalTabId.value = remaining.last().id
         }
+        refreshTerminalForegroundNotification()
     }
 
     fun reconnectActiveTerminal() {
@@ -1088,13 +1134,7 @@ class CodeGramApp : Application() {
         }
 
         ForegroundRuntimeService.start(this, acquireWakeLock = false)
-        CodeGramWorkspaceService.startOrUpdate(
-            context = this,
-            title = "CodeGram terminal active",
-            detail = overrideCwd ?: _terminalTabs.value.firstOrNull { it.id == tabId }?.cwd.orEmpty().ifBlank { "/root/workspace" },
-            progressPercent = -1,
-            holdWakeLock = false
-        )
+        refreshTerminalForegroundNotification()
         val tabCwd = _terminalTabs.value.firstOrNull { it.id == tabId }?.cwd.orEmpty()
         val targetCwd = overrideCwd ?: tabCwd.ifBlank { resolveTerminalStartDir() }
         val session = DirectPtySession(
@@ -1135,14 +1175,84 @@ class CodeGramApp : Application() {
         session.start(cols = emu.cols, rows = emu.rows)
     }
 
+    private fun getOrCreateOscInterceptor(tabId: String): com.codegram.android.pty.TermuxOscInterceptor {
+        return terminalOscInterceptors.getOrPut(tabId) {
+            com.codegram.android.pty.TermuxOscInterceptor(
+                onClipboardSet = { text ->
+                    appScope.launch(Dispatchers.Main) {
+                        runCatching {
+                            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("Terminal", text))
+                            _runtimeToast.value = "Copied to clipboard"
+                        }
+                    }
+                },
+                onClipboardGet = {
+                    appScope.launch(Dispatchers.Main) {
+                        val clip = runCatching {
+                            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.primaryClip?.getItemAt(0)?.coerceToText(this@CodeGramApp)?.toString().orEmpty()
+                        }.getOrDefault("")
+                        val reply = com.codegram.android.pty.TerminalKeyEncoder.encodeOsc52ReplyLine(clip)
+                        appScope.launch(Dispatchers.IO) {
+                            terminalSessions[tabId]?.sendInput(reply)
+                        }
+                    }
+                },
+                onOpenUrl = { url ->
+                    appScope.launch(Dispatchers.Main) {
+                        runCatching {
+                            val intent = android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                Uri.parse(url)
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(intent)
+                        }.onFailure {
+                            _runtimeToast.value = "Could not open URL"
+                        }
+                    }
+                }
+            )
+        }
+    }
+
     private fun appendTerminalOutput(tabId: String, chunk: String) {
-        terminalEmulators[tabId]?.appendOutput(chunk)
+        val cleanChunk = getOrCreateOscInterceptor(tabId).filter(chunk)
+        if (cleanChunk.isEmpty()) return
+        terminalEmulators[tabId]?.appendOutput(cleanChunk)
         _terminalTabs.update { list ->
             list.map { tab ->
                 if (tab.id == tabId) {
-                    val combined = tab.output + chunk
+                    val combined = tab.output + cleanChunk
                     val trimmed = if (combined.length > 24_000) combined.takeLast(18_000) else combined
                     tab.copy(output = trimmed, outputRevision = tab.outputRevision + 1)
+                } else tab
+            }
+        }
+    }
+
+    private fun tabModifiers(tab: TerminalTabState): Pair<com.codegram.android.pty.TerminalModifierState, com.codegram.android.pty.TerminalModifierState> {
+        val ctrl = when {
+            tab.ctrlLocked -> com.codegram.android.pty.TerminalModifierState.LOCKED
+            tab.ctrlActive -> com.codegram.android.pty.TerminalModifierState.ARMED
+            else -> com.codegram.android.pty.TerminalModifierState.OFF
+        }
+        val alt = when {
+            tab.altLocked -> com.codegram.android.pty.TerminalModifierState.LOCKED
+            tab.altActive -> com.codegram.android.pty.TerminalModifierState.ARMED
+            else -> com.codegram.android.pty.TerminalModifierState.OFF
+        }
+        return ctrl to alt
+    }
+
+    private fun consumeArmedModifiers(tabId: String) {
+        _terminalTabs.update { list ->
+            list.map { tab ->
+                if (tab.id == tabId && ((tab.ctrlActive && !tab.ctrlLocked) || (tab.altActive && !tab.altLocked))) {
+                    tab.copy(
+                        ctrlActive = tab.ctrlLocked,
+                        altActive = tab.altLocked
+                    )
                 } else tab
             }
         }
@@ -1156,20 +1266,47 @@ class CodeGramApp : Application() {
             spawnPtyForTab(id, isReconnect = true)
             return
         }
-        val transformed = when {
-            tab.ctrlActive && text.length == 1 -> {
-                val ch = text.lowercase()[0]
-                if (ch in 'a'..'z') ((ch - 'a' + 1).toChar()).toString() else text
-            }
-            tab.altActive -> "\u001B$text"
-            else -> text
+        val (ctrl, alt) = tabModifiers(tab)
+        val transformed = com.codegram.android.pty.TerminalKeyEncoder.encodeTextInput(text, ctrl, alt)
+        if (ctrl == com.codegram.android.pty.TerminalModifierState.ARMED ||
+            alt == com.codegram.android.pty.TerminalModifierState.ARMED
+        ) {
+            consumeArmedModifiers(id)
         }
-        if (tab.ctrlActive || tab.altActive) {
-            _terminalTabs.update { list ->
-                list.map { if (it.id == id) it.copy(ctrlActive = false, altActive = false) else it }
-            }
+        if (transformed.isNotEmpty()) session.sendInput(transformed)
+    }
+
+    fun sendTerminalKeyEvent(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        val id = _activeTerminalTabId.value ?: return false
+        val tab = _terminalTabs.value.firstOrNull { it.id == id } ?: return false
+        val session = terminalSessions[id] ?: return false
+        if (!session.isRunning) return false
+        val appCursor = terminalEmulators[id]?.isCursorKeysApplicationMode() == true
+        val (ctrl, alt) = tabModifiers(tab)
+        val seq = com.codegram.android.pty.TerminalKeyEncoder.encodeKeyEvent(keyCode, event, appCursor, ctrl, alt)
+            ?: return false
+        if (ctrl == com.codegram.android.pty.TerminalModifierState.ARMED ||
+            alt == com.codegram.android.pty.TerminalModifierState.ARMED
+        ) {
+            consumeArmedModifiers(id)
         }
-        session.sendInput(transformed)
+        session.sendInput(seq)
+        return true
+    }
+
+    fun sendTerminalScrollWheelAlt(up: Boolean, col1Based: Int, row1Based: Int) {
+        val id = _activeTerminalTabId.value ?: return
+        val session = terminalSessions[id] ?: return
+        val emu = terminalEmulators[id] ?: return
+        if (emu.isMouseTrackingActive()) {
+            session.sendInput(
+                com.codegram.android.pty.TerminalKeyEncoder.encodeSgrMouseWheel(up, col1Based, row1Based)
+            )
+        } else {
+            val appCursor = emu.isCursorKeysApplicationMode()
+            val seq = com.codegram.android.pty.TerminalKeyEncoder.encodeExtraKey(if (up) "UP" else "DOWN", appCursor)
+            if (seq != null) session.sendInput(seq)
+        }
     }
 
     fun sendTerminalExtraKey(key: String) {
@@ -1177,24 +1314,52 @@ class CodeGramApp : Application() {
         val session = terminalSessions[id]
         val appCursor = terminalEmulators[id]?.isCursorKeysApplicationMode() == true
         when (key) {
-            "ESC" -> session?.sendInput("\u001B")
-            "TAB" -> session?.sendInput("\t")
             "CTRL" -> _terminalTabs.update { list ->
-                list.map { if (it.id == id) it.copy(ctrlActive = !it.ctrlActive) else it }
+                list.map {
+                    if (it.id == id) {
+                        val (ctrl, _) = tabModifiers(it)
+                        val next = ctrl.nextOnSingleTap()
+                        it.copy(ctrlActive = next.isActive, ctrlLocked = next == com.codegram.android.pty.TerminalModifierState.LOCKED)
+                    } else it
+                }
             }
             "ALT" -> _terminalTabs.update { list ->
-                list.map { if (it.id == id) it.copy(altActive = !it.altActive) else it }
+                list.map {
+                    if (it.id == id) {
+                        val (_, alt) = tabModifiers(it)
+                        val next = alt.nextOnSingleTap()
+                        it.copy(altActive = next.isActive, altLocked = next == com.codegram.android.pty.TerminalModifierState.LOCKED)
+                    } else it
+                }
             }
-            "UP" -> session?.sendInput(if (appCursor) "\u001BOA" else "\u001B[A")
-            "DOWN" -> session?.sendInput(if (appCursor) "\u001BOB" else "\u001B[B")
-            "LEFT" -> session?.sendInput(if (appCursor) "\u001BOD" else "\u001B[D")
-            "RIGHT" -> session?.sendInput(if (appCursor) "\u001BOC" else "\u001B[C")
-            "|" -> session?.sendInput("|")
-            "/" -> session?.sendInput("/")
-            "-" -> session?.sendInput("-")
-            "~" -> session?.sendInput("~")
-            "^C" -> session?.sendInput("\u0003")
-            "^D" -> session?.sendInput("\u0004")
+            else -> {
+                val seq = com.codegram.android.pty.TerminalKeyEncoder.encodeExtraKey(key, appCursor) ?: return
+                session?.sendInput(seq)
+                consumeArmedModifiers(id)
+            }
+        }
+    }
+
+    fun sendTerminalExtraKeyDoubleTap(key: String) {
+        val id = _activeTerminalTabId.value ?: return
+        when (key) {
+            "CTRL" -> _terminalTabs.update { list ->
+                list.map {
+                    if (it.id == id) {
+                        val nextLock = !it.ctrlLocked
+                        it.copy(ctrlActive = nextLock, ctrlLocked = nextLock)
+                    } else it
+                }
+            }
+            "ALT" -> _terminalTabs.update { list ->
+                list.map {
+                    if (it.id == id) {
+                        val nextLock = !it.altLocked
+                        it.copy(altActive = nextLock, altLocked = nextLock)
+                    } else it
+                }
+            }
+            else -> sendTerminalExtraKey(key)
         }
     }
 

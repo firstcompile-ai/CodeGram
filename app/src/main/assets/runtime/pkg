@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Termux-compatible pkg wrapper for CodeGram PRoot Linux (Ubuntu/Debian apt backend).
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+export APT_LISTCHANGES_FRONTEND=none
+export NEEDRESTART_MODE=a
+export LANG=C.UTF-8
+
+APT_OPTS=(-o APT::Sandbox::User=root -o Acquire::ForceIPv4=true -o Acquire::Languages=none -o Acquire::Retries=3 -o APT::Install-Recommends=false)
+
+cmd="${1:-help}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$cmd" in
+  update|up)
+    apt-get "${APT_OPTS[@]}" update "$@"
+    ;;
+  upgrade|upg)
+    apt-get "${APT_OPTS[@]}" update
+    apt-get "${APT_OPTS[@]}" upgrade -y "$@"
+    ;;
+  install|in|i|add)
+    apt-get "${APT_OPTS[@]}" install -y "$@"
+    ;;
+  uninstall|remove|rm|del)
+    apt-get "${APT_OPTS[@]}" remove -y "$@"
+    ;;
+  search|se)
+    apt-cache search "$@"
+    ;;
+  show|info)
+    apt-cache show "$@"
+    ;;
+  list-installed)
+    dpkg-query -W -f='${binary:Package} ${Version}\n'
+    ;;
+  clean|autoclean)
+    apt-get "${APT_OPTS[@]}" clean
+    ;;
+  *)
+    echo "Usage: pkg {update|upgrade|install|uninstall|search|show|list-installed|clean} [args...]"
+    exit 1
+    ;;
+esac

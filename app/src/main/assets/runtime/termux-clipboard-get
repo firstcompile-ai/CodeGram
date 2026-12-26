@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Termux-compatible clipboard getter bridged via PTY OSC 52 query (zero localhost HTTP ports).
+set -euo pipefail
+
+if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+  exit 0
+fi
+
+OLD_STTY="$(stty -g < /dev/tty 2>/dev/null || true)"
+cleanup() {
+  if [ -n "$OLD_STTY" ]; then
+    stty "$OLD_STTY" < /dev/tty 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+stty -echo -icanon min 0 time 20 < /dev/tty 2>/dev/null || true
+printf '\033]52;c;?\007' > /dev/tty
+if IFS= read -r -t 2 b64 < /dev/tty 2>/dev/null; then
+  b64="$(printf '%s' "$b64" | tr -d '\r\n')"
+  if [ -n "$b64" ]; then
+    printf '%s' "$b64" | base64 -d 2>/dev/null || true
+  fi
+fi

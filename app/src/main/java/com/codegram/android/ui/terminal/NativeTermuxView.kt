@@ -1,0 +1,541 @@
+package com.codegram.android.ui.terminal
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Typeface
+import android.os.SystemClock
+import android.text.InputType
+import android.view.GestureDetector
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.widget.OverScroller
+import com.codegram.android.pty.TerminalKeyEncoder
+import com.codegram.android.pty.TerminalModifierState
+import com.codegram.android.pty.TerminalScreenSnapshot
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+data class TerminalSelectionState(
+    val active: Boolean = false,
+    val startRow: Int = 0,
+    val startCol: Int = 0,
+    val endRow: Int = 0,
+    val endCol: Int = 0
+)
+
+/**
+ * 100% native direct-typing Termux-equivalent Android [View] backed by the official
+ * Apache-2.0 Termux TerminalEmulator snapshot:
+ *  - Direct soft & hardware keyboard input via BaseInputConnection (zero bottom input box)
+ *  - Auto-matched OLED Dark (#000000 / #E6EDF3 / #60A5FA) & Light (#FFFFFF / #111827 / #1D4ED8)
+ *  - 2-finger pinch-to-zoom font resizing (8sp..26sp) with live SIGWINCH
+ *  - Smooth 1-finger touch scroll & fling + Alternate Screen SGR 1006 / arrow wheel
+ *  - Long-press Text Selection Mode with draggable left & right teardrop handles
+ */
+class NativeTermuxView(context: Context) : View(context) {
+
+    var onTextInput: (String) -> Unit = {}
+    var onKeyInput: (keyCode: Int, event: KeyEvent) -> Boolean = { _, _ -> false }
+    var onResizeGrid: (cols: Int, rows: Int) -> Unit = { _, _ -> }
+    var onFontSizeChanged: (Float) -> Unit = {}
+    var onScrollWheelAlt: (up: Boolean, col1Based: Int, row1Based: Int) -> Unit = { _, _, _ -> }
+    var onSelectionChanged: (TerminalSelectionState) -> Unit = {}
+    var getCtrlState: () -> TerminalModifierState = { TerminalModifierState.OFF }
+    var getAltState: () -> TerminalModifierState = { TerminalModifierState.OFF }
+
+    private var snapshot: TerminalScreenSnapshot? = null
+    private var fontSizeSp: Float = 13f
+    private var isDark: Boolean = true
+    private var scrollOffsetRows: Int = 0
+    private var scrollRemainderPx: Float = 0f
+    private var selection: TerminalSelectionState = TerminalSelectionState()
+    private var draggingHandle: Int = 0 // 0=none, 1=start, 2=end
+
+    private var padHPx = 8f * resources.displayMetrics.density
+    private var padVPx = 6f * resources.displayMetrics.density
+    private var handleRadiusPx = 11f * resources.displayMetrics.density
+    private var lastGridCols = 0
+    private var lastGridRows = 0
+
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.MONOSPACE
+    }
+    private val bgPaint = Paint()
+    private val cursorPaint = Paint()
+    private val selPaint = Paint().apply { color = 0x553B82F6 }
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF3B82F6.toInt() }
+    private val handlePath = Path()
+
+    private var cellWidthPx: Float = 12f
+    private var cellHeightPx: Float = 24f
+    private var baselineOffsetPx: Float = 18f
+
+    private var cursorVisiblePhase = true
+    private val blinkRunnable = object : Runnable {
+        override fun run() {
+            cursorVisiblePhase = !cursorVisiblePhase
+            postInvalidateOnAnimation()
+            postDelayed(this, 530L)
+        }
+    }
+
+    private val scroller = OverScroller(context)
+    private var lastFlingY = 0
+    private var isScaling = false
+
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                isScaling = true
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val next = TerminalKeyEncoder.clampFontSizeSp(fontSizeSp * detector.scaleFactor)
+                if (abs(next - fontSizeSp) >= 0.05f) {
+                    applyFontSizeSp(next, notify = true)
+                }
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                isScaling = false
+            }
+        }
+    )
+
+    private val gestureDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean {
+                scroller.forceFinished(true)
+                return true
+            }
+
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (selection.active) {
+                    clearSelection()
+                }
+                focusAndShowKeyboard()
+                return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                if (isScaling) return
+                val (r, c) = pixelToGrid(e.x, e.y)
+                val snap = snapshot ?: return
+                val startC = max(0, c - 2)
+                val endC = min(snap.cols - 1, c + 2)
+                selection = TerminalSelectionState(
+                    active = true,
+                    startRow = r,
+                    startCol = startC,
+                    endRow = r,
+                    endCol = endC
+                )
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                onSelectionChanged(selection)
+                invalidate()
+            }
+
+            override fun onScroll(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                distanceX: Float,
+                distanceY: Float
+            ): Boolean {
+                if (isScaling || selection.active) return false
+                scrollByPixels(distanceY, e2.x, e2.y)
+                return true
+            }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                if (isScaling || selection.active) return false
+                if (snapshot?.isAlternateBuffer == true) return false
+                lastFlingY = 0
+                scroller.fling(
+                    0, 0, 0, (-velocityY).toInt(),
+                    0, 0, -50_000, 50_000
+                )
+                postInvalidateOnAnimation()
+                return true
+            }
+        }
+    )
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        updateMetrics()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        removeCallbacks(blinkRunnable)
+        postDelayed(blinkRunnable, 530L)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(blinkRunnable)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onCheckIsTextEditor(): Boolean = true
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            EditorInfo.IME_ACTION_NONE or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        return object : BaseInputConnection(this, false) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val s = text?.toString().orEmpty()
+                if (s.isNotEmpty()) {
+                    scrollOffsetRows = 0
+                    onTextInput(s)
+                    cursorVisiblePhase = true
+                    invalidate()
+                }
+                return true
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0) {
+                    repeat(beforeLength) {
+                        val ev = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)
+                        onKeyInput(KeyEvent.KEYCODE_DEL, ev)
+                    }
+                    scrollOffsetRows = 0
+                    cursorVisiblePhase = true
+                    invalidate()
+                }
+                return true
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_MULTIPLE) {
+                    scrollOffsetRows = 0
+                    val handled = onKeyInput(event.keyCode, event)
+                    if (handled) {
+                        cursorVisiblePhase = true
+                        invalidate()
+                        return true
+                    }
+                }
+                return super.sendKeyEvent(event)
+            }
+
+            override fun performEditorAction(actionCode: Int): Boolean {
+                scrollOffsetRows = 0
+                onTextInput("\r")
+                cursorVisiblePhase = true
+                invalidate()
+                return true
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        scrollOffsetRows = 0
+        if (onKeyInput(keyCode, event)) {
+            cursorVisiblePhase = true
+            invalidate()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    fun focusAndShowKeyboard() {
+        requestFocus()
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    fun updateState(
+        newSnapshot: TerminalScreenSnapshot?,
+        newFontSizeSp: Float,
+        darkTheme: Boolean,
+        requestedScrollOffset: Int
+    ) {
+        snapshot = newSnapshot
+        isDark = darkTheme
+        if (abs(newFontSizeSp - fontSizeSp) >= 0.05f) {
+            applyFontSizeSp(newFontSizeSp, notify = false)
+        }
+        val maxScroll = newSnapshot?.activeTranscriptRows ?: 0
+        scrollOffsetRows = requestedScrollOffset.coerceIn(0, maxScroll)
+        invalidate()
+    }
+
+    fun currentScrollOffsetRows(): Int = scrollOffsetRows
+
+    fun resetScrollToBottom() {
+        scrollOffsetRows = 0
+        invalidate()
+    }
+
+    fun selectAllVisible() {
+        val snap = snapshot ?: return
+        selection = TerminalSelectionState(
+            active = true,
+            startRow = 0,
+            startCol = 0,
+            endRow = (snap.rows - 1).coerceAtLeast(0),
+            endCol = (snap.cols - 1).coerceAtLeast(0)
+        )
+        onSelectionChanged(selection)
+        invalidate()
+    }
+
+    fun clearSelection() {
+        if (!selection.active) return
+        selection = TerminalSelectionState()
+        draggingHandle = 0
+        onSelectionChanged(selection)
+        invalidate()
+    }
+
+    private fun applyFontSizeSp(sp: Float, notify: Boolean) {
+        fontSizeSp = TerminalKeyEncoder.clampFontSizeSp(sp)
+        updateMetrics()
+        emitResizeIfChanged(width, height)
+        if (notify) onFontSizeChanged(fontSizeSp)
+        invalidate()
+    }
+
+    private fun updateMetrics() {
+        val density = resources.displayMetrics.scaledDensity
+        textPaint.textSize = fontSizeSp * density
+        cellWidthPx = textPaint.measureText("M").coerceAtLeast(5f)
+        val fm = textPaint.fontMetrics
+        cellHeightPx = (fm.descent - fm.ascent + fm.leading).coerceAtLeast(10f)
+        baselineOffsetPx = -fm.ascent
+        handlePaint.color = if (isDark) 0xFF60A5FA.toInt() else 0xFF1D4ED8.toInt()
+        selPaint.color = if (isDark) 0x5560A5FA else 0x441D4ED8
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        emitResizeIfChanged(w, h)
+    }
+
+    private fun emitResizeIfChanged(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val (cols, rows) = TerminalKeyEncoder.computeGridSize(
+            widthPx = w,
+            heightPx = h,
+            padHPx = padHPx,
+            padVPx = padVPx,
+            cellWidthPx = cellWidthPx,
+            cellHeightPx = cellHeightPx
+        )
+        if (cols != lastGridCols || rows != lastGridRows) {
+            lastGridCols = cols
+            lastGridRows = rows
+            onResizeGrid(cols, rows)
+        }
+    }
+
+    private fun scrollByPixels(distanceY: Float, x: Float, y: Float) {
+        val snap = snapshot ?: return
+        scrollRemainderPx += distanceY
+        val rowsDelta = (scrollRemainderPx / cellHeightPx).toInt()
+        if (rowsDelta == 0) return
+        scrollRemainderPx -= rowsDelta * cellHeightPx
+        if (snap.isAlternateBuffer) {
+            val (row, col) = pixelToGrid(x, y)
+            val up = rowsDelta < 0
+            repeat(min(abs(rowsDelta), 3)) {
+                onScrollWheelAlt(up, col + 1, row + 1)
+            }
+        } else {
+            val maxScroll = snap.activeTranscriptRows
+            // Dragging content down (distanceY < 0) scrolls up into history (+scrollOffsetRows).
+            scrollOffsetRows = (scrollOffsetRows - rowsDelta).coerceIn(0, maxScroll)
+            invalidate()
+        }
+    }
+
+    private fun pixelToGrid(x: Float, y: Float): Pair<Int, Int> {
+        val snap = snapshot ?: return 0 to 0
+        val col = ((x - padHPx) / cellWidthPx).toInt().coerceIn(0, (snap.cols - 1).coerceAtLeast(0))
+        val row = ((y - padVPx) / cellHeightPx).toInt().coerceIn(0, (snap.rows - 1).coerceAtLeast(0))
+        return row to col
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (selection.active) {
+            val handled = handleSelectionTouch(event)
+            if (handled) return true
+        }
+        scaleDetector.onTouchEvent(event)
+        if (!isScaling) {
+            gestureDetector.onTouchEvent(event)
+        }
+        return true
+    }
+
+    private fun handleSelectionTouch(event: MotionEvent): Boolean {
+        val (r1, c1, r2, c2) = normalizedSelection()
+        val startX = padHPx + c1 * cellWidthPx
+        val startY = padVPx + (r1 + 1) * cellHeightPx + handleRadiusPx
+        val endX = padHPx + (c2 + 1) * cellWidthPx
+        val endY = padVPx + (r2 + 1) * cellHeightPx + handleRadiusPx
+        val hitRadius = handleRadiusPx * 2.8f
+
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val dStart = hypot(event.x - startX, event.y - startY)
+                val dEnd = hypot(event.x - endX, event.y - endY)
+                draggingHandle = when {
+                    dStart <= hitRadius && dStart <= dEnd -> 1
+                    dEnd <= hitRadius -> 2
+                    else -> 0
+                }
+                if (draggingHandle != 0) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                } else {
+                    false
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (draggingHandle == 0) return false
+                val (row, col) = pixelToGrid(event.x, event.y - handleRadiusPx * 0.8f)
+                selection = if (draggingHandle == 1) {
+                    selection.copy(startRow = row, startCol = col)
+                } else {
+                    selection.copy(endRow = row, endCol = col)
+                }
+                onSelectionChanged(selection)
+                invalidate()
+                true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (draggingHandle != 0) {
+                    draggingHandle = 0
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    true
+                } else false
+            }
+            else -> false
+        }
+    }
+
+    private fun normalizedSelection(): IntArray {
+        var r1 = selection.startRow
+        var c1 = selection.startCol
+        var r2 = selection.endRow
+        var c2 = selection.endCol
+        if (r1 > r2 || (r1 == r2 && c1 > c2)) {
+            val tr = r1; val tc = c1
+            r1 = r2; c1 = c2; r2 = tr; c2 = tc
+        }
+        return intArrayOf(r1, c1, r2, c2)
+    }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            val currY = scroller.currY
+            val dy = (currY - lastFlingY).toFloat()
+            lastFlingY = currY
+            if (dy != 0f) {
+                scrollByPixels(dy, width / 2f, height / 2f)
+            }
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val defaultBg = if (isDark) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        bgPaint.color = snapshot?.defaultBgArgb ?: defaultBg
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+
+        val snap = snapshot ?: return
+        val bgDefault = snap.defaultBgArgb
+        for (rowIdx in snap.lines.indices) {
+            val topY = padVPx + rowIdx * cellHeightPx
+            val baselineY = topY + baselineOffsetPx
+            for (run in snap.lines[rowIdx]) {
+                val startX = padHPx + run.startCol * cellWidthPx
+                val wPx = run.colSpan * cellWidthPx
+                if (run.bgArgb != bgDefault) {
+                    textPaint.color = run.bgArgb
+                    canvas.drawRect(startX, topY, startX + wPx, topY + cellHeightPx, textPaint)
+                }
+                val tfStyle = when {
+                    run.bold && run.italic -> Typeface.BOLD_ITALIC
+                    run.bold -> Typeface.BOLD
+                    run.italic -> Typeface.ITALIC
+                    else -> Typeface.NORMAL
+                }
+                textPaint.typeface = Typeface.create(Typeface.MONOSPACE, tfStyle)
+                textPaint.color = if (run.dim) (run.fgArgb and 0x00FFFFFF) or (0x99 shl 24) else run.fgArgb
+                textPaint.isUnderlineText = run.underline
+                textPaint.isStrikeThruText = run.strikethrough
+                canvas.drawText(run.text, startX, baselineY, textPaint)
+            }
+        }
+        textPaint.typeface = Typeface.MONOSPACE
+        textPaint.isUnderlineText = false
+        textPaint.isStrikeThruText = false
+
+        // Draw selection highlight & Termux-style teardrop handles
+        if (selection.active) {
+            val (r1, c1, r2, c2) = normalizedSelection()
+            for (row in r1..r2) {
+                val topY = padVPx + row * cellHeightPx
+                val fromCol = if (row == r1) c1 else 0
+                val toCol = if (row == r2) c2 + 1 else snap.cols
+                val sx = padHPx + fromCol * cellWidthPx
+                val ex = padHPx + toCol * cellWidthPx
+                canvas.drawRect(sx, topY, ex, topY + cellHeightPx, selPaint)
+            }
+            handlePaint.color = snap.cursorArgb
+            drawTeardropHandle(canvas, padHPx + c1 * cellWidthPx, padVPx + (r1 + 1) * cellHeightPx, left = true)
+            drawTeardropHandle(canvas, padHPx + (c2 + 1) * cellWidthPx, padVPx + (r2 + 1) * cellHeightPx, left = false)
+        } else if (snap.cursorVisible && cursorVisiblePhase && scrollOffsetRows == 0) {
+            val cx = padHPx + snap.cursorCol * cellWidthPx
+            val cy = padVPx + snap.cursorRow * cellHeightPx
+            cursorPaint.color = (snap.cursorArgb and 0x00FFFFFF) or (0xCC shl 24)
+            canvas.drawRect(cx, cy, cx + cellWidthPx.coerceAtLeast(6f), cy + cellHeightPx, cursorPaint)
+        }
+    }
+
+    private fun drawTeardropHandle(canvas: Canvas, tipX: Float, tipY: Float, left: Boolean) {
+        val r = handleRadiusPx
+        val cx = if (left) tipX - r * 0.65f else tipX + r * 0.65f
+        val cy = tipY + r * 1.15f
+        handlePath.reset()
+        handlePath.moveTo(tipX, tipY)
+        handlePath.lineTo(cx - r * 0.55f, cy - r * 0.35f)
+        handlePath.lineTo(cx + r * 0.55f, cy - r * 0.35f)
+        handlePath.close()
+        canvas.drawPath(handlePath, handlePaint)
+        canvas.drawCircle(cx, cy, r * 0.78f, handlePaint)
+    }
+
+    companion object {
+        @Suppress("unused")
+        fun createKeyDownEvent(keyCode: Int): KeyEvent =
+            KeyEvent(SystemClock.uptimeMillis(), SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, keyCode, 0)
+    }
+}
