@@ -373,6 +373,11 @@ class MainActivity : FragmentActivity() {
         if (shouldNav) {
             val target = incoming.getStringExtra(ForegroundRuntimeService.EXTRA_DOWNLOAD_TARGET)
             viewModel.handleNotificationDownloadIntent(target)
+            return
+        }
+        val chatId = incoming.getStringExtra(com.codegram.android.pty.CodeGramWorkspaceService.EXTRA_CHAT_ID)
+        if (!chatId.isNullOrBlank()) {
+            viewModel.openConversationById(chatId)
         }
     }
 
@@ -783,6 +788,7 @@ class MainActivity : FragmentActivity() {
                                     activeTerminalCount = state.runningTerminalJobs,
                                     activeConversationId = state.activeConversationId,
                                     generatingConversationId = if (state.isGenerating) state.activeConversationId else null,
+                                    runningConversationIds = state.runningConversationIds,
                                     onSearchChange = { viewModel.updateSearchQuery(it) },
                                     onFilterChange = { viewModel.setConversationFilter(it) },
                                     onNewChat = {

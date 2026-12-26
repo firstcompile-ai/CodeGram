@@ -1,0 +1,113 @@
+package com.codegram.android.runtime
+
+/**
+ * Isolated per-chat GitHub repository workspace resolver and Cloud CI prompt builder.
+ *
+ * Guarantees that two parallel chats attached to the same or different GitHub repos
+ * NEVER collide on local directories, git branches, or build artifacts.
+ */
+object ChatWorkspaceAutomation {
+    const val DEFAULT_HOME = "/root"
+
+    private val RELEASE_INTENT_RE = Regex(
+        "(?i)\\b(signed\\s+release|release\\s+apk|publish\\s+release|github\\s+release|create\\s+release|release\\s+build|keystore|assembleRelease)\\b"
+    )
+
+    private val CI_WATCH_INTENT_RE = Regex(
+        "(?i)\\b(github\\s+actions|ci\\s+build|build\\s+apk|fix\\s+ci|fix\\s+build|watch\\s+ci|deploy|workflow|push\\s+and\\s+build|apk\\s+banao|build\\s+karo)\\b"
+    )
+
+    fun sanitizeSegment(raw: String, fallback: String): String {
+        val cleaned = raw.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('_')
+            .take(48)
+        return cleaned.ifBlank { fallback }
+    }
+
+    fun extractRepoName(repoSlug: String): String {
+        val clean = repoSlug.trim().trim('/').removeSuffix(".git")
+        return sanitizeSegment(clean.substringAfterLast('/'), "repo")
+    }
+
+    /**
+     * Resolves an isolated per-chat PRoot guest workspace directory:
+     * `$homeDir/workspaces/<chatId>/<repoName>`
+     */
+    fun resolveChatWorkspaceGuestPath(
+        homeDir: String = DEFAULT_HOME,
+        chatId: String,
+        repoSlug: String
+    ): String {
+        val baseHome = homeDir.trimEnd('/').ifBlank { DEFAULT_HOME }
+        val safeChatId = sanitizeSegment(chatId, "chat")
+        val safeRepoName = extractRepoName(repoSlug)
+        return "$baseHome/workspaces/$safeChatId/$safeRepoName"
+    }
+
+    /**
+     * Builds an idempotent PRoot shell command to clone (or fetch+pull) the repo into
+     * its isolated per-chat directory using PRoot `$HOME/.git-credentials` (zero token in stdout).
+     */
+    fun buildCloneOrPullCommand(
+        guestWorkspacePath: String,
+        repoSlug: String
+    ): String {
+        val cleanSlug = repoSlug.trim().trim('/').removeSuffix(".git")
+        val safePath = guestWorkspacePath.replace("\"", "\\\"")
+        val parent = guestWorkspacePath.substringBeforeLast('/').replace("\"", "\\\"")
+        val cloneUrl = "https://github.com/$cleanSlug.git"
+        return "mkdir -p \"$parent\" && " +
+            "if [ -d \"$safePath/.git\" ]; then " +
+            "git -C \"$safePath\" fetch --all --prune && git -C \"$safePath\" pull --ff-only || true; " +
+            "else git clone \"$cloneUrl\" \"$safePath\"; fi"
+    }
+
+    /**
+     * Default build type is always fast Debug APK unless the user explicitly requests
+     * a signed Release APK / GitHub Release publish.
+     */
+    fun isSignedReleaseRequested(prompt: String): Boolean {
+        val txt = prompt.trim()
+        if (txt.isEmpty()) return false
+        return RELEASE_INTENT_RE.containsMatchIn(txt)
+    }
+
+    fun shouldWatchCiAfterTurn(
+        repoSlug: String,
+        prompt: String,
+        beforeSha: String,
+        afterSha: String
+    ): Boolean {
+        if (repoSlug.isBlank() || !repoSlug.contains("/")) return false
+        val pushedOrCommitted = afterSha.isNotBlank() && afterSha != beforeSha
+        return pushedOrCommitted || CI_WATCH_INTENT_RE.containsMatchIn(prompt)
+    }
+
+    /**
+     * Structured, concise workspace & GitHub Actions Cloud Build context injected
+     * into `agy` when a GitHub repository is attached to the chat.
+     */
+    fun buildCloudCiContextBlock(
+        repoSlug: String,
+        guestWorkspacePath: String,
+        branch: String = "main",
+        wantsSignedRelease: Boolean = false
+    ): String {
+        val cleanSlug = repoSlug.trim().trim('/')
+        val cleanBranch = branch.trim().ifBlank { "main" }
+        val buildMode = if (wantsSignedRelease) {
+            "Signed Release APK requested: configure signing from base64 keystore secret (GitHub Actions secrets), run `./gradlew assembleRelease` in CI, and publish a GitHub Release with the signed APK asset."
+        } else {
+            "Default Build Type: fast Debug APK (`./gradlew assembleDebug` + `:app:testDebugUnitTest` on GitHub Actions pushes to `$cleanBranch`)."
+        }
+        return buildString {
+            appendLine("[CodeGram Attached Repo Context]")
+            appendLine("- Repository: $cleanSlug (branch: $cleanBranch)")
+            appendLine("- Isolated local workspace: $guestWorkspacePath")
+            appendLine("- Auth: PRoot git credentials & GitHub REST API are pre-configured; `git push` works directly with zero password prompts.")
+            appendLine("- Cloud CI Rule: ALWAYS build Android apps on GitHub Actions cloud servers (ZERO heavy local Gradle builds on the phone). Read all user requirements carefully before coding, create/update `.github/workflows/*.yml` so builds run on push and upload APK artifacts, then commit & push your changes.")
+            appendLine("- $buildMode")
+            appendLine("- After you push, CodeGram automatically polls GitHub Actions, feeds any failed job logs back into this chat to auto-fix until GREEN, and downloads the final APK to `Downloads/CodeGram/`.")
+        }.trim()
+    }
+}

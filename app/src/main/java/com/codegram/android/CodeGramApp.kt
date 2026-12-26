@@ -16,6 +16,7 @@ import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.CodeGramDatabase
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.FileDiff
+import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.SettingsStore
@@ -25,16 +26,23 @@ import com.codegram.android.data.TaskChecklistItem
 import com.codegram.android.data.TelemetryMode
 import com.codegram.android.data.TerminalTabState
 import com.codegram.android.data.ToolStep
+import com.codegram.android.pty.ActiveSessionHandle
 import com.codegram.android.pty.AgentEvent
 import com.codegram.android.pty.CodeGramWorkspaceService
 import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.pty.PtyEvent
+import com.codegram.android.pty.SessionExecutionManager
+import com.codegram.android.pty.SessionLifecycleCallbacks
+import com.codegram.android.pty.SessionPersistence
+import com.codegram.android.pty.SessionTurnRequest
+import com.codegram.android.pty.SessionTurnRunner
 import com.codegram.android.pty.StdioAgentBridge
 import com.codegram.android.runtime.AgentInstaller
 import com.codegram.android.runtime.AndroidBuildHelper
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.BuiltApkInfo
+import com.codegram.android.runtime.ChatWorkspaceAutomation
 import com.codegram.android.runtime.PRootLauncher
 import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.SoftRepairManager
@@ -73,8 +81,164 @@ class CodeGramApp : Application() {
     private val terminalSessions = java.util.concurrent.ConcurrentHashMap<String, DirectPtySession>()
     private val terminalEmulators = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.PtyTerminalEmulatorController>()
     private val terminalOscInterceptors = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.TermuxOscInterceptor>()
+    private val perChatBridges = java.util.concurrent.ConcurrentHashMap<String, StdioAgentBridge>()
+    private var activeViewObserverJob: Job? = null
     private var terminalTabCounter = 1
     private var bridgeObserverStarted = false
+
+    val sessionManager: SessionExecutionManager by lazy {
+        SessionExecutionManager(
+            persistence = object : SessionPersistence {
+                override suspend fun ensureConversation(conv: Conversation, isExisting: Boolean) {
+                    if (!isExisting && database.getConversation(conv.id) == null) {
+                        database.upsertConversation(conv)
+                    } else {
+                        database.touchConversation(id = conv.id, agentId = conv.agentId, updatedAt = conv.updatedAt)
+                    }
+                }
+
+                override suspend fun upsertMessage(message: ChatMessage) {
+                    database.upsertMessage(message)
+                }
+
+                override suspend fun listMessages(chatId: String): List<ChatMessage> {
+                    return database.listMessages(chatId)
+                }
+
+                override suspend fun updateCliSessionId(chatId: String, cliSessionId: String) {
+                    database.updateConversationCliSessionId(chatId, cliSessionId)
+                }
+
+                override suspend fun recordUsage(chatId: String, event: AgentEvent.Usage) {
+                    runCatching {
+                        database.recordAgentUsage(
+                            agentId = event.agentId,
+                            modelId = event.modelId,
+                            conversationId = chatId,
+                            inputTokens = event.inputTokens,
+                            outputTokens = event.outputTokens,
+                            totalTokens = event.totalTokens,
+                            contextPercent = event.contextPercent.coerceAtLeast(0),
+                            quotaLabel = event.quotaLabel,
+                            isEstimated = event.estimated
+                        )
+                    }
+                    _usageUpdatedTick.value = System.currentTimeMillis()
+                }
+            },
+            turnRunner = object : SessionTurnRunner {
+                override suspend fun runTurn(
+                    handle: ActiveSessionHandle,
+                    request: SessionTurnRequest,
+                    onEvent: suspend (AgentEvent) -> Unit
+                ) {
+                    val effectiveWorkspace = if (request.repoSlug.isNotBlank()) {
+                        ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath(
+                            homeDir = "/root",
+                            chatId = request.chatId,
+                            repoSlug = request.repoSlug
+                        )
+                    } else {
+                        request.workspacePath
+                    }
+                    var promptForCli = request.promptText
+                    if (request.repoSlug.isNotBlank() && prootLauncher.isRootfsReady()) {
+                        handle.ciStatusText.value = "Preparing workspace for ${request.repoSlug}..."
+                        val cloneCmd = ChatWorkspaceAutomation.buildCloneOrPullCommand(effectiveWorkspace, request.repoSlug)
+                        runCatching {
+                            prootLauncher.runGuestCommand(cloneCmd, guestCwd = "/root", inactivityTimeoutMs = 120_000L)
+                        }
+                        val wantsRelease = ChatWorkspaceAutomation.isSignedReleaseRequested(request.promptText)
+                        val ctxBlock = ChatWorkspaceAutomation.buildCloudCiContextBlock(
+                            repoSlug = request.repoSlug,
+                            guestWorkspacePath = effectiveWorkspace,
+                            branch = request.branch,
+                            wantsSignedRelease = wantsRelease
+                        )
+                        promptForCli = "$ctxBlock\n\n$promptForCli"
+                    }
+                    runSingleBridgeTurn(
+                        handle = handle,
+                        workspace = effectiveWorkspace,
+                        promptText = promptForCli,
+                        attachments = request.attachments,
+                        cliSessionId = request.cliSessionId,
+                        onEvent = onEvent
+                    )
+                }
+
+                override fun stop(chatId: String) {
+                    perChatBridges[chatId]?.let { bridge ->
+                        bridge.stop(chatId)
+                    }
+                }
+
+                override fun sendApproval(chatId: String, requestId: String, decision: String) {
+                    perChatBridges[chatId]?.sendApprovalDecision(requestId, decision)
+                }
+            },
+            callbacks = object : SessionLifecycleCallbacks {
+                override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {
+                    if (activeCount > 0) {
+                        val title = if (activeCount == 1) {
+                            latestTitle.ifBlank { "Background build active" }
+                        } else {
+                            "$activeCount parallel chats running"
+                        }
+                        CodeGramWorkspaceService.startOrUpdate(
+                            context = this@CodeGramApp,
+                            title = title,
+                            detail = "Keeping active chats, builds & CI watch running",
+                            progressPercent = -1,
+                            holdWakeLock = true
+                        )
+                    } else {
+                        CodeGramWorkspaceService.stopIfIdle(this@CodeGramApp)
+                    }
+                }
+
+                override fun onBuildFinished(
+                    chatId: String,
+                    title: String,
+                    summary: String,
+                    isError: Boolean,
+                    wasStopped: Boolean
+                ) {
+                    val notifTitle = when {
+                        wasStopped -> "Build stopped"
+                        isError -> "Build failed"
+                        else -> "Build complete"
+                    }
+                    CodeGramWorkspaceService.postBuildAlertNotification(
+                        context = this@CodeGramApp,
+                        chatId = chatId,
+                        title = notifTitle,
+                        body = "$title — $summary",
+                        isError = isError
+                    )
+                    refreshDetectedApks(prootLauncher.rootfsDir.absolutePath)
+                }
+
+                override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
+                    ForegroundRuntimeService.postApprovalNeeded(
+                        context = this@CodeGramApp,
+                        agentName = request.agentName,
+                        commandPreview = request.command
+                    )
+                }
+
+                override fun onToast(message: String) {
+                    _runtimeToast.value = message
+                }
+            },
+            scope = appScope
+        )
+    }
+
+    val runningChatIds: StateFlow<Set<String>> get() = sessionManager.runningChatIds
+
+    private val _activeCiStatus = MutableStateFlow("")
+    val activeCiStatus: StateFlow<String> = _activeCiStatus.asStateFlow()
 
     private val _baseSetupProgress = MutableStateFlow(SetupProgress())
     val baseSetupProgress: StateFlow<SetupProgress> = _baseSetupProgress.asStateFlow()
@@ -146,13 +310,15 @@ class CodeGramApp : Application() {
     private var isWorkspaceBuildRunning: Boolean = false
 
     fun hasActiveWorkspaceWork(): Boolean {
-        return _isGenerating.value ||
+        return sessionManager.activeCount() > 0 ||
+            _isGenerating.value ||
             isAnyDownloadRunning() ||
             isWorkspaceBuildRunning ||
             terminalSessions.values.any { it.isRunning }
     }
 
     fun stopActiveWorkspaceWork() {
+        sessionManager.stopAllSessions()
         stopActiveTurn()
         if (isAnyDownloadRunning()) {
             cancelActiveDownloadsAndCleanup(userInitiated = true)
@@ -546,23 +712,225 @@ class CodeGramApp : Application() {
     }
 
     fun startNewChat() {
+        // Clear ONLY the UI view cursor — never cancels any running background chat in sessionManager.
+        activeViewObserverJob?.cancel()
+        activeViewObserverJob = null
         _activeConversationId.value = null
         _activeMessages.value = emptyList()
+        _isGenerating.value = false
+        _isStopping.value = false
+        _pendingApproval.value = null
+        _activePlanItems.value = emptyList()
+        _activeCiStatus.value = ""
     }
 
     fun openConversation(conv: Conversation) {
         val targetId = conv.id
         _activeConversationId.value = targetId
-        appScope.launch {
-            val rawLoaded = database.listMessages(targetId)
+        attachUiObserverToChat(targetId)
+    }
+
+    private fun attachUiObserverToChat(chatId: String) {
+        activeViewObserverJob?.cancel()
+        val liveHandle = sessionManager.getHandle(chatId)
+        if (liveHandle != null) {
+            _activeMessages.value = liveHandle.messages.value
+            _isGenerating.value = liveHandle.isGenerating.value
+            _isStopping.value = liveHandle.isStopping.value
+            _pendingApproval.value = liveHandle.pendingApproval.value
+            _activePlanItems.value = liveHandle.activePlanItems.value
+            _activeCiStatus.value = liveHandle.ciStatusText.value
+            activeViewObserverJob = appScope.launch {
+                launch {
+                    liveHandle.messages.collect { msgs ->
+                        if (_activeConversationId.value == chatId) {
+                            _activeMessages.value = msgs
+                        }
+                    }
+                }
+                launch {
+                    liveHandle.isGenerating.collect { gen ->
+                        if (_activeConversationId.value == chatId) {
+                            _isGenerating.value = gen
+                        }
+                    }
+                }
+                launch {
+                    liveHandle.isStopping.collect { stopping ->
+                        if (_activeConversationId.value == chatId) {
+                            _isStopping.value = stopping
+                        }
+                    }
+                }
+                launch {
+                    liveHandle.pendingApproval.collect { req ->
+                        if (_activeConversationId.value == chatId) {
+                            _pendingApproval.value = req
+                        }
+                    }
+                }
+                launch {
+                    liveHandle.activePlanItems.collect { plan ->
+                        if (_activeConversationId.value == chatId) {
+                            _activePlanItems.value = plan
+                        }
+                    }
+                }
+                launch {
+                    liveHandle.liveContextPercent.collect { pct ->
+                        if (_activeConversationId.value == chatId && pct > 0) {
+                            _liveContextPercent.value = pct
+                        }
+                    }
+                }
+                launch {
+                    liveHandle.ciStatusText.collect { status ->
+                        if (_activeConversationId.value == chatId) {
+                            _activeCiStatus.value = status
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Not currently running: load full SQLite history immediately with ZERO blocking from other chats.
+        _isGenerating.value = false
+        _isStopping.value = false
+        _pendingApproval.value = null
+        _activePlanItems.value = emptyList()
+        _activeCiStatus.value = ""
+        activeViewObserverJob = appScope.launch {
+            val rawLoaded = database.listMessages(chatId)
             val repaired = rawLoaded.map { msg ->
                 if (msg.role == "assistant") repairAssistantImageRefs(msg) else msg
             }
-            // Guard against stale async reload overwriting a newer active chat or in-flight stream.
-            if (_activeConversationId.value == targetId && !_isGenerating.value) {
+            if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
                 _activeMessages.value = repaired
             }
         }
+    }
+
+    private suspend fun runSingleBridgeTurn(
+        handle: ActiveSessionHandle,
+        workspace: String,
+        promptText: String,
+        attachments: List<ChatAttachment>,
+        cliSessionId: String,
+        onEvent: suspend (AgentEvent) -> Unit
+    ) {
+        val bridge = StdioAgentBridge(prootLauncher)
+        perChatBridges[handle.chatId] = bridge
+        val turnDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val collectorJob = appScope.launch {
+            bridge.events.collect { event ->
+                when (event) {
+                    is AgentEvent.Ready -> Unit
+                    is AgentEvent.GeneratedImage -> {
+                        appendGeneratedImageToHandle(handle, event.localPath, event.alt)
+                    }
+                    is AgentEvent.Token -> {
+                        val ext = com.codegram.android.data.GeneratedImageExtractor.extract(event.text)
+                        if (ext.refs.isNotEmpty()) {
+                            onEvent(AgentEvent.Token(ext.cleanedText))
+                            ext.refs.forEach { ref ->
+                                appendGeneratedImageToHandle(handle, ref.guestPath, ref.alt)
+                            }
+                        } else {
+                            onEvent(event)
+                        }
+                    }
+                    is AgentEvent.Done -> {
+                        onEvent(event)
+                        handle.currentAssistantMsgId?.let { id ->
+                            val raw = handle.messages.value.firstOrNull { it.id == id }
+                            if (raw != null) {
+                                val repaired = repairAssistantImageRefs(raw)
+                                if (repaired != raw) {
+                                    handle.messages.update { list -> list.map { if (it.id == id) repaired else it } }
+                                }
+                            }
+                        }
+                        if (!turnDone.isCompleted) turnDone.complete(Unit)
+                    }
+                    is AgentEvent.Stopped -> {
+                        onEvent(event)
+                        if (!turnDone.isCompleted) turnDone.complete(Unit)
+                    }
+                    is AgentEvent.Error -> {
+                        onEvent(event)
+                        if (!turnDone.isCompleted) turnDone.complete(Unit)
+                    }
+                    else -> onEvent(event)
+                }
+            }
+        }
+        try {
+            val selectedModel = settings.getSelectedModelId(handle.agentId)
+            val selectedEffort = settings.selectedEffortLevel
+            bridge.sendChat(
+                sessionId = handle.chatId,
+                agentId = handle.agentId,
+                workspace = workspace,
+                prompt = promptText,
+                turnId = UUID.randomUUID().toString(),
+                policy = settings.approvalPolicy,
+                modelId = selectedModel,
+                effort = selectedEffort.id,
+                systemPrompt = "",
+                attachments = attachments,
+                cliSessionId = cliSessionId,
+                extraEnv = buildAgentEnv()
+            )
+            turnDone.await()
+        } finally {
+            collectorJob.cancel()
+            perChatBridges.remove(handle.chatId)?.shutdown()
+        }
+    }
+
+    private fun appendGeneratedImageToHandle(handle: ActiveSessionHandle, guestPath: String, alt: String) {
+        val id = handle.currentAssistantMsgId ?: return
+        val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
+        if (!hostFile.exists() || hostFile.length() <= 0L) return
+        val ext = hostFile.extension.lowercase()
+        val mime = when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            else -> "image/png"
+        }
+        val att = ChatAttachment(
+            id = "gen-${UUID.randomUUID().toString().take(8)}",
+            displayName = alt.ifBlank { hostFile.name },
+            guestPath = guestPath,
+            isImage = true,
+            sizeBytes = hostFile.length(),
+            hostPath = hostFile.absolutePath,
+            mimeType = mime
+        )
+        handle.messages.update { list ->
+            list.map { msg ->
+                if (msg.id == id) {
+                    val deduped = com.codegram.android.data.GeneratedImageExtractor.appendUniqueImageAttachment(msg.attachments, att)
+                    if (deduped.size != msg.attachments.size) {
+                        val next = msg.copy(attachments = deduped)
+                        runCatching { database.upsertMessage(next) }
+                        next
+                    } else msg
+                } else msg
+            }
+        }
+    }
+
+    private suspend fun readGitHeadSha(guestWorkspace: String): String {
+        val (code, out) = runCatching {
+            prootLauncher.runGuestCommand(
+                "git -C \"${guestWorkspace.replace("\"", "\\\"")}\" rev-parse HEAD 2>/dev/null || true",
+                guestCwd = guestWorkspace,
+                inactivityTimeoutMs = 15_000L
+            )
+        }.getOrDefault(-1 to "")
+        return if (code == 0) out.trim().lineSequence().firstOrNull().orEmpty().trim() else ""
     }
 
     private fun repairAssistantImageRefs(msg: ChatMessage): ChatMessage {
@@ -607,9 +975,10 @@ class CodeGramApp : Application() {
 
     fun sendCodingPrompt(rawPrompt: String, attachments: List<ChatAttachment>, agentId: AgentId) {
         val trimmed = rawPrompt.trim()
-        if ((trimmed.isEmpty() && attachments.isEmpty()) || _isGenerating.value) return
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        val currentId = _activeConversationId.value
+        if (currentId != null && sessionManager.isRunning(currentId)) return
         ensureAgentBridgeObserver()
-        ForegroundRuntimeService.start(this, acquireWakeLock = true)
         currentCodingAgentId = agentId
 
         // Keep UI bubble text clean: empty string when user sends image/file with no caption.
@@ -623,35 +992,19 @@ class CodeGramApp : Application() {
 
         val now = System.currentTimeMillis()
         val workspace = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
+        val repoSlug = settings.githubRepoSlug.trim()
+        val activeBranch = settings.activeBranch.ifBlank { "main" }
         // Reuse the exact activeConversationId across Turn 1, Turn 2, ... Turn N.
-        val convId = _activeConversationId.value ?: UUID.randomUUID().toString()
-        val turnId = UUID.randomUUID().toString()
-        val userMsgId = UUID.randomUUID().toString()
-        val assistantId = UUID.randomUUID().toString()
+        val convId = currentId ?: UUID.randomUUID().toString()
+        val existingMessagesSnap = _activeMessages.value.filter { it.conversationId == convId }
         val userMsg = ChatMessage(
-            id = userMsgId,
+            id = UUID.randomUUID().toString(),
             conversationId = convId,
             role = "user",
             content = trimmed,
             createdAt = now,
             attachments = attachments
         )
-        val assistantMsg = ChatMessage(
-            id = assistantId,
-            conversationId = convId,
-            role = "assistant",
-            content = "",
-            createdAt = now + 1
-        )
-        currentAssistantMsgId = assistantId
-
-        val selectedModel = settings.getSelectedModelId(agentId)
-        val selectedEffort = settings.selectedEffortLevel
-        currentCodingAgentId = agentId
-        currentTurnModelId = selectedModel
-        currentTurnPromptChars = cliPromptText.length
-        turnReceivedUsageEvent = false
-
         _activeConversationId.value = convId
         _activePlanItems.value = emptyList()
         _isGenerating.value = true
@@ -661,7 +1014,6 @@ class CodeGramApp : Application() {
             val ids = base.mapTo(mutableSetOf()) { it.id }
             val next = base.toMutableList()
             if (ids.add(userMsg.id)) next += userMsg
-            if (ids.add(assistantMsg.id)) next += assistantMsg
             next
         }
 
@@ -684,48 +1036,130 @@ class CodeGramApp : Application() {
                 // Non-destructive metadata touch: preserves title, createdAt, and all child messages.
                 database.touchConversation(id = convId, agentId = agentId, updatedAt = now)
             }
-            database.upsertMessage(userMsg)
-            database.upsertMessage(assistantMsg)
-
-            ForegroundRuntimeService.updateProgress(
-                context = this@CodeGramApp,
-                title = "${agentId.displayName} working",
-                body = convTitle,
-                percent = 0
-            )
-            CodeGramWorkspaceService.startOrUpdate(
-                context = this@CodeGramApp,
-                title = "${agentId.displayName} running",
-                detail = convTitle,
-                progressPercent = 0,
-                holdWakeLock = true
-            )
-            // Stop adding the [Internal System Engine] wrapper every turn for agy ACP.
-            val systemPrompt = if (agentId == AgentId.AGY) {
-                ""
-            } else {
-                CodingAgentSystemPromptEngine.buildSystemPrompt(
-                    agentId = agentId,
-                    workspacePath = workspace,
-                    activeBranch = settings.activeBranch.ifBlank { "main" },
-                    hasAllFilesAccess = prootLauncher.hasAllFilesAccess()
-                )
-            }
             val resumeCliSessionId = if (existing?.agentId == agentId) existing.cliSessionId else ""
-            stdioAgentBridge.sendChat(
-                sessionId = convId,
+            val isolatedWorkspace = if (repoSlug.isNotBlank()) {
+                ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath("/root", convId, repoSlug)
+            } else {
+                workspace
+            }
+            val beforeSha = if (repoSlug.isNotBlank() && prootLauncher.isRootfsReady()) {
+                readGitHeadSha(isolatedWorkspace)
+            } else ""
+
+            val request = SessionTurnRequest(
+                chatId = convId,
+                title = convTitle,
                 agentId = agentId,
-                workspace = workspace,
-                prompt = cliPromptText,
-                turnId = turnId,
-                policy = settings.approvalPolicy,
-                modelId = selectedModel,
-                effort = selectedEffort.id,
-                systemPrompt = systemPrompt,
+                workspacePath = workspace,
+                repoSlug = repoSlug,
+                branch = activeBranch,
+                promptText = cliPromptText,
+                visibleUserText = trimmed,
                 attachments = attachments,
+                existingMessages = existingMessagesSnap,
                 cliSessionId = resumeCliSessionId,
-                extraEnv = buildAgentEnv()
+                createdAt = now
             )
+
+            val handle = sessionManager.startSession(
+                request = request,
+                isExistingConversation = existing != null,
+                postTurnCiHook = if (repoSlug.isNotBlank()) {
+                    { activeHandle, originalPrompt ->
+                        val afterSha = readGitHeadSha(isolatedWorkspace)
+                        if (ChatWorkspaceAutomation.shouldWatchCiAfterTurn(repoSlug, originalPrompt, beforeSha, afterSha)) {
+                            val wantsRelease = ChatWorkspaceAutomation.isSignedReleaseRequested(originalPrompt)
+                            val ciClient = GitHubCiAutomation.createRealClient(this@CodeGramApp) { settings.githubToken }
+                            val outcome = GitHubCiAutomation.runContinuousCiAutoFixLoop(
+                                repoSlug = repoSlug,
+                                branch = activeBranch,
+                                initialSha = afterSha,
+                                wantsRelease = wantsRelease,
+                                client = ciClient,
+                                onStatus = { status ->
+                                    activeHandle.ciStatusText.value = status
+                                    CodeGramWorkspaceService.startOrUpdate(
+                                        context = this@CodeGramApp,
+                                        title = convTitle,
+                                        detail = status,
+                                        holdWakeLock = true
+                                    )
+                                },
+                                runFixTurn = { fixPrompt, attempt ->
+                                    val prevFixSha = readGitHeadSha(isolatedWorkspace)
+                                    val fixStepMsg = ChatMessage(
+                                        id = UUID.randomUUID().toString(),
+                                        conversationId = convId,
+                                        role = "assistant",
+                                        content = "Auto-fixing CI failure (attempt #$attempt)...",
+                                        createdAt = System.currentTimeMillis()
+                                    )
+                                    activeHandle.currentAssistantMsgId = fixStepMsg.id
+                                    activeHandle.messages.update { it + fixStepMsg }
+                                    database.upsertMessage(fixStepMsg)
+
+                                    var fixFailed = false
+                                    runSingleBridgeTurn(
+                                        handle = activeHandle,
+                                        workspace = isolatedWorkspace,
+                                        promptText = fixPrompt,
+                                        attachments = emptyList(),
+                                        cliSessionId = database.getConversation(convId)?.cliSessionId.orEmpty()
+                                    ) { ev ->
+                                        when (ev) {
+                                            is AgentEvent.Token -> {
+                                                activeHandle.messages.update { list ->
+                                                    list.map { m ->
+                                                        if (m.id == fixStepMsg.id) m.copy(content = m.content + ev.text) else m
+                                                    }
+                                                }
+                                            }
+                                            is AgentEvent.Error -> {
+                                                fixFailed = true
+                                            }
+                                            is AgentEvent.Stopped -> {
+                                                fixFailed = true
+                                            }
+                                            else -> Unit
+                                        }
+                                    }
+                                    activeHandle.messages.value.firstOrNull { it.id == fixStepMsg.id }?.let {
+                                        database.upsertMessage(it)
+                                    }
+                                    if (fixFailed || activeHandle.isStopping.value) {
+                                        null
+                                    } else {
+                                        val nextSha = readGitHeadSha(isolatedWorkspace)
+                                        nextSha.takeIf { it.isNotBlank() && it != prevFixSha } ?: nextSha
+                                    }
+                                },
+                                isStopped = { activeHandle.isStopping.value }
+                            )
+                            when (outcome) {
+                                is com.codegram.android.data.CiLoopOutcome.Green -> {
+                                    val summary = GitHubCiAutomation.formatBuildSummaryMessage(
+                                        repoSlug = repoSlug,
+                                        run = outcome.run,
+                                        downloadedApk = outcome.downloadedApk,
+                                        downloadError = outcome.downloadError,
+                                        attempts = outcome.attempts
+                                    )
+                                    sessionManager.appendSystemSummaryMessage(activeHandle, summary)
+                                }
+                                is com.codegram.android.data.CiLoopOutcome.Stopped -> {
+                                    sessionManager.appendSystemSummaryMessage(activeHandle, outcome.reason)
+                                }
+                                is com.codegram.android.data.CiLoopOutcome.Error -> {
+                                    sessionManager.appendSystemSummaryMessage(activeHandle, "CI Watch: ${outcome.message}")
+                                }
+                            }
+                        }
+                    }
+                } else null
+            )
+            if (_activeConversationId.value == handle.chatId) {
+                attachUiObserverToChat(handle.chatId)
+            }
         }
     }
 
@@ -736,6 +1170,10 @@ class CodeGramApp : Application() {
 
     fun stopActiveTurn() {
         val convId = _activeConversationId.value ?: return
+        if (sessionManager.isRunning(convId)) {
+            sessionManager.stopSession(convId)
+            return
+        }
         _isStopping.value = true
         _pendingApproval.value?.let { req ->
             stdioAgentBridge.sendApprovalDecision(req.requestId, "__cancelled__")
@@ -785,7 +1223,12 @@ class CodeGramApp : Application() {
 
     fun respondToApproval(decision: String) {
         val req = _pendingApproval.value ?: return
-        stdioAgentBridge.sendApprovalDecision(req.requestId, decision)
+        val convId = _activeConversationId.value
+        if (convId != null && sessionManager.isRunning(convId)) {
+            sessionManager.respondToApproval(convId, req.requestId, decision)
+        } else {
+            stdioAgentBridge.sendApprovalDecision(req.requestId, decision)
+        }
         if (decision == "allow_session") {
             appScope.launch { database.addApprovalRule(req.command.take(80), "session") }
         }

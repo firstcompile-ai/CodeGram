@@ -182,9 +182,11 @@ class CodeGramWorkspaceService : Service() {
         var lastStatusDetail: String = ""
             private set
 
-        const val CHANNEL_ID = "codegram_workspace_channel"
+        const val CHANNEL_ID = "codegram_workspace_silent_channel"
+        const val ALERT_CHANNEL_ID = "codegram_build_alerts_channel"
         const val NOTIFICATION_ID = 1010
-        const val CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_LOW
+        const val CHANNEL_IMPORTANCE = NotificationManager.IMPORTANCE_MIN
+        const val EXTRA_CHAT_ID = "extra_chat_id"
 
         const val ACTION_UPDATE = "com.codegram.android.workspace.ACTION_UPDATE"
         const val ACTION_STOP = "com.codegram.android.workspace.ACTION_STOP"
@@ -204,19 +206,69 @@ class CodeGramWorkspaceService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching {
                     val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    val channel = NotificationChannel(
+                    val silentChannel = NotificationChannel(
                         CHANNEL_ID,
-                        "CodeGram Workspace Tasks",
+                        "CodeGram Background Keep-Alive",
                         CHANNEL_IMPORTANCE
                     ).apply {
-                        description = "Live status for active coding turns, terminal commands, SDK installs, and Gradle builds."
+                        description = "Silent low-priority keep-alive for parallel agent turns, terminal sessions, and CI watch loops."
                         setShowBadge(false)
                         setSound(null, null)
                         enableVibration(false)
                         enableLights(false)
                     }
-                    manager.createNotificationChannel(channel)
+                    manager.createNotificationChannel(silentChannel)
+
+                    val alertChannel = NotificationChannel(
+                        ALERT_CHANNEL_ID,
+                        "CodeGram Build Alerts",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                    ).apply {
+                        description = "Alerts when a background build, APK download, or agent run completes or stops."
+                        setShowBadge(true)
+                    }
+                    manager.createNotificationChannel(alertChannel)
                 }
+            }
+        }
+
+        private fun openChatIntent(context: Context, chatId: String?): PendingIntent {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (!chatId.isNullOrBlank()) {
+                    putExtra(EXTRA_CHAT_ID, chatId)
+                }
+            }
+            val reqCode = 400 + (chatId?.hashCode() ?: 0).and(0x3FFF)
+            return PendingIntent.getActivity(
+                context,
+                reqCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        fun postBuildAlertNotification(
+            context: Context,
+            chatId: String,
+            title: String,
+            body: String,
+            isError: Boolean = false
+        ) {
+            ensureChannel(context)
+            runCatching {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val notifId = 2000 + (chatId.hashCode().and(0x3FFF))
+                val notif = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                    .setSmallIcon(if (isError) R.drawable.ic_warning else R.drawable.ic_check_circle)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .setAutoCancel(true)
+                    .setContentIntent(openChatIntent(context, chatId))
+                    .build()
+                manager.notify(notifId, notif)
             }
         }
 

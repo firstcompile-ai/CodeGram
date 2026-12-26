@@ -85,6 +85,7 @@ fun NavigationDrawerContent(
     activeTerminalCount: Int = 0,
     activeConversationId: String? = null,
     generatingConversationId: String? = null,
+    runningConversationIds: Set<String> = emptySet(),
     onSearchChange: (String) -> Unit,
     onFilterChange: (ConversationFilter) -> Unit,
     onNewChat: () -> Unit,
@@ -398,7 +399,8 @@ fun NavigationDrawerContent(
                         } else {
                             items(filtered, key = { "conv-${it.id}" }) { conv ->
                                 val isSelected = activeConversationId != null && conv.id == activeConversationId
-                                val isRunningTurn = generatingConversationId != null && conv.id == generatingConversationId
+                                val isRunningTurn = conv.id in runningConversationIds ||
+                                    (generatingConversationId != null && conv.id == generatingConversationId)
                                 MenuConversationRow(
                                     conversation = conv,
                                     isSelected = isSelected,

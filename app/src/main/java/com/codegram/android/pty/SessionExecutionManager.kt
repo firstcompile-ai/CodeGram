@@ -1,0 +1,475 @@
+package com.codegram.android.pty
+
+import com.codegram.android.data.AgentId
+import com.codegram.android.data.ApprovalRequest
+import com.codegram.android.data.ChatAttachment
+import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.Conversation
+import com.codegram.android.data.FileDiff
+import com.codegram.android.data.StepStatus
+import com.codegram.android.data.TaskChecklistItem
+import com.codegram.android.data.ThoughtHeadingParser
+import com.codegram.android.data.ToolStep
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+data class SessionTurnRequest(
+    val chatId: String,
+    val title: String,
+    val agentId: AgentId,
+    val workspacePath: String,
+    val repoSlug: String = "",
+    val branch: String = "main",
+    val promptText: String,
+    val visibleUserText: String,
+    val attachments: List<ChatAttachment> = emptyList(),
+    val existingMessages: List<ChatMessage> = emptyList(),
+    val cliSessionId: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+interface SessionPersistence {
+    suspend fun ensureConversation(conv: Conversation, isExisting: Boolean)
+    suspend fun upsertMessage(message: ChatMessage)
+    suspend fun listMessages(chatId: String): List<ChatMessage>
+    suspend fun updateCliSessionId(chatId: String, cliSessionId: String)
+    suspend fun recordUsage(chatId: String, event: AgentEvent.Usage)
+}
+
+interface SessionLifecycleCallbacks {
+    fun onActiveCountChanged(activeCount: Int, latestTitle: String)
+    fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean)
+    fun onApprovalNeeded(chatId: String, request: ApprovalRequest)
+    fun onToast(message: String)
+}
+
+interface SessionTurnRunner {
+    suspend fun runTurn(
+        handle: ActiveSessionHandle,
+        request: SessionTurnRequest,
+        onEvent: suspend (AgentEvent) -> Unit
+    )
+    fun stop(chatId: String)
+    fun sendApproval(chatId: String, requestId: String, decision: String)
+}
+
+/**
+ * Per-chat live execution handle stored inside [SessionExecutionManager].
+ * Survives Back presses, chat switches, New Chat taps, and Activity recreation.
+ */
+class ActiveSessionHandle(
+    val chatId: String,
+    val title: String,
+    val agentId: AgentId,
+    val workspacePath: String,
+    val repoSlug: String = "",
+    initialMessages: List<ChatMessage> = emptyList()
+) {
+    val messages: MutableStateFlow<List<ChatMessage>> = MutableStateFlow(initialMessages)
+    val isGenerating: MutableStateFlow<Boolean> = MutableStateFlow(true)
+    val isStopping: MutableStateFlow<Boolean> = MutableStateFlow(false)
+    val pendingApproval: MutableStateFlow<ApprovalRequest?> = MutableStateFlow(null)
+    val activePlanItems: MutableStateFlow<List<TaskChecklistItem>> = MutableStateFlow(emptyList())
+    val liveContextPercent: MutableStateFlow<Int> = MutableStateFlow(0)
+    val ciStatusText: MutableStateFlow<String> = MutableStateFlow("")
+
+    @Volatile
+    var currentAssistantMsgId: String? = null
+
+    @Volatile
+    var lastPersistMs: Long = 0L
+
+    @Volatile
+    var pendingPersistJob: Job? = null
+
+    @Volatile
+    var job: Job? = null
+}
+
+/**
+ * Singleton Application-scoped Termux-grade parallel execution manager.
+ *
+ * - Runs unlimited concurrent `chatId` sessions inside `ConcurrentHashMap<String, ActiveSessionHandle>`.
+ * - Never cancels a running turn when the UI navigates Back or switches to another chat.
+ * - Debounces streaming SQLite persistence (~500ms) and flushes immediately on tool milestones,
+ *   errors, Stop, or completion.
+ * - Stops ONLY the targeted `chatId` when the user taps Stop.
+ */
+class SessionExecutionManager(
+    private val persistence: SessionPersistence,
+    private val turnRunner: SessionTurnRunner,
+    private val callbacks: SessionLifecycleCallbacks,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val persistDebounceMs: Long = 500L
+) {
+    private val activeSessions = ConcurrentHashMap<String, ActiveSessionHandle>()
+
+    private val _runningChatIds = MutableStateFlow<Set<String>>(emptySet())
+    val runningChatIds: StateFlow<Set<String>> = _runningChatIds.asStateFlow()
+
+    fun getHandle(chatId: String): ActiveSessionHandle? = activeSessions[chatId]
+
+    fun isRunning(chatId: String): Boolean = activeSessions[chatId]?.isGenerating?.value == true
+
+    fun activeCount(): Int = activeSessions.size
+
+    /**
+     * Loads full message history for `chatId`: returns live in-flight `StateFlow` messages
+     * when running, otherwise reads directly from SQLite. Never returns empty for a running chat.
+     */
+    suspend fun loadMessagesForChat(chatId: String): List<ChatMessage> {
+        val active = activeSessions[chatId]
+        if (active != null) {
+            return active.messages.value
+        }
+        return persistence.listMessages(chatId)
+    }
+
+    /**
+     * Starts an isolated parallel execution job for `request.chatId`.
+     * Immediately persists user + initial assistant message rows BEFORE launching `agy`.
+     */
+    fun startSession(
+        request: SessionTurnRequest,
+        isExistingConversation: Boolean,
+        postTurnCiHook: (suspend (ActiveSessionHandle, String) -> Unit)? = null
+    ): ActiveSessionHandle {
+        // Prevent double-launching the exact same chatId simultaneously while allowing other chats freely.
+        activeSessions[request.chatId]?.let { existing ->
+            if (existing.isGenerating.value) return existing
+        }
+
+        val userMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            conversationId = request.chatId,
+            role = "user",
+            content = request.visibleUserText,
+            createdAt = request.createdAt,
+            attachments = request.attachments
+        )
+        val assistantMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            conversationId = request.chatId,
+            role = "assistant",
+            content = "",
+            createdAt = request.createdAt + 1L
+        )
+
+        val baseList = request.existingMessages.filter { it.conversationId == request.chatId }
+        val ids = baseList.mapTo(mutableSetOf()) { it.id }
+        val seeded = baseList.toMutableList()
+        if (ids.add(userMsg.id)) seeded += userMsg
+        if (ids.add(assistantMsg.id)) seeded += assistantMsg
+
+        val handle = ActiveSessionHandle(
+            chatId = request.chatId,
+            title = request.title,
+            agentId = request.agentId,
+            workspacePath = request.workspacePath,
+            repoSlug = request.repoSlug,
+            initialMessages = seeded
+        ).also {
+            it.currentAssistantMsgId = assistantMsg.id
+        }
+
+        activeSessions[request.chatId] = handle
+        refreshRunningIds(request.title)
+
+        handle.job = scope.launch {
+            var finishError: String? = null
+            var wasStopped = false
+            try {
+                // Zero-loss rule: persist conversation + user + initial assistant rows BEFORE spawning CLI.
+                persistence.ensureConversation(
+                    Conversation(
+                        id = request.chatId,
+                        title = request.title,
+                        agentId = request.agentId,
+                        workspacePath = request.workspacePath,
+                        pinned = false,
+                        createdAt = request.createdAt,
+                        updatedAt = request.createdAt
+                    ),
+                    isExisting = isExistingConversation
+                )
+                persistence.upsertMessage(userMsg)
+                persistence.upsertMessage(assistantMsg)
+
+                turnRunner.runTurn(handle, request) { event ->
+                    when (event) {
+                        is AgentEvent.Token -> {
+                            updateAssistant(handle) { msg -> msg.copy(content = msg.content + event.text) }
+                            scheduleDebouncedPersist(handle)
+                        }
+                        is AgentEvent.ThoughtDelta -> {
+                            updateAssistant(handle) { msg ->
+                                val nextThoughts = msg.thoughtsText + event.text
+                                val nextHeading = event.heading.ifBlank {
+                                    ThoughtHeadingParser.extractLatestHeading(nextThoughts)
+                                }.ifBlank { msg.currentThoughtHeading }
+                                msg.copy(
+                                    thoughtsText = nextThoughts,
+                                    currentThoughtHeading = nextHeading,
+                                    thinkingDurationMs = maxOf(msg.thinkingDurationMs, event.elapsedMs)
+                                )
+                            }
+                            scheduleDebouncedPersist(handle)
+                        }
+                        is AgentEvent.ToolStart -> {
+                            val step = ToolStep(
+                                id = event.callId,
+                                label = event.summary,
+                                status = StepStatus.RUNNING,
+                                kind = event.kind,
+                                command = event.detail,
+                                cwd = event.cwd
+                            )
+                            upsertToolStep(handle, step, flushNow = false)
+                        }
+                        is AgentEvent.ToolEnd -> {
+                            val step = ToolStep(
+                                id = event.callId,
+                                label = event.summary,
+                                status = event.status,
+                                durationMs = event.durationMs,
+                                exitCode = event.exitCode,
+                                kind = event.kind,
+                                command = event.detail,
+                                cwd = event.cwd,
+                                output = event.outputPreview,
+                                diffText = event.diffText
+                            )
+                            upsertToolStep(handle, step, flushNow = true)
+                        }
+                        is AgentEvent.Step -> {
+                            upsertToolStep(handle, event.toolStep, flushNow = event.toolStep.status != StepStatus.RUNNING)
+                        }
+                        is AgentEvent.Diff -> {
+                            appendDiff(handle, event.diff)
+                        }
+                        is AgentEvent.Approval -> {
+                            val req = ApprovalRequest(
+                                requestId = event.requestId,
+                                command = event.command,
+                                cwd = event.cwd,
+                                agentName = request.agentId.displayName,
+                                toolName = event.toolName,
+                                options = event.options
+                            )
+                            handle.pendingApproval.value = req
+                            callbacks.onApprovalNeeded(handle.chatId, req)
+                        }
+                        is AgentEvent.PlanUpdate -> {
+                            handle.activePlanItems.value = event.items
+                        }
+                        is AgentEvent.SessionId -> {
+                            persistence.updateCliSessionId(handle.chatId, event.cliSessionId)
+                        }
+                        is AgentEvent.Usage -> {
+                            if (event.contextPercent >= 0) {
+                                handle.liveContextPercent.value = event.contextPercent.coerceIn(0, 100)
+                            }
+                            persistence.recordUsage(handle.chatId, event)
+                        }
+                        is AgentEvent.Error -> {
+                            finishError = event.message
+                            appendErrorAndFlush(handle, event.message)
+                        }
+                        is AgentEvent.Stopped -> {
+                            wasStopped = true
+                            markStoppedAndFlush(handle)
+                        }
+                        is AgentEvent.Done -> {
+                            updateAssistant(handle) { msg -> msg.copy(shadowGitRef = event.shadowGitRef) }
+                            flushAssistantNow(handle)
+                        }
+                        else -> Unit
+                    }
+                }
+
+                if (!wasStopped && !handle.isStopping.value && finishError == null && postTurnCiHook != null) {
+                    postTurnCiHook(handle, request.promptText)
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                wasStopped = true
+                markStoppedAndFlush(handle)
+            } catch (t: Throwable) {
+                finishError = t.message ?: "Execution failed"
+                appendErrorAndFlush(handle, finishError!!)
+            } finally {
+                handle.pendingPersistJob?.cancel()
+                flushAssistantNow(handle)
+                handle.isStopping.value = false
+                handle.isGenerating.value = false
+                handle.ciStatusText.value = ""
+                handle.pendingApproval.value = null
+                activeSessions.remove(request.chatId)
+                refreshRunningIds("")
+                callbacks.onBuildFinished(
+                    chatId = request.chatId,
+                    title = request.title,
+                    summary = when {
+                        wasStopped -> "Stopped by user."
+                        !finishError.isNullOrBlank() -> finishError!!.take(120)
+                        else -> "Task complete — tap to view."
+                    },
+                    isError = !finishError.isNullOrBlank(),
+                    wasStopped = wasStopped
+                )
+            }
+        }
+        return handle
+    }
+
+    /**
+     * Appends a standalone assistant status/completion message (e.g., CI summary + APK path)
+     * and persists it immediately to SQLite.
+     */
+    suspend fun appendSystemSummaryMessage(handle: ActiveSessionHandle, markdownText: String) {
+        val summaryMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            conversationId = handle.chatId,
+            role = "assistant",
+            content = markdownText,
+            createdAt = System.currentTimeMillis()
+        )
+        handle.messages.update { it + summaryMsg }
+        persistence.upsertMessage(summaryMsg)
+    }
+
+    /**
+     * Stops ONLY the specified `chatId` without touching any other running chat.
+     */
+    fun stopSession(chatId: String) {
+        val handle = activeSessions[chatId] ?: return
+        handle.isStopping.value = true
+        handle.pendingApproval.value?.let { req ->
+            turnRunner.sendApproval(chatId, req.requestId, "__cancelled__")
+            handle.pendingApproval.value = null
+        }
+        turnRunner.stop(chatId)
+        handle.job?.cancel()
+    }
+
+    fun stopAllSessions() {
+        activeSessions.keys.toList().forEach { stopSession(it) }
+    }
+
+    fun respondToApproval(chatId: String, requestId: String, decision: String) {
+        turnRunner.sendApproval(chatId, requestId, decision)
+        activeSessions[chatId]?.pendingApproval?.value = null
+    }
+
+    private fun refreshRunningIds(latestTitle: String) {
+        val keys = activeSessions.keys.toSet()
+        _runningChatIds.value = keys
+        val title = latestTitle.ifBlank { activeSessions.values.firstOrNull()?.title.orEmpty() }
+        callbacks.onActiveCountChanged(keys.size, title)
+    }
+
+    private fun updateAssistant(handle: ActiveSessionHandle, transform: (ChatMessage) -> ChatMessage) {
+        val id = handle.currentAssistantMsgId ?: return
+        handle.messages.update { list ->
+            list.map { msg -> if (msg.id == id) transform(msg) else msg }
+        }
+    }
+
+    private fun upsertToolStep(handle: ActiveSessionHandle, step: ToolStep, flushNow: Boolean) {
+        updateAssistant(handle) { msg ->
+            val mutable = msg.toolSteps.toMutableList()
+            val idx = mutable.indexOfFirst { it.id == step.id }
+            if (idx >= 0) {
+                val prev = mutable[idx]
+                mutable[idx] = prev.copy(
+                    label = step.label.ifBlank { prev.label },
+                    status = step.status,
+                    durationMs = if (step.durationMs > 0L) step.durationMs else prev.durationMs,
+                    exitCode = step.exitCode ?: prev.exitCode,
+                    detail = step.detail.ifBlank { prev.detail },
+                    kind = step.kind.ifBlank { prev.kind },
+                    command = step.command.ifBlank { prev.command },
+                    cwd = step.cwd.ifBlank { prev.cwd },
+                    output = step.output.ifBlank { prev.output },
+                    diffText = step.diffText.ifBlank { prev.diffText }
+                )
+            } else {
+                mutable += step
+            }
+            msg.copy(toolSteps = mutable)
+        }
+        if (flushNow) {
+            scope.launch { flushAssistantNow(handle) }
+        } else {
+            scheduleDebouncedPersist(handle)
+        }
+    }
+
+    private suspend fun appendDiff(handle: ActiveSessionHandle, diff: FileDiff) {
+        val id = handle.currentAssistantMsgId ?: return
+        var updated: ChatMessage? = null
+        handle.messages.update { list ->
+            list.map { msg ->
+                if (msg.id == id && msg.diffs.none { it.file.equals(diff.file, ignoreCase = true) }) {
+                    val next = msg.copy(diffs = msg.diffs + diff)
+                    updated = next
+                    next
+                } else msg
+            }
+        }
+        updated?.let { persistence.upsertMessage(it) }
+    }
+
+    private suspend fun appendErrorAndFlush(handle: ActiveSessionHandle, errorText: String) {
+        updateAssistant(handle) { msg ->
+            val content = when {
+                msg.content.isBlank() -> errorText
+                msg.content.contains(errorText) -> msg.content
+                else -> msg.content + "\n\n" + errorText
+            }
+            msg.copy(content = content)
+        }
+        flushAssistantNow(handle)
+    }
+
+    private suspend fun markStoppedAndFlush(handle: ActiveSessionHandle) {
+        updateAssistant(handle) { msg ->
+            val updatedSteps = msg.toolSteps.map { st ->
+                if (st.status == StepStatus.RUNNING) st.copy(status = StepStatus.STOPPED) else st
+            }
+            val nextContent = if (msg.content.isBlank()) "User cancelled agent execution." else msg.content
+            msg.copy(content = nextContent, toolSteps = updatedSteps)
+        }
+        flushAssistantNow(handle)
+    }
+
+    private fun scheduleDebouncedPersist(handle: ActiveSessionHandle) {
+        val now = System.currentTimeMillis()
+        if (now - handle.lastPersistMs >= persistDebounceMs) {
+            handle.lastPersistMs = now
+            scope.launch { flushAssistantNow(handle) }
+            return
+        }
+        if (handle.pendingPersistJob?.isActive == true) return
+        handle.pendingPersistJob = scope.launch {
+            delay(persistDebounceMs)
+            handle.lastPersistMs = System.currentTimeMillis()
+            flushAssistantNow(handle)
+        }
+    }
+
+    private suspend fun flushAssistantNow(handle: ActiveSessionHandle) {
+        val id = handle.currentAssistantMsgId ?: return
+        val snap = handle.messages.value.firstOrNull { it.id == id } ?: return
+        runCatching { persistence.upsertMessage(snap) }
+    }
+}

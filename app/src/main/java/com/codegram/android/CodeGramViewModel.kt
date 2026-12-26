@@ -104,6 +104,8 @@ data class MainUiState(
     val messages: List<ChatMessage> = emptyList(),
     val attachments: List<ChatAttachment> = emptyList(),
     val isGenerating: Boolean = false,
+    val runningConversationIds: Set<String> = emptySet(),
+    val activeCiStatus: String = "",
     val pendingApproval: ApprovalRequest? = null,
     val authStatusMessage: String? = null,
     val authInProgress: Boolean = false,
@@ -355,6 +357,24 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.isGenerating.collect { gen ->
                 _uiState.update { it.copy(isGenerating = gen) }
                 recomputeContextualWorkspaceState(checkAutoOpen = gen)
+            }
+        }
+        viewModelScope.launch {
+            app.runningChatIds.collect { ids ->
+                val convs = withContext(Dispatchers.IO) {
+                    runCatching { db.listConversations(_uiState.value.searchQuery) }.getOrDefault(_uiState.value.conversations)
+                }
+                _uiState.update { it.copy(runningConversationIds = ids, conversations = convs) }
+            }
+        }
+        viewModelScope.launch {
+            app.activeCiStatus.collect { status ->
+                _uiState.update {
+                    it.copy(
+                        activeCiStatus = status,
+                        statusToast = if (status.isNotBlank()) status else it.statusToast
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -1691,6 +1711,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 draftText = draft,
                 currentScreen = AppScreen.MAIN_CHAT
             )
+        }
+    }
+
+    fun openConversationById(chatId: String) {
+        if (chatId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val conv = db.getConversation(chatId) ?: return@launch
+            withContext(Dispatchers.Main) {
+                openConversation(conv)
+            }
         }
     }
 

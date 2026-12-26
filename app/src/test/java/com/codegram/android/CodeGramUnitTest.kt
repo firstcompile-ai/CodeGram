@@ -7,8 +7,10 @@ import com.codegram.android.data.AgentModelDiscoveryParser
 import com.codegram.android.data.AgentUsageRollup
 import com.codegram.android.data.AppScreen
 import com.codegram.android.data.ApprovalPolicy
+import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.data.AuthStatus
 import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.Conversation
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.ContextEstimator
 import com.codegram.android.data.ConversationFilter
@@ -62,6 +64,7 @@ import com.codegram.android.ui.components.VerifyButtonStateMachine
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -2138,7 +2141,9 @@ class CodeGramUnitTest {
         val svcSrc = resolveSource("com/codegram/android/pty/CodeGramWorkspaceService.kt").readText()
         assertFalse("Must never use setFullScreenIntent", svcSrc.contains("setFullScreenIntent"))
         assertFalse("Must never launch Activity from service", svcSrc.contains("startActivity("))
-        assertTrue("Must use IMPORTANCE_LOW", svcSrc.contains("IMPORTANCE_LOW"))
+        assertTrue("Must use IMPORTANCE_MIN", svcSrc.contains("IMPORTANCE_MIN"))
+        assertTrue("Must expose build alert channel", svcSrc.contains("ALERT_CHANNEL_ID"))
+        assertTrue("Must expose postBuildAlertNotification", svcSrc.contains("fun postBuildAlertNotification("))
         assertTrue("Must be silent", svcSrc.contains("setSilent(true)"))
         assertTrue("Must alert once", svcSrc.contains("setOnlyAlertOnce(true)"))
         assertTrue("Must expose Stop action", svcSrc.contains("ACTION_STOP"))
@@ -3409,6 +3414,297 @@ class CodeGramUnitTest {
         val filesSrc = resolveSource("com/codegram/android/ui/workspace/FilesEditorScreen.kt").readText()
         assertTrue(filesSrc.contains("BackHandler(enabled = openFilePath != null)"))
         assertTrue(filesSrc.contains("BackHandler(enabled = showSearchPanel && openFilePath == null)"))
+    }
+
+    @Test
+    fun sessionExecutionManager_parallelChatsDetachAndTargetedStop() = kotlinx.coroutines.runBlocking {
+        val dbMessages = java.util.concurrent.ConcurrentHashMap<String, MutableList<ChatMessage>>()
+        val activeCounts = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val finishedList = java.util.Collections.synchronizedList(mutableListOf<Triple<String, Boolean, Boolean>>())
+
+        val persistence = object : com.codegram.android.pty.SessionPersistence {
+            override suspend fun ensureConversation(conv: Conversation, isExisting: Boolean) {
+                dbMessages.putIfAbsent(conv.id, java.util.Collections.synchronizedList(mutableListOf()))
+            }
+            override suspend fun upsertMessage(message: ChatMessage) {
+                val list = dbMessages.getOrPut(message.conversationId) { java.util.Collections.synchronizedList(mutableListOf()) }
+                synchronized(list) {
+                    val idx = list.indexOfFirst { it.id == message.id }
+                    if (idx >= 0) list[idx] = message else list += message
+                }
+            }
+            override suspend fun listMessages(chatId: String): List<ChatMessage> =
+                dbMessages[chatId]?.let { synchronized(it) { it.toList() } } ?: emptyList()
+            override suspend fun updateCliSessionId(chatId: String, cliSessionId: String) = Unit
+            override suspend fun recordUsage(chatId: String, event: com.codegram.android.pty.AgentEvent.Usage) = Unit
+        }
+
+        val gateA = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gateB = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val startedA = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val startedB = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val stoppedChats = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        val runner = object : com.codegram.android.pty.SessionTurnRunner {
+            override suspend fun runTurn(
+                handle: com.codegram.android.pty.ActiveSessionHandle,
+                request: com.codegram.android.pty.SessionTurnRequest,
+                onEvent: suspend (com.codegram.android.pty.AgentEvent) -> Unit
+            ) {
+                onEvent(com.codegram.android.pty.AgentEvent.Token("Hello from ${handle.chatId}"))
+                if (handle.chatId == "chat-A") {
+                    startedA.complete(Unit)
+                    gateA.await()
+                } else {
+                    startedB.complete(Unit)
+                    gateB.await()
+                }
+                onEvent(com.codegram.android.pty.AgentEvent.Done("t-${handle.chatId}", ""))
+            }
+            override fun stop(chatId: String) {
+                stoppedChats += chatId
+                if (chatId == "chat-A") gateA.cancel()
+            }
+            override fun sendApproval(chatId: String, requestId: String, decision: String) = Unit
+        }
+
+        val callbacks = object : com.codegram.android.pty.SessionLifecycleCallbacks {
+            override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {
+                activeCounts += activeCount
+            }
+            override fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean) {
+                finishedList += Triple(chatId, isError, wasStopped)
+            }
+            override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) = Unit
+            override fun onToast(message: String) = Unit
+        }
+
+        val mgr = com.codegram.android.pty.SessionExecutionManager(
+            persistence = persistence,
+            turnRunner = runner,
+            callbacks = callbacks,
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default),
+            persistDebounceMs = 0L
+        )
+
+        mgr.startSession(
+            com.codegram.android.pty.SessionTurnRequest("chat-A", "Build A", AgentId.AGY, "/root/w", promptText = "A", visibleUserText = "A"),
+            isExistingConversation = false
+        )
+        mgr.startSession(
+            com.codegram.android.pty.SessionTurnRequest("chat-B", "Build B", AgentId.AGY, "/root/w", promptText = "B", visibleUserText = "B"),
+            isExistingConversation = false
+        )
+
+        startedA.await()
+        startedB.await()
+        assertEquals(setOf("chat-A", "chat-B"), mgr.runningChatIds.value)
+
+        // Detach/re-attach returns live messages for chat-A without cancelling either chat
+        val reopenedA = mgr.loadMessagesForChat("chat-A")
+        assertTrue(reopenedA.any { it.role == "user" && it.content == "A" })
+        assertTrue(reopenedA.any { it.role == "assistant" && it.content.contains("Hello from chat-A") })
+        assertTrue(mgr.isRunning("chat-A"))
+        assertTrue(mgr.isRunning("chat-B"))
+
+        // Stop ONLY chat-A; chat-B must continue running
+        mgr.stopSession("chat-A")
+        mgr.getHandle("chat-A")?.job?.join()
+        kotlinx.coroutines.delay(50)
+        assertEquals(listOf("chat-A"), stoppedChats)
+        assertFalse(mgr.isRunning("chat-A"))
+        assertTrue(mgr.isRunning("chat-B"))
+
+        // Now complete chat-B
+        gateB.complete(Unit)
+        mgr.getHandle("chat-B")?.job?.join()
+        kotlinx.coroutines.delay(50)
+        assertTrue(mgr.runningChatIds.value.isEmpty())
+        assertEquals(0, activeCounts.last())
+        assertTrue(finishedList.any { it.first == "chat-A" && it.third }) // wasStopped=true
+        assertTrue(finishedList.any { it.first == "chat-B" && !it.second && !it.third }) // clean finish
+    }
+
+    @Test
+    fun sessionExecutionManager_incrementalPersistenceAcrossReopen() = kotlinx.coroutines.runBlocking {
+        val dbMessages = java.util.concurrent.ConcurrentHashMap<String, MutableList<ChatMessage>>()
+        val midTurnCheckDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var persistedUserBeforeFinish = false
+        var persistedStreamBeforeFinish = false
+
+        val persistence = object : com.codegram.android.pty.SessionPersistence {
+            override suspend fun ensureConversation(conv: Conversation, isExisting: Boolean) {
+                dbMessages.putIfAbsent(conv.id, java.util.Collections.synchronizedList(mutableListOf()))
+            }
+            override suspend fun upsertMessage(message: ChatMessage) {
+                val list = dbMessages.getOrPut(message.conversationId) { java.util.Collections.synchronizedList(mutableListOf()) }
+                synchronized(list) {
+                    val idx = list.indexOfFirst { it.id == message.id }
+                    if (idx >= 0) list[idx] = message else list += message
+                }
+            }
+            override suspend fun listMessages(chatId: String): List<ChatMessage> =
+                dbMessages[chatId]?.let { synchronized(it) { it.toList() } } ?: emptyList()
+            override suspend fun updateCliSessionId(chatId: String, cliSessionId: String) = Unit
+            override suspend fun recordUsage(chatId: String, event: com.codegram.android.pty.AgentEvent.Usage) = Unit
+        }
+
+        val mgr = com.codegram.android.pty.SessionExecutionManager(
+            persistence = persistence,
+            turnRunner = object : com.codegram.android.pty.SessionTurnRunner {
+                override suspend fun runTurn(
+                    handle: com.codegram.android.pty.ActiveSessionHandle,
+                    request: com.codegram.android.pty.SessionTurnRequest,
+                    onEvent: suspend (com.codegram.android.pty.AgentEvent) -> Unit
+                ) {
+                    // User row must already be persisted BEFORE first event
+                    persistedUserBeforeFinish = persistence.listMessages(handle.chatId).any { it.role == "user" && it.content == "Ship feature" }
+                    onEvent(com.codegram.android.pty.AgentEvent.Token("Working on feature..."))
+                    onEvent(
+                        com.codegram.android.pty.AgentEvent.ToolEnd(
+                            callId = "tc-1",
+                            tool = "run_command",
+                            summary = "git status",
+                            status = StepStatus.DONE
+                        )
+                    )
+                    kotlinx.coroutines.delay(40)
+                    persistedStreamBeforeFinish = persistence.listMessages(handle.chatId).any {
+                        it.role == "assistant" && it.content.contains("Working on feature") && it.toolSteps.isNotEmpty()
+                    }
+                    midTurnCheckDone.complete(Unit)
+                    onEvent(com.codegram.android.pty.AgentEvent.Done("t1", "ref1"))
+                }
+                override fun stop(chatId: String) = Unit
+                override fun sendApproval(chatId: String, requestId: String, decision: String) = Unit
+            },
+            callbacks = object : com.codegram.android.pty.SessionLifecycleCallbacks {
+                override fun onActiveCountChanged(activeCount: Int, latestTitle: String) = Unit
+                override fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean) = Unit
+                override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) = Unit
+                override fun onToast(message: String) = Unit
+            },
+            persistDebounceMs = 0L
+        )
+
+        val h = mgr.startSession(
+            com.codegram.android.pty.SessionTurnRequest("c-persist", "Feature", AgentId.AGY, "/root/w", promptText = "Ship feature", visibleUserText = "Ship feature"),
+            isExistingConversation = false
+        )
+        midTurnCheckDone.await()
+        h.job?.join()
+        assertTrue(persistedUserBeforeFinish)
+        assertTrue(persistedStreamBeforeFinish)
+        val reloaded = mgr.loadMessagesForChat("c-persist")
+        assertEquals(2, reloaded.size)
+        assertEquals("ref1", reloaded.last().shadowGitRef)
+    }
+
+    @Test
+    fun chatWorkspaceAutomation_isolatedPathsAndCloudCiContext() {
+        val auto = com.codegram.android.runtime.ChatWorkspaceAutomation
+        val p1 = auto.resolveChatWorkspaceGuestPath("/root", "chat-1", "firstcompile-ai/CodeGram")
+        val p2 = auto.resolveChatWorkspaceGuestPath("/root", "chat-2", "firstcompile-ai/CodeGram")
+        assertEquals("/root/workspaces/chat-1/CodeGram", p1)
+        assertEquals("/root/workspaces/chat-2/CodeGram", p2)
+        assertNotEquals(p1, p2)
+
+        val cloneCmd = auto.buildCloneOrPullCommand(p1, "firstcompile-ai/CodeGram")
+        assertTrue(cloneCmd.contains("git clone \"https://github.com/firstcompile-ai/CodeGram.git\" \"$p1\""))
+        assertTrue(cloneCmd.contains("fetch --all --prune"))
+
+        assertFalse(auto.isSignedReleaseRequested("fix the login screen and build apk"))
+        assertTrue(auto.isSignedReleaseRequested("create a signed release apk and publish github release"))
+
+        val ctx = auto.buildCloudCiContextBlock("firstcompile-ai/CodeGram", p1, "main", wantsSignedRelease = false)
+        assertTrue(ctx.contains("firstcompile-ai/CodeGram"))
+        assertTrue(ctx.contains(p1))
+        assertTrue(ctx.contains("GitHub Actions"))
+        assertTrue(ctx.contains("ZERO heavy local Gradle"))
+    }
+
+    @Test
+    fun githubCiAutomation_apkNamingArtifactPickAndContinuousAutoFixLoop() = kotlinx.coroutines.runBlocking {
+        val ci = com.codegram.android.data.GitHubCiAutomation
+        assertEquals("CodeGram-debug-42.apk", ci.buildApkFileName("firstcompile-ai/CodeGram", "debug", 42))
+        assertEquals("My-App-release-7.apk", ci.buildApkFileName("user/My-App.git", "release", 7))
+        assertEquals("Download/CodeGram", ci.buildDownloadsRelativePath())
+        assertEquals("Downloads/CodeGram/CodeGram-debug-42.apk", ci.buildDownloadsDisplayPath("CodeGram-debug-42.apk"))
+        assertEquals("14.3 MB", ci.formatFileSize(14_994_637L))
+
+        val artifacts = listOf(
+            com.codegram.android.data.CiArtifact(1L, "old-debug-apk", 100L, "https://x/1", expired = true),
+            com.codegram.android.data.CiArtifact(2L, "app-debug-apk", 200L, "https://x/2", expired = false),
+            com.codegram.android.data.CiArtifact(3L, "app-release-apk", 300L, "https://x/3", expired = false)
+        )
+        assertEquals(2L, ci.pickBestApkArtifact(artifacts, wantsRelease = false)?.id)
+        assertEquals(3L, ci.pickBestApkArtifact(artifacts, wantsRelease = true)?.id)
+
+        // Simulate Failure #1 -> auto-fix #1 -> Failure #2 -> auto-fix #2 -> GREEN #3 (downloads APK)
+        val runsQueue = ArrayDeque(
+            listOf(
+                com.codegram.android.data.WorkflowRunDetail(101, 1, "CI", "completed", "failure", "sha1", "main", "https://gh/1"),
+                com.codegram.android.data.WorkflowRunDetail(102, 2, "CI", "completed", "failure", "sha2", "main", "https://gh/2"),
+                com.codegram.android.data.WorkflowRunDetail(103, 3, "CI", "completed", "success", "sha3", "main", "https://gh/3")
+            )
+        )
+        var downloadedCount = 0
+        val fakeClient = object : com.codegram.android.data.CiAutomationClient {
+            override suspend fun fetchLatestRun(repoSlug: String, branch: String, afterSha: String) =
+                runsQueue.removeFirstOrNull()
+            override suspend fun fetchFailedLog(repoSlug: String, runId: Long) =
+                "e: compiler error in run $runId"
+            override suspend fun downloadApk(repoSlug: String, run: com.codegram.android.data.WorkflowRunDetail, wantsRelease: Boolean): Result<com.codegram.android.data.DownloadedApkResult> {
+                downloadedCount += 1
+                val name = ci.buildApkFileName(repoSlug, "debug", run.runNumber)
+                return Result.success(
+                    com.codegram.android.data.DownloadedApkResult(
+                        displayName = name,
+                        relativePath = ci.buildDownloadsDisplayPath(name),
+                        sizeBytes = 15_000_000L,
+                        sourceUrl = run.htmlUrl,
+                        runNumber = run.runNumber,
+                        buildType = "debug"
+                    )
+                )
+            }
+        }
+        val fixPrompts = mutableListOf<String>()
+        val outcome = ci.runContinuousCiAutoFixLoop(
+            repoSlug = "firstcompile-ai/CodeGram",
+            branch = "main",
+            initialSha = "sha1",
+            wantsRelease = false,
+            client = fakeClient,
+            pollIntervalMs = 1L,
+            onStatus = {},
+            runFixTurn = { prompt, attempt ->
+                fixPrompts += prompt
+                "sha${attempt + 1}"
+            },
+            isStopped = { false }
+        )
+        assertTrue(outcome is com.codegram.android.data.CiLoopOutcome.Green)
+        val green = outcome as com.codegram.android.data.CiLoopOutcome.Green
+        assertEquals(3, green.attempts)
+        assertEquals(1, downloadedCount)
+        assertEquals("Downloads/CodeGram/CodeGram-debug-3.apk", green.downloadedApk?.relativePath)
+        assertEquals(2, fixPrompts.size)
+        assertTrue(fixPrompts[0].contains("compiler error in run 101"))
+
+        // Verify Stop immediately exits the loop
+        val stoppedOutcome = ci.runContinuousCiAutoFixLoop(
+            repoSlug = "firstcompile-ai/CodeGram",
+            branch = "main",
+            initialSha = "sha1",
+            wantsRelease = false,
+            client = fakeClient,
+            pollIntervalMs = 1L,
+            onStatus = {},
+            runFixTurn = { _, _ -> null },
+            isStopped = { true }
+        )
+        assertTrue(stoppedOutcome is com.codegram.android.data.CiLoopOutcome.Stopped)
     }
 
     private fun resolveSource(relJavaPath: String): File {
