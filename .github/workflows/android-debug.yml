@@ -64,13 +64,41 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Build and run unit tests
+      - name: Decode permanent release keystore
+        env:
+          CODEGRAM_KEYSTORE_BASE64: ${{ secrets.CODEGRAM_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$CODEGRAM_KEYSTORE_BASE64" ]; then
+            echo "$CODEGRAM_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/codegram-release.jks"
+            test -s "$RUNNER_TEMP/codegram-release.jks"
+            echo "Permanent keystore decoded for unified debug signing."
+          else
+            echo "ERROR: CODEGRAM_KEYSTORE_BASE64 secret missing!" >&2
+            exit 1
+          fi
+
+      - name: Build and run unit tests (permanently signed)
+        env:
+          CODEGRAM_KEYSTORE_PATH: ${{ runner.temp }}/codegram-release.jks
+          CODEGRAM_KEYSTORE_PASSWORD: ${{ secrets.CODEGRAM_KEYSTORE_PASSWORD }}
+          CODEGRAM_KEY_ALIAS: ${{ secrets.CODEGRAM_KEY_ALIAS }}
+          CODEGRAM_KEY_PASSWORD: ${{ secrets.CODEGRAM_KEY_PASSWORD }}
         run: ./gradlew testDebugUnitTest assembleDebug --build-cache --parallel -x lintDebug
 
-      - name: Verify PRoot native libraries packaged in APK
+      - name: Verify permanent SHA-256 certificate & PRoot native libs in debug APK
         run: |
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
+          EXPECTED_SHA="37230084ca3b829d9c681b0ce689bea62a2f19e7b7d033ed4310de779ef4388c"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          CERT_OUT="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+          echo "$CERT_OUT"
+          ACTUAL_SHA="$(echo "$CERT_OUT" | grep -i "SHA-256 digest" | head -n 1 | awk '{print tolower($NF)}' | tr -d ':')"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: Debug APK certificate mismatch! Expected $EXPECTED_SHA got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          echo "PASS: Debug APK signed with permanent SHA-256 certificate."
           echo "=== APK arm64-v8a native libraries ==="
           unzip -l "$APK_PATH" | grep "lib/arm64-v8a/"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libproot.so"
@@ -78,6 +106,10 @@ jobs:
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libtalloc.so"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libandroid-shmem.so"
           ls -lh "$APK_PATH"
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/codegram-release.jks"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4

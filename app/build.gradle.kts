@@ -25,8 +25,8 @@ android {
         applicationId = "com.codegram.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -36,7 +36,9 @@ android {
     }
 
     signingConfigs {
+        val defaultLocalKs = file("/storage/emulated/0/CodeGram/keystore/codegram-release.jks")
         val ksPath = signingProp("CODEGRAM_KEYSTORE_PATH", "storeFile")
+            ?: if (defaultLocalKs.isFile && localKeystoreProps.containsKey("storePassword")) defaultLocalKs.absolutePath else null
         val ksPass = signingProp("CODEGRAM_KEYSTORE_PASSWORD", "storePassword")
         val kAlias = signingProp("CODEGRAM_KEY_ALIAS", "keyAlias")
         val kPass = signingProp("CODEGRAM_KEY_PASSWORD", "keyPassword")
@@ -61,6 +63,9 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // Sign debug with the exact same permanent certificate whenever keystore is provided
+            // so debug <-> release upgrades NEVER trigger package conflict / signature mismatch.
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 

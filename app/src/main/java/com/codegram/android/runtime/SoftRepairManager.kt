@@ -15,15 +15,6 @@ data class RepairReport(
  */
 class SoftRepairManager(private val launcher: PRootLauncher) {
 
-    private val aptFlags =
-        "-o APT::Sandbox::User=root " +
-            "-o Acquire::Retries=3 " +
-            "-o Acquire::http::Timeout=25 " +
-            "-o Acquire::https::Timeout=25 " +
-            "-o Dpkg::Options::=\"--force-confdef\" " +
-            "-o Dpkg::Options::=\"--force-confold\" " +
-            "-o Dpkg::Options::=\"--force-unsafe-io\""
-
     suspend fun repair(): RepairReport = withContext(Dispatchers.IO) {
         val actions = mutableListOf<String>()
 
@@ -56,14 +47,14 @@ class SoftRepairManager(private val launcher: PRootLauncher) {
         }
 
         val (checkCode, checkOut) = launcher.runGuestCommand(
-            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && command -v node >/dev/null && command -v npm >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && command -v rg >/dev/null && command -v curl >/dev/null && command -v jq >/dev/null && echo OK || echo MISSING",
+            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && command -v node >/dev/null && command -v npm >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && command -v rg >/dev/null && command -v curl >/dev/null && command -v jq >/dev/null && command -v ssh >/dev/null && echo OK || echo MISSING",
             inactivityTimeoutMs = 30_000L
         )
         if (checkCode != 0 || checkOut.contains("MISSING")) {
             launcher.ensureResolvConf(forceWrite = true)
             launcher.removeStaleAptLocks()
             BaseLinuxInstaller.writeDpkgNoDocConfig(launcher.rootfsDir)
-            val repairCmd = BaseLinuxInstaller.buildStage3AptCommand(BaseLinuxInstaller.ESSENTIAL_PACKAGES)
+            val repairCmd = BaseLinuxInstaller.buildStage3AptCommand()
             val (fixCode, fixOut) = launcher.runGuestCommand(
                 shellCommand = repairCmd,
                 inactivityTimeoutMs = BaseLinuxInstaller.STAGE3_APT_TIMEOUT_MS,

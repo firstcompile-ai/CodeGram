@@ -779,19 +779,40 @@ class CodeGramUnitTest {
         assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("-o APT::Status-Fd=1"))
         assertTrue(BaseLinuxInstaller.FAST_APT_FLAGS.contains("--force-unsafe-io"))
 
-        // python3-pip excluded from Stage 3 mandatory packages
+        // python3-pip excluded & split into 2 lean idempotent batches
         assertFalse(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("python3-pip"))
-        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("python3"))
-        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("git"))
-        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("ripgrep"))
-        assertTrue(BaseLinuxInstaller.ESSENTIAL_PACKAGES.contains("curl"))
+        assertTrue(BaseLinuxInstaller.BATCH_1_PACKAGES.contains("ca-certificates"))
+        assertTrue(BaseLinuxInstaller.BATCH_1_PACKAGES.contains("git"))
+        assertTrue(BaseLinuxInstaller.BATCH_1_PACKAGES.contains("curl"))
+        assertTrue(BaseLinuxInstaller.BATCH_2_PACKAGES.contains("python3"))
+        assertTrue(BaseLinuxInstaller.BATCH_2_PACKAGES.contains("ripgrep"))
+        assertTrue(BaseLinuxInstaller.BATCH_2_PACKAGES.contains("jq"))
+        assertTrue(BaseLinuxInstaller.BATCH_2_PACKAGES.contains("openssh-client"))
 
-        // Pre-heal stale locks + dpkg --configure -a before apt-get
+        // Pre-heal stale locks + dpkg --configure -a + 2 apt-get install batches
         val cmd = BaseLinuxInstaller.buildStage3AptCommand()
         assertTrue(cmd.contains("rm -f /var/lib/dpkg/lock*"))
         assertTrue(cmd.contains("dpkg --configure -a --force-confdef --force-confold --force-unsafe-io"))
         assertTrue(cmd.contains("stdbuf -oL -eL"))
+        assertTrue(cmd.contains(BaseLinuxInstaller.BATCH_1_PACKAGES))
+        assertTrue(cmd.contains(BaseLinuxInstaller.BATCH_2_PACKAGES))
         assertFalse(cmd.contains("python3-pip"))
+
+        // Stage 4 verifies all 8 core developer binaries
+        val installerSrc = resolveSource("com/codegram/android/runtime/BaseLinuxInstaller.kt").readText()
+        listOf("node -v", "npm -v", "git --version", "python3 --version", "rg --version", "jq --version", "curl --version", "ssh -V").forEach { check ->
+            assertTrue("Stage 4 must verify $check", installerSrc.contains(check))
+        }
+
+        // Permanent signing unification across debug & release in build.gradle.kts & CI workflows
+        val gradleFile = File("build.gradle.kts").takeIf { it.exists() } ?: File("app/build.gradle.kts")
+        val gradleSrc = gradleFile.readText()
+        assertTrue("debug must reuse release signingConfig", gradleSrc.contains("signingConfigs.findByName(\"release\")"))
+        assertTrue("PRoot link2symlink & PROOT_NO_SECCOMP must be set", resolveSource("com/codegram/android/runtime/PRootLauncher.kt").readText().contains("--link2symlink"))
+        val debugWf = (File("../.github/workflows/android-debug.yml").takeIf { it.exists() } ?: File(".github/workflows/android-debug.yml")).readText()
+        val releaseWf = (File("../.github/workflows/release.yml").takeIf { it.exists() } ?: File(".github/workflows/release.yml")).readText()
+        assertTrue(debugWf.contains("CODEGRAM_KEYSTORE_BASE64") && debugWf.contains("apksigner"))
+        assertTrue(releaseWf.contains("EXPECTED_SHA") && releaseWf.contains("apksigner"))
 
         // 300s (5-minute) activity-aware watchdog
         assertEquals(300_000L, BaseLinuxInstaller.STAGE3_APT_TIMEOUT_MS)

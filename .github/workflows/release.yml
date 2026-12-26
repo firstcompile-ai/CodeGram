@@ -89,8 +89,16 @@ jobs:
         run: |
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           test -f "$APK_PATH"
+          EXPECTED_SHA="37230084ca3b829d9c681b0ce689bea62a2f19e7b7d033ed4310de779ef4388c"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
-          "$APKSIGNER" verify --print-certs "$APK_PATH"
+          CERT_OUT="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+          echo "$CERT_OUT"
+          ACTUAL_SHA="$(echo "$CERT_OUT" | grep -i "SHA-256 digest" | head -n 1 | awk '{print tolower($NF)}' | tr -d ':')"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: Release APK certificate mismatch! Expected $EXPECTED_SHA got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          echo "PASS: Release APK signed with permanent SHA-256 certificate."
           unzip -l "$APK_PATH" | grep "lib/arm64-v8a/"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libproot.so"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libproot_loader.so"

@@ -37,8 +37,10 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         const val STAGE3_APT_TIMEOUT_MS = 300_000L // 5 min activity-aware idle timeout
 
         // Excludes bloated python3-pip wheel/bytecode compilation that stalls under PRoot ptrace.
-        const val ESSENTIAL_PACKAGES =
-            "ca-certificates curl git python3 xz-utils tar gzip unzip ripgrep jq openssh-client procps findutils"
+        // Split into 2 lean, idempotent batches so every required tool installs reliably.
+        const val BATCH_1_PACKAGES = "ca-certificates curl git xz-utils tar gzip unzip"
+        const val BATCH_2_PACKAGES = "python3 ripgrep jq openssh-client procps findutils"
+        const val ESSENTIAL_PACKAGES = "$BATCH_1_PACKAGES $BATCH_2_PACKAGES"
 
         const val FAST_APT_FLAGS =
             "-o APT::Sandbox::User=root " +
@@ -59,19 +61,23 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                 "-o Dpkg::Options::=\"--force-unsafe-io\""
 
         /**
-         * Builds the hang-proof Stage 3 shell command:
+         * Builds the hang-proof 2-batch Stage 3 shell command:
          *   1. Cleans stale dpkg/apt locks
          *   2. Self-heals interrupted dpkg via dpkg --configure -a
-         *   3. Runs unbuffered apt-get update & install with ForceIPv4 + Status-Fd=1
+         *   3. Runs unbuffered apt-get update & 2 lean install batches with ForceIPv4 + Status-Fd=1
          *   4. Cleans apt caches afterwards
          */
-        fun buildStage3AptCommand(packages: String = ESSENTIAL_PACKAGES): String {
+        fun buildStage3AptCommand(
+            batch1: String = BATCH_1_PACKAGES,
+            batch2: String = BATCH_2_PACKAGES
+        ): String {
             val envPrefix = "DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=a LANG=C.UTF-8"
             return "rm -f /var/lib/dpkg/lock* /var/lib/apt/lists/lock /var/cache/apt/archives/lock && " +
                 "$envPrefix dpkg --configure -a --force-confdef --force-confold --force-unsafe-io && " +
                 "STDBUF=''; command -v stdbuf >/dev/null 2>&1 && STDBUF='stdbuf -oL -eL'; " +
                 "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS update -qq && " +
-                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $packages && " +
+                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $batch1 && " +
+                "\$STDBUF $envPrefix apt-get $FAST_APT_FLAGS install -y --no-install-recommends $batch2 && " +
                 "apt-get clean && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /tmp/*"
         }
 
@@ -475,7 +481,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
         launcher.ensureResolvConf(forceWrite = true)
         launcher.removeStaleAptLocks()
         writeDpkgNoDocConfig(launcher.rootfsDir)
-        val batchedAptCmd = buildStage3AptCommand(ESSENTIAL_PACKAGES)
+        val batchedAptCmd = buildStage3AptCommand()
 
         var lastLineEmitMs = 0L
         var stepLines = 0
@@ -560,7 +566,7 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
             )
         )
         val (verifyCode, verifyOut) = launcher.runGuestCommand(
-            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && node -v && npm -v && python3 --version && git --version && rg --version | head -n 1 && curl --version | head -n 1",
+            shellCommand = "export PATH=\"/usr/local/bin:\$PATH\" && node -v && npm -v && git --version && python3 --version && rg --version | head -n 1 && jq --version && curl --version | head -n 1 && ssh -V 2>&1 | head -n 1",
             inactivityTimeoutMs = 30_000L
         )
         if (verifyCode != 0) {
@@ -772,18 +778,5 @@ class BaseLinuxInstaller(private val launcher: PRootLauncher) {
                     ?.substringBefore(' ')
             }
         }.getOrNull()
-    }
-
-    private fun summarizeAptLine(line: String): String? {
-        val t = line.trim()
-        return when {
-            t.startsWith("Unpacking ") -> t.substringBefore(" (").take(46)
-            t.startsWith("Setting up ") -> t.substringBefore(" (").take(46)
-            t.startsWith("Preparing to unpack ") -> "Preparing " + t.substringAfterLast('/').substringBefore('_').take(32)
-            t.startsWith("Get:") -> "Fetching " + t.substringAfter("http").substringAfter('/').substringAfter('/').take(32)
-            t.startsWith("Fetched ") -> t.take(46)
-            t.startsWith("Reading package lists") -> "Reading package lists"
-            else -> null
-        }
     }
 }
