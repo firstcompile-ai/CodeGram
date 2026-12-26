@@ -183,8 +183,9 @@ fun ChatScreen(
     onDismissToast: () -> Unit,
     onSelectAgent: (AgentId) -> Unit = {},
     liveContextPercent: Int = 0,
-    approvalPolicy: ApprovalPolicy = ApprovalPolicy.ASK,
+    approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     onToggleApprovalPolicy: () -> Unit = {},
+    onSelectApprovalPolicy: (ApprovalPolicy) -> Unit = { _ -> onToggleApprovalPolicy() },
     workspaceSwitcherSlot: @Composable () -> Unit = {},
     contextualWorkspaceSlot: @Composable () -> Unit = {},
     builtApkSlot: @Composable () -> Unit = {},
@@ -737,13 +738,15 @@ fun ChatScreen(
                                 }
                             }
 
-                            // Sleek Permissions Shield SVG icon directly left of Mic
-                            val isTurboMode = approvalPolicy == ApprovalPolicy.AUTO
-                            val shieldTint = if (isTurboMode) Color(0xFFF59E0B) else c.textMuted
-                            val shieldIcon = if (isTurboMode) {
-                                R.drawable.ic_permission_shield_turbo
-                            } else {
-                                R.drawable.ic_permission_shield
+                            // Sleek 3-tier Permissions Shield SVG icon directly left of Mic
+                            val shieldTint = when (approvalPolicy) {
+                                ApprovalPolicy.ASK -> Color(0xFF94A3B8) // Cool silver/slate
+                                ApprovalPolicy.AUTO_EDIT -> c.accent // Midnight Sapphire
+                                ApprovalPolicy.AUTO -> Color(0xFFF59E0B) // Warm amber/gold
+                            }
+                            val shieldIcon = when (approvalPolicy) {
+                                ApprovalPolicy.AUTO -> R.drawable.ic_permission_shield_turbo
+                                else -> R.drawable.ic_permission_shield
                             }
                             Box {
                                 Box(
@@ -759,7 +762,7 @@ fun ChatScreen(
                                 ) {
                                     CodeGramSvgIcon(
                                         resId = shieldIcon,
-                                        contentDescription = if (isTurboMode) "Permissions: Full Access" else "Permissions: Request review",
+                                        contentDescription = "Permissions: ${approvalPolicy.label}",
                                         size = 20.dp,
                                         tint = shieldTint
                                     )
@@ -769,56 +772,49 @@ fun ChatScreen(
                                     onDismissRequest = { showPermissionsMenu = false },
                                     containerColor = if (c.isDark) Color(0xFF141925) else c.card
                                 ) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                CodeGramSvgIcon(
-                                                    resId = R.drawable.ic_permission_shield,
-                                                    contentDescription = null,
-                                                    size = 16.dp,
-                                                    tint = if (!isTurboMode) c.accent else c.textMuted
-                                                )
-                                                Text(
-                                                    text = "Request review",
-                                                    color = if (!isTurboMode) c.accent else c.textPrimary,
-                                                    fontSize = 13.5.sp,
-                                                    fontWeight = if (!isTurboMode) FontWeight.SemiBold else FontWeight.Normal
-                                                )
-                                            }
-                                        },
-                                        onClick = {
-                                            showPermissionsMenu = false
-                                            if (isTurboMode) onToggleApprovalPolicy()
+                                    ApprovalPolicy.entries.forEach { mode ->
+                                        val selected = mode == approvalPolicy
+                                        val modeTint = when (mode) {
+                                            ApprovalPolicy.ASK -> Color(0xFF94A3B8)
+                                            ApprovalPolicy.AUTO_EDIT -> c.accent
+                                            ApprovalPolicy.AUTO -> Color(0xFFF59E0B)
                                         }
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                CodeGramSvgIcon(
-                                                    resId = R.drawable.ic_permission_shield_turbo,
-                                                    contentDescription = null,
-                                                    size = 16.dp,
-                                                    tint = if (isTurboMode) Color(0xFFF59E0B) else c.textMuted
-                                                )
-                                                Text(
-                                                    text = "Full Access",
-                                                    color = if (isTurboMode) Color(0xFFF59E0B) else c.textPrimary,
-                                                    fontSize = 13.5.sp,
-                                                    fontWeight = if (isTurboMode) FontWeight.SemiBold else FontWeight.Normal
-                                                )
-                                            }
-                                        },
-                                        onClick = {
-                                            showPermissionsMenu = false
-                                            if (!isTurboMode) onToggleApprovalPolicy()
+                                        val modeIcon = if (mode == ApprovalPolicy.AUTO) {
+                                            R.drawable.ic_permission_shield_turbo
+                                        } else {
+                                            R.drawable.ic_permission_shield
                                         }
-                                    )
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    CodeGramSvgIcon(
+                                                        resId = modeIcon,
+                                                        contentDescription = null,
+                                                        size = 16.dp,
+                                                        tint = if (selected) modeTint else c.textMuted
+                                                    )
+                                                    Text(
+                                                        text = mode.label,
+                                                        color = if (selected) modeTint else c.textPrimary,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    if (selected) {
+                                                        CodeGramSvgIcon(R.drawable.ic_check, null, size = 14.dp, tint = modeTint)
+                                                    }
+                                                }
+                                            },
+                                            onClick = {
+                                                showPermissionsMenu = false
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onSelectApprovalPolicy(mode)
+                                            }
+                                        )
+                                    }
                                 }
                             }
 

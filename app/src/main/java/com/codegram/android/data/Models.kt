@@ -21,7 +21,8 @@ enum class AuthStatus(val value: String) {
 }
 
 enum class ApprovalPolicy(val value: String, val label: String, val description: String) {
-    ASK("ask", "Request review", "Ask confirmation before risky shell commands or destructive writes."),
+    ASK("ask", "Ask", "Auto-approve safe reads; ask before edits, deletes, and shell commands."),
+    AUTO_EDIT("auto_edit", "Auto Edit", "Auto-approve edits and routine dev/build commands; ask before sensitive actions."),
     AUTO("full_access", "Full Access", "100% autonomous — zero permission approval cards, full tool & build access.");
 
     val isFullAccess: Boolean get() = this == AUTO
@@ -29,7 +30,90 @@ enum class ApprovalPolicy(val value: String, val label: String, val description:
     companion object {
         fun fromValue(v: String): ApprovalPolicy = when (v.lowercase().trim()) {
             "full_access", "auto", "turbo", "yolo" -> AUTO
+            "auto_edit", "auto-edit", "autoedit", "balanced" -> AUTO_EDIT
             else -> ASK
+        }
+    }
+}
+
+enum class PermissionDecision { ALLOW, ASK }
+
+/**
+ * Pure JUnit-testable 3-tier permission classifier mirroring agy_acp_client.py exactly.
+ */
+object PermissionPolicyClassifier {
+    private val READ_TOOLS = setOf("read_file", "view_file", "list_dir", "grep_search", "find_by_name")
+    private val EDIT_TOOLS = setOf("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit")
+    private val DELETE_RE = Regex("(delete_file|remove_file|unlink|rmdir|\\brm\\s+(-[rRfF]+\\s+)?)", RegexOption.IGNORE_CASE)
+    private val DESTRUCTIVE_GIT_RE = Regex("git\\s+(push\\s+(--force|-f)|reset\\s+--hard|clean\\s+-[a-zA-Z]*f)", RegexOption.IGNORE_CASE)
+    private val SENSITIVE_PATH_RE = Regex("(\\.env\\b|\\.jks\\b|\\.keystore\\b|keystore\\.properties|/root/\\.agy|/root/\\.gemini|/etc/)", RegexOption.IGNORE_CASE)
+    private val PIPE_SH_RE = Regex("(curl|wget)[^\\n|]*\\|\\s*(sh|bash|zsh)", RegexOption.IGNORE_CASE)
+    private val ROUTINE_CMD_RE = Regex(
+        "^\\s*(ls|cat|head|tail|pwd|echo|rg|grep|find|git\\s+(status|diff|log|branch)|python3\\b|node\\b|npm\\s+(test|run\\s+build|run\\s+lint)|\\./gradlew\\b|pytest\\b|javac\\b|ktlint\\b|cd\\s+)",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isSensitiveAction(toolName: String, targetOrCommand: String): Boolean {
+        val name = toolName.lowercase().trim()
+        val txt = targetOrCommand.trim()
+        return DELETE_RE.containsMatchIn(name) ||
+            DELETE_RE.containsMatchIn(txt) ||
+            DESTRUCTIVE_GIT_RE.containsMatchIn(txt) ||
+            SENSITIVE_PATH_RE.containsMatchIn(txt) ||
+            PIPE_SH_RE.containsMatchIn(txt) ||
+            txt.contains("chmod 777", ignoreCase = true) ||
+            txt.contains("mkfs", ignoreCase = true) ||
+            txt.contains("sudo rm", ignoreCase = true)
+    }
+
+    fun isRoutineDevCommand(command: String): Boolean {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return false
+        if (isSensitiveAction("run_command", trimmed)) return false
+        // Support chained commands only if every segment is routine (no hidden destructive segment)
+        val segments = trimmed.split(Regex("\\s*&&\\s*|\\s*;\\s*")).map { it.trim() }.filter { it.isNotEmpty() }
+        return segments.isNotEmpty() && segments.all { seg ->
+            ROUTINE_CMD_RE.containsMatchIn(seg) || seg.contains("py_compile")
+        }
+    }
+
+    fun classifyTitle(toolName: String, commandOrPath: String): Pair<String, Boolean> {
+        val sensitive = isSensitiveAction(toolName, commandOrPath)
+        val name = toolName.lowercase()
+        val title = when {
+            DELETE_RE.containsMatchIn(name) || DELETE_RE.containsMatchIn(commandOrPath) -> "Delete file"
+            sensitive -> "Sensitive action"
+            name in EDIT_TOOLS -> "Edit file"
+            name in listOf("run_command", "run_shell_command", "bash", "shell", "execute") -> "Run command"
+            name in READ_TOOLS -> "Read file"
+            else -> if (toolName.isNotBlank()) "Allow $toolName" else "Review action"
+        }
+        return title to sensitive
+    }
+
+    fun decide(
+        policy: ApprovalPolicy,
+        toolName: String,
+        kind: String,
+        targetOrCommand: String
+    ): PermissionDecision {
+        if (policy == ApprovalPolicy.AUTO) return PermissionDecision.ALLOW
+        val name = toolName.lowercase().trim()
+        val k = kind.lowercase().trim()
+        val isRead = k in listOf("read", "search") || name in READ_TOOLS
+        val isEdit = k in listOf("edit", "write") || name in EDIT_TOOLS
+        val isCmd = k == "execute" || name in listOf("run_command", "run_shell_command", "bash", "shell", "execute")
+
+        if (isSensitiveAction(name, targetOrCommand)) return PermissionDecision.ASK
+
+        return when (policy) {
+            ApprovalPolicy.ASK -> if (isRead) PermissionDecision.ALLOW else PermissionDecision.ASK
+            ApprovalPolicy.AUTO_EDIT -> when {
+                isRead || isEdit -> PermissionDecision.ALLOW
+                isCmd && isRoutineDevCommand(targetOrCommand) -> PermissionDecision.ALLOW
+                else -> PermissionDecision.ASK
+            }
+            ApprovalPolicy.AUTO -> PermissionDecision.ALLOW
         }
     }
 }

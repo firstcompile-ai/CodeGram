@@ -44,7 +44,7 @@ class SettingsStore(context: Context) {
 
     var approvalPolicy: ApprovalPolicy
         get() = ApprovalPolicy.fromValue(
-            prefs.getString(KEY_APPROVAL_POLICY, ApprovalPolicy.ASK.value) ?: ApprovalPolicy.ASK.value
+            prefs.getString(KEY_APPROVAL_POLICY, ApprovalPolicy.AUTO_EDIT.value) ?: ApprovalPolicy.AUTO_EDIT.value
         )
         set(value) = prefs.edit().putString(KEY_APPROVAL_POLICY, value.value).apply()
 

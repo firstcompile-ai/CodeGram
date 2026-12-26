@@ -213,7 +213,17 @@ fun PermissionsScreen(
                     Column {
                         ApprovalPolicy.entries.forEachIndexed { idx, opt ->
                             val selected = opt == policy
-                            val iconRes = if (opt == ApprovalPolicy.ASK) R.drawable.ic_lock else R.drawable.ic_shield
+                            val iconRes = when (opt) {
+                                ApprovalPolicy.ASK -> R.drawable.ic_lock
+                                ApprovalPolicy.AUTO_EDIT -> R.drawable.ic_permission_shield
+                                ApprovalPolicy.AUTO -> R.drawable.ic_permission_shield_turbo
+                            }
+                            val tintColor = when {
+                                !selected -> c.textMuted
+                                opt == ApprovalPolicy.AUTO -> androidx.compose.ui.graphics.Color(0xFFF59E0B)
+                                opt == ApprovalPolicy.ASK -> androidx.compose.ui.graphics.Color(0xFF94A3B8)
+                                else -> c.accent
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -225,7 +235,7 @@ fun PermissionsScreen(
                                     resId = iconRes,
                                     contentDescription = null,
                                     size = 19.dp,
-                                    tint = if (selected) c.accent else c.textMuted
+                                    tint = tintColor
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {

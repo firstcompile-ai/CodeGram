@@ -696,9 +696,14 @@ class MainActivity : FragmentActivity() {
                                 liveContextPercent = state.liveContextPercent,
                                 approvalPolicy = state.approvalPolicy,
                                 onToggleApprovalPolicy = {
-                                    val next = if (state.approvalPolicy == ApprovalPolicy.ASK) ApprovalPolicy.AUTO else ApprovalPolicy.ASK
+                                    val modes = ApprovalPolicy.entries
+                                    val next = modes[(modes.indexOf(state.approvalPolicy) + 1) % modes.size]
                                     viewModel.setApprovalPolicy(next)
                                     viewModel.showToast("Mode: ${next.label}")
+                                },
+                                onSelectApprovalPolicy = { policy ->
+                                    viewModel.setApprovalPolicy(policy)
+                                    viewModel.showToast("Mode: ${policy.label}")
                                 },
                                 workspaceSwitcherSlot = {
                                     androidx.compose.animation.AnimatedVisibility(
@@ -738,11 +743,17 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 pendingApprovalSlot = {
-                                    state.pendingApproval?.let { req ->
-                                        InlinePermissionCard(
-                                            request = req,
-                                            onSelectOption = { optId -> viewModel.respondToApproval(optId) }
-                                        )
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = state.pendingApproval != null,
+                                        enter = androidx.compose.animation.slideInVertically(initialOffsetY = { it / 2 }) + androidx.compose.animation.fadeIn(),
+                                        exit = androidx.compose.animation.fadeOut()
+                                    ) {
+                                        state.pendingApproval?.let { req ->
+                                            InlinePermissionCard(
+                                                request = req,
+                                                onSelectOption = { optId -> viewModel.respondToApproval(optId) }
+                                            )
+                                        }
                                     }
                                 }
                             )

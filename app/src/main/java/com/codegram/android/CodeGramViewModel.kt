@@ -86,7 +86,7 @@ data class MainUiState(
     val installedAgents: List<InstalledAgent> = emptyList(),
     val activeAgentId: AgentId = AgentId.AGY,
     val agentInstalls: Map<AgentId, AgentInstallProgress> = emptyMap(),
-    val approvalPolicy: ApprovalPolicy = ApprovalPolicy.ASK,
+    val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     val approvalRules: List<ApprovalRule> = emptyList(),
     val workspacePath: String = "/root/workspace",
     val conversations: List<Conversation> = emptyList(),

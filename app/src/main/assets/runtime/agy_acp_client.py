@@ -90,7 +90,37 @@ def copy_generated_image_file(src_path: str, alt: str = "") -> tuple[str, str] |
         return None
 
 
-DELETE_TOOL_RE = re.compile(r"(delete|remove|unlink|rmdir|rm_file)", re.IGNORECASE)
+DELETE_TOOL_RE = re.compile(r"(delete|remove|unlink|rmdir|rm_file|\brm\s+(-[rRfF]+\s+)?)", re.IGNORECASE)
+DESTRUCTIVE_GIT_RE = re.compile(r"git\s+(push\s+(--force|-f)|reset\s+--hard|clean\s+-[a-zA-Z]*f)", re.IGNORECASE)
+SENSITIVE_PATH_RE = re.compile(r"(\.env\b|\.jks\b|\.keystore\b|keystore\.properties|/root/\.agy|/root/\.gemini|/etc/)", re.IGNORECASE)
+PIPE_SH_RE = re.compile(r"(curl|wget)[^\n|]*\|\s*(sh|bash|zsh)", re.IGNORECASE)
+ROUTINE_CMD_RE = re.compile(
+    r"^\s*(ls|cat|head|tail|pwd|echo|rg|grep|find|git\s+(status|diff|log|branch)|python3\b|node\b|npm\s+(test|run\s+build|run\s+lint)|\./gradlew\b|pytest\b|javac\b|ktlint\b|cd\s+)",
+    re.IGNORECASE,
+)
+
+
+def is_sensitive_action(tool_name: str, target_or_cmd: str) -> bool:
+    name = str(tool_name or "").lower().strip()
+    txt = str(target_or_cmd or "").strip()
+    return bool(
+        DELETE_TOOL_RE.search(name)
+        or DELETE_TOOL_RE.search(txt)
+        or DESTRUCTIVE_GIT_RE.search(txt)
+        or SENSITIVE_PATH_RE.search(txt)
+        or PIPE_SH_RE.search(txt)
+        or "chmod 777" in txt.lower()
+        or "mkfs" in txt.lower()
+        or "sudo rm" in txt.lower()
+    )
+
+
+def is_routine_dev_command(cmd: str) -> bool:
+    trimmed = str(cmd or "").strip()
+    if not trimmed or is_sensitive_action("run_command", trimmed):
+        return False
+    segments = [s.strip() for s in re.split(r"\s*&&\s*|\s*;\s*", trimmed) if s.strip()]
+    return bool(segments) and all(ROUTINE_CMD_RE.search(s) or "py_compile" in s for s in segments)
 SAFE_EDIT_TOOLS = frozenset({
     "write_file",
     "write_to_file",
@@ -320,34 +350,46 @@ def decide_permission_policy(
     workspace: str,
     approval_policy: str,
 ) -> tuple[str, str | None]:
-    """Returns ('auto_allow' | 'ask', option_id_if_auto)."""
-    if str(approval_policy or "").lower().strip() in FULL_ACCESS_MODES:
+    """Returns ('auto_allow' | 'ask', option_id_if_auto) for Ask / Auto Edit / Full Access."""
+    policy = str(approval_policy or "ask").lower().strip()
+    if policy in FULL_ACCESS_MODES:
         allow_id = pick_option_id(options, want_allow=True)
         return ("auto_allow", allow_id) if allow_id else ("auto_allow", "allow_once")
 
-    # ASK (Request review) mode:
-    # Auto-allow ONLY non-destructive reads/edits strictly inside active workspace (realpaths + symlinks).
-    # Always ASK for commands, deletes, and anything outside workspace.
     kind = str(tool_call.get("kind", "")).lower()
     name = str(tool_call.get("name", "")).lower()
     args = tool_call.get("args") or tool_call.get("rawInput") or {}
+    preview = format_permission_preview(tool_call, workspace)
 
-    if kind == "execute" or name in ("run_command", "command_status", "send_command_input", "bash", "shell"):
-        return ("ask", None)
-    if DELETE_TOOL_RE.search(name) or kind == "delete":
-        return ("ask", None)
-
-    is_safe_op = kind in ("edit", "read", "search") or name in SAFE_EDIT_TOOLS or name in SAFE_READ_TOOLS
-    if not is_safe_op:
+    # Sensitive/destructive actions always prompt in Ask and Auto Edit
+    if is_sensitive_action(name, preview) or kind == "delete":
         return ("ask", None)
 
-    paths = _extract_paths(args if isinstance(args, dict) else {})
-    if not paths:
+    is_read = kind in ("read", "search") or name in SAFE_READ_TOOLS
+    is_edit = kind in ("edit", "write") or name in SAFE_EDIT_TOOLS
+    is_cmd = kind == "execute" or name in ("run_command", "run_shell_command", "command_status", "send_command_input", "bash", "shell")
+
+    # Auto Edit (smart balanced): auto-approve normal reads, edits, and routine dev/build commands
+    if policy in ("auto_edit", "auto-edit", "autoedit", "balanced"):
+        if is_read or is_edit:
+            paths = _extract_paths(args if isinstance(args, dict) else {})
+            if not paths or all(is_path_inside_workspace(p, workspace) for p in paths):
+                allow_id = pick_option_id(options, want_allow=True)
+                if allow_id:
+                    return ("auto_allow", allow_id)
+        if is_cmd and is_routine_dev_command(preview):
+            allow_id = pick_option_id(options, want_allow=True)
+            if allow_id:
+                return ("auto_allow", allow_id)
         return ("ask", None)
-    if all(is_path_inside_workspace(p, workspace) for p in paths):
-        allow_id = pick_option_id(options, want_allow=True)
-        if allow_id:
-            return ("auto_allow", allow_id)
+
+    # Ask (strict): auto-approve ONLY safe read-only inspections inside workspace
+    if is_read:
+        paths = _extract_paths(args if isinstance(args, dict) else {})
+        if not paths or all(is_path_inside_workspace(p, workspace) for p in paths):
+            allow_id = pick_option_id(options, want_allow=True)
+            if allow_id:
+                return ("auto_allow", allow_id)
     return ("ask", None)
 
 
