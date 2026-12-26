@@ -3956,14 +3956,13 @@ class CodeGramUnitTest {
     @Test
     fun apkArtifactCard_stateMachineZipExtractAndManifestVisibility() {
         val sm = com.codegram.android.data.ApkArtifactStateMachine
-        val st = com.codegram.android.data.ApkCardStatus
 
-        assertEquals(st.NOT_DOWNLOADED, sm.resolveStatus(isDownloading = false, stagedFileExists = false, apkVersionCode = 5, installedVersionCode = null))
-        assertEquals(st.DOWNLOADING, sm.resolveStatus(isDownloading = true, stagedFileExists = false, apkVersionCode = 5, installedVersionCode = null))
-        assertEquals(st.INSTALL, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 5, installedVersionCode = null))
-        assertEquals(st.UPDATE, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 6, installedVersionCode = 5))
-        assertEquals(st.OPEN_APP, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 5, installedVersionCode = 5))
-        assertEquals(st.OPEN_APP, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 4, installedVersionCode = 5))
+        assertEquals(com.codegram.android.data.ApkCardStatus.NOT_DOWNLOADED, sm.resolveStatus(isDownloading = false, stagedFileExists = false, apkVersionCode = 5, installedVersionCode = null))
+        assertEquals(com.codegram.android.data.ApkCardStatus.DOWNLOADING, sm.resolveStatus(isDownloading = true, stagedFileExists = false, apkVersionCode = 5, installedVersionCode = null))
+        assertEquals(com.codegram.android.data.ApkCardStatus.INSTALL, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 5, installedVersionCode = null))
+        assertEquals(com.codegram.android.data.ApkCardStatus.UPDATE, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 6, installedVersionCode = 5))
+        assertEquals(com.codegram.android.data.ApkCardStatus.OPEN_APP, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 5, installedVersionCode = 5))
+        assertEquals(com.codegram.android.data.ApkCardStatus.OPEN_APP, sm.resolveStatus(isDownloading = false, stagedFileExists = true, apkVersionCode = 4, installedVersionCode = 5))
 
         val ref = sm.extractCiRunRef(
             "GitHub Actions Build Passed (`firstcompile-ai/CodeGram`, run #42)\n- CI Run: https://github.com/firstcompile-ai/CodeGram/actions/runs/987654321"
