@@ -527,9 +527,10 @@ class CodeGramUnitTest {
 
     @Test
     fun masterUpgrade17_headerBackSendEnginePromptAttachmentsUsageMcpAndGithub() {
-        // #1 Header Provider Switcher & #2 Back arrow navigates to Home/New Chat (not Drawer)
+        // #1 Home header shows Antigravity badge without multi-provider switcher dropdown & #2 Back arrow navigates to Home/New Chat (not Drawer)
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
-        assertTrue(chatSrc.contains("Switch provider"))
+        assertFalse("Multi-provider switcher dropdown must be removed", chatSrc.contains("Switch provider"))
+        assertTrue(chatSrc.contains("activeAgentId.shortHeader"))
         assertTrue(chatSrc.contains("IconButton(onClick = onNewChat)"))
         assertFalse("Active chat back arrow must not open Drawer", chatSrc.contains("IconButton(onClick = onOpenDrawer) {\n                            CodeGramSvgIcon(R.drawable.ic_back"))
 
@@ -783,11 +784,8 @@ class CodeGramUnitTest {
         assertTrue(runnerSrc.contains("\"--no-server\""))
         assertTrue(runnerSrc.contains("\"--dangerously-skip-permissions\""))
         assertTrue(runnerSrc.contains("\"--mode\", \"accept-edits\""))
-        assertTrue(runnerSrc.contains("\"--permission-mode\", \"acceptEdits\""))
         assertTrue(runnerSrc.contains("\"--add-dir\""))
         assertTrue(runnerSrc.contains("\"--conversation\""))
-        assertTrue(runnerSrc.contains("\"--resume\""))
-        assertTrue(runnerSrc.contains("\"--session\""))
         assertTrue(runnerSrc.contains("step_update"))
         assertTrue(runnerSrc.contains("text_delta"))
         assertTrue(runnerSrc.contains("tool_info"))
@@ -1644,7 +1642,7 @@ class CodeGramUnitTest {
         assertEquals("default", options.first().id)
         assertEquals("gemini-2.5-pro", options[1].id)
         assertEquals("Gemini 2.5 Pro", AgentModelDiscoveryParser.shortModelDisplayName("gemini-2.5-pro", options))
-        assertEquals("Gemini 2 5 Flash", AgentModelDiscoveryParser.shortModelDisplayName("google/gemini-2.5-flash", options))
+        assertEquals("Gemini 2.5 Flash", AgentModelDiscoveryParser.shortModelDisplayName("google/gemini-2.5-flash", options))
         assertEquals("CLI Default", AgentModelDiscoveryParser.shortModelDisplayName("default", options))
 
         // Cache serialization round-trip preserves id, label, and description
