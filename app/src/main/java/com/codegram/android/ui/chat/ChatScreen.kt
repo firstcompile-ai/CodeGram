@@ -985,6 +985,7 @@ private fun LiveActivityCard(
                             strokeWidth = 2.dp
                         )
                         StepStatus.ERROR -> CodeGramSvgIcon(R.drawable.ic_error_circle, "Error", size = 15.dp, tint = Color.Unspecified)
+                        StepStatus.STOPPED -> CodeGramSvgIcon(R.drawable.ic_stop_square, "Stopped", size = 13.dp, tint = c.textMuted)
                         StepStatus.DONE -> CodeGramSvgIcon(R.drawable.ic_check, "Done", size = 15.dp, tint = c.success)
                     }
                     Spacer(modifier = Modifier.width(10.dp))
