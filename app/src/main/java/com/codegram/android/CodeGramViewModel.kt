@@ -211,6 +211,7 @@ data class MainUiState(
     val logoStyle: LogoStyle = LogoStyle.FULL_COLOR,
     val biometricLockEnabled: Boolean = false,
     val showSectionTabs: Boolean = false,
+    val includePrereleaseUpdates: Boolean = false,
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
     val agyQuota: AgyQuotaSnapshot? = null,
     val agyAccount: AgyAccountInfo = AgyAccountInfo(),
@@ -586,6 +587,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val logoStyle = settings.logoStyle
                         val biometricEnabled = settings.biometricLockEnabled
                         val showSectionTabs = settings.showSectionTabs
+                        val includePrereleaseUpdates = settings.includePrereleaseUpdates
                         val keepAwake = settings.keepScreenAwake
                         val fontSp = settings.terminalFontSizeSp
                         val onboardingDone = settings.onboardingComplete
@@ -659,6 +661,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             logoStyle = logoStyle,
                             biometricLockEnabled = biometricEnabled,
                             showSectionTabs = showSectionTabs,
+                            includePrereleaseUpdates = includePrereleaseUpdates,
                             keepScreenAwake = keepAwake,
                             terminalFontSizeSp = fontSp,
                             isIgnoringBatteryOpt = batteryIgnored,
@@ -960,6 +963,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun setShowSectionTabs(enabled: Boolean) {
         settings.showSectionTabs = enabled
         _uiState.update { it.copy(showSectionTabs = enabled) }
+    }
+
+    fun setIncludePrereleaseUpdates(enabled: Boolean) {
+        settings.includePrereleaseUpdates = enabled
+        _uiState.update { it.copy(includePrereleaseUpdates = enabled) }
     }
 
     private fun refreshContextualProjectSignals(guestPath: String) {

@@ -72,6 +72,8 @@ import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.SoftRepairManager
 import com.codegram.android.ui.components.formatMb
 import com.codegram.android.ui.components.formatSpeedMbPerSec
+import com.codegram.android.update.AgyCliUpdateManager
+import com.codegram.android.update.AppUpdateManager
 import com.codegram.android.update.UpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +100,8 @@ class CodeGramApp : Application() {
     val stdioAgentBridge: StdioAgentBridge by lazy { StdioAgentBridge(prootLauncher) }
     val ptyAuthManager: PtyAuthManager by lazy { PtyAuthManager(prootLauncher) }
     val updateManager: UpdateManager by lazy { UpdateManager(this) }
+    val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(this, settings) }
+    val agyCliUpdateManager: AgyCliUpdateManager by lazy { AgyCliUpdateManager(this, prootLauncher, settings) }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var baseSetupJob: Job? = null

@@ -86,14 +86,19 @@ import com.codegram.android.ui.onboarding.AgentPickerScreen
 import com.codegram.android.ui.onboarding.AgentSignInScreen
 import com.codegram.android.ui.onboarding.BaseSetupScreen
 import com.codegram.android.ui.onboarding.WelcomeScreen
+import com.codegram.android.ui.settings.AboutCodeGramScreen
 import com.codegram.android.ui.settings.AgentsManagerScreen
 import com.codegram.android.ui.settings.AppearanceScreen
+import com.codegram.android.ui.settings.AboutAndLegalContent
 import com.codegram.android.ui.settings.GitHubBuilderScreen
 import com.codegram.android.ui.settings.ManagePluginsScreen
 import com.codegram.android.ui.settings.McpPluginsScreen
+import com.codegram.android.ui.settings.OpenSourceLicensesScreen
 import com.codegram.android.ui.settings.PermissionsScreen
+import com.codegram.android.ui.settings.PrivacyPolicyScreen
 import com.codegram.android.ui.settings.SecurityScreen
 import com.codegram.android.ui.settings.SettingsScreen
+import com.codegram.android.ui.settings.TermsConditionsScreen
 import com.codegram.android.ui.settings.UsageScreen
 import com.codegram.android.ui.terminal.FullTerminalScreen
 import com.codegram.android.ui.workspace.BuiltApkInstallCard
@@ -101,8 +106,11 @@ import com.codegram.android.ui.workspace.ContextualWorkspaceStrip
 import com.codegram.android.ui.workspace.FilesEditorScreen
 import com.codegram.android.ui.workspace.GitControlScreen
 import com.codegram.android.ui.workspace.WebPreviewScreen
-import com.codegram.android.ui.update.ForcedUpdateScreen
-import com.codegram.android.update.UpdateState
+import com.codegram.android.ui.update.AgyCliUpdateScreen
+import com.codegram.android.ui.update.AppUpdateScreen
+import com.codegram.android.update.AgyCliUpdateState
+import com.codegram.android.update.AppUpdateDownloadService
+import com.codegram.android.update.AppUpdateUiState
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramTheme
 import com.codegram.android.ui.theme.CodeGramThemeTokens
@@ -469,7 +477,9 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshBatteryOptAndCrashState()
-        (application as CodeGramApp).updateManager.onResumeCheckPendingInstall()
+        val app = application as CodeGramApp
+        app.appUpdateManager.onResumeCheckPendingInstall()
+        app.updateManager.onResumeCheckPendingInstall()
     }
 
     override fun onPause() {
@@ -491,6 +501,10 @@ class MainActivity : FragmentActivity() {
 
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
+        if (incoming.getBooleanExtra(AppUpdateDownloadService.EXTRA_OPEN_UPDATE_SCREEN, false)) {
+            (application as CodeGramApp).appUpdateManager.reopenUpdateScreenIfActive()
+            return
+        }
         val shouldNav = incoming.getBooleanExtra(
             ForegroundRuntimeService.EXTRA_NAVIGATE_DOWNLOAD_SCREEN,
             false
@@ -520,8 +534,13 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val state by viewModel.uiState.collectAsState()
-            val updateMgr = (application as CodeGramApp).updateManager
-            val updateState by updateMgr.state.collectAsState()
+            val appInstance = application as CodeGramApp
+            val appUpdateMgr = appInstance.appUpdateManager
+            val appUpdateState by appUpdateMgr.state.collectAsState()
+            val appUpdateScreenVisible by appUpdateMgr.isScreenVisible.collectAsState()
+            val agyUpdateMgr = appInstance.agyCliUpdateManager
+            val agyUpdateState by agyUpdateMgr.state.collectAsState()
+            val agyUpdateScreenVisible by agyUpdateMgr.isScreenVisible.collectAsState()
             var isMenuOpen by remember { mutableStateOf(false) }
             val doubleBackExit = remember { DoubleBackExitController() }
             LaunchedEffect(state.currentScreen, isMenuOpen, state.showReviewChanges, state.fullFileViewerPath, state.activeCanvasArtifact) {
@@ -531,9 +550,13 @@ class MainActivity : FragmentActivity() {
             }
 
             LaunchedEffect(Unit) {
-                updateMgr.checkForUpdates(manual = false)
+                appUpdateMgr.checkForUpdates(manual = false)
             }
-            val appInstance = application as CodeGramApp
+            LaunchedEffect(state.baseRuntimeReady) {
+                if (state.baseRuntimeReady) {
+                    agyUpdateMgr.checkForUpdates(manual = false)
+                }
+            }
             val pendingOpenUrl by appInstance.pendingOpenUrl.collectAsState()
             LaunchedEffect(pendingOpenUrl) {
                 val url = pendingOpenUrl
@@ -563,24 +586,34 @@ class MainActivity : FragmentActivity() {
             }
 
             CodeGramTheme(darkTheme = effectiveDark) {
-                val showForcedUpdate = when (val u = updateState) {
-                    is UpdateState.UpdateAvailable -> u.forced
-                    is UpdateState.Downloading,
-                    is UpdateState.Verifying,
-                    is UpdateState.PermissionNeeded,
-                    is UpdateState.ReadyToInstall -> true
-                    is UpdateState.Error -> u.release != null
-                    else -> false
-                }
-                if (showForcedUpdate) {
-                    ForcedUpdateScreen(
-                        updateState = updateState,
-                        onStartDownload = { rel -> updateMgr.startDownload(rel) },
+                if (appUpdateScreenVisible) {
+                    AppUpdateScreen(
+                        updateState = appUpdateState,
+                        onStartDownload = { rel -> appUpdateMgr.startDownload(rel) },
+                        onDownloadInBackground = { appUpdateMgr.minimizeToBackground() },
+                        onDismissOptional = { appUpdateMgr.dismissOptionalUpdate() },
                         onRequestInstallPermission = {
-                            runCatching { startActivity(updateMgr.createUnknownSourcesIntent()) }
+                            runCatching { startActivity(appUpdateMgr.createUnknownSourcesIntent()) }
                         },
-                        onInstallNow = { ready -> updateMgr.launchApkInstaller(ready.apkFile) },
-                        onRetry = { rel -> updateMgr.startDownload(rel) }
+                        onInstallNow = { ready -> appUpdateMgr.launchApkInstaller(ready.apkFile) },
+                        onRetry = { rel -> appUpdateMgr.startDownload(rel) }
+                    )
+                    return@CodeGramTheme
+                }
+
+                if (agyUpdateScreenVisible) {
+                    AgyCliUpdateScreen(
+                        state = agyUpdateState,
+                        onDownloadUpdate = { info -> agyUpdateMgr.startUpgrade(info, background = false) },
+                        onDownloadInBackground = { info ->
+                            if (agyUpdateState is AgyCliUpdateState.Upgrading) {
+                                agyUpdateMgr.moveUpgradeToBackground()
+                            } else {
+                                agyUpdateMgr.startUpgrade(info, background = true)
+                            }
+                        },
+                        onSkipVersion = { ver -> agyUpdateMgr.skipVersion(ver) },
+                        onDone = { agyUpdateMgr.dismissScreen() }
                     )
                     return@CodeGramTheme
                 }
@@ -633,6 +666,16 @@ class MainActivity : FragmentActivity() {
                 ) {
                     doubleBackExit.reset()
                     parentScreen?.let { viewModel.navigateTo(it) }
+                }
+
+                // System Back from About & Legal screens returns cleanly to Settings.
+                BackHandler(
+                    enabled = state.currentScreen == AppScreen.SETTINGS_ABOUT ||
+                        state.currentScreen == AppScreen.SETTINGS_TERMS ||
+                        state.currentScreen == AppScreen.SETTINGS_PRIVACY ||
+                        state.currentScreen == AppScreen.SETTINGS_LICENSES
+                ) {
+                    viewModel.navigateTo(AppScreen.SETTINGS)
                 }
 
                 // System Back from notification-opened live download screen returns cleanly to Chat
@@ -1408,13 +1451,25 @@ class MainActivity : FragmentActivity() {
                                     viewModel.showToast("Agent diagnostics copied")
                                 }
                             },
-                            updateStatusLabel = when (updateState) {
-                                is UpdateState.Checking -> "Checking GitHub Releases..."
-                                is UpdateState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
-                                is UpdateState.Error -> "Could not check — tap to retry"
+                            includePrereleaseUpdates = state.includePrereleaseUpdates,
+                            onToggleIncludePrereleaseUpdates = { viewModel.setIncludePrereleaseUpdates(it) },
+                            updateStatusLabel = when (val u = appUpdateState) {
+                                is AppUpdateUiState.Checking -> "Checking GitHub Releases..."
+                                is AppUpdateUiState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
+                                is AppUpdateUiState.Downloading -> "Downloading ${u.percent}% — tap to view"
+                                is AppUpdateUiState.ReadyToInstall -> "Ready to install — tap to open"
+                                is AppUpdateUiState.PermissionNeeded -> "Install permission needed"
+                                is AppUpdateUiState.Error -> "Could not check — tap to retry"
                                 else -> "GitHub Releases auto-updater"
                             },
-                            onCheckForUpdates = { updateMgr.checkForUpdates(manual = true) },
+                            onCheckForUpdates = {
+                                appUpdateMgr.checkForUpdates(manual = true)
+                                agyUpdateMgr.checkForUpdates(manual = true)
+                            },
+                            onOpenAbout = { viewModel.navigateTo(AppScreen.SETTINGS_ABOUT) },
+                            onOpenTerms = { viewModel.navigateTo(AppScreen.SETTINGS_TERMS) },
+                            onOpenPrivacy = { viewModel.navigateTo(AppScreen.SETTINGS_PRIVACY) },
+                            onOpenLicenses = { viewModel.navigateTo(AppScreen.SETTINGS_LICENSES) },
                             onSignOut = { viewModel.cleanLogoutAndSwitchAccount() }
                         )
                     }
@@ -1441,6 +1496,53 @@ class MainActivity : FragmentActivity() {
                         )
                     }
 
+                    AppScreen.SETTINGS_ABOUT -> {
+                        val checkingAny = appUpdateState is AppUpdateUiState.Checking ||
+                            agyUpdateState is AgyCliUpdateState.Checking
+                        val appLabel = when (val u = appUpdateState) {
+                            is AppUpdateUiState.Checking -> "Checking..."
+                            is AppUpdateUiState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
+                            is AppUpdateUiState.UpdateAvailable -> "Update ${u.release.tagName} available"
+                            is AppUpdateUiState.Downloading -> "Downloading ${u.percent}%"
+                            is AppUpdateUiState.Verifying -> "Verifying APK..."
+                            is AppUpdateUiState.ReadyToInstall -> "Ready to install"
+                            is AppUpdateUiState.PermissionNeeded -> "Permission needed"
+                            is AppUpdateUiState.Error -> u.message
+                            else -> "Not checked yet"
+                        }
+                        val agyLabel = when (val a = agyUpdateState) {
+                            is AgyCliUpdateState.Checking -> "Checking..."
+                            is AgyCliUpdateState.UpToDate -> "Up to date (v${a.currentVersion})"
+                            is AgyCliUpdateState.UpdateAvailable -> "Update v${a.info.latestVersion} available"
+                            is AgyCliUpdateState.Upgrading -> "Updating ${a.percent}%"
+                            is AgyCliUpdateState.Completed -> "Updated to v${a.newVersion}"
+                            is AgyCliUpdateState.Error -> a.message
+                            else -> "Not checked yet"
+                        }
+                        AboutCodeGramScreen(
+                            isCheckingUpdates = checkingAny,
+                            appUpdateStatusText = appLabel,
+                            agyUpdateStatusText = agyLabel,
+                            onOpenGitHubRepo = { openExternalUrl(AboutAndLegalContent.GITHUB_REPO_URL) },
+                            onCheckForUpdates = {
+                                appUpdateMgr.checkForUpdates(manual = true)
+                                agyUpdateMgr.checkForUpdates(manual = true)
+                            },
+                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+                        )
+                    }
+
+                    AppScreen.SETTINGS_TERMS -> {
+                        TermsConditionsScreen(onBack = { viewModel.navigateTo(AppScreen.SETTINGS) })
+                    }
+
+                    AppScreen.SETTINGS_PRIVACY -> {
+                        PrivacyPolicyScreen(onBack = { viewModel.navigateTo(AppScreen.SETTINGS) })
+                    }
+
+                    AppScreen.SETTINGS_LICENSES -> {
+                        OpenSourceLicensesScreen(onBack = { viewModel.navigateTo(AppScreen.SETTINGS) })
+                    }
                     AppScreen.SETTINGS_USAGE -> {
                         val agyModelLabel = state.usageMetrics.providers
                             .firstOrNull { it.agentId == com.codegram.android.data.AgentId.AGY }

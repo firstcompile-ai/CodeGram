@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -85,8 +86,14 @@ fun SettingsScreen(
     onOpenPlugins: () -> Unit = {},
     onOpenAppearance: () -> Unit = {},
     onOpenSecurity: () -> Unit = {},
+    includePrereleaseUpdates: Boolean = false,
+    onToggleIncludePrereleaseUpdates: (Boolean) -> Unit = {},
     updateStatusLabel: String = "Check for Updates",
     onCheckForUpdates: () -> Unit = {},
+    onOpenAbout: () -> Unit = {},
+    onOpenTerms: () -> Unit = {},
+    onOpenPrivacy: () -> Unit = {},
+    onOpenLicenses: () -> Unit = {},
     onCopyAgentDiagnostics: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
@@ -199,15 +206,29 @@ fun SettingsScreen(
                     )
                 }
 
-                // Version Card
-                SettingsSection(title = "ABOUT") {
+                // Updates & Testing
+                SettingsSection(title = "UPDATES") {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleIncludePrereleaseUpdates(!includePrereleaseUpdates) }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Version", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                        Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", color = c.textMuted, fontSize = 13.5.sp)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Include Debug / Pre-release Builds", color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                if (includePrereleaseUpdates) "Checks pre-release & debug APKs on GitHub" else "Stable v* releases only",
+                                color = c.textMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = includePrereleaseUpdates,
+                            onCheckedChange = onToggleIncludePrereleaseUpdates
+                        )
                     }
                     SettingsDivider()
                     SettingsNavRow(
@@ -215,6 +236,37 @@ fun SettingsScreen(
                         title = "Check for Updates",
                         subtitle = updateStatusLabel,
                         onClick = onCheckForUpdates
+                    )
+                }
+
+                // About & Legal
+                SettingsSection(title = "ABOUT & LEGAL") {
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_info,
+                        title = "About CodeGram",
+                        subtitle = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · First Compile",
+                        onClick = onOpenAbout
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_file_code,
+                        title = "Terms & Conditions",
+                        subtitle = "MIT license, local execution & terms",
+                        onClick = onOpenTerms
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_shield,
+                        title = "Privacy Policy",
+                        subtitle = "Zero cloud backend, zero tracking",
+                        onClick = onOpenPrivacy
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_code,
+                        title = "Open Source Licenses",
+                        subtitle = "MIT license & core library attributions",
+                        onClick = onOpenLicenses
                     )
                 }
             }

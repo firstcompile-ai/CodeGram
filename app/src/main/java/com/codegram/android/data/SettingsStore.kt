@@ -133,6 +133,22 @@ class SettingsStore(context: Context) {
         }
         set(value) = prefs.edit().putString(KEY_EFFORT_LEVEL, value.id).apply()
 
+    var includePrereleaseUpdates: Boolean
+        get() = prefs.getBoolean(KEY_INCLUDE_PRERELEASE_UPDATES, false)
+        set(value) = prefs.edit().putBoolean(KEY_INCLUDE_PRERELEASE_UPDATES, value).apply()
+
+    var lastAppUpdateCheckMs: Long
+        get() = prefs.getLong(KEY_LAST_APP_UPDATE_CHECK_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_APP_UPDATE_CHECK_MS, value).apply()
+
+    var skippedAgyCliVersion: String
+        get() = prefs.getString(KEY_SKIPPED_AGY_CLI_VERSION, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_SKIPPED_AGY_CLI_VERSION, value.trim()).apply()
+
+    var lastAgyUpdateCheckMs: Long
+        get() = prefs.getLong(KEY_LAST_AGY_UPDATE_CHECK_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_AGY_UPDATE_CHECK_MS, value).apply()
+
     fun getSelectedModelId(agentId: AgentId): String =
         prefs.getString("selected_model_${agentId.id}", "default") ?: "default"
 
@@ -261,5 +277,9 @@ class SettingsStore(context: Context) {
         private const val KEY_PROFILE_NAME = "profile_display_name"
         private const val KEY_EFFORT_LEVEL = "effort_level"
         private const val KEY_AGY_QUOTA_CACHE = "agy_quota_cache_json"
+        private const val KEY_INCLUDE_PRERELEASE_UPDATES = "include_prerelease_updates"
+        private const val KEY_LAST_APP_UPDATE_CHECK_MS = "last_app_update_check_ms"
+        private const val KEY_SKIPPED_AGY_CLI_VERSION = "skipped_agy_cli_version"
+        private const val KEY_LAST_AGY_UPDATE_CHECK_MS = "last_agy_update_check_ms"
     }
 }
