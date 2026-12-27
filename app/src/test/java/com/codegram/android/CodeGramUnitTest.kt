@@ -4156,7 +4156,7 @@ class CodeGramUnitTest {
         // UI replacement check: Preview ready chip replaced with Build Status chip
         val stripSrc = resolveSource("com/codegram/android/ui/workspace/ContextualWorkspaceStrip.kt").readText()
         assertFalse(stripSrc.contains("\"Preview ready\""))
-        assertTrue(stripSrc.contains("liveBuildSnapshot.chipLabel"))
+        assertTrue(stripSrc.contains("BuildStatusChipStateMachine.resolve("))
         assertTrue(stripSrc.contains("onOpenBuildStatus"))
 
         val sheetSrc = resolveSource("com/codegram/android/ui/workspace/LiveBuildStatusSheet.kt").readText()
