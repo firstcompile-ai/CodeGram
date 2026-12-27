@@ -298,6 +298,10 @@ class CodeGramApp : Application() {
                 override fun sendApproval(chatId: String, requestId: String, decision: String) {
                     perChatBridges[chatId]?.sendApprovalDecision(requestId, decision)
                 }
+
+                override fun updateApprovalPolicy(chatId: String, policy: ApprovalPolicy) {
+                    perChatBridges[chatId]?.updateApprovalPolicy(chatId, policy)
+                }
             },
             callbacks = object : SessionLifecycleCallbacks {
                 override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {
@@ -2466,6 +2470,19 @@ class CodeGramApp : Application() {
         }
         updatedMsg?.let { msg ->
             appScope.launch { runCatching { database.upsertMessage(msg) } }
+        }
+    }
+
+    fun applyApprovalPolicyLive(policy: ApprovalPolicy) {
+        settings.approvalPolicy = policy
+        val resolvedIds = sessionManager.updateApprovalPolicy(policy).toMutableSet()
+        resolvedIds += stdioAgentBridge.updateApprovalPolicy("", policy)
+        perChatBridges.forEach { (cid, bridge) ->
+            resolvedIds += bridge.updateApprovalPolicy(cid, policy)
+        }
+        val activePending = _pendingApproval.value
+        if (activePending != null && activePending.requestId in resolvedIds) {
+            _pendingApproval.value = null
         }
     }
 

@@ -323,5 +323,135 @@ class PermissionModesEnforcementTest {
         assertTrue(appSrc.contains("val turnApprovalPolicy = settings.approvalPolicy"))
         assertTrue(appSrc.contains("approvalPolicy = turnApprovalPolicy"))
         assertTrue(appSrc.contains("policy = handle.approvalPolicy"))
+        assertTrue(appSrc.contains("fun applyApprovalPolicyLive("))
+    }
+
+    @Test
+    fun midTurnPermissionSyncAutoResolvesEligibleCardsInChatAndTaskWithoutOverridingDeny() {
+        runBlocking {
+            for (mode in listOf(SessionMode.CHAT, SessionMode.TASK)) {
+                val sent = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+                val syncedPolicies = java.util.Collections.synchronizedList(mutableListOf<ApprovalPolicy>())
+                val gate = CompletableDeferred<Unit>()
+                val runner = object : SessionTurnRunner {
+                    override suspend fun runTurn(
+                        handle: ActiveSessionHandle,
+                        request: SessionTurnRequest,
+                        onEvent: suspend (AgentEvent) -> Unit
+                    ) {
+                        onEvent(
+                            AgentEvent.Approval(
+                                requestId = "edit-${mode.value}",
+                                command = "/root/workspace/App.kt",
+                                cwd = "/root/workspace",
+                                toolName = "edit_file",
+                                options = standardOptions,
+                                kind = "edit",
+                                sessionId = handle.chatId
+                            )
+                        )
+                        gate.await()
+                        onEvent(AgentEvent.Done(handle.activeTurnId, ""))
+                    }
+                    override fun stop(chatId: String) {}
+                    override fun sendApproval(chatId: String, requestId: String, decision: String) {
+                        sent += requestId to decision
+                    }
+                    override fun updateApprovalPolicy(chatId: String, policy: ApprovalPolicy) {
+                        syncedPolicies += policy
+                    }
+                }
+                val approvalSeen = CompletableDeferred<Unit>()
+                val callbacks = object : SessionLifecycleCallbacks {
+                    override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {}
+                    override fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean) {}
+                    override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) { approvalSeen.complete(Unit) }
+                    override fun onToast(message: String) {}
+                }
+                val mgr = SessionExecutionManager(fakePersistence(), runner, callbacks)
+                val chatId = "live-${mode.value}"
+                val handle = mgr.startSession(
+                    SessionTurnRequest(
+                        chatId = chatId,
+                        title = mode.name,
+                        agentId = AgentId.AGY,
+                        workspacePath = "/root/workspace",
+                        sessionMode = mode,
+                        promptText = "edit",
+                        visibleUserText = "edit",
+                        approvalPolicy = ApprovalPolicy.ASK
+                    ),
+                    isExistingConversation = false
+                )
+                withTimeout(3_000L) { approvalSeen.await() }
+                assertTrue(sent.isEmpty())
+
+                val resolved = mgr.updateApprovalPolicy(ApprovalPolicy.AUTO_EDIT, sessionId = chatId)
+                assertEquals(listOf("edit-${mode.value}"), resolved)
+                assertEquals(listOf(ApprovalPolicy.AUTO_EDIT), syncedPolicies.toList())
+                assertEquals(listOf("edit-${mode.value}" to "allow-id"), sent.toList())
+                assertEquals(null, handle.pendingApproval.value)
+                gate.complete(Unit)
+                handle.job?.join()
+            }
+
+            // Switching to Full Access must NOT override a card the user already denied.
+            val deniedSent = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+            val denyGate = CompletableDeferred<Unit>()
+            val denyRunner = object : SessionTurnRunner {
+                override suspend fun runTurn(
+                    handle: ActiveSessionHandle,
+                    request: SessionTurnRequest,
+                    onEvent: suspend (AgentEvent) -> Unit
+                ) {
+                    onEvent(
+                        AgentEvent.Approval(
+                            requestId = "deny-first",
+                            command = "rm -rf build/",
+                            cwd = "/root/workspace",
+                            toolName = "run_command",
+                            options = standardOptions,
+                            kind = "execute",
+                            sessionId = handle.chatId
+                        )
+                    )
+                    denyGate.await()
+                }
+                override fun stop(chatId: String) {}
+                override fun sendApproval(chatId: String, requestId: String, decision: String) {
+                    deniedSent += requestId to decision
+                }
+            }
+            val seen = CompletableDeferred<Unit>()
+            val mgr = SessionExecutionManager(
+                fakePersistence(),
+                denyRunner,
+                object : SessionLifecycleCallbacks {
+                    override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {}
+                    override fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean) {}
+                    override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) { seen.complete(Unit) }
+                    override fun onToast(message: String) {}
+                }
+            )
+            mgr.startSession(
+                SessionTurnRequest(
+                    chatId = "chat-deny",
+                    title = "Deny",
+                    agentId = AgentId.AGY,
+                    workspacePath = "/root/workspace",
+                    sessionMode = SessionMode.TASK,
+                    promptText = "rm",
+                    visibleUserText = "rm",
+                    approvalPolicy = ApprovalPolicy.ASK
+                ),
+                isExistingConversation = false
+            )
+            withTimeout(3_000L) { seen.await() }
+            assertTrue(mgr.respondToApproval("chat-deny", "deny-first", "deny"))
+            val resolvedAfterDeny = mgr.updateApprovalPolicy(ApprovalPolicy.AUTO, sessionId = "chat-deny")
+            assertTrue(resolvedAfterDeny.isEmpty())
+            assertEquals(listOf("deny-first" to "deny-id"), deniedSent.toList())
+            denyGate.complete(Unit)
+        }
     }
 }

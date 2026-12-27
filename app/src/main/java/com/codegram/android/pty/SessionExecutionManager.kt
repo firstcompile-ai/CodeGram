@@ -93,6 +93,7 @@ interface SessionTurnRunner {
     )
     fun stop(chatId: String)
     fun sendApproval(chatId: String, requestId: String, decision: String)
+    fun updateApprovalPolicy(chatId: String, policy: ApprovalPolicy) {}
 }
 
 /**
@@ -106,7 +107,7 @@ class ActiveSessionHandle(
     val workspacePath: String,
     val repoSlug: String = "",
     val sessionMode: SessionMode = SessionMode.CHAT,
-    val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
+    @Volatile var approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     initialMessages: List<ChatMessage> = emptyList()
 ) {
     val messages: MutableStateFlow<List<ChatMessage>> = MutableStateFlow(initialMessages)
@@ -177,6 +178,7 @@ class SessionExecutionManager(
     private val activeSessions = ConcurrentHashMap<String, ActiveSessionHandle>()
     private val cancelledAtByChat = ConcurrentHashMap<String, Long>()
     private val suppressedAutoFixChats = ConcurrentHashMap.newKeySet<String>()
+    private val deniedApprovalRequestIds = ConcurrentHashMap.newKeySet<String>()
 
     private val _runningChatIds = MutableStateFlow<Set<String>>(emptySet())
     val runningChatIds: StateFlow<Set<String>> = _runningChatIds.asStateFlow()
@@ -814,12 +816,58 @@ class SessionExecutionManager(
         )
     }
 
+    /**
+     * Thread-safely pushes an updated [ApprovalPolicy] live into active Chat/Task sessions
+     * mid-turn and auto-resolves any currently pending permission card allowed by the new mode.
+     * Never overrides a card the user has already denied.
+     */
+    fun updateApprovalPolicy(policy: ApprovalPolicy, sessionId: String? = null): List<String> {
+        val targets = if (sessionId.isNullOrBlank()) {
+            activeSessions.values.toList()
+        } else {
+            listOfNotNull(activeSessions[sessionId])
+        }
+        val autoResolved = mutableListOf<String>()
+        for (handle in targets) {
+            handle.approvalPolicy = policy
+            turnRunner.updateApprovalPolicy(handle.chatId, policy)
+            val pending = handle.pendingApproval.value ?: continue
+            if (pending.requestId in deniedApprovalRequestIds) continue
+            val allowByNewMode = when (policy) {
+                ApprovalPolicy.AUTO -> true
+                ApprovalPolicy.AUTO_EDIT -> PermissionPolicyClassifier.decide(
+                    policy = policy,
+                    toolName = pending.toolName,
+                    kind = pending.kind,
+                    targetOrCommand = pending.command,
+                    workspacePath = handle.workspacePath
+                ) == PermissionDecision.ALLOW
+                ApprovalPolicy.ASK -> false
+            }
+            if (allowByNewMode) {
+                val allowId = ApprovalDecisionResolver.allowOptionId(pending.options)
+                    ?: if (pending.options.isEmpty()) "allow_once" else null
+                if (allowId != null && handle.pendingApproval.compareAndSet(pending, null)) {
+                    turnRunner.sendApproval(handle.chatId, pending.requestId, allowId)
+                    autoResolved += pending.requestId
+                }
+            }
+        }
+        return autoResolved
+    }
+
     fun respondToApproval(chatId: String, requestId: String, decision: String): Boolean {
         val handle = activeSessions[chatId] ?: return false
         val pending = handle.pendingApproval.value ?: return false
         if (pending.requestId != requestId) return false
         // Unknown/blank/denied decisions always resolve to a real reject option or cancel.
         val resolved = ApprovalDecisionResolver.resolve(pending.options, decision)
+        val allowId = ApprovalDecisionResolver.allowOptionId(pending.options)
+        val isAllow = (allowId != null && resolved == allowId) ||
+            (pending.options.isEmpty() && resolved in setOf("allow_once", "allow_session", "allow_always", "allow"))
+        if (!isAllow) {
+            deniedApprovalRequestIds.add(requestId)
+        }
         turnRunner.sendApproval(chatId, requestId, resolved)
         handle.pendingApproval.value = null
         return true

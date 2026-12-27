@@ -34,6 +34,9 @@ OUTPUT_LOCK = threading.Lock()
 ACTIVE_PROCS: dict[str, subprocess.Popen] = {}
 ACTIVE_LOCK = threading.Lock()
 APPROVAL_WAITERS: dict[str, queue.Queue] = {}
+PENDING_APPROVAL_META: dict[str, dict] = {}
+DENIED_APPROVAL_IDS: set[str] = set()
+CURRENT_APPROVAL_POLICY: str = "ask"
 APPROVAL_LOCK = threading.Lock()
 SESSION_ALLOWED: set[str] = set()
 HELP_FLAG_CACHE: dict[str, str] = {}
@@ -523,8 +526,9 @@ class ShadowGit:
 
 
 def request_approval(command: str, cwd: str, session_id: str, policy: str) -> str:
-    policy_norm = str(policy or "ask").lower().strip()
-    if policy_norm in ("full_access", "auto", "turbo", "yolo"):
+    with APPROVAL_LOCK:
+        effective_policy = str(CURRENT_APPROVAL_POLICY or policy or "ask").lower().strip()
+    if effective_policy in ("full_access", "auto", "turbo", "yolo"):
         return "allow_once"
     sig = f"{session_id}::{command.strip().split(' ')[0] if command.strip() else command}"
     if sig in SESSION_ALLOWED or command.strip() in SESSION_ALLOWED:
@@ -534,6 +538,12 @@ def request_approval(command: str, cwd: str, session_id: str, policy: str) -> st
     q: queue.Queue = queue.Queue()
     with APPROVAL_LOCK:
         APPROVAL_WAITERS[req_id] = q
+        PENDING_APPROVAL_META[req_id] = {
+            "session_id": session_id,
+            "command": command,
+            "cwd": cwd,
+            "resolved": False,
+        }
 
     emit({
         "type": "approval_request",
@@ -556,6 +566,7 @@ def request_approval(command: str, cwd: str, session_id: str, policy: str) -> st
     finally:
         with APPROVAL_LOCK:
             APPROVAL_WAITERS.pop(req_id, None)
+            PENDING_APPROVAL_META.pop(req_id, None)
 
     decision = str(raw_decision or "").lower().strip()
     if decision in ("allow_session", "allow_always", "allow_session_always"):
@@ -1559,6 +1570,33 @@ def main() -> int:
         elif mtype == "get_diagnostics":
             t = threading.Thread(target=handle_get_diagnostics, args=(msg,), daemon=True)
             t.start()
+        elif mtype == "set_approval_policy":
+            new_policy = str(msg.get("approval_policy") or "ask").lower().strip()
+            target_sid = str(msg.get("session_id") or "").strip()
+            auto_resolved = 0
+            with APPROVAL_LOCK:
+                global CURRENT_APPROVAL_POLICY
+                CURRENT_APPROVAL_POLICY = new_policy
+                for req_id, meta in list(PENDING_APPROVAL_META.items()):
+                    if meta.get("resolved") or req_id in DENIED_APPROVAL_IDS:
+                        continue
+                    if target_sid and meta.get("session_id") != target_sid:
+                        continue
+                    if new_policy in ("full_access", "auto", "turbo", "yolo"):
+                        waiter = APPROVAL_WAITERS.get(req_id)
+                        if waiter is not None:
+                            meta["resolved"] = True
+                            waiter.put("allow_once")
+                            auto_resolved += 1
+            client = AGY_ACP_CLIENT
+            if client:
+                auto_resolved += client.set_approval_policy(new_policy)
+            emit({
+                "type": "policy_updated",
+                "session_id": target_sid,
+                "approval_policy": new_policy,
+                "auto_resolved": auto_resolved,
+            })
         elif mtype == "approval_decision":
             req_id = str(msg.get("request_id", ""))
             decision = str(msg.get("decision", "deny"))
@@ -1568,6 +1606,13 @@ def main() -> int:
                     client.answer_permission(req_id, decision)
             else:
                 with APPROVAL_LOCK:
+                    if decision.lower().strip() in ("", "deny", "reject", "cancel", "__cancelled__"):
+                        DENIED_APPROVAL_IDS.add(req_id)
+                    meta = PENDING_APPROVAL_META.get(req_id)
+                    if meta is not None:
+                        if meta.get("resolved"):
+                            continue
+                        meta["resolved"] = True
                     waiter = APPROVAL_WAITERS.get(req_id)
                 if waiter:
                     waiter.put(decision)

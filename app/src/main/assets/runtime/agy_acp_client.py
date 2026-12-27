@@ -835,6 +835,8 @@ class AgyAcpClient:
         self._active_usage: dict = {}
         self._active_denied_count = 0
         self._active_permission_waiters: dict[str, queue.Queue] = {}
+        self._pending_permission_meta: dict[str, dict] = {}
+        self._denied_request_ids: set[str] = set()
         self._perm_lock = threading.Lock()
 
         # Live thinking & tool step tracking matched strictly by ID
@@ -1555,12 +1557,14 @@ class AgyAcpClient:
         workspace = self._active_workspace
         tool_name = str(tool_call.get("name") or "")
         preview = self.mask(format_permission_preview(tool_call, workspace))
+        with self._perm_lock:
+            current_policy = self._active_policy
         decision_mode, auto_opt_id = decide_permission_policy(
-            tool_call, options, workspace, self._active_policy
+            tool_call, options, workspace, current_policy
         )
         if decision_mode == "auto_allow":
             if auto_opt_id:
-                self._log_permission_event(tool_name, preview, f"auto_allow({self._active_policy})", auto_opt_id)
+                self._log_permission_event(tool_name, preview, f"auto_allow({current_policy})", auto_opt_id)
                 self._send({
                     "jsonrpc": "2.0",
                     "id": rpc_id,
@@ -1579,7 +1583,26 @@ class AgyAcpClient:
         req_id = f"acp-{rpc_id}"
         q: queue.Queue = queue.Queue()
         with self._perm_lock:
+            # Re-check policy atomically under lock in case a mid-turn update landed concurrently.
+            latest_policy = self._active_policy
+            late_mode, late_opt = decide_permission_policy(tool_call, options, workspace, latest_policy)
+            if late_mode == "auto_allow" and late_opt and req_id not in self._denied_request_ids:
+                self._log_permission_event(tool_name, preview, f"auto_allow_mid_turn({latest_policy})", late_opt)
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {"outcome": {"outcome": "selected", "optionId": late_opt}},
+                })
+                return
             self._active_permission_waiters[req_id] = q
+            self._pending_permission_meta[req_id] = {
+                "tool_call": tool_call,
+                "options": options,
+                "workspace": workspace,
+                "tool_name": tool_name,
+                "preview": preview,
+                "resolved": False,
+            }
 
         self.emit({
             "type": "approval_request",
@@ -1606,6 +1629,7 @@ class AgyAcpClient:
         finally:
             with self._perm_lock:
                 self._active_permission_waiters.pop(req_id, None)
+                self._pending_permission_meta.pop(req_id, None)
 
         if answer == "__cancelled__" or not answer:
             self._active_denied_count += 1
@@ -1643,9 +1667,83 @@ class AgyAcpClient:
             "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
         })
 
+    def set_approval_policy(self, new_policy: str) -> int:
+        """Thread-safely updates approval policy mid-turn and auto-resolves eligible pending cards.
+        Never overrides a request the user has already denied.
+        """
+        policy_norm = str(new_policy or "ask").lower().strip()
+        auto_resolved = 0
+        sid_to_sync: str | None = None
+        with self._perm_lock:
+            self._active_policy = policy_norm
+            sid_to_sync = self._active_acp_sid
+            for req_id, meta in list(self._pending_permission_meta.items()):
+                if meta.get("resolved") or req_id in self._denied_request_ids:
+                    continue
+                q = self._active_permission_waiters.get(req_id)
+                if q is None:
+                    continue
+                d_mode, opt_id = decide_permission_policy(
+                    meta["tool_call"],
+                    meta["options"],
+                    meta["workspace"],
+                    policy_norm,
+                )
+                if d_mode == "auto_allow" and opt_id:
+                    meta["resolved"] = True
+                    self._log_permission_event(
+                        meta.get("tool_name", ""),
+                        meta.get("preview", ""),
+                        f"auto_allow_mid_turn({policy_norm})",
+                        opt_id,
+                    )
+                    q.put(opt_id)
+                    auto_resolved += 1
+
+        # Push updated mode option to the live ACP session asynchronously if active.
+        if sid_to_sync and self.is_alive():
+            def _sync_mode() -> None:
+                configs = self._session_configs.get(sid_to_sync) or []
+                for cfg in configs:
+                    if not isinstance(cfg, dict) or str(cfg.get("id") or "") != "mode":
+                        continue
+                    opts = cfg.get("options") or []
+                    valid_vals = {str(o.get("value")) for o in opts if isinstance(o, dict)}
+                    is_full = policy_norm in FULL_ACCESS_MODES
+                    target_mode = "auto" if (is_full and "auto" in valid_vals) else "default"
+                    if target_mode in valid_vals and str(cfg.get("currentValue") or "") != target_mode:
+                        self._rpc(
+                            "session/set_config_option",
+                            {"sessionId": sid_to_sync, "configId": "mode", "value": target_mode},
+                            timeout=10.0,
+                        )
+                        cfg["currentValue"] = target_mode
+                    self._active_acp_mode = str(cfg.get("currentValue") or target_mode)
+            threading.Thread(target=_sync_mode, daemon=True).start()
+        return auto_resolved
+
     def answer_permission(self, request_id: str, decision: str) -> bool:
         with self._perm_lock:
             q = self._active_permission_waiters.get(request_id)
+            meta = self._pending_permission_meta.get(request_id)
+            dec_low = str(decision or "").lower().strip()
+            options = meta.get("options", []) if meta else []
+            chosen_kind = next(
+                (str(o.get("kind", "")).lower() for o in options if isinstance(o, dict) and str(o.get("optionId", "")) == decision),
+                "",
+            )
+            is_deny = (
+                not dec_low
+                or dec_low in ("deny", "reject", "__cancelled__", "cancel")
+                or chosen_kind.startswith("reject")
+                or chosen_kind.startswith("deny")
+            )
+            if is_deny:
+                self._denied_request_ids.add(request_id)
+            if meta is not None:
+                if meta.get("resolved"):
+                    return False
+                meta["resolved"] = True
         if q:
             q.put(decision)
             return True

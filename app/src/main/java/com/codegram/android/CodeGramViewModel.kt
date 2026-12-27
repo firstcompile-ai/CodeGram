@@ -3377,7 +3377,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun applyApprovalPolicy(policy: ApprovalPolicy) {
-        settings.approvalPolicy = policy
+        app.applyApprovalPolicyLive(policy)
         _uiState.update { it.copy(approvalPolicy = policy) }
     }
 
