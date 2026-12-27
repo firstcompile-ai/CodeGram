@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400" role="img" aria-label="CodeGram v2.0.0 — Autonomous Android Linux Coding Workspace">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#000000" />
+      <stop offset="52%" stop-color="#071230" />
+      <stop offset="100%" stop-color="#0D1D52" />
+    </linearGradient>
+    <radialGradient id="sapphireOrb" cx="78%" cy="28%" r="48%">
+      <stop offset="0%" stop-color="#4285F4" stop-opacity="0.34" />
+      <stop offset="55%" stop-color="#1E3A8A" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="cyanOrb" cx="14%" cy="52%" r="36%">
+      <stop offset="0%" stop-color="#47E6F5" stop-opacity="0.22" />
+      <stop offset="60%" stop-color="#3B66F5" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="markStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#47E6F5" />
+      <stop offset="50%" stop-color="#3D9BFF" />
+      <stop offset="100%" stop-color="#3B66F5" />
+    </linearGradient>
+    <linearGradient id="promptStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4CE2F5" />
+      <stop offset="100%" stop-color="#3F6EF2" />
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.55" />
+      <stop offset="50%" stop-color="#2A2D3A" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#47E6F5" stop-opacity="0.35" />
+    </linearGradient>
+    <linearGradient id="accentRule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#47E6F5" stop-opacity="0.9" />
+      <stop offset="55%" stop-color="#4285F4" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#4285F4" stop-opacity="0" />
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#4285F4" stroke-opacity="0.065" stroke-width="1" />
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="2" y="2" width="1276" height="396" rx="28" ry="28" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Deep OLED-Black to Midnight Sapphire canvas -->
+    <rect x="0" y="0" width="1280" height="400" fill="url(#bgGrad)" />
+    <rect x="0" y="0" width="1280" height="400" fill="url(#grid)" />
+    <rect x="0" y="0" width="1280" height="400" fill="url(#sapphireOrb)" />
+    <rect x="0" y="0" width="1280" height="400" fill="url(#cyanOrb)" />
+
+    <!-- Right-side minimalist workspace schematic card -->
+    <g transform="translate(888, 66)">
+      <rect x="0" y="0" width="322" height="268" rx="20" fill="#060A17" fill-opacity="0.82" stroke="#2D3E6B" stroke-opacity="0.8" stroke-width="1.2" />
+      <!-- Header strip -->
+      <circle cx="22" cy="24" r="5" fill="#4285F4" fill-opacity="0.9" />
+      <rect x="38" y="19" width="84" height="10" rx="5" fill="#1E2B4D" />
+      <rect x="234" y="15" width="68" height="18" rx="9" fill="#0F3B36" stroke="#34A853" stroke-opacity="0.5" stroke-width="1" />
+      <text x="268" y="27" text-anchor="middle" fill="#5EEAD4" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="9.5" font-weight="600" letter-spacing="0.4">CI PASS</text>
+      <line x1="16" y1="46" x2="306" y2="46" stroke="#223055" stroke-width="1" />
+
+      <!-- Execution tree lines -->
+      <g font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5">
+        <text x="22" y="76" fill="#47E6F5">&gt;_</text>
+        <text x="46" y="76" fill="#E8EEF9">agy acp --stdio</text>
+
+        <line x1="28" y1="90" x2="28" y2="176" stroke="#2D4373" stroke-width="1.4" />
+
+        <circle cx="28" cy="106" r="3.5" fill="#34A853" />
+        <text x="44" y="110" fill="#81C995">1/3  Inspect repo</text>
+
+        <circle cx="28" cy="136" r="3.5" fill="#34A853" />
+        <text x="44" y="140" fill="#81C995">2/3  Patch &amp; push</text>
+
+        <circle cx="28" cy="166" r="3.5" fill="#4285F4" />
+        <text x="44" y="170" fill="#A8C7FA">3/3  Build signed APK</text>
+      </g>
+
+      <!-- Bottom status bar inside schematic -->
+      <rect x="20" y="198" width="282" height="48" rx="12" fill="#0B1633" stroke="#243B73" stroke-width="1" />
+      <rect x="34" y="213" width="136" height="6" rx="3" fill="#1C2E5A" />
+      <rect x="34" y="213" width="136" height="6" rx="3" fill="url(#markStroke)" fill-opacity="0.88" />
+      <text x="34" y="235" fill="#9AA0A6" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="10">CodeGram-v2.0.0.apk</text>
+      <text x="288" y="235" text-anchor="end" fill="#5EEAD4" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="10" font-weight="600">ARM64</text>
+    </g>
+
+    <!-- CodeGram 4-point diamond >_ mark (exact geometry adapted from ic_codegram_mark.xml) -->
+    <g transform="translate(68, 126) scale(1.52)">
+      <path d="M48,10 C53,10 58,20 67,29 C76,38 86,43 86,48 C86,53 76,58 67,67 C58,76 53,86 48,86 C43,86 38,76 29,67 C20,58 10,53 10,48 C10,43 20,38 29,29 C38,20 43,10 48,10 Z" fill="#3B82F6" fill-opacity="0.12" />
+      <path d="M48,14 C52.2,14 57.5,22.5 65.5,30.5 C73.5,38.5 82,43.8 82,48 C82,52.2 73.5,57.5 65.5,65.5 C57.5,73.5 52.2,82 48,82 C43.8,82 38.5,73.5 30.5,65.5 C22.5,57.5 14,52.2 14,48 C14,43.8 22.5,38.5 30.5,30.5 C38.5,22.5 43.8,14 48,14 Z" fill="#0E2A5C" fill-opacity="0.16" stroke="url(#markStroke)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M36,39.5 L45.5,48 L36,56.5" fill="none" stroke="url(#promptStroke)" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M49.5,56.5 L60.5,56.5" fill="none" stroke="url(#promptStroke)" stroke-width="4.6" stroke-linecap="round" />
+    </g>
+
+    <!-- Title + Version Pill -->
+    <text x="244" y="182" fill="#F1F3F4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="78" font-weight="700" letter-spacing="-2">CodeGram</text>
+    <rect x="646" y="138" width="90" height="32" rx="16" fill="#0E224F" stroke="#4285F4" stroke-opacity="0.7" stroke-width="1.2" />
+    <text x="691" y="159" text-anchor="middle" fill="#8AB4F8" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="14" font-weight="600">v2.0.0</text>
+
+    <!-- Hairline gradient rule -->
+    <rect x="246" y="204" width="540" height="2.2" rx="1.1" fill="url(#accentRule)" />
+
+    <!-- Tagline -->
+    <text x="246" y="246" fill="#D2E3FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="27" font-weight="500" letter-spacing="-0.3">Autonomous Android Linux Coding Workspace</text>
+
+    <!-- Concise stack subtitle -->
+    <text x="246" y="286" fill="#9AA0A6" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="14.5" letter-spacing="0.2">PRoot Ubuntu 24.04 ARM64  |  Antigravity CLI (agy)  |  $0/mo Backend</text>
+  </g>
+
+  <!-- Crisp outer hairline border -->
+  <rect x="1.5" y="1.5" width="1277" height="397" rx="28" ry="28" fill="none" stroke="url(#borderGrad)" stroke-width="1.5" />
+</svg>
