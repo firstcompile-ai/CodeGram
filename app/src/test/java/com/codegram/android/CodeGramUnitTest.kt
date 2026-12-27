@@ -5531,7 +5531,7 @@ class CodeGramUnitTest {
         assertTrue(pySrc.contains("\"turn_id\": turn_id"))
         assertTrue(pySrc.contains("ev_turn_id != cur_turn_id"))
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
-        assertTrue(chatSrc.contains("val uniqueMessages = messages.distinctBy { it.id }"))
+        assertTrue(chatSrc.contains("messages.distinctBy { it.id }"))
     }
 
     @Test
