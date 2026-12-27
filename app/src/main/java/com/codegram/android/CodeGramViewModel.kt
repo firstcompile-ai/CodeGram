@@ -1783,7 +1783,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             val vaultAccount = runCatching {
                 launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
-            }.getOrDefault(AgyAccountInfo())
+            }.getOrNull() ?: AgyAccountInfo()
             val liveVersion = runCatching {
                 app.agentInstaller.verifyVersion(AgentId.AGY)
             }.getOrNull()
@@ -1899,7 +1899,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 // 4. Check real auth credentials in vault / PRoot
                 val account = runCatching {
                     launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
-                }.getOrDefault(AgyAccountInfo())
+                }.getOrNull() ?: AgyAccountInfo()
                 checks += AgyRuntimeCheckItem(
                     label = "Authentication",
                     passed = account.isSignedIn,
