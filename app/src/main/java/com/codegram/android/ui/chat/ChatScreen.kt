@@ -16,8 +16,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
@@ -41,6 +41,7 @@ import com.codegram.android.data.DeliverableFile
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
 import com.codegram.android.data.GitHubCiAutomation
+import com.codegram.android.data.HomeHeroCopyProvider
 import com.codegram.android.data.InterviewParser
 import com.codegram.android.data.PasteDetectionLogic
 import com.codegram.android.data.PastedPromptBlock
@@ -347,6 +348,18 @@ fun ChatScreen(
     val hasProject = remember(workspacePath, githubRepoSlug) {
         ProjectPillFormatter.isProjectSelected(workspacePath, githubRepoSlug)
     }
+    var lastChatHeroIdx by remember { mutableStateOf<Int?>(null) }
+    var lastTaskHeroIdx by remember { mutableStateOf<Int?>(null) }
+    val chatHeroEntry = remember(activeConversationTitle == null, sessionMode == SessionMode.CHAT) {
+        val next = HomeHeroCopyProvider.pickNext(SessionMode.CHAT, lastChatHeroIdx)
+        lastChatHeroIdx = next.first
+        next.second
+    }
+    val taskHeroEntry = remember(activeConversationTitle == null, sessionMode == SessionMode.TASK) {
+        val next = HomeHeroCopyProvider.pickNext(SessionMode.TASK, lastTaskHeroIdx)
+        lastTaskHeroIdx = next.first
+        next.second
+    }
     val greeting = remember(profileDisplayName) {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         GreetingFormatter.format(hour, profileDisplayName)
@@ -458,69 +471,56 @@ fun ChatScreen(
                 // Optional compact Workspace Switcher slot (mounted cleanly by MainActivity)
                 workspaceSwitcherSlot()
 
-                // Body: Pure OLED Empty State or Active Conversation
+                // Body: Gemini-style Left-Aligned Rotating Hero (zero suggestion CardViews) or Active Conversation
                 if (messages.isEmpty()) {
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .padding(horizontal = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                        horizontalAlignment = Alignment.Start,
                         verticalArrangement = Arrangement.Center
                     ) {
                         Image(
                             painter = painterResource(id = R.drawable.ic_codegram_mark),
                             contentDescription = "CodeGram emblem",
-                            modifier = Modifier.size(80.dp)
+                            modifier = Modifier.size(30.dp)
                         )
-                        Spacer(modifier = Modifier.height(20.dp))
+                        Spacer(modifier = Modifier.height(18.dp))
                         AnimatedContent(
                             targetState = sessionMode,
-                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
-                            label = "homeModeCrossfade"
+                            transitionSpec = {
+                                (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 6 }) togetherWith
+                                    (fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 8 })
+                            },
+                            label = "homeHeroCrossfade"
                         ) { mode ->
+                            val hero = if (mode == SessionMode.CHAT) chatHeroEntry else taskHeroEntry
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                                horizontalAlignment = Alignment.Start
                             ) {
                                 Text(
-                                    text = if (mode == SessionMode.CHAT) "Where should we start?" else "What can we build today?",
-                                    color = c.textPrimary,
-                                    fontSize = 25.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    textAlign = TextAlign.Center
+                                    text = hero.headline,
+                                    color = if (c.isDark) Color.White else Color(0xFF0F172A),
+                                    fontSize = 30.sp,
+                                    lineHeight = 36.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = (-0.6).sp,
+                                    textAlign = TextAlign.Start
                                 )
-                                Spacer(modifier = Modifier.height(22.dp))
-                                val suggestions = if (mode == SessionMode.CHAT) {
-                                    listOf(
-                                        R.drawable.ic_sparkle to "Generate a concept image",
-                                        R.drawable.ic_file_code to "Create a master prompt (.md)",
-                                        R.drawable.ic_code to "Explain or debug code"
-                                    )
-                                } else {
-                                    listOf(
-                                        R.drawable.ic_download to "Build an Android APK",
-                                        R.drawable.ic_browser_code to "Create a modern website",
-                                        R.drawable.ic_github to "Fix a failing GitHub CI build"
-                                    )
-                                }
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    suggestions.forEach { (iconRes, label) ->
-                                        ModeQuickSuggestionRow(
-                                            iconRes = iconRes,
-                                            label = label,
-                                            onClick = {
-                                                composerFieldValue = TextFieldValue(label, TextRange(label.length))
-                                                onDraftChange(label)
-                                            }
-                                        )
-                                    }
-                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = hero.subtitle,
+                                    color = c.textMuted,
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 21.sp,
+                                    maxLines = 2,
+                                    textAlign = TextAlign.Start
+                                )
                             }
                         }
+                        Spacer(modifier = Modifier.height(28.dp))
                     }
                 } else {
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {

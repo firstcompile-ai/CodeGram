@@ -2272,12 +2272,12 @@ class CodeGramUnitTest {
         assertEquals("\u001B[6~", enc.encodeExtraKey("PGDN", appCursor = false))
         assertEquals("\u001B[<64;10;5M", enc.encodeSgrMouseWheel(up = true, col1Based = 10, row1Based = 5))
 
-        // 2. Classic 2-Row Extra-Keys Page 1 / Page 2 layout + font-size clamp + grid math
+        // 2. Classic 2-Row Real Termux Extra-Keys Page 1 / Page 2 layout + font-size clamp + grid math
         assertEquals(2, enc.EXTRA_KEY_PAGES.size)
-        assertEquals(listOf("ESC", "/", "-", "HOME", "UP", "END", "PGUP"), enc.EXTRA_KEYS_PAGE_1[0].map { it.id })
+        assertEquals(listOf("ESC", "MENU_DRAWER", "SCROLL_TOGGLE", "HOME", "UP", "END", "PGUP"), enc.EXTRA_KEYS_PAGE_1[0].map { it.id })
         assertEquals(listOf("TAB", "CTRL", "ALT", "LEFT", "DOWN", "RIGHT", "PGDN"), enc.EXTRA_KEYS_PAGE_1[1].map { it.id })
-        assertEquals(listOf("~", "|", "\\", "_", "{", "}", "["), enc.EXTRA_KEYS_PAGE_2[0].map { it.id })
-        assertEquals(listOf("]", "<", ">", "*", "&", "$", ";"), enc.EXTRA_KEYS_PAGE_2[1].map { it.id })
+        assertEquals(listOf("/", "-", "|", "~", "_", "\\", ":"), enc.EXTRA_KEYS_PAGE_2[0].map { it.id })
+        assertEquals(listOf("\"", "'", "(", ")", "[", "]", "="), enc.EXTRA_KEYS_PAGE_2[1].map { it.id })
         assertEquals(6f, enc.clampFontSizeSp(3f))
         assertEquals(26f, enc.clampFontSizeSp(40f))
         assertEquals(14f, enc.clampFontSizeSp(14f))
@@ -4342,10 +4342,11 @@ class CodeGramUnitTest {
         assertTrue(drawerSrc.contains("SessionMode.TASK"))
         assertTrue(drawerSrc.contains("text = \"Task\""))
 
-        // ChatScreen dual-mode greetings, placeholders, pill switcher & strict chrome gating
+        // ChatScreen dual-mode rotating hero, placeholders, pill switcher & strict chrome gating
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
-        assertTrue(chatSrc.contains("Where should we start?"))
-        assertTrue(chatSrc.contains("What can we build today?"))
+        assertTrue(chatSrc.contains("HomeHeroCopyProvider.pickNext("))
+        assertTrue(com.codegram.android.data.HomeHeroCopyProvider.CHAT_PAIRS.any { it.headline == "Where should we start?" })
+        assertTrue(com.codegram.android.data.HomeHeroCopyProvider.TASK_PAIRS.any { it.headline == "What are we shipping today?" })
         assertTrue(chatSrc.contains("Ask CodeGram"))
         assertTrue(chatSrc.contains("Describe a task..."))
         assertTrue(chatSrc.contains("ChatTaskSlidingPill("))
@@ -4766,6 +4767,53 @@ class CodeGramUnitTest {
         assertTrue(uiSrc.contains("AI Brain & Memory"))
         assertTrue(uiSrc.contains("Export"))
         assertTrue(uiSrc.contains("Import"))
+    }
+
+    @Test
+    fun homeHeroCopyProvider_distinctPoolsNonEmptyAndNonRepeating() {
+        val provider = com.codegram.android.data.HomeHeroCopyProvider
+        assertEquals(5, provider.CHAT_PAIRS.size)
+        assertEquals(5, provider.TASK_PAIRS.size)
+        assertTrue(provider.CHAT_PAIRS.all { it.headline.isNotBlank() && it.subtitle.isNotBlank() })
+        assertTrue(provider.TASK_PAIRS.all { it.headline.isNotBlank() && it.subtitle.isNotBlank() })
+        assertTrue(provider.CHAT_PAIRS.map { it.headline }.intersect(provider.TASK_PAIRS.map { it.headline }.toSet()).isEmpty())
+
+        var prevChat: Int? = null
+        var prevTask: Int? = null
+        repeat(20) {
+            val (cIdx, _) = provider.pickNext(com.codegram.android.data.SessionMode.CHAT, prevChat)
+            val (tIdx, _) = provider.pickNext(com.codegram.android.data.SessionMode.TASK, prevTask)
+            if (prevChat != null) assertNotEquals(prevChat, cIdx)
+            if (prevTask != null) assertNotEquals(prevTask, tIdx)
+            prevChat = cIdx
+            prevTask = tIdx
+        }
+
+        // ChatScreen removed all bordered suggestion cards and uses left-aligned hero
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertFalse(chatSrc.contains("ModeQuickSuggestionRow("))
+        assertTrue(chatSrc.contains("HomeHeroCopyProvider.pickNext("))
+        assertTrue(chatSrc.contains("Alignment.Start"))
+    }
+
+    @Test
+    fun terminalExtraKeysLayout_menuDrawerAtIndex1AndSlashDashOnPage2() {
+        val enc = com.codegram.android.pty.TerminalKeyEncoder
+        assertEquals("ESC", enc.EXTRA_KEYS_PAGE_1[0][0].id)
+        assertEquals("MENU_DRAWER", enc.EXTRA_KEYS_PAGE_1[0][1].id)
+        assertEquals("SCROLL_TOGGLE", enc.EXTRA_KEYS_PAGE_1[0][2].id)
+        assertEquals("TAB", enc.EXTRA_KEYS_PAGE_1[1][0].id)
+        assertTrue(enc.EXTRA_KEYS_PAGE_2[0].map { it.id }.containsAll(listOf("/", "-")))
+
+        val termSrc = resolveSource("com/codegram/android/ui/terminal/FullTerminalScreen.kt").readText()
+        assertFalse("Floating top-right keyboard overlay must be removed", termSrc.contains("R.drawable.ic_keyboard"))
+        assertTrue(termSrc.contains("R.drawable.ic_terminal_menu"))
+        assertTrue(termSrc.contains("R.drawable.ic_terminal_scroll_toggle"))
+        assertTrue(termSrc.contains("R.drawable.ic_terminal_tab"))
+        assertTrue(termSrc.contains("R.drawable.ic_settings"))
+        assertTrue(termSrc.contains("Terminal Settings"))
+        assertTrue(termSrc.contains("KEYBOARD"))
+        assertTrue(termSrc.contains("NEW SESSION"))
     }
 
     private fun resolveSource(relJavaPath: String): File {

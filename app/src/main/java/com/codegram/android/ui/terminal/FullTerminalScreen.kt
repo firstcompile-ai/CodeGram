@@ -170,6 +170,9 @@ fun FullTerminalScreen(
     var nativeViewRef by remember { mutableStateOf<NativeTermuxView?>(null) }
     var selectionState by remember(tabId) { mutableStateOf(TerminalSelectionState()) }
     var showMoreMenu by remember { mutableStateOf(false) }
+    var showTermSettingsDialog by remember { mutableStateOf(false) }
+    var sessionActionsTarget by remember { mutableStateOf<TerminalTabState?>(null) }
+    var scrollToggleUp by remember { mutableStateOf(false) }
     var detectedUrls by remember { mutableStateOf<List<String>?>(null) }
     var renameTargetTab by remember { mutableStateOf<TerminalTabState?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -178,7 +181,7 @@ fun FullTerminalScreen(
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { TerminalKeyEncoder.EXTRA_KEY_PAGES.size })
 
     val terminalBg = if (c.isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
-    val drawerBg = if (c.isDark) Color(0xFF0A0D14) else c.drawerBg
+    val drawerBg = if (c.isDark) Color(0xFF050914) else Color(0xFFF8FAFC)
 
     // Close the Termux sessions drawer or exit selection cleanly on Back before returning to Chat.
     BackHandler(enabled = drawerState.isOpen) {
@@ -217,12 +220,20 @@ fun FullTerminalScreen(
                             .padding(horizontal = 4.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CodeGramSvgIcon(R.drawable.ic_terminal, null, size = 16.dp, tint = c.accent)
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .clickable { showTermSettingsDialog = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_settings, "Terminal settings", size = 19.dp, tint = c.textPrimary)
+                        }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "Sessions (${tabs.size})",
                             color = c.textPrimary,
-                            fontSize = 14.sp,
+                            fontSize = 14.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f)
@@ -252,8 +263,8 @@ fun FullTerminalScreen(
                             val cwdShort = tab.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "root" }
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = if (selected) (if (c.isDark) Color(0xFF142142) else c.accent.copy(alpha = 0.14f)) else Color.Transparent,
-                                border = if (selected) BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)) else null,
+                                color = if (selected) (if (c.isDark) Color(0xFF0D1D52) else c.accent.copy(alpha = 0.14f)) else Color.Transparent,
+                                border = if (selected) BorderStroke(1.dp, if (c.isDark) Color(0xFF1A2B5C) else c.accent.copy(alpha = 0.55f)) else null,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .combinedClickable(
@@ -263,8 +274,7 @@ fun FullTerminalScreen(
                                             scope.launch { drawerState.close() }
                                         },
                                         onLongClick = {
-                                            renameTargetTab = tab
-                                            renameDraft = tab.displayTitle
+                                            sessionActionsTarget = tab
                                         }
                                     )
                             ) {
@@ -333,7 +343,7 @@ fun FullTerminalScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             scope.launch { drawerState.close() }
-                            nativeViewRef?.postDelayed({ nativeViewRef?.focusAndShowKeyboard() }, 120L)
+                            nativeViewRef?.postDelayed({ nativeViewRef?.toggleSoftKeyboard() }, 120L)
                         }
                         TermuxDrawerButton(
                             label = "NEW SESSION",
@@ -514,28 +524,7 @@ fun FullTerminalScreen(
                     }
                 }
 
-                // Subtle 1-tap floating Keyboard toggle backup button (top-right corner, zero header bloat)
-                Surface(
-                    shape = CircleShape,
-                    color = if (c.isDark) Color(0x99121722) else c.card.copy(alpha = 0.85f),
-                    border = BorderStroke(1.dp, c.border.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 6.dp, end = 6.dp)
-                        .size(34.dp)
-                        .focusProperties { canFocus = false }
-                        .clip(CircleShape)
-                        .clickable { nativeViewRef?.toggleSoftKeyboard() }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        CodeGramSvgIcon(
-                            resId = R.drawable.ic_keyboard,
-                            contentDescription = "Toggle keyboard",
-                            size = 17.dp,
-                            tint = c.textMuted
-                        )
-                    }
-                }
+                // 100% unobstructed terminal viewport (floating top-right keyboard button removed)
 
                 // Sleek Icon-Only Termux Floating Selection Bar (Copy | Paste | More — ZERO text labels)
                 if (selectionState.active) {
@@ -781,6 +770,20 @@ fun FullTerminalScreen(
                                                 nativeViewRef?.resetScrollToBottom()
                                                 val now = System.currentTimeMillis()
                                                 when (keySpec.id) {
+                                                    "MENU_DRAWER" -> {
+                                                        scope.launch {
+                                                            if (drawerState.isOpen) drawerState.close() else drawerState.open()
+                                                        }
+                                                    }
+                                                    "SCROLL_TOGGLE" -> {
+                                                        scrollToggleUp = !scrollToggleUp
+                                                        if (scrollToggleUp) {
+                                                            onExtraKey("PGUP")
+                                                        } else {
+                                                            nativeViewRef?.resetScrollToBottom()
+                                                            onExtraKey("PGDN")
+                                                        }
+                                                    }
                                                     "CTRL" -> {
                                                         if (now - lastCtrlTapMs < 320L) {
                                                             onExtraKeyDoubleTap("CTRL")
@@ -804,30 +807,57 @@ fun FullTerminalScreen(
                                             },
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        if (keySpec.isArrow) {
-                                            val arrowRes = when (keySpec.id) {
-                                                "UP" -> R.drawable.ic_arrow_up
-                                                "DOWN" -> R.drawable.ic_arrow_down
-                                                "LEFT" -> R.drawable.ic_arrow_left
-                                                else -> R.drawable.ic_arrow_right
+                                        when {
+                                            keySpec.id == "MENU_DRAWER" -> {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_terminal_menu,
+                                                    contentDescription = "Sessions menu",
+                                                    size = 16.dp,
+                                                    tint = fg
+                                                )
                                             }
-                                            CodeGramSvgIcon(
-                                                resId = arrowRes,
-                                                contentDescription = keySpec.id,
-                                                size = 15.dp,
-                                                tint = fg
-                                            )
-                                        } else {
-                                            Text(
-                                                text = if (isLocked && (keySpec.id == "CTRL" || keySpec.id == "ALT")) {
-                                                    "${keySpec.label}*"
-                                                } else keySpec.label,
-                                                color = fg,
-                                                fontSize = if (keySpec.label.length >= 4) 10.sp else 12.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = if (modState.isActive) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1
-                                            )
+                                            keySpec.id == "SCROLL_TOGGLE" -> {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_terminal_scroll_toggle,
+                                                    contentDescription = "Toggle scroll history",
+                                                    size = 16.dp,
+                                                    tint = if (scrollToggleUp) c.accent else fg
+                                                )
+                                            }
+                                            keySpec.id == "TAB" -> {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_terminal_tab,
+                                                    contentDescription = "TAB",
+                                                    size = 16.dp,
+                                                    tint = fg
+                                                )
+                                            }
+                                            keySpec.isArrow -> {
+                                                val arrowRes = when (keySpec.id) {
+                                                    "UP" -> R.drawable.ic_arrow_up
+                                                    "DOWN" -> R.drawable.ic_arrow_down
+                                                    "LEFT" -> R.drawable.ic_arrow_left
+                                                    else -> R.drawable.ic_arrow_right
+                                                }
+                                                CodeGramSvgIcon(
+                                                    resId = arrowRes,
+                                                    contentDescription = keySpec.id,
+                                                    size = 15.dp,
+                                                    tint = fg
+                                                )
+                                            }
+                                            else -> {
+                                                Text(
+                                                    text = if (isLocked && (keySpec.id == "CTRL" || keySpec.id == "ALT")) {
+                                                        "${keySpec.label}*"
+                                                    } else keySpec.label,
+                                                    color = fg,
+                                                    fontSize = if (keySpec.label.length >= 4) 10.sp else 12.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = if (modState.isActive) FontWeight.Bold else FontWeight.Medium,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -853,6 +883,84 @@ fun FullTerminalScreen(
                 }
             }
         }
+    }
+
+    if (showTermSettingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showTermSettingsDialog = false },
+            containerColor = if (c.isDark) Color(0xFF0C1222) else c.card,
+            title = { Text("Terminal Settings", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Font size: ${fontSizeSp.toInt()}sp", color = c.textPrimary, fontSize = 13.5.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { onFontSizeChange((fontSizeSp - 1f).coerceAtLeast(TerminalKeyEncoder.MIN_FONT_SIZE_SP)) }) {
+                                Text("A-", color = c.accent, fontWeight = FontWeight.Bold)
+                            }
+                            TextButton(onClick = { onFontSizeChange((fontSizeSp + 1f).coerceAtMost(TerminalKeyEncoder.MAX_FONT_SIZE_SP)) }) {
+                                Text("A+", color = c.accent, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Keep screen awake", color = c.textPrimary, fontSize = 13.5.sp)
+                        TextButton(onClick = { onToggleKeepAwake(!keepScreenAwake) }) {
+                            Text(if (keepScreenAwake) "ON" else "OFF", color = if (keepScreenAwake) c.accent else c.textMuted, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTermSettingsDialog = false }) { Text("Done", color = c.accent) }
+            }
+        )
+    }
+
+    sessionActionsTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { sessionActionsTarget = null },
+            containerColor = if (c.isDark) Color(0xFF0C1222) else c.card,
+            title = { Text(target.displayTitle, color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            sessionActionsTarget = null
+                            renameTargetTab = target
+                            renameDraft = target.displayTitle
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Rename session", color = c.textPrimary)
+                    }
+                    TextButton(
+                        onClick = {
+                            sessionActionsTarget = null
+                            if (tabs.size > 1) {
+                                onCloseTab(target.id)
+                            } else {
+                                onKillProcess()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (tabs.size > 1) "Close / Kill session" else "Kill running process", color = c.danger)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { sessionActionsTarget = null }) { Text("Cancel", color = c.textMuted) }
+            }
+        )
     }
 
     renameTargetTab?.let { target ->

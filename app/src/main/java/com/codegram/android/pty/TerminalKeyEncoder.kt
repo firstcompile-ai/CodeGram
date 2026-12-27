@@ -47,8 +47,8 @@ object TerminalKeyEncoder {
     val EXTRA_KEYS_PAGE_1: List<List<ExtraKeySpec>> = listOf(
         listOf(
             ExtraKeySpec("ESC", "ESC"),
-            ExtraKeySpec("/", "/"),
-            ExtraKeySpec("-", "-"),
+            ExtraKeySpec("MENU_DRAWER", "MENU"),
+            ExtraKeySpec("SCROLL_TOGGLE", "SCROLL"),
             ExtraKeySpec("HOME", "HOME"),
             ExtraKeySpec("UP", "UP", isArrow = true),
             ExtraKeySpec("END", "END"),
@@ -67,22 +67,22 @@ object TerminalKeyEncoder {
 
     val EXTRA_KEYS_PAGE_2: List<List<ExtraKeySpec>> = listOf(
         listOf(
-            ExtraKeySpec("~", "~"),
+            ExtraKeySpec("/", "/"),
+            ExtraKeySpec("-", "-"),
             ExtraKeySpec("|", "|"),
-            ExtraKeySpec("\\", "\\"),
+            ExtraKeySpec("~", "~"),
             ExtraKeySpec("_", "_"),
-            ExtraKeySpec("{", "{"),
-            ExtraKeySpec("}", "}"),
-            ExtraKeySpec("[", "[")
+            ExtraKeySpec("\\", "\\"),
+            ExtraKeySpec(":", ":")
         ),
         listOf(
+            ExtraKeySpec("\"", "\""),
+            ExtraKeySpec("'", "'"),
+            ExtraKeySpec("(", "("),
+            ExtraKeySpec(")", ")"),
+            ExtraKeySpec("[", "["),
             ExtraKeySpec("]", "]"),
-            ExtraKeySpec("<", "<"),
-            ExtraKeySpec(">", ">"),
-            ExtraKeySpec("*", "*"),
-            ExtraKeySpec("&", "&"),
-            ExtraKeySpec("$", "$"),
-            ExtraKeySpec(";", ";")
+            ExtraKeySpec("=", "=")
         )
     )
 
