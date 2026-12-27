@@ -79,6 +79,22 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+data class AgyRuntimeCheckItem(
+    val label: String,
+    val passed: Boolean,
+    val detail: String
+)
+
+data class AgyRuntimeCheckState(
+    val isRunning: Boolean = false,
+    val checkedAtMs: Long = 0L,
+    val items: List<AgyRuntimeCheckItem> = emptyList(),
+    val errorMessage: String? = null
+) {
+    val hasResult: Boolean get() = items.isNotEmpty() || !errorMessage.isNullOrBlank()
+    val allPassed: Boolean get() = items.isNotEmpty() && items.all { it.passed }
+}
+
 data class MainUiState(
     val isBootstrapping: Boolean = true,
     val needsSetupRecovery: Boolean = false,
@@ -224,6 +240,7 @@ data class MainUiState(
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
     val agyQuota: AgyQuotaSnapshot? = null,
     val agyAccount: AgyAccountInfo = AgyAccountInfo(),
+    val agyRuntimeCheck: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     val isLoadingUsage: Boolean = false,
     val brainEnabled: Boolean = true,
     val brainMemories: List<com.codegram.android.data.BrainMemory> = emptyList(),
@@ -1762,6 +1779,159 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun refreshAgyManagerStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val vaultAccount = runCatching {
+                launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
+            }.getOrDefault(AgyAccountInfo())
+            val liveVersion = runCatching {
+                app.agentInstaller.verifyVersion(AgentId.AGY)
+            }.getOrNull()
+            if (!liveVersion.isNullOrBlank()) {
+                val existing = db.listInstalledAgents().firstOrNull { it.agentId == AgentId.AGY }
+                if (existing == null || existing.version != liveVersion) {
+                    db.upsertInstalledAgent(
+                        InstalledAgent(
+                            agentId = AgentId.AGY,
+                            version = liveVersion,
+                            installedAt = existing?.installedAt ?: System.currentTimeMillis(),
+                            isActive = true,
+                            authStatus = if (vaultAccount.isSignedIn) AuthStatus.SIGNED_IN else (existing?.authStatus ?: AuthStatus.SIGNED_OUT)
+                        )
+                    )
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    installedAgents = db.listInstalledAgents(),
+                    agyAccount = vaultAccount
+                )
+            }
+        }
+    }
+
+    fun checkAgyUpdatesOrInstall() {
+        val updateState = app.agyCliUpdateManager.state.value
+        val installed = _uiState.value.installedAgents.any { it.agentId == AgentId.AGY }
+        if (!installed) {
+            installAgent(AgentId.AGY)
+            return
+        }
+        if (updateState is com.codegram.android.update.AgyCliUpdateState.UpdateAvailable) {
+            installAgent(AgentId.AGY)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val ver = runCatching { app.agentInstaller.verifyVersion(AgentId.AGY) }.getOrNull()
+            if (!ver.isNullOrBlank()) {
+                val existing = db.listInstalledAgents().firstOrNull { it.agentId == AgentId.AGY }
+                db.upsertInstalledAgent(
+                    InstalledAgent(
+                        agentId = AgentId.AGY,
+                        version = ver,
+                        installedAt = existing?.installedAt ?: System.currentTimeMillis(),
+                        isActive = true,
+                        authStatus = existing?.authStatus ?: AuthStatus.SIGNED_OUT
+                    )
+                )
+                _uiState.update { it.copy(installedAgents = db.listInstalledAgents()) }
+            }
+        }
+        app.agyCliUpdateManager.checkForUpdates(manual = true)
+    }
+
+    fun verifyAgyRuntime() {
+        if (_uiState.value.agyRuntimeCheck.isRunning) return
+        _uiState.update {
+            it.copy(
+                agyRuntimeCheck = AgyRuntimeCheckState(isRunning = true)
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val checks = mutableListOf<AgyRuntimeCheckItem>()
+            try {
+                // 1. Check agy binary in PRoot PATH
+                val (binCode, binOut) = launcher.runGuestCommand(
+                    shellCommand = "export PATH=\"/root/.local/bin:/usr/local/bin:\$PATH\" && command -v agy",
+                    inactivityTimeoutMs = 15_000L
+                )
+                val binPath = binOut.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                val binOk = binCode == 0 && binPath.isNotBlank()
+                checks += AgyRuntimeCheckItem(
+                    label = "agy binary",
+                    passed = binOk,
+                    detail = if (binOk) binPath else "Not found in /root/.local/bin or PATH"
+                )
+
+                // 2. Check agy --version
+                val version = if (binOk) app.agentInstaller.verifyVersion(AgentId.AGY) else null
+                val verOk = !version.isNullOrBlank()
+                checks += AgyRuntimeCheckItem(
+                    label = "CLI version",
+                    passed = verOk,
+                    detail = if (verOk) version!! else "agy --version failed or timed out"
+                )
+                if (verOk) {
+                    val existing = db.listInstalledAgents().firstOrNull { it.agentId == AgentId.AGY }
+                    db.upsertInstalledAgent(
+                        InstalledAgent(
+                            agentId = AgentId.AGY,
+                            version = version!!,
+                            installedAt = existing?.installedAt ?: System.currentTimeMillis(),
+                            isActive = true,
+                            authStatus = existing?.authStatus ?: AuthStatus.SIGNED_OUT
+                        )
+                    )
+                }
+
+                // 3. Check agy_acp_client.py bridge asset inside PRoot
+                val (acpCode, acpOut) = launcher.runGuestCommand(
+                    shellCommand = "test -s /opt/codegram/agy_acp_client.py && echo /opt/codegram/agy_acp_client.py",
+                    inactivityTimeoutMs = 15_000L
+                )
+                val acpOk = acpCode == 0 && acpOut.contains("agy_acp_client.py")
+                checks += AgyRuntimeCheckItem(
+                    label = "ACP bridge",
+                    passed = acpOk,
+                    detail = if (acpOk) "/opt/codegram/agy_acp_client.py" else "Missing or empty ACP client"
+                )
+
+                // 4. Check real auth credentials in vault / PRoot
+                val account = runCatching {
+                    launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
+                }.getOrDefault(AgyAccountInfo())
+                checks += AgyRuntimeCheckItem(
+                    label = "Authentication",
+                    passed = account.isSignedIn,
+                    detail = if (account.isSignedIn) account.displayTitle else "Not signed in — tap Account & Authentication"
+                )
+
+                _uiState.update {
+                    it.copy(
+                        installedAgents = db.listInstalledAgents(),
+                        agyAccount = account,
+                        agyRuntimeCheck = AgyRuntimeCheckState(
+                            isRunning = false,
+                            checkedAtMs = System.currentTimeMillis(),
+                            items = checks
+                        )
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        agyRuntimeCheck = AgyRuntimeCheckState(
+                            isRunning = false,
+                            checkedAtMs = System.currentTimeMillis(),
+                            items = checks,
+                            errorMessage = t.message ?: "Runtime verification failed"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun removeAgent(agentId: AgentId) {
         viewModelScope.launch(Dispatchers.IO) {
             app.agentInstaller.removeAgent(agentId)
@@ -1779,6 +1949,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     installedAgents = db.listInstalledAgents(),
                     activeAgentId = nextActive,
                     agentInstalls = it.agentInstalls - agentId,
+                    agyAccount = if (agentId == AgentId.AGY) AgyAccountInfo() else it.agyAccount,
+                    agyRuntimeCheck = if (agentId == AgentId.AGY) AgyRuntimeCheckState() else it.agyRuntimeCheck,
                     statusToast = "${agentId.displayName} removed"
                 )
             }
