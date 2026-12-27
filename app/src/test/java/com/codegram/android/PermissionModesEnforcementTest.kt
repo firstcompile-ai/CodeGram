@@ -454,4 +454,134 @@ class PermissionModesEnforcementTest {
             denyGate.complete(Unit)
         }
     }
+
+    @Test
+    fun bidirectionalMidTurnSwitch_fullAccessToAskAndBackEnforcesLiveMode() {
+        runBlocking {
+            val sent = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+            val cardSeen = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val step1Done = CompletableDeferred<Unit>()
+            val step2Start = CompletableDeferred<Unit>()
+            val step3Start = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val editCardArrived = CompletableDeferred<Unit>()
+            val cmdCardArrived = CompletableDeferred<Unit>()
+
+            val runner = object : SessionTurnRunner {
+                override suspend fun runTurn(
+                    handle: ActiveSessionHandle,
+                    request: SessionTurnRequest,
+                    onEvent: suspend (AgentEvent) -> Unit
+                ) {
+                    // 1. Under Full Access: destructive command auto-allowed immediately.
+                    onEvent(
+                        AgentEvent.Approval(
+                            requestId = "auto-1",
+                            command = "rm -rf /tmp/old",
+                            cwd = "/root/workspace",
+                            toolName = "run_command",
+                            options = standardOptions,
+                            kind = "execute",
+                            sessionId = handle.chatId
+                        )
+                    )
+                    step1Done.complete(Unit)
+
+                    // 2. After switching Full Access -> Ask mid-turn: edit MUST prompt, read MUST still auto-allow!
+                    step2Start.await()
+                    onEvent(
+                        AgentEvent.Approval(
+                            requestId = "read-2",
+                            command = "/root/workspace/Main.kt",
+                            cwd = "/root/workspace",
+                            toolName = "read_file",
+                            options = standardOptions,
+                            kind = "read",
+                            sessionId = handle.chatId
+                        )
+                    )
+                    onEvent(
+                        AgentEvent.Approval(
+                            requestId = "edit-2",
+                            command = "/root/workspace/Main.kt",
+                            cwd = "/root/workspace",
+                            toolName = "edit_file",
+                            options = standardOptions,
+                            kind = "edit",
+                            sessionId = handle.chatId
+                        )
+                    )
+                    // 3. Switch Ask -> Full Access mid-turn: pending edit-2 MUST auto-resolve immediately.
+                    step3Start.await()
+                    onEvent(
+                        AgentEvent.Approval(
+                            requestId = "cmd-3",
+                            command = "echo done",
+                            cwd = "/root/workspace",
+                            toolName = "run_command",
+                            options = standardOptions,
+                            kind = "execute",
+                            sessionId = handle.chatId
+                        )
+                    )
+                    finish.await()
+                    onEvent(AgentEvent.Done(handle.activeTurnId, ""))
+                }
+                override fun stop(chatId: String) {}
+                override fun sendApproval(chatId: String, requestId: String, decision: String) {
+                    sent += requestId to decision
+                }
+            }
+            val mgr = SessionExecutionManager(
+                fakePersistence(),
+                runner,
+                object : SessionLifecycleCallbacks {
+                    override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {}
+                    override fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean) {}
+                    override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
+                        cardSeen += request.requestId
+                        if (request.requestId == "edit-2") editCardArrived.complete(Unit)
+                        if (request.requestId == "cmd-3") cmdCardArrived.complete(Unit)
+                    }
+                    override fun onToast(message: String) {}
+                }
+            )
+            val handle = mgr.startSession(
+                SessionTurnRequest(
+                    chatId = "bidi-1",
+                    title = "Bidi",
+                    agentId = AgentId.AGY,
+                    workspacePath = "/root/workspace",
+                    sessionMode = SessionMode.TASK,
+                    promptText = "run",
+                    visibleUserText = "run",
+                    approvalPolicy = ApprovalPolicy.AUTO
+                ),
+                isExistingConversation = false
+            )
+
+            withTimeout(3_000L) { step1Done.await() }
+            assertEquals(listOf("auto-1" to "allow-id"), sent.toList())
+            assertTrue(cardSeen.isEmpty())
+
+            // Mid-turn downgrade: Full Access -> Ask
+            mgr.updateApprovalPolicy(ApprovalPolicy.ASK, sessionId = "bidi-1")
+            step2Start.complete(Unit)
+            withTimeout(3_000L) { editCardArrived.await() }
+            // Read was auto-allowed even under Ask; edit surfaced a card and was NOT auto-allowed yet.
+            assertEquals(listOf("edit-2"), cardSeen.toList())
+            assertTrue(sent.any { it == ("read-2" to "allow-id") })
+            assertFalse(sent.any { it.first == "edit-2" })
+
+            // Mid-turn upgrade: Ask -> Full Access auto-resolves pending edit-2 AND auto-allows cmd-3.
+            val resolved = mgr.updateApprovalPolicy(ApprovalPolicy.AUTO, sessionId = "bidi-1")
+            assertEquals(listOf("edit-2"), resolved)
+            assertTrue(sent.any { it == ("edit-2" to "allow-id") })
+            step3Start.complete(Unit)
+            finish.complete(Unit)
+            handle.job?.join()
+            assertTrue(sent.any { it == ("cmd-3" to "allow-id") })
+            assertEquals(listOf("edit-2"), cardSeen.toList())
+        }
+    }
 }

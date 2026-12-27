@@ -78,6 +78,21 @@ class InterviewPipelineFixTest {
         val (upperSpec, cleanedUpper) = InterviewBlockSanitizer.extractInterviewSpecFallback(uppercaseStreaming)
         assertNull(upperSpec)
         assertFalse(cleanedUpper.contains("project_type"))
+
+        // Small/low-effort model quirks inside codegram-interview fence (curly quotes, trailing commas, missing optional fields)
+        val quirkyRaw = "```codegram-interview\n" +
+            "// auto generated\n" +
+            "{\u201Cquestions\u201D:[{\u201Cprompt\u201D:\u201CPlatform?\u201D,\u201Cchoices\u201D:[\u201CAndroid\u201D,\u201CWeb\u201D,],},],}\n" +
+            "```"
+        val (quirkySpec, cleanedQuirky) = InterviewBlockSanitizer.extractInterviewSpecFallback(quirkyRaw)
+        assertNotNull(quirkySpec)
+        assertEquals(1, quirkySpec!!.questions.size)
+        assertEquals("Platform?", quirkySpec.questions[0].text)
+        assertEquals(listOf("Android", "Web"), quirkySpec.questions[0].options)
+        assertEquals("", cleanedQuirky)
+        val sysPrompt = CodingAgentSystemPromptEngine.buildSystemPrompt(AgentId.AGY, "/root/workspace")
+        assertTrue(sysPrompt.contains("```codegram-interview"))
+        assertTrue(sysPrompt.contains("\"multi_select\":false"))
     }
 
     @Test
@@ -158,5 +173,21 @@ class InterviewPipelineFixTest {
         // Step 1 Back is a safe no-op
         val atStart = wizard.stepBack(listOf("Light"), "").let { it.stepBack(listOf("Light"), "") }
         assertEquals(0, atStart.currentIndex)
+    }
+
+    @Test
+    fun skipUnparsedInterviewDismissesErrorCardCleanlyBeforePostingSkippedState() {
+        val appSrc = listOf(
+            File("src/main/java/com/codegram/android/CodeGramApp.kt"),
+            File("app/src/main/java/com/codegram/android/CodeGramApp.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(appSrc.contains("private fun clearUnparsedInterviewErrorCards()"))
+        val skipIdx = appSrc.indexOf("fun skipUnparsedInterviewAndBuildNow(")
+        assertTrue(skipIdx >= 0)
+        val nextFunIdx = appSrc.indexOf("\n    fun ", skipIdx + 4).takeIf { it > skipIdx } ?: appSrc.length
+        val skipBody = appSrc.substring(skipIdx, nextFunIdx)
+        val clearCall = skipBody.indexOf("clearUnparsedInterviewErrorCards()")
+        val finalizeCall = skipBody.indexOf("finalizeInterviewAndStartBuildLocked(skippedState)")
+        assertTrue(clearCall in 0 until finalizeCall)
     }
 }

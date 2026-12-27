@@ -356,15 +356,29 @@ class CodeGramApp : Application() {
                         msgs.forEach { msg ->
                             msg.deliverables.filter { it.fileName.endsWith(".apk", ignoreCase = true) }
                                 .forEach { add(it.guestPath) }
+                            DeliverableDetectionLogic.extractCandidateGuestPaths(msg.content, taskGuestWorkspace)
+                                .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                                .forEach { add(it) }
                             msg.toolSteps.forEach { step ->
                                 DeliverableDetectionLogic.extractCandidateGuestPaths(
                                     "${step.command}\n${step.detail}\n${step.output}",
                                     taskGuestWorkspace
-                                ).filter { it.endsWith(".apk", ignoreCase = true) }.forEach { add(it) }
+                                ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                                    .forEach { add(it) }
+                            }
+                        }
+                        val trees = activeHandle?.executionTrees?.value.orEmpty().values
+                        trees.forEach { tree ->
+                            tree.entries.filterIsInstance<com.codegram.android.data.ExecutionTimelineEntry.Command>().forEach { cmd ->
+                                DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                    "${cmd.record.command}\n${cmd.record.stdout}\n${cmd.record.stderr}",
+                                    cmd.record.cwd.ifBlank { taskGuestWorkspace }
+                                ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                                    .forEach { add(it) }
                             }
                         }
                     }.distinct()
-                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths)
+                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths, extraGuestDirs = listOf("/root/chats/$chatId"))
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
@@ -559,20 +573,18 @@ class CodeGramApp : Application() {
         )
     }
 
-    /**
-     * Retry button for invalid `codegram-interview` JSON: hides/removes the broken interview
-     * payload and asks agy to regenerate ONLY a valid fenced interview block.
-     */
-    fun retryInvalidInterview(userPrompt: String) {
-        val orig = userPrompt.trim().ifBlank { "the user's request" }
-        // Clear the previous invalid interview message (its raw JSON is never shown in chat).
-        val invalidMsg = _activeMessages.value.lastOrNull { msg ->
+    private fun clearUnparsedInterviewErrorCards() {
+        val invalidMsgs = _activeMessages.value.filter { msg ->
             msg.role == "assistant" && InterviewBlockSanitizer.containsUnparsedInterviewBlock(msg.content)
         }
-        if (invalidMsg != null) {
+        invalidMsgs.forEach { invalidMsg ->
             val cleaned = InterviewBlockSanitizer.sanitizeForDisplay(invalidMsg.content)
             val handle = sessionManager.getHandle(invalidMsg.conversationId)
-            if (cleaned.isBlank()) {
+            val hasOtherContent = invalidMsg.attachments.isNotEmpty() ||
+                invalidMsg.diffs.isNotEmpty() ||
+                invalidMsg.deliverables.isNotEmpty() ||
+                invalidMsg.buildMilestones.isNotEmpty()
+            if (cleaned.isBlank() && !hasOtherContent) {
                 _activeMessages.update { list -> list.filterNot { it.id == invalidMsg.id } }
                 handle?.messages?.update { list -> list.filterNot { it.id == invalidMsg.id } }
                 appScope.launch { runCatching { database.deleteMessage(invalidMsg.id) } }
@@ -583,6 +595,16 @@ class CodeGramApp : Application() {
                 appScope.launch { runCatching { database.upsertMessage(updated) } }
             }
         }
+    }
+
+    /**
+     * Retry button for invalid `codegram-interview` JSON: hides/removes the broken interview
+     * payload and asks agy to regenerate ONLY a valid fenced interview block.
+     */
+    fun retryInvalidInterview(userPrompt: String) {
+        val orig = userPrompt.trim().ifBlank { "the user's request" }
+        // Clear any previous invalid interview error card (raw JSON is never shown in chat).
+        clearUnparsedInterviewErrorCards()
         val retryInstruction = buildString {
             appendLine("[Interview JSON Retry]")
             appendLine("Your previous reply contained an invalid codegram-interview JSON block.")
@@ -602,11 +624,13 @@ class CodeGramApp : Application() {
         )
     }
 
-    /** Immediately bypasses an unparseable/stuck interview and kicks off coding/building. */
+    /** Immediately bypasses an unparseable/stuck interview, removes the error card, and kicks off building. */
     fun skipUnparsedInterviewAndBuildNow(userPrompt: String) {
         if (!interviewDispatchGuard.tryAcquire()) return
         _activeInterview.value = null
         _pendingInterviewConfirmation.value = null
+        // Replace/hide the "Questions could not be loaded" error card cleanly instead of stacking.
+        clearUnparsedInterviewErrorCards()
         val fallbackSpec = InterviewParser.buildFallbackSpec(userPrompt, _activeSessionMode.value)
         val skippedState = InterviewWizardState(
             spec = fallbackSpec,
@@ -908,6 +932,16 @@ class CodeGramApp : Application() {
     @Volatile
     private var isWorkspaceBuildRunning: Boolean = false
 
+    fun hasActiveTerminalSessions(): Boolean = terminalSessions.values.any { it.isRunning }
+
+    fun mostRecentRunningChatId(): String? = sessionManager.mostRecentActiveChatId()
+
+    fun updateSavedScrollPosition(chatId: String?, index: Int, offset: Int) {
+        if (chatId.isNullOrBlank()) return
+        settings.lastScrollIndex = index
+        settings.lastScrollOffset = offset
+    }
+
     fun hasActiveWorkspaceWork(): Boolean {
         return sessionManager.activeCount() > 0 ||
             _isGenerating.value ||
@@ -929,13 +963,22 @@ class CodeGramApp : Application() {
 
     fun refreshDetectedApks(
         guestWorkspace: String = _activeWorkspacePath.value,
-        extraGuestApkPaths: List<String> = emptyList()
+        extraGuestApkPaths: List<String> = emptyList(),
+        extraGuestDirs: List<String> = emptyList()
     ) {
         appScope.launch(Dispatchers.IO) {
-            val hostDir = prootLauncher.resolveHostFile(guestWorkspace)
-            val fromWorkspace = if (hostDir != null && hostDir.isDirectory) {
-                AndroidBuildHelper.detectVerifiedSignedApks(hostDir, guestWorkspace)
-            } else emptyList()
+            val scanDirs = (listOf(guestWorkspace, "/root/workspace") + extraGuestDirs)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+            val fromWorkspace = buildList {
+                for (guestDir in scanDirs) {
+                    val hostDir = prootLauncher.resolveHostFile(guestDir) ?: continue
+                    if (hostDir.isDirectory) {
+                        addAll(AndroidBuildHelper.detectVerifiedSignedApks(hostDir, guestDir))
+                    }
+                }
+            }
 
             val fromExtras = extraGuestApkPaths.mapNotNull { guestPath ->
                 if (!guestPath.endsWith(".apk", ignoreCase = true)) return@mapNotNull null
@@ -1380,6 +1423,12 @@ class CodeGramApp : Application() {
         _activeSessionMode.value = SessionMode.CHAT
         settings.lastActiveChatId = null
         settings.lastActiveMode = SessionMode.CHAT
+        settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
+        settings.lastScrollIndex = 0
+        settings.lastScrollOffset = 0
+        if (!hasActiveWorkspaceWork()) {
+            settings.explicitExitToHome = true
+        }
         _activeMessages.value = emptyList()
         _isGenerating.value = false
         _isStopping.value = false
@@ -1397,7 +1446,20 @@ class CodeGramApp : Application() {
         _pendingInterviewConfirmation.value = null
         settings.lastActiveChatId = targetId
         settings.lastActiveMode = conv.sessionMode
+        settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
+        settings.explicitExitToHome = false
         attachUiObserverToChat(targetId)
+    }
+
+    /** Public null-safe re-attachment hook after Activity recreation / Recents reopen. */
+    fun reattachToActiveChatIfPresent(chatId: String) {
+        if (chatId.isBlank()) return
+        val existingHandle = sessionManager.getHandle(chatId)
+        _activeConversationId.value = chatId
+        if (existingHandle != null) {
+            _activeSessionMode.value = existingHandle.sessionMode
+        }
+        attachUiObserverToChat(chatId)
     }
 
     private fun attachUiObserverToChat(chatId: String) {
@@ -1781,9 +1843,13 @@ class CodeGramApp : Application() {
                                             list.map { msg ->
                                                 if (msg.id == updatedRaw.id) {
                                                     val mergedSteps = (msg.toolSteps + pdfStepLines).distinctBy { it.id }
+                                                    val cleanedDeliverables = CanvasArtifactLogic.filterOutDuplicateInlineImages(
+                                                        persistedArtifacts,
+                                                        msg.attachments
+                                                    )
                                                     val updated = msg.copy(
                                                         toolSteps = mergedSteps,
-                                                        deliverables = persistedArtifacts
+                                                        deliverables = cleanedDeliverables
                                                     )
                                                     runCatching { database.upsertMessage(updated) }
                                                     updated
@@ -1866,16 +1932,34 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.CommandOutput -> {
+                        val combinedCmdOut = "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}"
+                        DeliverableDetectionLogic.extractCandidateGuestPaths(combinedCmdOut, workspace)
+                            .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                            .forEach { successfulToolTargets.add(it) }
                         handleLiveRepoAndPushDetection(
                             handle,
                             sessionMode,
-                            "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}",
+                            combinedCmdOut,
                             workspace
                         )
                         onEvent(event)
                     }
                     is AgentEvent.CommandDone -> {
-                        handleLiveRepoAndPushDetection(handle, sessionMode, event.command, workspace)
+                        val cmdText = event.command
+                        val foundApks = DeliverableDetectionLogic.extractCandidateGuestPaths(cmdText, event.cwd.ifBlank { workspace })
+                            .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                        foundApks.forEach { successfulToolTargets.add(it) }
+                        if ((event.exitCode == null || event.exitCode == 0) &&
+                            (foundApks.isNotEmpty() || cmdText.contains("assemble", ignoreCase = true) ||
+                                cmdText.contains("apksigner", ignoreCase = true) || cmdText.contains("gradle", ignoreCase = true))
+                        ) {
+                            refreshDetectedApks(
+                                guestWorkspace = workspace,
+                                extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
+                                extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                            )
+                        }
+                        handleLiveRepoAndPushDetection(handle, sessionMode, cmdText, workspace)
                         onEvent(event)
                     }
                     is AgentEvent.ToolStart -> {
@@ -1884,13 +1968,28 @@ class CodeGramApp : Application() {
                     }
                     is AgentEvent.ToolEnd -> {
                         // Failed/cancelled tool calls NEVER contribute deliverable targets.
-                        if (DeliverableDetectionLogic.isSuccessfulToolResult(event.ok, event.status, event.exitCode) &&
-                            DeliverableDetectionLogic.isWriteOrImageTool(event.tool, event.kind, event.summary)
-                        ) {
-                            DeliverableDetectionLogic.extractCandidateGuestPaths(
-                                "${event.detail}\n${event.summary}",
-                                workspace
-                            ).forEach { successfulToolTargets.add(it) }
+                        if (DeliverableDetectionLogic.isSuccessfulToolResult(event.ok, event.status, event.exitCode)) {
+                            val combinedToolText = "${event.detail}\n${event.summary}\n${event.outputPreview}"
+                            if (DeliverableDetectionLogic.isWriteOrImageTool(event.tool, event.kind, event.summary)) {
+                                DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                    "${event.detail}\n${event.summary}",
+                                    workspace
+                                ).forEach { successfulToolTargets.add(it) }
+                            }
+                            val toolApks = DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                combinedToolText,
+                                event.cwd.ifBlank { workspace }
+                            ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                            toolApks.forEach { successfulToolTargets.add(it) }
+                            if (toolApks.isNotEmpty() || event.detail.contains("assemble", ignoreCase = true) ||
+                                event.detail.contains("apksigner", ignoreCase = true)
+                            ) {
+                                refreshDetectedApks(
+                                    guestWorkspace = workspace,
+                                    extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
+                                    extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                                )
+                            }
                         }
                         handleLiveRepoAndPushDetection(
                             handle,
@@ -1929,6 +2028,7 @@ class CodeGramApp : Application() {
                 attachments = attachments,
                 cliSessionId = cliSessionId,
                 authActive = ptyAuthManager.isLiveSessionRunning(),
+                policySeq = globalPolicySeq.get(),
                 extraEnv = buildAgentEnv()
             )
             shouldRetryAfterBypass = turnDone.await()
@@ -2207,6 +2307,8 @@ class CodeGramApp : Application() {
         _activeConversationId.value = convId
         settings.lastActiveChatId = convId
         settings.lastActiveMode = effectiveMode
+        settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
+        settings.explicitExitToHome = false
         _activePlanItems.value = emptyList()
         _isGenerating.value = true
         // Append-only state update: skip inserting a second user bubble when the compact Locked/Skipped
@@ -2514,12 +2616,15 @@ class CodeGramApp : Application() {
         }
     }
 
+    private val globalPolicySeq = java.util.concurrent.atomic.AtomicLong(0L)
+
     fun applyApprovalPolicyLive(policy: ApprovalPolicy) {
+        val seq = globalPolicySeq.incrementAndGet()
         settings.approvalPolicy = policy
         val resolvedIds = sessionManager.updateApprovalPolicy(policy).toMutableSet()
-        resolvedIds += stdioAgentBridge.updateApprovalPolicy("", policy)
+        resolvedIds += stdioAgentBridge.updateApprovalPolicy("", policy, policySeq = seq)
         perChatBridges.forEach { (cid, bridge) ->
-            resolvedIds += bridge.updateApprovalPolicy(cid, policy)
+            resolvedIds += bridge.updateApprovalPolicy(cid, policy, policySeq = seq)
         }
         val activePending = _pendingApproval.value
         if (activePending != null && activePending.requestId in resolvedIds) {

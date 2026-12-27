@@ -190,6 +190,9 @@ fun ChatScreen(
     activeAgentId: AgentId,
     activeConversationId: String? = null,
     activeConversationTitle: String?,
+    initialScrollIndex: Int? = null,
+    initialScrollOffset: Int = 0,
+    onScrollPositionChanged: (Int, Int) -> Unit = { _, _ -> },
     sessionMode: SessionMode = SessionMode.CHAT,
     onSelectSessionMode: (SessionMode) -> Unit = {},
     messages: List<ChatMessage>,
@@ -307,8 +310,16 @@ fun ChatScreen(
         } else 0
         LazyListState(firstVisibleItemIndex = initialBottom)
     }
-    var autoFollowEnabled by remember(scrollSessionKey) { mutableStateOf(true) }
     var hasDoneInitialJump by remember(scrollSessionKey) { mutableStateOf(false) }
+    LaunchedEffect(listState, scrollSessionKey) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .collect { (idx, off) ->
+                if (!scrollSessionKey.isNullOrBlank() && uniqueMessages.isNotEmpty() && hasDoneInitialJump) {
+                    onScrollPositionChanged(idx, off)
+                }
+            }
+    }
+    var autoFollowEnabled by remember(scrollSessionKey) { mutableStateOf(true) }
     var isProgrammaticScroll by remember(scrollSessionKey) { mutableStateOf(false) }
     var lastUserMessageIdSeen by remember(scrollSessionKey) { mutableStateOf<String?>(null) }
 
@@ -400,11 +411,18 @@ fun ChatScreen(
         GreetingFormatter.format(hour, profileDisplayName)
     }
 
-    // 1. Instant jump to bottom whenever an existing chat/task thread opens or finishes loading messages.
+    // 1. Restore saved scroll position when resuming an active/prior thread, otherwise jump to bottom.
     LaunchedEffect(scrollSessionKey, uniqueMessages.isNotEmpty()) {
         if (uniqueMessages.isNotEmpty() && !hasDoneInitialJump) {
-            listState.scrollToItem(index = SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
-            autoFollowEnabled = true
+            val bottomIdx = SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+            val savedIdx = initialScrollIndex?.takeIf { it > 0 }?.coerceIn(0, bottomIdx)
+            if (savedIdx != null) {
+                runCatching { listState.scrollToItem(savedIdx, initialScrollOffset.coerceAtLeast(0)) }
+                autoFollowEnabled = savedIdx >= (bottomIdx - 1).coerceAtLeast(0)
+            } else {
+                listState.scrollToItem(index = SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
+                autoFollowEnabled = true
+            }
             hasDoneInitialJump = true
             lastUserMessageIdSeen = uniqueMessages.lastOrNull { it.role == "user" }?.id
         }
@@ -2616,8 +2634,9 @@ private fun AssistantTurnBlock(
     }
     // Real persisted deliverables ONLY (persisted from real successful tool calls / workspace diff).
     // Never regex-extract card candidates from assistant prose or tool text.
-    val canvasArtifacts = remember(message.deliverables) {
-        CanvasArtifactLogic.deduplicateArtifacts(message.deliverables)
+    // Suppress duplicate IMG deliverable cards when the inline generated image preview already renders.
+    val canvasArtifacts = remember(message.deliverables, generatedImages) {
+        CanvasArtifactLogic.filterOutDuplicateInlineImages(message.deliverables, generatedImages)
     }
     val primaryDeliverableCardState = remember(
         sessionMode,

@@ -286,8 +286,18 @@ data class MainUiState(
     val runningTerminalJobs: Int = 0,
     val changedFilesCount: Int = 0,
     val detectedBuiltApks: List<com.codegram.android.runtime.BuiltApkInfo> = emptyList(),
-    // Notification deep-link state
-    val openedFromNotificationToDownload: Boolean = false
+    // Notification deep-link & exact-screen resume state
+    val openedFromNotificationToDownload: Boolean = false,
+    val initialScrollIndex: Int? = null,
+    val initialScrollOffset: Int = 0
+)
+
+data class SavedResumeSnapshot(
+    val routeName: String? = null,
+    val chatId: String? = null,
+    val modeValue: String? = null,
+    val scrollIndex: Int = 0,
+    val scrollOffset: Int = 0
 )
 
 object NotificationDeepLinkRouter {
@@ -690,6 +700,44 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    @Volatile
+    private var pendingSavedResumeState: SavedResumeSnapshot? = null
+
+    fun restoreSavedInstanceState(
+        routeName: String?,
+        chatId: String?,
+        modeValue: String?,
+        scrollIndex: Int,
+        scrollOffset: Int
+    ) {
+        pendingSavedResumeState = SavedResumeSnapshot(
+            routeName = routeName,
+            chatId = chatId?.takeIf { it.isNotBlank() },
+            modeValue = modeValue,
+            scrollIndex = scrollIndex.coerceAtLeast(0),
+            scrollOffset = scrollOffset
+        )
+    }
+
+    fun onChatScrollPositionChanged(index: Int, offset: Int) {
+        val activeId = _uiState.value.activeConversationId ?: return
+        app.updateSavedScrollPosition(activeId, index, offset)
+    }
+
+    fun onExplicitExit() {
+        if (!app.hasActiveWorkspaceWork()) {
+            settings.explicitExitToHome = true
+            settings.lastActiveChatId = null
+            settings.lastScrollIndex = 0
+            settings.lastScrollOffset = 0
+        } else {
+            settings.explicitExitToHome = false
+            settings.lastActiveRoute = _uiState.value.currentScreen.name
+            _uiState.value.activeConversationId?.let { settings.lastActiveChatId = it }
+            settings.lastActiveMode = _uiState.value.sessionMode
+        }
+    }
+
     private fun runSafeStartup() {
         viewModelScope.launch {
             val loaded = withTimeoutOrNull(3_000L) {
@@ -749,32 +797,78 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         if (selectedModel != storedModel && selectedModel.isNotBlank()) {
                             settings.setSelectedModelId(activeAgent, selectedModel)
                         }
-                        // Clean cold-reopen contract: ALWAYS launch cleanly on fresh Chat Home (activeChatId = null).
-                        // Per-chat unsent drafts stay persisted in SQLite and restore when opened from History menu.
-                        val resumeMode = com.codegram.android.data.SessionMode.CHAT
-                        val resumeDraftKey = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
+                        // Termux-grade exact-screen resume:
+                        // - If a session/build/terminal is active OR Activity was recreated from savedInstanceState,
+                        //   land straight back on the exact active route + chatId + mode + scroll position.
+                        // - Open clean Chat Home ONLY when no session/build is active and user explicitly exited.
+                        val savedState = pendingSavedResumeState
+                        val activeRunningChatId = app.mostRecentRunningChatId()
+                        val hasLiveWork = app.hasActiveWorkspaceWork() || activeRunningChatId != null || app.isGenerating.value
+                        val candidateChatId = when {
+                            !savedState?.chatId.isNullOrBlank() -> savedState?.chatId
+                            !activeRunningChatId.isNullOrBlank() -> activeRunningChatId
+                            hasLiveWork -> settings.lastActiveChatId
+                            !settings.explicitExitToHome -> settings.lastActiveChatId
+                            else -> null
+                        }
+                        val resumeConv = candidateChatId?.let { cid -> runCatching { db.getConversation(cid) }.getOrNull() }
+                        val resumeChatId = when {
+                            resumeConv != null -> resumeConv.id
+                            candidateChatId != null && app.sessionManager.getHandle(candidateChatId) != null -> candidateChatId
+                            else -> null
+                        }
+                        val resumeMode = when {
+                            resumeChatId != null && resumeConv != null -> resumeConv.sessionMode
+                            resumeChatId != null && app.sessionManager.getHandle(resumeChatId) != null ->
+                                app.sessionManager.getHandle(resumeChatId)!!.sessionMode
+                            savedState?.modeValue != null -> com.codegram.android.data.SessionMode.fromValue(savedState.modeValue)
+                            hasLiveWork -> settings.lastActiveMode
+                            else -> com.codegram.android.data.SessionMode.CHAT
+                        }
+                        val resumeDraftKey = resumeChatId ?: com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
                         val savedComposerDraft = runCatching { db.getComposerDraft(resumeDraftKey) }.getOrNull()
                         val newChatDraft = savedComposerDraft?.inputText
-                            ?: settings.getDraft("new")
+                            ?: settings.getDraft(resumeChatId ?: "new")
                         val restoredPasted = savedComposerDraft?.pastedBlocks.orEmpty()
                         val restoredAttachments = savedComposerDraft?.attachments.orEmpty()
                         val savedDraftIds = runCatching { db.listDraftChatIds() }.getOrDefault(emptySet())
-                        settings.lastActiveChatId = null
-                        settings.lastActiveMode = resumeMode
+                        val resumeScrollIndex = if (resumeChatId != null) {
+                            savedState?.scrollIndex?.takeIf { it > 0 } ?: settings.lastScrollIndex.takeIf { it > 0 }
+                        } else null
+                        val resumeScrollOffset = if (resumeScrollIndex != null) {
+                            savedState?.scrollOffset ?: settings.lastScrollOffset
+                        } else 0
+                        val resumeRoute = if (hasLiveWork || savedState != null || resumeChatId != null) {
+                            val rawRoute = savedState?.routeName ?: settings.lastActiveRoute
+                            AppScreen.entries.firstOrNull {
+                                it.name == rawRoute && !it.name.startsWith("ONBOARDING_")
+                            } ?: AppScreen.MAIN_CHAT
+                        } else {
+                            AppScreen.MAIN_CHAT
+                        }
+                        if (resumeChatId != null) {
+                            settings.lastActiveChatId = resumeChatId
+                            settings.lastActiveMode = resumeMode
+                            settings.lastActiveRoute = resumeRoute.name
+                            settings.explicitExitToHome = false
+                        } else {
+                            settings.lastActiveChatId = null
+                            settings.lastActiveMode = resumeMode
+                        }
                         app.setActiveSessionMode(resumeMode)
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
 
                         val baseReady = diskFullyReady || (markedReady && !interrupted)
                         val hasInstalled = agents.isNotEmpty()
-                        // Direct launch into clean New Chat once onboarding/runtime is ready
+                        // Direct launch into exact active screen (or clean New Chat when idle & explicitly exited)
                         val firstScreen = when {
                             runningNow -> AppScreen.ONBOARDING_BASE_SETUP
-                            diskFullyReady && hasInstalled && onboardingDone -> AppScreen.MAIN_CHAT
+                            diskFullyReady && hasInstalled && onboardingDone -> resumeRoute
                             diskFullyReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
                             diskFullyReady -> AppScreen.ONBOARDING_AGENT_PICKER
                             interrupted -> AppScreen.ONBOARDING_BASE_SETUP
-                            onboardingDone && baseReady && hasInstalled -> AppScreen.MAIN_CHAT
+                            onboardingDone && baseReady && hasInstalled -> resumeRoute
                             baseReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
                             baseReady -> AppScreen.ONBOARDING_AGENT_PICKER
                             !markedReady && launcher.hasExtractedRootfsWithDpkg() -> AppScreen.ONBOARDING_BASE_SETUP
@@ -818,15 +912,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             approvalRules = rules,
                             workspacePath = workspace,
                             conversations = convs,
-                            activeConversationId = null,
+                            activeConversationId = resumeChatId,
                             messages = emptyList(),
+                            initialScrollIndex = resumeScrollIndex,
+                            initialScrollOffset = resumeScrollOffset,
                             isGenerating = app.isGenerating.value,
                             pendingApproval = app.pendingApproval.value,
                             terminalTabs = app.terminalTabs.value,
                             activeTerminalTabId = app.activeTerminalTabId.value,
-                            githubRepoSlug = repoSlug,
-                            activeBranch = activeBranch,
-                            repoLocked = false,
+                            githubRepoSlug = resumeConv?.repoFullName.orEmpty().ifBlank { repoSlug },
+                            activeBranch = resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch,
+                            repoLocked = resumeConv?.repoLocked == true,
                             hasAllFilesAccess = hasAllFiles,
                             brainEnabled = settings.brainEnabled,
                             isGitHubAuthorized = hasGhToken,
@@ -839,6 +935,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
             if (loaded != null) {
                 _uiState.value = loaded
+                pendingSavedResumeState = null
+                loaded.activeConversationId?.let { resumeId ->
+                    runCatching { app.reattachToActiveChatIfPresent(resumeId) }
+                }
+                if (loaded.currentScreen == AppScreen.TERMINAL) {
+                    runCatching { app.ensureTerminalTabExists() }
+                }
                 if (loaded.isGitHubAuthorized) {
                     syncAndRefreshGitHubSessionOnStartup()
                 }
@@ -929,6 +1032,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun navigateTo(screen: AppScreen) {
         _uiState.update { it.copy(currentScreen = screen, statusToast = null) }
+        if (!screen.name.startsWith("ONBOARDING_")) {
+            settings.lastActiveRoute = screen.name
+            settings.explicitExitToHome = false
+        }
         if (screen == AppScreen.TERMINAL) {
             app.ensureTerminalTabExists()
         }

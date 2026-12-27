@@ -90,6 +90,20 @@ object CanvasArtifactLogic {
         return DeliverableDetectionLogic.badgeForFileName(name, mime)
     }
 
+    /**
+     * Suppresses duplicate `IMG` deliverable cards above a message's inline generated-image
+     * preview(s) (e.g. `Img 1798...` hash card and `Car` card). Preserves all non-image
+     * deliverables (`PDF`, `HTML`, `MD`, `TXT`) and keeps `IMG` cards when no inline image exists.
+     */
+    fun filterOutDuplicateInlineImages(
+        artifacts: List<CanvasArtifact>,
+        inlineImages: List<ChatAttachment>
+    ): List<CanvasArtifact> {
+        val deduped = deduplicateArtifacts(artifacts)
+        if (inlineImages.none { it.isImage && it.hostPath.isNotBlank() }) return deduped
+        return deduped.filterNot { it.type == CanvasArtifactType.IMAGE }
+    }
+
     /** Always default to Preview tab cleanly for every Canvas file type. */
     fun defaultTabFor(type: CanvasArtifactType): CanvasTab = CanvasTab.PREVIEW
 

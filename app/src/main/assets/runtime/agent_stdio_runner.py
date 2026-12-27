@@ -37,6 +37,7 @@ APPROVAL_WAITERS: dict[str, queue.Queue] = {}
 PENDING_APPROVAL_META: dict[str, dict] = {}
 DENIED_APPROVAL_IDS: set[str] = set()
 CURRENT_APPROVAL_POLICY: str = "ask"
+GLOBAL_POLICY_SEQ: int = 0
 APPROVAL_LOCK = threading.Lock()
 SESSION_ALLOWED: set[str] = set()
 HELP_FLAG_CACHE: dict[str, str] = {}
@@ -1248,9 +1249,18 @@ def execute_chat(msg: dict) -> None:
     model_id = str(msg.get("model_id", "")).strip()
     effort = str(msg.get("effort", "")).strip()
     approval_policy = str(msg.get("approval_policy", "ask"))
+    policy_seq = int(msg.get("policy_seq", 0) or 0)
     cli_session_id = str(msg.get("cli_session_id", "")).strip()
     auth_active = bool(msg.get("auth_active", False))
     turn_id = str(msg.get("turn_id", uuid.uuid4()))
+
+    with APPROVAL_LOCK:
+        if GLOBAL_POLICY_SEQ > policy_seq:
+            approval_policy = CURRENT_APPROVAL_POLICY
+            policy_seq = GLOBAL_POLICY_SEQ
+        elif policy_seq > 0:
+            globals()["GLOBAL_POLICY_SEQ"] = policy_seq
+            globals()["CURRENT_APPROVAL_POLICY"] = str(approval_policy).lower().strip()
 
     os.makedirs(workspace, exist_ok=True)
     adapter = ADAPTERS.get(agent_id)
@@ -1278,6 +1288,7 @@ def execute_chat(msg: dict) -> None:
             cli_session_id=cli_session_id,
             turn_id=turn_id,
             auth_active=auth_active,
+            policy_seq=policy_seq,
         )
         return
 
@@ -1444,6 +1455,7 @@ def _execute_agy_acp_turn(
     cli_session_id: str,
     turn_id: str,
     auth_active: bool = False,
+    policy_seq: int = 0,
 ) -> None:
     """Runs `agy` via long-lived `agy acp --stdio` (no --dangerously-skip-permissions, no system wrapper)."""
     client = get_agy_acp_client()
@@ -1468,6 +1480,7 @@ def _execute_agy_acp_turn(
         turn_id=turn_id,
         is_image_intent=skip_shadow,
         auth_active=auth_active,
+        policy_seq=policy_seq,
     )
 
     # Guarantee turn_done is emitted & flushed immediately before shadow-git diff / usage housekeeping
@@ -1573,9 +1586,17 @@ def main() -> int:
         elif mtype == "set_approval_policy":
             new_policy = str(msg.get("approval_policy") or "ask").lower().strip()
             target_sid = str(msg.get("session_id") or "").strip()
+            incoming_seq = int(msg.get("policy_seq", 0) or 0)
             auto_resolved = 0
             with APPROVAL_LOCK:
-                global CURRENT_APPROVAL_POLICY
+                global CURRENT_APPROVAL_POLICY, GLOBAL_POLICY_SEQ
+                if incoming_seq > 0 and incoming_seq < GLOBAL_POLICY_SEQ:
+                    continue
+                if incoming_seq > 0:
+                    GLOBAL_POLICY_SEQ = incoming_seq
+                else:
+                    GLOBAL_POLICY_SEQ += 1
+                    incoming_seq = GLOBAL_POLICY_SEQ
                 CURRENT_APPROVAL_POLICY = new_policy
                 for req_id, meta in list(PENDING_APPROVAL_META.items()):
                     if meta.get("resolved") or req_id in DENIED_APPROVAL_IDS:
@@ -1590,11 +1611,12 @@ def main() -> int:
                             auto_resolved += 1
             client = AGY_ACP_CLIENT
             if client:
-                auto_resolved += client.set_approval_policy(new_policy)
+                auto_resolved += client.set_approval_policy(new_policy, policy_seq=incoming_seq)
             emit({
                 "type": "policy_updated",
                 "session_id": target_sid,
                 "approval_policy": new_policy,
+                "policy_seq": incoming_seq,
                 "auto_resolved": auto_resolved,
             })
         elif mtype == "approval_decision":

@@ -586,9 +586,29 @@ class MainActivity : FragmentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        val st = viewModel.uiState.value
+        outState.putString(STATE_ROUTE, st.currentScreen.name)
+        outState.putString(STATE_CHAT_ID, st.activeConversationId)
+        outState.putString(STATE_SESSION_MODE, st.sessionMode.value)
+        val settings = (application as CodeGramApp).settings
+        outState.putInt(STATE_SCROLL_INDEX, settings.lastScrollIndex)
+        outState.putInt(STATE_SCROLL_OFFSET, settings.lastScrollOffset)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            viewModel.restoreSavedInstanceState(
+                routeName = savedInstanceState.getString(STATE_ROUTE),
+                chatId = savedInstanceState.getString(STATE_CHAT_ID),
+                modeValue = savedInstanceState.getString(STATE_SESSION_MODE),
+                scrollIndex = savedInstanceState.getInt(STATE_SCROLL_INDEX, 0),
+                scrollOffset = savedInstanceState.getInt(STATE_SCROLL_OFFSET, 0)
+            )
+        }
         // Release the Android 12+ system splash immediately so the branded Compose splash
         // renders on frame 1 with zero empty black launch gap and zero duplicate logo.
         splashScreen.setOnExitAnimationListener { splashViewProvider ->
@@ -719,6 +739,7 @@ class MainActivity : FragmentActivity() {
                         }
                         BackExitDecision.ShouldExit -> {
                             viewModel.clearToast()
+                            viewModel.onExplicitExit()
                             finish()
                         }
                     }
@@ -903,6 +924,9 @@ class MainActivity : FragmentActivity() {
                                 activeAgentId = state.activeAgentId,
                                 activeConversationId = state.activeConversationId,
                                 activeConversationTitle = activeConv?.title,
+                                initialScrollIndex = state.initialScrollIndex,
+                                initialScrollOffset = state.initialScrollOffset,
+                                onScrollPositionChanged = { idx, off -> viewModel.onChatScrollPositionChanged(idx, off) },
                                 sessionMode = state.sessionMode,
                                 onSelectSessionMode = { viewModel.setSessionMode(it) },
                                 messages = state.messages,
@@ -1090,14 +1114,12 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 builtApkSlot = {
-                                    if (com.codegram.android.data.SessionModeLogic.shouldShowTaskChrome(state.sessionMode)) {
-                                        state.detectedBuiltApks.firstOrNull()?.let { apk ->
-                                            BuiltApkInstallCard(
-                                                apk = apk,
-                                                onInstall = { viewModel.installBuiltApk(it) },
-                                                onDismiss = { viewModel.dismissBuiltApkCard() }
-                                            )
-                                        }
+                                    state.detectedBuiltApks.firstOrNull()?.let { apk ->
+                                        BuiltApkInstallCard(
+                                            apk = apk,
+                                            onInstall = { viewModel.installBuiltApk(it) },
+                                            onDismiss = { viewModel.dismissBuiltApkCard() }
+                                        )
                                     }
                                 },
                                 pendingApprovalSlot = {
@@ -2029,3 +2051,9 @@ class MainActivity : FragmentActivity() {
         )
     }
 }
+
+private const val STATE_ROUTE = "cg_resume_route"
+private const val STATE_CHAT_ID = "cg_resume_chat_id"
+private const val STATE_SESSION_MODE = "cg_resume_session_mode"
+private const val STATE_SCROLL_INDEX = "cg_resume_scroll_index"
+private const val STATE_SCROLL_OFFSET = "cg_resume_scroll_offset"

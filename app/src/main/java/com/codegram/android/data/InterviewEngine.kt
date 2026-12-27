@@ -236,14 +236,38 @@ object InterviewParser {
     )
 
     private val TRAILING_COMMA_RE = Regex(",\\s*([}\\]])")
+    private val INNER_JSON_FENCE_RE = Regex("^```(?:json)?\\s*\\r?\\n([\\s\\S]*?)\\r?\\n```$", RegexOption.IGNORE_CASE)
 
     fun normalizeJsonForParsing(rawJson: String): String {
         var cleaned = rawJson.trim()
             .removePrefix("\uFEFF")
-        // Strip safe standalone // comments (never touching http:// or https://)
+            .replace("\u200B", "")
+            .replace("\u200C", "")
+            .replace("\u200D", "")
+            .replace("\u00A0", " ")
+        INNER_JSON_FENCE_RE.find(cleaned)?.let { inner ->
+            cleaned = inner.groupValues[1].trim()
+        }
+        // Normalize curly quotes emitted by small/low-effort models to standard ASCII quotes.
+        cleaned = cleaned
+            .replace('\u201C', '"')
+            .replace('\u201D', '"')
+            .replace('\u2018', '\'')
+            .replace('\u2019', '\'')
+        // Strip safe standalone // comments (never touching http:// or https:// inside strings)
         cleaned = cleaned.replace(Regex("(?m)^\\s*//.*$"), "")
-        // Strip trailing commas before closing object/array braces
-        cleaned = TRAILING_COMMA_RE.replace(cleaned, "$1")
+        // Strip trailing commas iteratively (handles repeated ", , ]" or ", }")
+        var prev: String
+        do {
+            prev = cleaned
+            cleaned = TRAILING_COMMA_RE.replace(cleaned, "$1")
+        } while (cleaned != prev)
+        // Extract balanced top-level {...} object if model added stray prose inside the fence.
+        val firstBrace = cleaned.indexOf('{')
+        val lastBrace = cleaned.lastIndexOf('}')
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            cleaned = cleaned.substring(firstBrace, lastBrace + 1)
+        }
         return cleaned.trim()
     }
 
@@ -272,14 +296,16 @@ object InterviewParser {
                 val rawItem = arr.opt(i) ?: continue
                 val o = rawItem as? JSONObject
                 val text = if (o != null) {
-                    o.optString("text", o.optString("question", o.optString("prompt", ""))).trim()
+                    o.optString("text", o.optString("question", o.optString("prompt", o.optString("label", "")))).trim()
                 } else {
                     (rawItem as? String)?.trim().orEmpty()
                 }
                 if (text.isEmpty()) continue
                 val norm = text.lowercase(Locale.US).replace(Regex("[^a-z0-9\\u0900-\\u097f]+"), " ").trim()
                 if (!seen.add(norm)) continue
-                val optsArr = o?.optJSONArray("options") ?: o?.optJSONArray("choices")
+                val optsArr = o?.optJSONArray("options")
+                    ?: o?.optJSONArray("choices")
+                    ?: o?.optJSONArray("answers")
                 val opts = if (optsArr != null) {
                     buildList {
                         for (j in 0 until optsArr.length()) {

@@ -233,7 +233,7 @@ object AndroidBuildHelper {
         val found = mutableListOf<File>()
         runCatching {
             projectHostDir.walkTopDown()
-                .maxDepth(6)
+                .maxDepth(10)
                 .onEnter { d ->
                     d.name !in setOf(".git", ".gradle", ".codegram_shadow", "node_modules", ".codegram_uploads")
                 }
