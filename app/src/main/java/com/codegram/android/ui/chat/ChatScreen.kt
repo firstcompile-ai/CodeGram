@@ -14,6 +14,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -214,6 +216,11 @@ fun ChatScreen(
     onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onOpenInstalledApp: (String) -> Unit = {},
     onOpenCiUrl: (String) -> Unit = {},
+    activeCiStatus: String = "",
+    isBackgroundBuildActive: Boolean = false,
+    buildCompletedSteps: Int = 0,
+    buildTotalSteps: Int = 0,
+    onOpenBuildStatus: () -> Unit = {},
     onOpenFilesSheet: () -> Unit = {},
     onOpenSubagentsSheet: () -> Unit = {},
     onReconnectStream: () -> Unit = {},
@@ -535,6 +542,11 @@ fun ChatScreen(
                                             onInstallApkArtifact = onInstallApkArtifact,
                                             onOpenInstalledApp = onOpenInstalledApp,
                                             onOpenCiUrl = onOpenCiUrl,
+                                            activeCiStatus = if (msg.id == messages.lastOrNull()?.id) activeCiStatus else "",
+                                            isBackgroundBuildActive = isBackgroundBuildActive && msg.id == messages.lastOrNull()?.id,
+                                            buildCompletedSteps = buildCompletedSteps,
+                                            buildTotalSteps = buildTotalSteps,
+                                            onOpenBuildStatus = onOpenBuildStatus,
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
                                     }
@@ -2187,6 +2199,11 @@ private fun AssistantTurnBlock(
     onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onOpenInstalledApp: (String) -> Unit = {},
     onOpenCiUrl: (String) -> Unit = {},
+    activeCiStatus: String = "",
+    isBackgroundBuildActive: Boolean = false,
+    buildCompletedSteps: Int = 0,
+    buildTotalSteps: Int = 0,
+    onOpenBuildStatus: () -> Unit = {},
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -2333,6 +2350,56 @@ private fun AssistantTurnBlock(
             )
         } else if (isStreaming && !showUnifiedCard && !showImagePlaceholder && message.attachments.none { it.isImage }) {
             ThinkingPill()
+        }
+
+        // State-aware streaming indicator (mutually exclusive: pulse dot OR slim background progress bar; ZERO vertical cursor)
+        val activeTool = remember(message.toolSteps) {
+            message.toolSteps.lastOrNull { it.status == StepStatus.RUNNING }
+        }
+        val indicatorState = remember(
+            isStreaming,
+            cleanDisplayContent,
+            isBackgroundBuildActive,
+            activeCiStatus,
+            activeTool?.label,
+            buildCompletedSteps,
+            buildTotalSteps
+        ) {
+            StreamingIndicatorLogic.resolve(
+                isStreaming = isStreaming,
+                hasTextContent = cleanDisplayContent.isNotBlank(),
+                isBackgroundBuildActive = isBackgroundBuildActive,
+                activeCiLabel = activeCiStatus,
+                activeToolLabel = activeTool?.label.orEmpty(),
+                completedSteps = buildCompletedSteps,
+                totalSteps = buildTotalSteps
+            )
+        }
+        AnimatedVisibility(
+            visible = indicatorState is StreamingIndicatorState.StreamingTextDot,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut(tween(180)) + shrinkVertically()
+        ) {
+            StreamingGlowPulseDot()
+        }
+        AnimatedVisibility(
+            visible = indicatorState is StreamingIndicatorState.BackgroundBuildProgressBar,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut(tween(180)) + shrinkVertically()
+        ) {
+            val bgState = indicatorState as? StreamingIndicatorState.BackgroundBuildProgressBar
+            if (bgState != null) {
+                LiveBackgroundProgressStrip(
+                    state = bgState,
+                    onClick = {
+                        if (bgState.opensBuildStatus) {
+                            onOpenBuildStatus()
+                        } else {
+                            onOpenTurnActivity(TurnActivityFormatter.realToolSteps(message.toolSteps))
+                        }
+                    }
+                )
+            }
         }
 
         // In-chat APK Artifact Card (Download -> Downloading % -> Install -> Open App / Update)

@@ -1,8 +1,11 @@
 package com.codegram.android.ui.chat
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -10,6 +13,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,7 +47,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -87,6 +97,63 @@ object ChatDisplayGuards {
 
     fun undoLabel(changedFileCount: Int): String {
         return if (changedFileCount == 1) "Undo (1 file)" else "Undo ($changedFileCount files)"
+    }
+}
+
+sealed interface StreamingIndicatorState {
+    data object Idle : StreamingIndicatorState
+    data object StreamingTextDot : StreamingIndicatorState
+    data class BackgroundBuildProgressBar(
+        val liveStepLabel: String,
+        val completedSteps: Int = 0,
+        val totalSteps: Int = 0,
+        val startedAtMs: Long = 0L,
+        val opensBuildStatus: Boolean = false
+    ) : StreamingIndicatorState {
+        val progressFraction: Float?
+            get() = if (totalSteps > 0) (completedSteps.toFloat() / totalSteps.toFloat()).coerceIn(0f, 1f) else null
+    }
+}
+
+/**
+ * Pure JVM-testable mutually exclusive state selector replacing the old blinking vertical cursor.
+ */
+object StreamingIndicatorLogic {
+    fun resolve(
+        isStreaming: Boolean,
+        hasTextContent: Boolean,
+        isBackgroundBuildActive: Boolean,
+        activeCiLabel: String,
+        activeToolLabel: String,
+        completedSteps: Int = 0,
+        totalSteps: Int = 0,
+        startedAtMs: Long = 0L
+    ): StreamingIndicatorState {
+        if (!isStreaming && !isBackgroundBuildActive) return StreamingIndicatorState.Idle
+
+        if (isBackgroundBuildActive || activeCiLabel.isNotBlank() || activeToolLabel.isNotBlank()) {
+            val detail = when {
+                activeCiLabel.isNotBlank() -> activeCiLabel.trim()
+                activeToolLabel.isNotBlank() -> activeToolLabel.trim()
+                else -> "Build running"
+            }
+            val label = if (detail.startsWith("Working in background", ignoreCase = true)) {
+                detail
+            } else {
+                "Working in background \u00b7 $detail"
+            }
+            return StreamingIndicatorState.BackgroundBuildProgressBar(
+                liveStepLabel = label,
+                completedSteps = completedSteps,
+                totalSteps = totalSteps,
+                startedAtMs = startedAtMs,
+                opensBuildStatus = isBackgroundBuildActive || activeCiLabel.isNotBlank()
+            )
+        }
+
+        if (isStreaming && hasTextContent) return StreamingIndicatorState.StreamingTextDot
+
+        return StreamingIndicatorState.Idle
     }
 }
 
@@ -657,20 +724,188 @@ fun RichMarkdownView(
                 }
             }
         }
-        if (isStreaming && text.isNotEmpty()) {
-            val infinite = rememberInfiniteTransition(label = "streamCursor")
-            val cursorAlpha by infinite.animateFloat(
-                initialValue = 0.15f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(tween(450), RepeatMode.Reverse),
-                label = "cursorAlpha"
+    }
+}
+
+/**
+ * State A — sleek glowing circular pulse dot shown ONLY while text tokens actively stream
+ * (zero harsh square blink, zero vertical rectangle).
+ */
+@Composable
+fun StreamingGlowPulseDot(modifier: Modifier = Modifier) {
+    val c = CodeGramThemeTokens.colors
+    val infinite = rememberInfiniteTransition(label = "glowPulseDot")
+    val breath by infinite.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(720, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "pulseBreath"
+    )
+    val scale by infinite.animateFloat(
+        initialValue = 0.84f,
+        targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(tween(720, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "pulseScale"
+    )
+    val coreColor = if (c.isDark) Color(0xFF4F8BFF) else c.accent
+    Row(
+        modifier = modifier.padding(top = 2.dp, start = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(12.dp)
+                    .graphicsLayer {
+                        scaleX = scale * 1.15f
+                        scaleY = scale * 1.15f
+                        alpha = breath * 0.28f
+                    }
+                    .clip(CircleShape)
+                    .background(coreColor)
             )
             Box(
                 modifier = Modifier
-                    .size(width = 8.dp, height = 16.dp)
-                    .alpha(cursorAlpha)
-                    .background(c.accent, RoundedCornerShape(2.dp))
+                    .size(7.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        alpha = breath
+                    }
+                    .clip(CircleShape)
+                    .background(coreColor)
             )
+        }
+    }
+}
+
+/**
+ * State B — sleek compact inline Live Background Progress Strip shown whenever text streaming
+ * pauses while a PRoot command, tool, or GitHub Actions cloud build runs.
+ */
+@Composable
+fun LiveBackgroundProgressStrip(
+    state: StreamingIndicatorState.BackgroundBuildProgressBar,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    var elapsedSec by remember(state.liveStepLabel) { mutableLongStateOf(0L) }
+    LaunchedEffect(state.liveStepLabel, state.startedAtMs) {
+        val origin = if (state.startedAtMs > 0L) state.startedAtMs else System.currentTimeMillis()
+        while (true) {
+            elapsedSec = ((System.currentTimeMillis() - origin) / 1000L).coerceAtLeast(0L)
+            delay(1_000L)
+        }
+    }
+
+    val infinite = rememberInfiniteTransition(label = "bgBuildStrip")
+    val rot by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        label = "bgSparkleRot"
+    )
+    val sweep by infinite.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart),
+        label = "bgBarSweep"
+    )
+    val detProgress = state.progressFraction
+    val animatedFill by animateFloatAsState(
+        targetValue = detProgress ?: 0f,
+        animationSpec = tween(260),
+        label = "bgDetFill"
+    )
+
+    val sapphire = Color(0xFF3B82F6)
+    val cyan = Color(0xFF22D3EE)
+    val trackBg = if (c.isDark) Color(0xFF1A2233) else Color(0xFFE2E8F0)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (c.isDark) Color(0xFF0E1422) else Color(0xFFF1F5FC),
+        border = BorderStroke(1.dp, c.accent.copy(alpha = if (c.isDark) 0.34f else 0.28f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .pressScaleAnimation(pressedScale = 0.985f)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                CodeGramSvgIcon(
+                    resId = R.drawable.ic_sparkle,
+                    contentDescription = null,
+                    size = 13.dp,
+                    tint = c.accent,
+                    modifier = Modifier.graphicsLayer { rotationZ = rot }
+                )
+                Text(
+                    text = state.liveStepLabel,
+                    color = c.textPrimary.copy(alpha = 0.9f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${elapsedSec}s",
+                    color = c.accent,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            // Slim 3dp rounded-cap animated Sapphire/Cyan progress bar
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+            ) {
+                val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(color = trackBg, cornerRadius = radius)
+                if (detProgress != null) {
+                    val fillW = (size.width * animatedFill.coerceIn(0.03f, 1f))
+                    drawRoundRect(
+                        brush = Brush.horizontalGradient(listOf(sapphire, cyan)),
+                        topLeft = Offset.Zero,
+                        size = Size(fillW, size.height),
+                        cornerRadius = radius
+                    )
+                } else {
+                    val span = size.width * 0.42f
+                    val centerX = sweep * size.width
+                    val startX = (centerX - span / 2f).coerceIn(0f, size.width)
+                    val endX = (centerX + span / 2f).coerceIn(0f, size.width)
+                    if (endX > startX) {
+                        drawRoundRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, sapphire, cyan, Color.Transparent),
+                                startX = centerX - span / 2f,
+                                endX = centerX + span / 2f
+                            ),
+                            topLeft = Offset(startX, 0f),
+                            size = Size(endX - startX, size.height),
+                            cornerRadius = radius
+                        )
+                    }
+                }
+            }
         }
     }
 }

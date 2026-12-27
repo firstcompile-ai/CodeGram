@@ -4163,6 +4163,86 @@ class CodeGramUnitTest {
         assertTrue(sheetSrc.contains("Open on GitHub"))
     }
 
+    @Test
+    fun streamingIndicator_mutuallyExclusiveStatesAndNoVerticalCursor() {
+        val logic = com.codegram.android.ui.chat.StreamingIndicatorLogic
+
+        // Idle when neither streaming nor background build active
+        assertEquals(
+            com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
+            logic.resolve(
+                isStreaming = false,
+                hasTextContent = true,
+                isBackgroundBuildActive = false,
+                activeCiLabel = "",
+                activeToolLabel = ""
+            )
+        )
+
+        // State A: Glowing pulse dot ONLY while text tokens actively stream
+        assertEquals(
+            com.codegram.android.ui.chat.StreamingIndicatorState.StreamingTextDot,
+            logic.resolve(
+                isStreaming = true,
+                hasTextContent = true,
+                isBackgroundBuildActive = false,
+                activeCiLabel = "",
+                activeToolLabel = ""
+            )
+        )
+
+        // State B: Active tool step hides dot and shows indeterminate progress bar
+        val toolBar = logic.resolve(
+            isStreaming = true,
+            hasTextContent = true,
+            isBackgroundBuildActive = false,
+            activeCiLabel = "",
+            activeToolLabel = "Running Gradle check"
+        ) as com.codegram.android.ui.chat.StreamingIndicatorState.BackgroundBuildProgressBar
+        assertTrue(toolBar.liveStepLabel.contains("Running Gradle check"))
+        assertNull(toolBar.progressFraction)
+        assertFalse(toolBar.opensBuildStatus)
+
+        // State B: Active GitHub Actions CI build shows determinate fill (3 / 5 = 0.6f)
+        val ciBar = logic.resolve(
+            isStreaming = false,
+            hasTextContent = true,
+            isBackgroundBuildActive = true,
+            activeCiLabel = "Build Signed Debug APK",
+            activeToolLabel = "",
+            completedSteps = 3,
+            totalSteps = 5
+        ) as com.codegram.android.ui.chat.StreamingIndicatorState.BackgroundBuildProgressBar
+        assertTrue(ciBar.liveStepLabel.contains("Working in background"))
+        assertTrue(ciBar.liveStepLabel.contains("Build Signed Debug APK"))
+        assertEquals(0.6f, ciBar.progressFraction!!, 0.001f)
+        assertTrue(ciBar.opensBuildStatus)
+
+        // Transition back to Idle on finish/stop clears everything immediately
+        assertEquals(
+            com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
+            logic.resolve(
+                isStreaming = false,
+                hasTextContent = true,
+                isBackgroundBuildActive = false,
+                activeCiLabel = "Build Signed Debug APK",
+                activeToolLabel = "Running Gradle check"
+            )
+        )
+
+        // Old blinking vertical rectangle cursor permanently deleted
+        val mdSrc = resolveSource("com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
+        assertFalse(mdSrc.contains("streamCursor"))
+        assertFalse(mdSrc.contains("cursorAlpha"))
+        assertFalse(mdSrc.contains("width = 8.dp, height = 16.dp"))
+        assertTrue(mdSrc.contains("fun StreamingGlowPulseDot("))
+        assertTrue(mdSrc.contains("fun LiveBackgroundProgressStrip("))
+
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("StreamingIndicatorLogic.resolve("))
+        assertTrue(chatSrc.contains("fadeOut(tween(180)) + shrinkVertically()"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp
