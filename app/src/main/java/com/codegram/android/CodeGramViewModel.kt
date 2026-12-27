@@ -2526,6 +2526,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 attachments = emptyList(),
                 pastedBlocks = emptyList(),
                 draftText = "",
+                activePlanItems = emptyList(),
                 repoLocked = it.repoLocked || shouldLockRepo,
                 draftHydrationVersion = it.draftHydrationVersion + 1,
                 currentScreen = AppScreen.MAIN_CHAT

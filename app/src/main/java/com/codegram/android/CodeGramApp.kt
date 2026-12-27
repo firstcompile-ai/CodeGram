@@ -1380,13 +1380,15 @@ class CodeGramApp : Application() {
                                 val toolPathsText = updatedRaw.toolSteps.joinToString("\n") { "${it.label} ${it.command}" }
                                 val rawDelivPaths = (DeliverableManager.extractDeliverablePaths(updatedRaw.content) +
                                     DeliverableManager.extractDeliverablePaths(toolPathsText)).distinct()
+                                val turnStartedAtMillis = raw.createdAt
                                 val delivPaths = ChatModeClutterFilter.filterDeliverableCandidates(rawDelivPaths, sessionMode)
                                 val userIntentPrompt = handle.messages.value
                                     .lastOrNull { it.role == "user" }?.content.orEmpty().ifBlank { rawUserPrompt }
                                 if (delivPaths.isNotEmpty()) {
                                     val realDeliverableExistsOnDisk = delivPaths.any { gp ->
                                         val hf = prootLauncher.resolveHostFile(gp)
-                                        hf != null && hf.isFile && hf.length() > 0L
+                                        hf != null && hf.isFile && hf.length() > 0L &&
+                                            TurnReplayDedupLogic.isFileFromCurrentTurn(hf.lastModified(), turnStartedAtMillis)
                                     }
                                     // NEVER auto-cancel an interview opened on this very turn, and only cancel
                                     // older pending interviews when a REAL non-empty deliverable exists on disk.
@@ -1405,7 +1407,9 @@ class CodeGramApp : Application() {
                                         val convertedPdfGuestPaths = mutableListOf<String>()
                                         delivPaths.forEach { guestPath ->
                                             val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@forEach
-                                            if (hostFile.isFile && hostFile.length() > 0L) {
+                                            if (hostFile.isFile && hostFile.length() > 0L &&
+                                                TurnReplayDedupLogic.isFileFromCurrentTurn(hostFile.lastModified(), turnStartedAtMillis)
+                                            ) {
                                                 val htmlSnippet = if (hostFile.name.endsWith(".html", ignoreCase = true) ||
                                                     hostFile.name.endsWith(".htm", ignoreCase = true)
                                                 ) {

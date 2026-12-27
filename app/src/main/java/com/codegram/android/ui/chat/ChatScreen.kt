@@ -626,6 +626,12 @@ fun ChatScreen(
                         Spacer(modifier = Modifier.height(28.dp))
                     }
                 } else {
+                    val apkCardOwners = remember(messages, apkArtifacts) {
+                        TurnReplayDedupLogic.resolveFirstMessageIdByApkCard(messages, apkArtifacts)
+                    }
+                    val ciChipOwners = remember(messages) {
+                        TurnReplayDedupLogic.resolveFirstMessageIdByCiChip(messages)
+                    }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         LazyColumn(
                             state = listState,
@@ -722,6 +728,8 @@ fun ChatScreen(
                                             taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
                                             onStopTask = onStop,
                                             onOpenTaskFile = onOpenTaskFileInEditor,
+                                            allowApkCard = msg.id in apkCardOwners,
+                                            allowCiChip = msg.id in ciChipOwners,
                                             onOpenInterviewFallback = { rawContent -> onOpenInterviewFallback(rawContent, userPrompt) },
                                             onSkipInterviewFallback = { onSkipInterviewFallback(userPrompt) },
                                             onLongPress = { onMessageLongPress(msg) }
@@ -2420,6 +2428,8 @@ private fun AssistantTurnBlock(
     taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
     onStopTask: () -> Unit = {},
     onOpenTaskFile: (String) -> Unit = onOpenFile,
+    allowApkCard: Boolean = true,
+    allowCiChip: Boolean = true,
     onOpenInterviewFallback: (String) -> Unit = {},
     onSkipInterviewFallback: () -> Unit = {},
     onLongPress: () -> Unit
@@ -2490,6 +2500,10 @@ private fun AssistantTurnBlock(
             val built = filtered.mapNotNull { guestPath ->
                 val hostFile = resolveHostFile(guestPath) ?: return@mapNotNull null
                 if (!hostFile.isFile || hostFile.length() <= 0L) return@mapNotNull null
+                // Strictly scope deliverable cards to files created/modified during this turn
+                if (!TurnReplayDedupLogic.isFileFromCurrentTurn(hostFile.lastModified(), message.createdAt)) {
+                    return@mapNotNull null
+                }
                 DeliverableManager.buildDeliverable(
                     id = "${message.id}-${guestPath.hashCode()}",
                     guestPath = guestPath,
@@ -2807,7 +2821,7 @@ private fun AssistantTurnBlock(
         val ciRef = remember(message.content) {
             ApkArtifactStateMachine.extractCiRunRef(message.content)
         }
-        if (!isStreaming && ciRef != null) {
+        if (!isStreaming && ciRef != null && allowApkCard) {
             val artifactId = "${ciRef.repoSlug}:${ciRef.runId}"
             val meta = apkArtifacts[artifactId] ?: ApkArtifactMeta(
                 id = artifactId,
@@ -2937,13 +2951,13 @@ private fun AssistantTurnBlock(
 
         // Message-level [Copy] pill button permanently removed from normal assistant replies.
         // Users copy single messages via clean long-press; fenced code/master-prompt blocks have header Copy.
-        val showCiButton = ciRef != null && ciRef.htmlUrl.isNotBlank()
+        val showCiButton = allowCiChip && ciRef != null && ciRef.htmlUrl.isNotBlank()
         if (!isStreaming && (showCiButton || showUndo)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (ciRef != null && ciRef.htmlUrl.isNotBlank()) {
+                if (showCiButton && ciRef != null) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = c.chip,

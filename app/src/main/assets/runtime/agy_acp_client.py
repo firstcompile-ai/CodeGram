@@ -635,6 +635,7 @@ class AgyAcpClient:
         self._active_acp_sid: str | None = None
         self._active_turn_id: str | None = None
         self._turn_text_buffer: str = ""
+        self._accepting_prompt_output: bool = False
         self._active_policy: str = "ask"
         self._active_workspace: str = "/root/workspace"
         self._active_usage: dict = {}
@@ -984,6 +985,11 @@ class AgyAcpClient:
                         continue
 
     def _handle_session_update(self, params: dict) -> None:
+        # Strict gate: drop ALL historical replay notifications emitted during session/load
+        # (agent_thought_chunk, tool_call, tool_call_update, plan, agent_message_chunk)
+        # before the new session/prompt call begins.
+        if not self._accepting_prompt_output:
+            return
         update = params.get("update")
         if not isinstance(update, dict):
             return
@@ -1438,6 +1444,7 @@ class AgyAcpClient:
             self._active_workspace = workspace
             self._active_turn_id = None
             self._turn_text_buffer = ""
+            self._accepting_prompt_output = False
             ok, err = self.ensure_started(workspace)
             if not ok:
                 return {"ok": False, "error": err, "usage": {}}
@@ -1502,11 +1509,13 @@ class AgyAcpClient:
             current_turn_id = self._active_turn_id or ""
             turn_done_emitted = False
             try:
+                self._accepting_prompt_output = True
                 resp, perr = self._rpc(
                     "session/prompt",
                     {"sessionId": acp_sid, "prompt": blocks},
                     timeout=600.0,
                 )
+                self._accepting_prompt_output = False
                 # Emit & flush explicit turn_done IMMEDIATELY when session/prompt returns,
                 # BEFORE tailer.stop(), image scanning, usage math, or any cleanup.
                 quick_stop_reason = ""
@@ -1524,6 +1533,7 @@ class AgyAcpClient:
                 })
                 turn_done_emitted = True
             finally:
+                self._accepting_prompt_output = False
                 if not turn_done_emitted:
                     self.emit({
                         "type": "turn_done",
