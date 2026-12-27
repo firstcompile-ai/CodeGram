@@ -5148,7 +5148,7 @@ class CodeGramUnitTest {
         assertTrue(det.isConfirmationReply("haan"))
         assertTrue(det.isConfirmationReply("prompt do"))
         assertTrue(det.isConfirmationReply("Generate Master Prompt"))
-        assertFalse(det.isConfirmationReply("actually add dark mode and firebase auth with Google login and offline sync"))
+        assertFalse(det.isConfirmationReply("actually add dark mode and cloud auth with Google login and offline sync"))
 
         // Kickoff prompt must NOT re-trigger Turn 1 interview gate and must forbid placeholders
         val spec = com.codegram.android.data.InterviewSpec(
