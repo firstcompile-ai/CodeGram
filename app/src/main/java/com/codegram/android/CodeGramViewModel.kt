@@ -417,7 +417,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 val convs = withContext(Dispatchers.IO) {
                     runCatching { db.listConversations(_uiState.value.searchQuery) }.getOrDefault(_uiState.value.conversations)
                 }
-                _uiState.update { it.copy(runningConversationIds = ids, conversations = convs) }
+                _uiState.update { st ->
+                    val activeId = st.activeConversationId
+                    val stillGenerating = when {
+                        activeId != null && activeId in ids -> true
+                        activeId != null && !app.isGenerating.value -> false
+                        else -> st.isGenerating && app.isGenerating.value
+                    }
+                    st.copy(
+                        runningConversationIds = ids,
+                        conversations = convs,
+                        isGenerating = stillGenerating,
+                        isStopping = if (stillGenerating) st.isStopping else false
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -447,7 +460,23 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             app.activeTaskExecutionTrees.collect { trees ->
-                _uiState.update { it.copy(taskExecutionTrees = trees) }
+                _uiState.update { st ->
+                    val activeMsgId = st.messages.lastOrNull { it.role == "assistant" }?.id
+                    val activeTree = if (activeMsgId != null) trees[activeMsgId] else null
+                    val taskTurnFinished = activeTree != null && activeTree.status.isTerminal
+                    val nextGenerating = if (taskTurnFinished && !app.isGenerating.value) {
+                        false
+                    } else if (taskTurnFinished && st.activeConversationId !in app.runningChatIds.value) {
+                        false
+                    } else {
+                        st.isGenerating
+                    }
+                    st.copy(
+                        taskExecutionTrees = trees,
+                        isGenerating = nextGenerating,
+                        isStopping = if (nextGenerating) st.isStopping else false
+                    )
+                }
             }
         }
         viewModelScope.launch {

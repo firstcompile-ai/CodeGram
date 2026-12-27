@@ -72,15 +72,16 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 /**
- * Style 5: Split-Header Pro IDE HUD strictly for Task-mode turns.
+ * Borderless, cardless live Task-mode execution tree rendered directly on the OLED background
+ * (matching the clean minimal style of the Chat tab).
  * Displays 100% real streamed/persisted Antigravity CLI (agy) thoughts, explored files,
  * executed commands (exit codes + stdout/stderr), edited file diffs, and plan checklist.
- * Zero fake/fallback steps.
+ * Zero fake/fallback steps and zero duplicate Stop button (relies on the composer Stop button).
  */
 @Composable
 fun TaskExecutionTreeHud(
     state: TaskExecutionTreeState,
-    onStop: () -> Unit,
+    onStop: () -> Unit = {},
     onOpenFile: (String) -> Unit,
     onNotify: (String) -> Unit = {},
     modifier: Modifier = Modifier
@@ -88,11 +89,8 @@ fun TaskExecutionTreeHud(
     val c = CodeGramThemeTokens.colors
     val clipboard = LocalClipboardManager.current
 
-    val hudBg = if (c.isDark) Color(0xFF081029) else Color(0xFFF5F7FC)
-    val hudBorder = if (c.isDark) Color(0xFF1B3175) else Color(0xFFD8E0F0)
-    val innerBg = if (c.isDark) Color(0xFF040919) else Color(0xFFFFFFFF)
-    val innerBorder = if (c.isDark) Color(0xFF142454) else Color(0xFFE1E7F2)
-    val sapphire = if (c.isDark) Color(0xFF3B82F6) else Color(0xFF1D4ED8)
+    val innerBg = if (c.isDark) Color(0xFF0B0F18) else Color(0xFFF4F7FC)
+    val innerBorder = Color.Transparent
     val sapphireBright = if (c.isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
     val emerald = if (c.isDark) Color(0xFF10B981) else Color(0xFF059669)
     val amber = if (c.isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
@@ -118,205 +116,151 @@ fun TaskExecutionTreeHud(
 
     val hasThought = state.thought.text.isNotBlank() || state.thought.heading.isNotBlank()
 
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = hudBg,
-        border = BorderStroke(1.dp, hudBorder)
+    // Borderless, cardless layout directly on the OLED background
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            // 1. Split Top HUD Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // Status indicator (3x3 animated neon-glint matrix while running)
-                when (state.status) {
-                    TaskRunStatus.RUNNING -> DotMatrix3x3Pulse(color = sapphireBright)
-                    TaskRunStatus.COMPLETED -> CodeGramSvgIcon(R.drawable.ic_check_circle, "Completed", size = 16.dp, tint = emerald)
-                    TaskRunStatus.STOPPED -> CodeGramSvgIcon(R.drawable.ic_stop_square, "Stopped", size = 15.dp, tint = amber)
-                    TaskRunStatus.FAILED -> CodeGramSvgIcon(R.drawable.ic_error_circle, "Failed", size = 16.dp, tint = red)
-                }
+        // 1. Minimal Borderless Top Status Row (Chat-style 3x3 Matrix + real live thought + timer)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            when (state.status) {
+                TaskRunStatus.RUNNING -> DotMatrix3x3Pulse(color = sapphireBright)
+                TaskRunStatus.COMPLETED -> CodeGramSvgIcon(R.drawable.ic_check_circle, "Completed", size = 15.dp, tint = emerald)
+                TaskRunStatus.STOPPED -> CodeGramSvgIcon(R.drawable.ic_stop_square, "Stopped", size = 14.dp, tint = amber)
+                TaskRunStatus.FAILED -> CodeGramSvgIcon(R.drawable.ic_error_circle, "Failed", size = 15.dp, tint = red)
+            }
 
-                // Live step pill
-                val pillText = when {
-                    state.status == TaskRunStatus.RUNNING && state.totalSteps > 0 ->
-                        "${state.completedSteps}/${state.totalSteps} steps"
-                    state.status == TaskRunStatus.COMPLETED && state.totalSteps > 0 ->
-                        "${state.completedSteps}/${state.totalSteps} steps"
-                    state.status == TaskRunStatus.RUNNING -> "Running"
-                    state.status == TaskRunStatus.COMPLETED -> "Completed"
-                    state.status == TaskRunStatus.STOPPED -> "Stopped"
-                    else -> "Failed"
+            val statusTint = when (state.status) {
+                TaskRunStatus.RUNNING -> c.textPrimary
+                TaskRunStatus.COMPLETED -> c.textMuted
+                TaskRunStatus.STOPPED -> amber
+                TaskRunStatus.FAILED -> red
+            }
+            val headerText = when {
+                state.status == TaskRunStatus.FAILED && state.errorMessage.isNotBlank() -> state.errorMessage
+                state.status == TaskRunStatus.RUNNING && state.thought.firstLinePreview.isNotBlank() -> state.thought.firstLinePreview
+                state.status == TaskRunStatus.RUNNING -> state.livePreviewText.ifBlank {
+                    if (state.totalSteps > 0) "${state.completedSteps}/${state.totalSteps} steps" else ""
                 }
-                val pillTint = when (state.status) {
-                    TaskRunStatus.RUNNING -> sapphireBright
-                    TaskRunStatus.COMPLETED -> emerald
-                    TaskRunStatus.STOPPED -> amber
-                    TaskRunStatus.FAILED -> red
-                }
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = pillTint.copy(alpha = if (c.isDark) 0.16f else 0.12f),
-                    border = BorderStroke(1.dp, pillTint.copy(alpha = 0.42f))
-                ) {
-                    Text(
-                        text = pillText,
-                        color = pillTint,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
-
-                // 1-line real live preview / error summary
-                val preview = when {
-                    state.status == TaskRunStatus.FAILED && state.errorMessage.isNotBlank() -> state.errorMessage
-                    state.status == TaskRunStatus.RUNNING -> state.livePreviewText
-                    else -> state.thought.firstLinePreview
-                }
+                state.status == TaskRunStatus.COMPLETED && state.totalSteps > 0 ->
+                    "Completed \u00b7 ${state.completedSteps}/${state.totalSteps} steps"
+                state.status == TaskRunStatus.COMPLETED -> "Completed"
+                state.status == TaskRunStatus.STOPPED -> "Stopped"
+                else -> "Failed"
+            }
+            if (headerText.isNotBlank()) {
                 Text(
-                    text = preview,
-                    color = if (state.status == TaskRunStatus.FAILED) red.copy(alpha = 0.9f) else c.textMuted,
-                    fontSize = 11.5.sp,
+                    text = headerText,
+                    color = statusTint,
+                    fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
 
-                // Live ticking elapsed timer
-                Text(
-                    text = elapsedText,
-                    color = c.textMuted,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium
-                )
+            Text(
+                text = elapsedText,
+                color = c.textMuted,
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium
+            )
+        }
 
-                // Compact Stop button while running (calls real process-group kill)
-                if (state.status == TaskRunStatus.RUNNING) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = red.copy(alpha = if (c.isDark) 0.16f else 0.10f),
-                        border = BorderStroke(1.dp, red.copy(alpha = 0.45f)),
-                        modifier = Modifier.clickable(onClick = onStop)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            CodeGramSvgIcon(R.drawable.ic_stop_square, "Stop", size = 10.dp, tint = red)
-                            Text("Stop", color = red, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        // 2. Borderless Real Activity Stream (tap-to-expand Thought, Explored, Ran, Edited, Checklist)
+        if (hasThought || groups.isNotEmpty() || state.planSteps.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                if (hasThought) {
+                    ThoughtHudRow(
+                        thoughtText = state.thought.text,
+                        preview = state.thought.firstLinePreview,
+                        durationMs = state.thought.durationMs,
+                        isRunning = state.status == TaskRunStatus.RUNNING && groups.isEmpty(),
+                        expanded = thoughtExpanded,
+                        innerBg = innerBg,
+                        innerBorder = innerBorder,
+                        onToggle = { thoughtExpanded = !thoughtExpanded },
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(state.thought.text))
+                            onNotify("Thought copied")
+                        }
+                    )
+                }
+
+                groups.forEach { group ->
+                    val isOpen = expandedKeys[group.key] == true
+                    when (group) {
+                        is ExecutionEventGroup.ExploredFiles -> {
+                            ExploredGroupRow(
+                                group = group,
+                                expanded = isOpen,
+                                dotColor = emerald,
+                                innerBg = innerBg,
+                                innerBorder = innerBorder,
+                                onToggle = { expandedKeys[group.key] = !isOpen },
+                                onOpenFile = onOpenFile
+                            )
+                        }
+                        is ExecutionEventGroup.RanCommands -> {
+                            val hasRunning = group.commands.any { it.isRunning }
+                            val hasFail = group.commands.any { it.exitCode != null && it.exitCode != 0 }
+                            val dotColor = when {
+                                hasRunning -> amber
+                                hasFail -> red
+                                else -> emerald
+                            }
+                            CommandsGroupRow(
+                                group = group,
+                                expanded = isOpen,
+                                dotColor = dotColor,
+                                emerald = emerald,
+                                amber = amber,
+                                red = red,
+                                innerBg = innerBg,
+                                innerBorder = innerBorder,
+                                onToggle = { expandedKeys[group.key] = !isOpen }
+                            )
+                        }
+                        is ExecutionEventGroup.EditedFiles -> {
+                            EditedGroupRow(
+                                group = group,
+                                expanded = isOpen,
+                                dotColor = emerald,
+                                emerald = emerald,
+                                red = red,
+                                innerBg = innerBg,
+                                innerBorder = innerBorder,
+                                onToggle = { expandedKeys[group.key] = !isOpen },
+                                onOpenFile = onOpenFile
+                            )
                         }
                     }
                 }
-            }
 
-            // Thin 2.dp bottom progress bar along Split Header edge
-            HudProgressBar(
-                status = state.status,
-                completedSteps = state.completedSteps,
-                totalSteps = state.totalSteps,
-                sapphire = sapphire,
-                sapphireBright = sapphireBright,
-                emerald = emerald,
-                amber = amber,
-                red = red,
-                trackColor = if (c.isDark) Color(0xFF101C42) else Color(0xFFE2E8F5)
-            )
-
-            // 2. Persistent Compact Activity Stream (only rendered if real events exist)
-            if (hasThought || groups.isNotEmpty() || state.planSteps.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    // Thought Row
-                    if (hasThought) {
-                        ThoughtHudRow(
-                            thoughtText = state.thought.text,
-                            preview = state.thought.firstLinePreview,
-                            durationMs = state.thought.durationMs,
-                            isRunning = state.status == TaskRunStatus.RUNNING && groups.isEmpty(),
-                            expanded = thoughtExpanded,
-                            innerBg = innerBg,
-                            innerBorder = innerBorder,
-                            onToggle = { thoughtExpanded = !thoughtExpanded },
-                            onCopy = {
-                                clipboard.setText(AnnotatedString(state.thought.text))
-                                onNotify("Thought copied")
-                            }
-                        )
-                    }
-
-                    // Consecutive Grouped Real Operations
-                    groups.forEach { group ->
-                        val isOpen = expandedKeys[group.key] == true
-                        when (group) {
-                            is ExecutionEventGroup.ExploredFiles -> {
-                                ExploredGroupRow(
-                                    group = group,
-                                    expanded = isOpen,
-                                    dotColor = emerald,
-                                    innerBg = innerBg,
-                                    innerBorder = innerBorder,
-                                    onToggle = { expandedKeys[group.key] = !isOpen },
-                                    onOpenFile = onOpenFile
-                                )
-                            }
-                            is ExecutionEventGroup.RanCommands -> {
-                                val hasRunning = group.commands.any { it.isRunning }
-                                val hasFail = group.commands.any { it.exitCode != null && it.exitCode != 0 }
-                                val dotColor = when {
-                                    hasRunning -> amber
-                                    hasFail -> red
-                                    else -> emerald
-                                }
-                                CommandsGroupRow(
-                                    group = group,
-                                    expanded = isOpen,
-                                    dotColor = dotColor,
-                                    emerald = emerald,
-                                    amber = amber,
-                                    red = red,
-                                    innerBg = innerBg,
-                                    innerBorder = innerBorder,
-                                    onToggle = { expandedKeys[group.key] = !isOpen }
-                                )
-                            }
-                            is ExecutionEventGroup.EditedFiles -> {
-                                EditedGroupRow(
-                                    group = group,
-                                    expanded = isOpen,
-                                    dotColor = emerald,
-                                    emerald = emerald,
-                                    red = red,
-                                    innerBg = innerBg,
-                                    innerBorder = innerBorder,
-                                    onToggle = { expandedKeys[group.key] = !isOpen },
-                                    onOpenFile = onOpenFile
-                                )
-                            }
-                        }
-                    }
-
-                    // 3. Indented Live Checklist Tree (omitted completely when agy emits no plan)
-                    if (state.planSteps.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        PlanChecklistTree(
-                            steps = state.planSteps,
-                            emerald = emerald,
-                            amber = amber,
-                            connectorColor = if (c.isDark) Color(0xFF283F85) else Color(0xFFCBD5E1)
-                        )
-                    }
+                if (state.planSteps.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    PlanChecklistTree(
+                        steps = state.planSteps,
+                        emerald = emerald,
+                        amber = amber,
+                        connectorColor = if (c.isDark) Color(0xFF243356) else Color(0xFFCBD5E1)
+                    )
                 }
             }
         }
@@ -484,7 +428,7 @@ private fun ThoughtHudRow(
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = innerBg,
-                border = BorderStroke(1.dp, innerBorder),
+                border = if (innerBorder == Color.Transparent) null else BorderStroke(1.dp, innerBorder),
                 modifier = Modifier.fillMaxWidth().padding(start = 18.dp, top = 4.dp, bottom = 2.dp)
             ) {
                 Column(modifier = Modifier.padding(10.dp)) {
@@ -560,7 +504,7 @@ private fun ExploredGroupRow(
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = innerBg,
-                border = BorderStroke(1.dp, innerBorder),
+                border = if (innerBorder == Color.Transparent) null else BorderStroke(1.dp, innerBorder),
                 modifier = Modifier.fillMaxWidth().padding(start = 18.dp, top = 4.dp, bottom = 2.dp)
             ) {
                 Column(
@@ -700,7 +644,7 @@ private fun CommandRecordCard(
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = innerBg,
-        border = BorderStroke(1.dp, innerBorder),
+        border = if (innerBorder == Color.Transparent) null else BorderStroke(1.dp, innerBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -860,7 +804,7 @@ private fun FileEditDiffCard(
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = innerBg,
-        border = BorderStroke(1.dp, innerBorder),
+        border = if (innerBorder == Color.Transparent) null else BorderStroke(1.dp, innerBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
