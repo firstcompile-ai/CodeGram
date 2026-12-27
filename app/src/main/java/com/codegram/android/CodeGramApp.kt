@@ -27,6 +27,8 @@ import com.codegram.android.data.SmartBrainContextBuilder
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.InterviewBlockSanitizer
+import com.codegram.android.data.InterviewDispatchGuard
 import com.codegram.android.data.InterviewParser
 import com.codegram.android.data.InterviewTriggerDetector
 import com.codegram.android.data.InterviewWizardState
@@ -159,14 +161,14 @@ class CodeGramApp : Application() {
                     } else {
                         request.workspacePath
                     }
-                    var promptForCli = request.promptText
+                    var promptForCli = request.hiddenBackendPrompt?.takeIf { it.isNotBlank() } ?: request.promptText
                     if (request.repoSlug.isNotBlank() && prootLauncher.isRootfsReady()) {
                         handle.ciStatusText.value = "Preparing workspace for ${request.repoSlug}..."
                         val cloneCmd = ChatWorkspaceAutomation.buildCloneOrPullCommand(effectiveWorkspace, request.repoSlug)
                         runCatching {
                             prootLauncher.runGuestCommand(cloneCmd, guestCwd = "/root", inactivityTimeoutMs = 120_000L)
                         }
-                        val wantsRelease = ChatWorkspaceAutomation.isSignedReleaseRequested(request.promptText)
+                        val wantsRelease = ChatWorkspaceAutomation.isSignedReleaseRequested(promptForCli)
                         val ctxBlock = ChatWorkspaceAutomation.buildCloudCiContextBlock(
                             repoSlug = request.repoSlug,
                             guestWorkspacePath = effectiveWorkspace,
@@ -181,14 +183,17 @@ class CodeGramApp : Application() {
                             }
                         }
                     }
-                    if (InterviewParser.shouldInjectInterviewGuidance(request.promptText)) {
-                        promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(request.promptText)}\n\n$promptForCli"
+                    if (request.bypassInterviewGate) {
+                        // Hard bypass: never re-run InterviewTriggerDetector or re-inject interview rules
+                        promptForCli = "${InterviewParser.BYPASS_EXECUTION_DIRECTIVE}\n\n$promptForCli"
+                    } else if (InterviewParser.shouldInjectInterviewGuidance(promptForCli)) {
+                        promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(promptForCli)}\n\n$promptForCli"
                     }
                     if (settings.brainEnabled) {
                         val brainCtx = runCatching {
                             SmartBrainContextBuilder.buildContextEnvelope(
                                 store = database,
-                                userQuery = request.visibleUserText.ifBlank { request.promptText },
+                                userQuery = request.visibleUserText.ifBlank { promptForCli },
                                 sessionMode = _activeSessionMode.value,
                                 repoSlug = request.repoSlug.ifBlank { null },
                                 currentChatId = request.chatId
@@ -212,6 +217,8 @@ class CodeGramApp : Application() {
                         attachments = request.attachments,
                         cliSessionId = request.cliSessionId,
                         rawUserPrompt = request.visibleUserText,
+                        bypassInterviewGate = request.bypassInterviewGate,
+                        allowInterviewAutoRetry = request.bypassInterviewGate,
                         onEvent = onEvent
                     )
                 }
@@ -295,6 +302,8 @@ class CodeGramApp : Application() {
     private val _pendingInterviewConfirmation = MutableStateFlow<InterviewWizardState?>(null)
     val pendingInterviewConfirmation: StateFlow<InterviewWizardState?> = _pendingInterviewConfirmation.asStateFlow()
 
+    private val interviewDispatchGuard = InterviewDispatchGuard()
+
     private val _apkArtifacts = MutableStateFlow<Map<String, ApkArtifactMeta>>(emptyMap())
     val apkArtifacts: StateFlow<Map<String, ApkArtifactMeta>> = _apkArtifacts.asStateFlow()
 
@@ -338,22 +347,25 @@ class CodeGramApp : Application() {
 
     fun dismissInterview() {
         _activeInterview.value = null
+        interviewDispatchGuard.reset()
     }
 
     fun submitInterviewAnswer(selectedOptions: List<String>, customText: String) {
         val current = _activeInterview.value ?: return
         val next = current.submitCurrentAnswer(selectedOptions, customText)
         if (next.completed) {
+            if (!interviewDispatchGuard.tryAcquire()) return
+            _activeInterview.value = null
             val isMasterPrompt = InterviewTriggerDetector.isMasterPromptProject(
                 next.spec.projectType,
                 next.originalPrompt
             )
             if (isMasterPrompt && !next.skipped) {
-                _activeInterview.value = null
                 _pendingInterviewConfirmation.value = next
                 postLockedRequirementsMessage(next, awaitingConfirmation = true)
+                interviewDispatchGuard.reset()
             } else {
-                finalizeInterviewAndStartBuild(next)
+                finalizeInterviewAndStartBuildLocked(next)
             }
         } else {
             _activeInterview.value = next
@@ -361,15 +373,26 @@ class CodeGramApp : Application() {
     }
 
     fun confirmPendingInterviewAndGenerate() {
-        val pending = _pendingInterviewConfirmation.value ?: return
+        if (!interviewDispatchGuard.tryAcquire()) return
+        val pending = _pendingInterviewConfirmation.value
+        if (pending == null) {
+            interviewDispatchGuard.reset()
+            return
+        }
         _pendingInterviewConfirmation.value = null
         dispatchInterviewKickoff(pending)
     }
 
     fun skipInterviewAndBuildNow() {
-        val current = _activeInterview.value ?: return
+        if (!interviewDispatchGuard.tryAcquire()) return
+        val current = _activeInterview.value
+        if (current == null) {
+            interviewDispatchGuard.reset()
+            return
+        }
+        _activeInterview.value = null
         _pendingInterviewConfirmation.value = null
-        finalizeInterviewAndStartBuild(current.skipAndBuildNow())
+        finalizeInterviewAndStartBuildLocked(current.skipAndBuildNow())
     }
 
     private fun postLockedRequirementsMessage(state: InterviewWizardState, awaitingConfirmation: Boolean) {
@@ -395,16 +418,18 @@ class CodeGramApp : Application() {
     }
 
     private fun dispatchInterviewKickoff(state: InterviewWizardState) {
-        val kickoff = InterviewParser.buildKickoffPrompt(
-            originalRequest = state.originalPrompt,
-            spec = state.spec,
-            answers = state.answers,
-            skipped = state.skipped
+        val payload = interviewDispatchGuard.buildPayload(state)
+        sendCodingPrompt(
+            rawPrompt = "",
+            attachments = emptyList(),
+            agentId = settings.activeAgentId,
+            hiddenBackendPrompt = payload.hiddenBackendPrompt,
+            bypassInterviewGate = payload.bypassInterviewGate,
+            skipUserMessageInsert = payload.skipUserMessageInsert
         )
-        sendCodingPrompt(kickoff, emptyList(), settings.activeAgentId)
     }
 
-    private fun finalizeInterviewAndStartBuild(state: InterviewWizardState) {
+    private fun finalizeInterviewAndStartBuildLocked(state: InterviewWizardState) {
         _activeInterview.value = null
         _pendingInterviewConfirmation.value = null
         postLockedRequirementsMessage(state, awaitingConfirmation = false)
@@ -1009,8 +1034,21 @@ class CodeGramApp : Application() {
         _activeCiStatus.value = ""
         activeViewObserverJob = appScope.launch {
             val rawLoaded = database.listMessages(chatId)
-            val repaired = rawLoaded.map { msg ->
-                if (msg.role == "assistant") repairAssistantImageRefs(msg) else msg
+            val repaired = rawLoaded.mapNotNull { msg ->
+                if (msg.role == "assistant") {
+                    val sanitized = InterviewBlockSanitizer.sanitizeForDisplay(msg.content)
+                    val updated = if (sanitized != msg.content) msg.copy(content = sanitized) else msg
+                    if (sanitized != msg.content && updated.content.isBlank() &&
+                        updated.attachments.isEmpty() && updated.diffs.isEmpty() &&
+                        updated.buildMilestones.isEmpty()
+                    ) {
+                        null
+                    } else {
+                        repairAssistantImageRefs(updated)
+                    }
+                } else {
+                    msg
+                }
             }
             if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
                 _activeMessages.value = repaired
@@ -1025,11 +1063,13 @@ class CodeGramApp : Application() {
         attachments: List<ChatAttachment>,
         cliSessionId: String,
         rawUserPrompt: String = "",
+        bypassInterviewGate: Boolean = false,
+        allowInterviewAutoRetry: Boolean = false,
         onEvent: suspend (AgentEvent) -> Unit
     ) {
         val bridge = StdioAgentBridge(prootLauncher)
         perChatBridges[handle.chatId] = bridge
-        val turnDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val turnDone = kotlinx.coroutines.CompletableDeferred<Boolean>()
         val collectorJob = appScope.launch {
             bridge.events.collect { event ->
                 when (event) {
@@ -1049,22 +1089,53 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.Done -> {
-                        onEvent(event)
+                        var triggerBypassRetry = false
                         handle.currentAssistantMsgId?.let { id ->
                             val raw = handle.messages.value.firstOrNull { it.id == id }
                             if (raw != null) {
-                                // 1. Detect adaptive interview JSON block cleanly (only when emitted by real agy)
-                                val (interviewSpec, withoutFence) = InterviewParser.extractInterviewBlock(raw.content)
+                                // 1. Extract adaptive interview JSON block with raw/partial fallback sanitization
+                                val (interviewSpec, sanitizedText) = InterviewBlockSanitizer.extractInterviewSpecFallback(raw.content)
+                                val hasLeakedSchema = interviewSpec != null || InterviewBlockSanitizer.containsAnyInterviewSchema(raw.content)
+
+                                if (bypassInterviewGate && hasLeakedSchema) {
+                                    // Self-healing guard: NEVER show leaked JSON and NEVER re-open popup on bypassed turn.
+                                    val cleanedMsg = raw.copy(content = sanitizedText)
+                                    handle.messages.update { list -> list.map { if (it.id == id) cleanedMsg else it } }
+                                    runCatching { database.upsertMessage(cleanedMsg) }
+                                    if (allowInterviewAutoRetry) {
+                                        triggerBypassRetry = true
+                                    } else {
+                                        onEvent(event)
+                                    }
+                                    return@let
+                                }
+
                                 val updatedRaw = if (interviewSpec != null) {
                                     val orig = rawUserPrompt.ifBlank { promptText.substringAfterLast("\n\n") }
-                                    val isMp = InterviewTriggerDetector.isMasterPromptProject(interviewSpec.projectType, orig)
-                                    val skipText = if (isMp) "Skip & Generate Now" else "Skip & Build Now"
+                                    interviewDispatchGuard.reset()
                                     _activeInterview.value = InterviewWizardState(
                                         spec = interviewSpec,
                                         originalPrompt = orig
                                     )
-                                    raw.copy(content = withoutFence.ifBlank { "Ready to tailor this for you — answer a few quick questions below or tap $skipText." })
-                                } else raw
+                                    raw.copy(content = sanitizedText)
+                                } else if (sanitizedText != raw.content) {
+                                    raw.copy(content = sanitizedText)
+                                } else {
+                                    raw
+                                }
+
+                                if (interviewSpec != null && updatedRaw.content.isBlank() &&
+                                    updatedRaw.attachments.isEmpty() && updatedRaw.diffs.isEmpty() &&
+                                    updatedRaw.buildMilestones.isEmpty()
+                                ) {
+                                    // Remove empty / JSON-only assistant bubble cleanly once popup opens
+                                    handle.messages.update { list -> list.filterNot { it.id == id } }
+                                    runCatching { database.deleteMessage(id) }
+                                    onEvent(event)
+                                    return@let
+                                }
+
+                                onEvent(event)
 
                                 // 2. Persist Canvas artifacts (1:1) & auto-save real deliverables into Downloads/CodeGram/{apks,prompts,docs}/
                                 val delivPaths = DeliverableManager.extractDeliverablePaths(updatedRaw.content)
@@ -1132,22 +1203,25 @@ class CodeGramApp : Application() {
                                         }
                                     }
                                 }
+                            } else {
+                                onEvent(event)
                             }
-                        }
-                        if (!turnDone.isCompleted) turnDone.complete(Unit)
+                        } ?: onEvent(event)
+                        if (!turnDone.isCompleted) turnDone.complete(triggerBypassRetry)
                     }
                     is AgentEvent.Stopped -> {
                         onEvent(event)
-                        if (!turnDone.isCompleted) turnDone.complete(Unit)
+                        if (!turnDone.isCompleted) turnDone.complete(false)
                     }
                     is AgentEvent.Error -> {
                         onEvent(event)
-                        if (!turnDone.isCompleted) turnDone.complete(Unit)
+                        if (!turnDone.isCompleted) turnDone.complete(false)
                     }
                     else -> onEvent(event)
                 }
             }
         }
+        var shouldRetryAfterBypass = false
         try {
             val selectedModel = settings.getSelectedModelId(handle.agentId)
             val selectedEffort = settings.selectedEffortLevel
@@ -1165,10 +1239,24 @@ class CodeGramApp : Application() {
                 cliSessionId = cliSessionId,
                 extraEnv = buildAgentEnv()
             )
-            turnDone.await()
+            shouldRetryAfterBypass = turnDone.await()
         } finally {
             collectorJob.cancel()
             perChatBridges.remove(handle.chatId)?.shutdown()
+        }
+        if (shouldRetryAfterBypass) {
+            val retryPrompt = "CRITICAL: The interview is already finalized/skipped. Do NOT emit any codegram-interview JSON block and do NOT ask more questions. Execute the task right now and create the real requested deliverable file on disk.\n\n$promptText"
+            runSingleBridgeTurn(
+                handle = handle,
+                workspace = workspace,
+                promptText = retryPrompt,
+                attachments = attachments,
+                cliSessionId = cliSessionId,
+                rawUserPrompt = rawUserPrompt,
+                bypassInterviewGate = true,
+                allowInterviewAutoRetry = false,
+                onEvent = onEvent
+            )
         }
     }
 
@@ -1261,10 +1349,14 @@ class CodeGramApp : Application() {
         attachments: List<ChatAttachment>,
         agentId: AgentId,
         pastedBlocks: List<PastedPromptBlock> = emptyList(),
-        onUserMessagePersisted: (() -> Unit)? = null
+        onUserMessagePersisted: (() -> Unit)? = null,
+        hiddenBackendPrompt: String? = null,
+        bypassInterviewGate: Boolean = false,
+        skipUserMessageInsert: Boolean = false
     ) {
         val trimmed = rawPrompt.trim()
-        if (trimmed.isEmpty() && attachments.isEmpty() && pastedBlocks.isEmpty()) return
+        val hasHiddenPrompt = !hiddenBackendPrompt.isNullOrBlank()
+        if (trimmed.isEmpty() && attachments.isEmpty() && pastedBlocks.isEmpty() && !hasHiddenPrompt) return
         val currentId = _activeConversationId.value
         val activeRunning = currentId != null && (sessionManager.isRunning(currentId) || _isGenerating.value || _activeCiStatus.value.isNotBlank())
 
@@ -1303,20 +1395,25 @@ class CodeGramApp : Application() {
             }
         }
 
-        if (currentId != null && sessionManager.isRunning(currentId)) return
+        if (currentId != null && sessionManager.isRunning(currentId)) {
+            if (bypassInterviewGate) interviewDispatchGuard.reset()
+            return
+        }
 
         // Confirmation gate: if waiting on user confirmation after a Master Prompt interview,
         // accept concise replies ("yes", "prompt do", "generate") to kick off generation cleanly.
         val pendingConfirm = _pendingInterviewConfirmation.value
-        if (pendingConfirm != null && attachments.isEmpty() && pastedBlocks.isEmpty()) {
+        if (!bypassInterviewGate && pendingConfirm != null && attachments.isEmpty() && pastedBlocks.isEmpty()) {
             if (InterviewTriggerDetector.isConfirmationReply(trimmed)) {
-                _pendingInterviewConfirmation.value = null
-                dispatchInterviewKickoff(pendingConfirm)
+                confirmPendingInterviewAndGenerate()
                 onUserMessagePersisted?.invoke()
                 return
             } else {
                 _pendingInterviewConfirmation.value = null
             }
+        }
+        if (!bypassInterviewGate) {
+            interviewDispatchGuard.reset()
         }
 
         ensureAgentBridgeObserver()
@@ -1349,27 +1446,30 @@ class CodeGramApp : Application() {
             repoSlug = repoSlug.ifBlank { null }
         )
         val existingMessagesSnap = _activeMessages.value.filter { it.conversationId == convId }
-        val userMsg = ChatMessage(
-            id = UUID.randomUUID().toString(),
-            conversationId = convId,
-            role = "user",
-            content = trimmed,
-            createdAt = now,
-            attachments = attachments,
-            pastedBlocks = pastedBlocks
-        )
         _activeConversationId.value = convId
         settings.lastActiveChatId = convId
         settings.lastActiveMode = effectiveMode
         _activePlanItems.value = emptyList()
         _isGenerating.value = true
-        // Append-only state update: never drop or overwrite prior turns in the active thread.
-        _activeMessages.update { existingList ->
-            val base = existingList.filter { it.conversationId == convId }
-            val ids = base.mapTo(mutableSetOf()) { it.id }
-            val next = base.toMutableList()
-            if (ids.add(userMsg.id)) next += userMsg
-            next
+        // Append-only state update: skip inserting a second user bubble when the compact Locked/Skipped
+        // summary card is already persisted (zero internal-prompt leak & zero duplicates).
+        if (!skipUserMessageInsert) {
+            val userMsg = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                conversationId = convId,
+                role = "user",
+                content = trimmed,
+                createdAt = now,
+                attachments = attachments,
+                pastedBlocks = pastedBlocks
+            )
+            _activeMessages.update { existingList ->
+                val base = existingList.filter { it.conversationId == convId }
+                val ids = base.mapTo(mutableSetOf()) { it.id }
+                val next = base.toMutableList()
+                if (ids.add(userMsg.id)) next += userMsg
+                next
+            }
         }
 
         appScope.launch {
@@ -1424,7 +1524,17 @@ class CodeGramApp : Application() {
                 repoSlug = repoSlug,
                 branch = activeBranch,
                 promptText = finalPromptForTurn,
-                visibleUserText = trimmed,
+                visibleUserText = if (skipUserMessageInsert) "" else trimmed,
+                hiddenBackendPrompt = hiddenBackendPrompt?.let { hidden ->
+                    buildString {
+                        if (effectiveMode == SessionMode.CHAT) {
+                            appendLine(StopIntentDetector.CHAT_ISOLATION_ENVELOPE)
+                        }
+                        append(hidden)
+                    }.trim()
+                },
+                bypassInterviewGate = bypassInterviewGate,
+                skipUserMessageInsert = skipUserMessageInsert,
                 attachments = attachments,
                 pastedBlocks = pastedBlocks,
                 existingMessages = existingMessagesSnap,
@@ -1432,6 +1542,9 @@ class CodeGramApp : Application() {
                 createdAt = now,
                 onUserMessagePersisted = onUserMessagePersisted
             )
+            if (bypassInterviewGate) {
+                interviewDispatchGuard.reset()
+            }
 
             val handle = sessionManager.startSession(
                 request = request,

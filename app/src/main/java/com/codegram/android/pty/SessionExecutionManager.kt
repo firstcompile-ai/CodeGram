@@ -34,6 +34,9 @@ data class SessionTurnRequest(
     val branch: String = "main",
     val promptText: String,
     val visibleUserText: String,
+    val hiddenBackendPrompt: String? = null,
+    val bypassInterviewGate: Boolean = false,
+    val skipUserMessageInsert: Boolean = false,
     val attachments: List<ChatAttachment> = emptyList(),
     val pastedBlocks: List<PastedPromptBlock> = emptyList(),
     val existingMessages: List<ChatMessage> = emptyList(),
@@ -161,15 +164,22 @@ class SessionExecutionManager(
             if (existing.isGenerating.value) return existing
         }
 
-        val userMsg = ChatMessage(
-            id = UUID.randomUUID().toString(),
-            conversationId = request.chatId,
-            role = "user",
-            content = request.visibleUserText,
-            createdAt = request.createdAt,
-            attachments = request.attachments,
-            pastedBlocks = request.pastedBlocks
-        )
+        val baseList = request.existingMessages.filter { it.conversationId == request.chatId }
+        val ids = baseList.mapTo(mutableSetOf()) { it.id }
+        val seeded = baseList.toMutableList()
+        val userMsg = if (!request.skipUserMessageInsert) {
+            ChatMessage(
+                id = UUID.randomUUID().toString(),
+                conversationId = request.chatId,
+                role = "user",
+                content = request.visibleUserText,
+                createdAt = request.createdAt,
+                attachments = request.attachments,
+                pastedBlocks = request.pastedBlocks
+            ).also {
+                if (ids.add(it.id)) seeded += it
+            }
+        } else null
         val assistantMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
             conversationId = request.chatId,
@@ -177,11 +187,6 @@ class SessionExecutionManager(
             content = "",
             createdAt = request.createdAt + 1L
         )
-
-        val baseList = request.existingMessages.filter { it.conversationId == request.chatId }
-        val ids = baseList.mapTo(mutableSetOf()) { it.id }
-        val seeded = baseList.toMutableList()
-        if (ids.add(userMsg.id)) seeded += userMsg
         if (ids.add(assistantMsg.id)) seeded += assistantMsg
 
         val handle = ActiveSessionHandle(
@@ -215,7 +220,9 @@ class SessionExecutionManager(
                     ),
                     isExisting = isExistingConversation
                 )
-                persistence.upsertMessage(userMsg)
+                if (userMsg != null) {
+                    persistence.upsertMessage(userMsg)
+                }
                 persistence.upsertMessage(assistantMsg)
                 request.onUserMessagePersisted?.invoke()
 

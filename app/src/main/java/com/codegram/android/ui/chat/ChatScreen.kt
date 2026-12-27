@@ -2321,8 +2321,13 @@ private fun AssistantTurnBlock(
         GeneratedImageExtractor.resolveLiveImageState(message, isStreaming, userPrompt)
     }
     val showImagePlaceholder = liveImageState.showPlaceholder
+    val hasInProgressInterview = remember(message.content, isStreaming) {
+        isStreaming && com.codegram.android.data.InterviewBlockSanitizer.containsInProgressInterviewBlock(message.content)
+    }
     val cleanDisplayContent = remember(message.content) {
-        GeneratedImageExtractor.stripImageLinks(message.content)
+        com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(
+            GeneratedImageExtractor.stripImageLinks(message.content)
+        )
     }
     val showUndo = remember(message.diffs, message.shadowGitRef) {
         ChatDisplayGuards.shouldShowUndoButton(message)
@@ -2476,7 +2481,11 @@ private fun AssistantTurnBlock(
                 isBackgroundBuildActive = isBackgroundBuildActive,
                 activeCiLabel = activeCiStatus,
                 activeToolLabel = activeTool?.label.orEmpty(),
-                imageStatusLabel = if (showImagePlaceholder) liveImageState.statusText else "",
+                imageStatusLabel = when {
+                    hasInProgressInterview -> com.codegram.android.data.InterviewBlockSanitizer.PREPARING_QUESTIONS_LABEL
+                    showImagePlaceholder -> liveImageState.statusText
+                    else -> ""
+                },
                 completedSteps = buildCompletedSteps,
                 totalSteps = buildTotalSteps,
                 startedAtMs = liveStartedAtMs,
@@ -2697,7 +2706,7 @@ private fun AssistantTurnBlock(
             }
         }
 
-        if (!isStreaming && (message.content.isNotBlank() || message.hasFileChanges)) {
+        if (!isStreaming && (cleanDisplayContent.isNotBlank() || message.hasFileChanges)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2710,7 +2719,7 @@ private fun AssistantTurnBlock(
                         .pressScaleAnimation(pressedScale = 0.94f)
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
-                            clipboard.setText(AnnotatedString(message.content))
+                            clipboard.setText(AnnotatedString(cleanDisplayContent.ifBlank { message.content }))
                             onNotify("Copied")
                         }
                 ) {

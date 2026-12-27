@@ -160,6 +160,8 @@ object InterviewTriggerDetector {
  */
 object InterviewParser {
     const val LOCKED_CARD_MARKER = "[CodeGram Locked Requirements]"
+    const val BYPASS_EXECUTION_DIRECTIVE =
+        "[CodeGram Execution Directive] Interview is already finalized/skipped. Produce the real requested deliverable file now. Do NOT output any codegram-interview JSON or ask more questions."
 
     private val INTERVIEW_FENCE_RE = Regex(
         "```\\s*codegram-interview\\s*\\n([\\s\\S]*?)```",
@@ -249,7 +251,7 @@ object InterviewParser {
         awaitingConfirmation: Boolean = false
     ): String {
         val statusSuffix = when {
-            skipped -> " (Skipped remaining — proceeding now)"
+            skipped -> " · Skipped remaining — proceeding now"
             awaitingConfirmation -> " (Awaiting confirmation)"
             else -> " (Locked)"
         }

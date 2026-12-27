@@ -5208,6 +5208,124 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)"))
     }
 
+    @Test
+    fun interviewBlockSanitizer_stripsStreamingAndCompleteJsonPreservingNormalCode() {
+        val san = com.codegram.android.data.InterviewBlockSanitizer
+
+        // 1. Partial/unclosed streaming codegram-interview fence
+        val streamingPartial = """
+            Tailoring your PDF now.
+            ```codegram-interview
+            {"project_type":"pdf","title":"Custom PDF","questions":[{"id":"q1","text":"Topic?","allow_custom":true
+        """.trimIndent()
+        assertTrue(san.containsInProgressInterviewBlock(streamingPartial))
+        val cleanedPartial = san.sanitizeForDisplay(streamingPartial)
+        assertEquals("Tailoring your PDF now.", cleanedPartial)
+        assertFalse(cleanedPartial.contains("project_type"))
+        assertFalse(cleanedPartial.contains("codegram-interview"))
+
+        // 2. Complete fenced codegram-interview block
+        val completeFenced = """
+            Quick questions first:
+            ```codegram-interview
+            {"project_type":"pdf","title":"Custom PDF","language":"en","questions":[{"id":"q1","text":"Audience?","options":["Students","Pros"],"allow_custom":true}]}
+            ```
+            Let me know!
+        """.trimIndent()
+        assertFalse(san.containsInProgressInterviewBlock(completeFenced))
+        val cleanedFenced = san.sanitizeForDisplay(completeFenced)
+        assertEquals("Quick questions first:\n\nLet me know!", cleanedFenced)
+        assertFalse(cleanedFenced.contains("allow_custom"))
+
+        // 3. Raw unfenced JSON object with interview schema keys
+        val rawUnfenced = """
+            Before generating:
+            {"project_type":"master_prompt","title":"Notes App","questions":[{"id":"q1","text":"Theme?","allow_custom":true}]}
+        """.trimIndent()
+        val (fallbackSpec, cleanedRaw) = san.extractInterviewSpecFallback(rawUnfenced)
+        assertNotNull(fallbackSpec)
+        assertEquals("master_prompt", fallbackSpec!!.projectType)
+        assertEquals("Before generating:", cleanedRaw)
+        assertFalse(cleanedRaw.contains("questions"))
+
+        // 4. Partial raw streaming JSON without fence
+        val partialRaw = """{"project_type":"pdf","questions":[{"id":"q1","text":"Style?","allow_custom":true"""
+        assertTrue(san.containsInProgressInterviewBlock(partialRaw))
+        assertEquals("", san.sanitizeForDisplay(partialRaw))
+
+        // 5. Normal kotlin, python, and unrelated json code blocks remain 100% untouched
+        val normalCode = """
+            ```kotlin
+            fun hello() = "world"
+            ```
+            ```python
+            print({"status": "ok"})
+            ```
+            ```json
+            {"name": "CodeGram", "version": "1.0", "private": true}
+            ```
+        """.trimIndent()
+        assertFalse(san.containsInProgressInterviewBlock(normalCode))
+        assertFalse(san.containsAnyInterviewSchema(normalCode))
+        assertEquals(normalCode, san.sanitizeForDisplay(normalCode))
+
+        // ChatScreen uses InterviewBlockSanitizer and shows Preparing questions...
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("InterviewBlockSanitizer.sanitizeForDisplay"))
+        assertTrue(chatSrc.contains("PREPARING_QUESTIONS_LABEL"))
+    }
+
+    @Test
+    fun interviewDispatchGuard_singleCardZeroLeakAtomicAndBypassGate() {
+        val guard = com.codegram.android.data.InterviewDispatchGuard()
+        val spec = com.codegram.android.data.InterviewSpec(
+            projectType = "pdf",
+            title = "Custom PDF Specification",
+            language = "en",
+            questions = listOf(com.codegram.android.data.InterviewQuestion("q1", "Pages?", listOf("5 pages"), allowCustom = true))
+        )
+        val skippedState = com.codegram.android.data.InterviewWizardState(
+            spec = spec,
+            originalPrompt = "create a pdf file"
+        ).skipAndBuildNow()
+
+        // Atomic single-fire guard blocks rapid duplicate taps
+        assertTrue(guard.tryAcquire())
+        assertFalse(guard.tryAcquire())
+        assertTrue(guard.isLocked())
+
+        val payload = guard.buildPayload(skippedState)
+        assertTrue(payload.bypassInterviewGate)
+        assertTrue(payload.skipUserMessageInsert)
+        assertTrue(payload.visibleSummaryCard.startsWith(com.codegram.android.data.InterviewParser.LOCKED_CARD_MARKER))
+        assertTrue(payload.visibleSummaryCard.contains("Custom PDF Specification"))
+        assertTrue(payload.visibleSummaryCard.contains("Skipped remaining"))
+        assertFalse(payload.visibleSummaryCard.contains("Execution requirements:"))
+        assertFalse(payload.visibleSummaryCard.contains("Do NOT emit another"))
+        assertTrue(payload.hiddenBackendPrompt.contains("Do NOT emit another `codegram-interview` block"))
+
+        // Guard resets cleanly for next interview
+        guard.reset()
+        assertFalse(guard.isLocked())
+        assertTrue(guard.tryAcquire())
+
+        // Verify SessionExecutionManager supports hiddenBackendPrompt + bypassInterviewGate + skipUserMessageInsert
+        val semSrc = resolveSource("com/codegram/android/pty/SessionExecutionManager.kt").readText()
+        assertTrue(semSrc.contains("val hiddenBackendPrompt: String? = null"))
+        assertTrue(semSrc.contains("val bypassInterviewGate: Boolean = false"))
+        assertTrue(semSrc.contains("val skipUserMessageInsert: Boolean = false"))
+        assertTrue(semSrc.contains("if (!request.skipUserMessageInsert)"))
+
+        // Verify CodeGramApp uses atomic dispatch guard, bypass directive, and self-healing retry
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("if (request.bypassInterviewGate)"))
+        assertTrue(appSrc.contains("BYPASS_EXECUTION_DIRECTIVE"))
+        assertTrue(appSrc.contains("allowInterviewAutoRetry"))
+        assertTrue(appSrc.contains("if (bypassInterviewGate && hasLeakedSchema)"))
+        assertTrue(appSrc.contains("skipUserMessageInsert = payload.skipUserMessageInsert"))
+        assertTrue(appSrc.contains("hiddenBackendPrompt = payload.hiddenBackendPrompt"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp
