@@ -9,6 +9,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,13 +38,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -53,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.codegram.android.R
+import com.codegram.android.data.GitHubAccountDisplayFormatter
 import com.codegram.android.data.GitHubAuthPhase
 import com.codegram.android.data.GitHubAuthUiState
 import com.codegram.android.data.GitHubDeviceAuthManager
@@ -93,110 +99,168 @@ fun GitHubAuthCard(
         }
     }
 
+    val heroBrush = if (c.isDark) {
+        Brush.verticalGradient(listOf(Color(0xFF0D1938), Color(0xFF091024), Color(0xFF070B16)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xFFEFF5FF), Color(0xFFFFFFFF)))
+    }
+    val heroBorder = when (authState.phase) {
+        GitHubAuthPhase.CONNECTED -> if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.28f) else Color(0xFF2563EB).copy(alpha = 0.22f)
+        GitHubAuthPhase.WAITING_FOR_USER, GitHubAuthPhase.REQUESTING -> c.accent.copy(alpha = 0.50f)
+        GitHubAuthPhase.ERROR -> DangerRed.copy(alpha = 0.45f)
+        GitHubAuthPhase.DISCONNECTED -> if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.24f) else Color(0xFF2563EB).copy(alpha = 0.20f)
+    }
+    val topSheenColor = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.26f) else Color(0xFF2563EB).copy(alpha = 0.14f)
+    val connectedTextEmerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
+    val cutoutColor = if (c.isDark) Color(0xFF0A1228) else Color(0xFFF6F9FF)
+
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = c.card,
-        border = BorderStroke(
-            1.dp,
-            when (authState.phase) {
-                GitHubAuthPhase.CONNECTED -> ConnectedGreen.copy(alpha = 0.45f)
-                GitHubAuthPhase.WAITING_FOR_USER, GitHubAuthPhase.REQUESTING -> c.accent.copy(alpha = 0.5f)
-                GitHubAuthPhase.ERROR -> DangerRed.copy(alpha = 0.45f)
-                GitHubAuthPhase.DISCONNECTED -> c.borderStrong.copy(alpha = 0.7f)
-            }
-        ),
-        modifier = modifier.fillMaxWidth()
+        shape = RoundedCornerShape(18.dp),
+        color = Color.Transparent,
+        border = BorderStroke(1.dp, heroBorder),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(heroBrush)
     ) {
-        when (authState.phase) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Subtle 1.dp top-edge sapphire highlight sheen
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color.Transparent, topSheenColor, Color.Transparent)
+                        )
+                    )
+            )
+            when (authState.phase) {
             GitHubAuthPhase.CONNECTED -> {
                 val profile = authState.profile
+                val display = remember(profile) { GitHubAccountDisplayFormatter.format(profile) }
+                val disconnectInteraction = remember { MutableInteractionSource() }
+                val disconnectPressed by disconnectInteraction.collectIsPressedAsState()
+                val ghostBg = when {
+                    disconnectPressed -> DangerRed.copy(alpha = if (c.isDark) 0.16f else 0.10f)
+                    c.isDark -> Color.White.copy(alpha = 0.04f)
+                    else -> Color(0xFF0F172A).copy(alpha = 0.03f)
+                }
+                val ghostBorder = when {
+                    disconnectPressed -> DangerRed.copy(alpha = 0.38f)
+                    c.isDark -> Color.White.copy(alpha = 0.10f)
+                    else -> Color(0xFF0F172A).copy(alpha = 0.10f)
+                }
+                val ghostText = if (disconnectPressed) Color(0xFFF87171) else c.textMuted
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                        .padding(horizontal = 15.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(c.chip)
-                            .border(1.dp, ConnectedGreen.copy(alpha = 0.45f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (!profile?.avatarUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(ctx)
-                                    .data(profile!!.avatarUrl)
-                                    .crossfade(200)
-                                    .dispatcher(Dispatchers.IO)
-                                    .build(),
-                                contentDescription = profile.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.size(42.dp).clip(CircleShape)
-                            )
-                        } else {
-                            CodeGramSvgIcon(R.drawable.ic_github, "GitHub", size = 22.dp, tint = c.textPrimary)
-                        }
-                    }
-
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    // 44.dp circular avatar (Coil + crisp initials fallback) + 13.dp emerald dot
+                    Box(modifier = Modifier.size(44.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(if (c.isDark) Color(0xFF162447) else Color(0xFFDBEAFE))
+                                .border(1.dp, heroBorder, CircleShape),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = profile?.displayName ?: "GitHub",
-                                color = c.textPrimary,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
+                                text = display.initials,
+                                color = if (c.isDark) Color(0xFFBFDBFE) else Color(0xFF1D4ED8),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
                             )
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = ConnectedGreen.copy(alpha = if (c.isDark) 0.16f else 0.12f),
-                                border = BorderStroke(1.dp, ConnectedGreen.copy(alpha = 0.45f))
-                            ) {
-                                Text(
-                                    text = "Connected",
-                                    color = ConnectedGreen,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                    maxLines = 1
+                            if (!profile?.avatarUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(ctx)
+                                        .data(profile!!.avatarUrl)
+                                        .crossfade(200)
+                                        .dispatcher(Dispatchers.IO)
+                                        .build(),
+                                    contentDescription = display.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(44.dp).clip(CircleShape)
                                 )
                             }
                         }
-                        val sub = profile?.handle?.ifBlank { profile.email } ?: "Git credentials synced"
-                        Text(
-                            text = sub,
-                            color = c.textMuted,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        Box(
+                            modifier = Modifier
+                                .size(13.dp)
+                                .align(Alignment.BottomEnd)
+                                .clip(CircleShape)
+                                .background(connectedTextEmerald)
+                                .border(2.dp, cutoutColor, CircleShape)
                         )
                     }
 
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = DangerRed.copy(alpha = if (c.isDark) 0.12f else 0.09f),
-                        border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.4f)),
-                        modifier = Modifier
-                            .pressScaleAnimation(pressedScale = 0.94f)
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable { showDisconnectConfirm = true }
-                    ) {
+                    // Middle: real display name (zero duplication) + Octocat SVG + Connected status
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(
-                            text = "Disconnect",
-                            color = DangerRed,
-                            fontSize = 11.5.sp,
+                            text = display.title,
+                            color = c.textPrimary,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            CodeGramSvgIcon(
+                                R.drawable.ic_github,
+                                null,
+                                size = 12.dp,
+                                tint = c.textMuted
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    append("${display.subtitlePrefix} \u00b7 ")
+                                    pushStyle(SpanStyle(color = connectedTextEmerald, fontWeight = FontWeight.Medium))
+                                    append(display.statusWord)
+                                    pop()
+                                },
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    // Right: clean quiet ghost Disconnect action button
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ghostBg,
+                        border = BorderStroke(1.dp, ghostBorder),
+                        modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.95f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(
+                                interactionSource = disconnectInteraction,
+                                indication = null
+                            ) { showDisconnectConfirm = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_logout, null, size = 13.dp, tint = ghostText)
+                            Text(
+                                text = "Disconnect",
+                                color = ghostText,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -434,6 +498,7 @@ fun GitHubAuthCard(
                     }
                 }
             }
+        }
         }
     }
 

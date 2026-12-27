@@ -60,6 +60,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -189,7 +193,7 @@ fun CanvasCreatingCardView(
 }
 
 /**
- * Gemini-style In-Chat Canvas Artifact CardView for `.html`, `.pdf`, `.md`, and `.txt` files.
+ * 1:1 Gemini-style compact In-Chat Artifact CardView for `.html`, `.pdf`, `.md`, and `.txt` files.
  */
 @Composable
 fun CanvasArtifactCardView(
@@ -202,11 +206,11 @@ fun CanvasArtifactCardView(
     val iconRes = when (artifact.type) {
         CanvasArtifactType.HTML -> R.drawable.ic_browser_code
         CanvasArtifactType.PDF -> R.drawable.ic_file_code
-        CanvasArtifactType.MARKDOWN -> R.drawable.ic_code
+        CanvasArtifactType.MARKDOWN -> R.drawable.ic_file_code
         CanvasArtifactType.TEXT -> R.drawable.ic_file_code
     }
-    val cardBg = if (c.isDark) Color(0xFF101521) else c.card
-    val cardBorder = if (c.isDark) Color(0xFF242A3A) else c.borderStrong
+    val cardBg = if (c.isDark) Color(0xFF0E1526) else c.card
+    val cardBorder = if (c.isDark) Color(0xFF212D4A) else c.borderStrong
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -218,80 +222,71 @@ fun CanvasArtifactCardView(
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onOpen)
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        Row(
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(c.accent.copy(alpha = if (c.isDark) 0.16f else 0.11f)),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(c.accent.copy(alpha = if (c.isDark) 0.16f else 0.11f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CodeGramSvgIcon(iconRes, artifact.type.label, size = 20.dp, tint = c.accent)
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
+                CodeGramSvgIcon(iconRes, artifact.type.label, size = 18.dp, tint = c.accent)
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = artifact.title,
+                    color = c.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitleOverride.isNullOrBlank()) {
                     Text(
-                        text = artifact.title,
-                        color = c.textPrimary,
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = subtitleOverride ?: if (artifact.updatedAt > 0L) {
-                            DeliverableCardTransitionLogic.formatTimestampAndSize(artifact.updatedAt, artifact.sizeBytes)
-                        } else {
-                            CanvasArtifactLogic.subtitleFor(artifact)
-                        },
+                        text = subtitleOverride,
                         color = c.textMuted,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (c.isDark) Color(0xFF1E3A8A) else c.accent,
+                border = if (c.isDark) BorderStroke(1.dp, Color(0xFF60A5FA).copy(alpha = 0.42f)) else null,
+                modifier = Modifier
+                    .pressScaleAnimation(pressedScale = 0.95f)
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onOpen)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = c.accent,
-                    modifier = Modifier
-                        .pressScaleAnimation(pressedScale = 0.95f)
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onOpen)
-                ) {
-                    Text(
-                        text = "Open",
-                        color = Color.White,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp)
-                    )
-                }
+                Text(
+                    text = "Open",
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                )
             }
         }
     }
 }
 
 /**
- * Full-Screen In-App Canvas Viewer (`Code | Preview` Studio) supporting:
- * - Sandboxed HTML WebView (`loadDataWithBaseURL`, zero localhost ports)
- * - Native multi-page pinch-to-zoom Android `PdfRenderer`
- * - Rich Editorial Markdown / Plain Text viewer
- * - Strictly 3-item More (`...`) menu: Download, Share, Copy code
- * - Floating bottom-center AI Edit Sparkle button expanding inline edit bar
+ * 1:1 Gemini-Style Full-Screen Canvas Viewer supporting:
+ * - Default edge-to-edge Preview (HTML sandboxed WebView, native PdfRenderer, Markdown, TXT)
+ * - Auto-hiding Top App Bar (scroll down hides, scroll up or top tap reveals)
+ * - Exact 6-item Overflow Menu: Download, Undo, Redo, Share, View code, Copy code
+ * - Full-screen Source Code View overlay with top-left close (X)
+ * - Bottom Snackbar for export feedback with working Open action
+ * - Floating bottom-center Sapphire Sparkle FAB expanding real Inline AI Edit bar
  */
 @Composable
 fun CanvasViewerFullScreen(
@@ -300,8 +295,15 @@ fun CanvasViewerFullScreen(
     isLoading: Boolean,
     isAiEditing: Boolean,
     reloadTick: Int,
+    canUndo: Boolean = false,
+    canRedo: Boolean = false,
+    exportBannerMessage: String? = null,
+    onConsumeExportBanner: () -> Unit = {},
+    onOpenExported: (CanvasArtifact) -> Unit = {},
     onReload: () -> Unit,
     onDownload: (CanvasArtifact) -> Unit,
+    onUndo: () -> Unit = {},
+    onRedo: () -> Unit = {},
     onShare: (CanvasArtifact) -> Unit,
     onCopyCode: (CanvasArtifact, String) -> Unit,
     onSubmitAiEdit: (CanvasArtifact, String) -> Unit,
@@ -309,11 +311,9 @@ fun CanvasViewerFullScreen(
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    val showsCodeTab = CanvasArtifactLogic.canShowCodeTab(artifact.type)
-    var selectedTab by remember(artifact.id, artifact.type) {
-        mutableStateOf(CanvasArtifactLogic.defaultTabFor(artifact.type))
-    }
+    val showsCodeOptions = CanvasArtifactLogic.canShowCodeTab(artifact.type)
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSourceOverlay by remember(artifact.id) { mutableStateOf(false) }
     var webPageLoading by remember(artifact.id, reloadTick) {
         mutableStateOf(artifact.type == CanvasArtifactType.HTML)
     }
@@ -321,211 +321,317 @@ fun CanvasViewerFullScreen(
     var pdfCurrentPage by remember(artifact.id, reloadTick) { mutableIntStateOf(1) }
     var aiEditExpanded by remember { mutableStateOf(false) }
     var aiEditDraft by remember { mutableStateOf("") }
+    var chromeVisible by remember(artifact.id) { mutableStateOf(true) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(exportBannerMessage) {
+        val msg = exportBannerMessage ?: return@LaunchedEffect
+        val res = snackbarHostState.showSnackbar(
+            message = msg,
+            actionLabel = "Open",
+            duration = SnackbarDuration.Short
+        )
+        onConsumeExportBanner()
+        if (res == SnackbarResult.ActionPerformed) {
+            onOpenExported(artifact)
+        }
+    }
 
     val screenBg = if (c.isDark) Color(0xFF000000) else Color(0xFFF6F8FC)
-    val iconBtnBg = if (c.isDark) Color(0xFF131824) else Color.White
-    val iconBtnBorder = if (c.isDark) Color(0xFF262D3D) else c.border
+    val barBg = if (c.isDark) Color(0xFF060B18).copy(alpha = 0.94f) else Color.White.copy(alpha = 0.96f)
+    val iconBtnBg = if (c.isDark) Color(0xFF131B2E) else Color(0xFFF1F5F9)
+    val iconBtnBorder = if (c.isDark) Color(0xFF263354) else c.border
+    val menuBg = if (c.isDark) Color(0xFF121826) else Color.White
+
+    // Scroll tracking for Markdown / TXT preview chrome auto-hide
+    val docScrollState = rememberScrollState()
+    var lastDocScroll by remember { mutableIntStateOf(0) }
+    LaunchedEffect(docScrollState.value) {
+        val cur = docScrollState.value
+        val delta = cur - lastDocScroll
+        if (delta > 16 && !aiEditExpanded) chromeVisible = false
+        else if (delta < -12 || cur <= 8) chromeVisible = true
+        lastDocScroll = cur
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(screenBg)
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Top Bar respecting statusBarsPadding()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                // Back SVG circular button
-                CanvasCircleIconButton(
-                    iconRes = R.drawable.ic_back,
-                    contentDescription = "Back",
-                    bg = iconBtnBg,
-                    border = iconBtnBorder,
-                    tint = c.textPrimary,
-                    onClick = onBack
-                )
-
-                // Center: Code | Preview spring pill OR PDF page counter pill
-                if (showsCodeTab) {
-                    CanvasCodePreviewPill(
-                        selectedTab = selectedTab,
-                        onSelectTab = { selectedTab = it }
+        // Default Edge-to-Edge Preview Stage
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(if (c.isDark) Color(0xFF080D18) else Color.White)
+        ) {
+            when (artifact.type) {
+                CanvasArtifactType.HTML -> {
+                    CanvasHtmlWebView(
+                        html = sourceText,
+                        artifactHostPath = artifact.hostPath,
+                        reloadTick = reloadTick,
+                        onPageStarted = { webPageLoading = true },
+                        onPageFinished = { webPageLoading = false },
+                        onScrollChanged = { scrollY, oldScrollY ->
+                            if (!aiEditExpanded) {
+                                if (scrollY - oldScrollY > 18) chromeVisible = false
+                                else if (oldScrollY - scrollY > 14 || scrollY <= 12) chromeVisible = true
+                            }
+                        }
                     )
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = iconBtnBg,
-                        border = BorderStroke(1.dp, iconBtnBorder)
+                }
+                CanvasArtifactType.PDF -> {
+                    CanvasPdfRendererView(
+                        hostPath = artifact.hostPath,
+                        reloadTick = reloadTick,
+                        isDark = c.isDark,
+                        onPageState = { current, total ->
+                            pdfCurrentPage = current
+                            pdfPageCount = total
+                        },
+                        onScrollDelta = { scrollingDown ->
+                            if (!aiEditExpanded) chromeVisible = !scrollingDown
+                        }
+                    )
+                }
+                CanvasArtifactType.MARKDOWN -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(docScrollState)
+                            .statusBarsPadding()
+                            .padding(start = 18.dp, end = 18.dp, top = 66.dp, bottom = 104.dp)
                     ) {
-                        Text(
-                            text = if (pdfPageCount > 0) "Preview \u00b7 $pdfCurrentPage / $pdfPageCount" else "Preview",
-                            color = c.textPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            maxLines = 1
+                        RichMarkdownView(
+                            text = sourceText,
+                            isStreaming = false,
+                            onOpenFile = onOpenFileLink
                         )
                     }
                 }
-
-                // Right: Reload + More (...) with strictly 3 options
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CanvasCircleIconButton(
-                        iconRes = R.drawable.ic_refresh,
-                        contentDescription = "Reload",
-                        bg = iconBtnBg,
-                        border = iconBtnBorder,
-                        tint = c.textPrimary,
-                        onClick = onReload
+                else -> {
+                    Text(
+                        text = sourceText.ifBlank { "File is empty." },
+                        color = c.textPrimary,
+                        fontSize = 14.5.sp,
+                        lineHeight = 23.sp,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(docScrollState)
+                            .statusBarsPadding()
+                            .padding(start = 18.dp, end = 18.dp, top = 66.dp, bottom = 104.dp)
                     )
-                    Box {
-                        CanvasCircleIconButton(
-                            iconRes = R.drawable.ic_more_horiz,
-                            contentDescription = "More options",
-                            bg = iconBtnBg,
-                            border = iconBtnBorder,
-                            tint = c.textPrimary,
-                            onClick = { showOverflowMenu = true }
-                        )
-                        DropdownMenu(
-                            expanded = showOverflowMenu,
-                            onDismissRequest = { showOverflowMenu = false },
-                            modifier = Modifier.background(if (c.isDark) Color(0xFF141925) else Color.White)
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Download", color = c.textPrimary, fontSize = 13.5.sp) },
-                                leadingIcon = {
-                                    CodeGramSvgIcon(R.drawable.ic_download, null, size = 16.dp, tint = c.textPrimary)
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onDownload(artifact)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Share", color = c.textPrimary, fontSize = 13.5.sp) },
-                                leadingIcon = {
-                                    CodeGramSvgIcon(R.drawable.ic_share, null, size = 16.dp, tint = c.textPrimary)
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onShare(artifact)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = if (showsCodeTab) "Copy code" else "Copy",
-                                        color = c.textPrimary,
-                                        fontSize = 13.5.sp
-                                    )
-                                },
-                                leadingIcon = {
-                                    CodeGramSvgIcon(R.drawable.ic_copy, null, size = 16.dp, tint = c.textPrimary)
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onCopyCode(artifact, sourceText)
-                                }
-                            )
-                        }
-                    }
                 }
             }
 
-            // Content Stage
+            // Smooth Loading / AI-Edit Shimmer Overlay
+            val showShimmer = isLoading || isAiEditing ||
+                (artifact.type == CanvasArtifactType.HTML && webPageLoading)
+            AnimatedVisibility(
+                visible = showShimmer,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(240))
+            ) {
+                CanvasLoadingShimmer(
+                    label = if (isAiEditing) "Updating canvas\u2026" else "Loading preview\u2026",
+                    isDark = c.isDark
+                )
+            }
+        }
+
+        // Invisible top tap strip to reveal auto-hidden app bar cleanly
+        if (!chromeVisible && !showSourceOverlay) {
             Box(
                 modifier = Modifier
-                    .weight(1f)
+                    .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp)
-                    .padding(bottom = 8.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (c.isDark) Color(0xFF0A0D14) else Color.White)
-                    .border(1.dp, if (c.isDark) Color(0xFF1C2332) else c.border, RoundedCornerShape(18.dp))
+                    .height(42.dp)
+                    .statusBarsPadding()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { chromeVisible = true }
+            )
+        }
+
+        // Auto-hiding Top App Bar
+        AnimatedVisibility(
+            visible = chromeVisible && !showSourceOverlay,
+            modifier = Modifier.align(Alignment.TopCenter),
+            enter = fadeIn(tween(160)) + expandVertically(tween(180)),
+            exit = fadeOut(tween(150)) + shrinkVertically(tween(160))
+        ) {
+            Surface(
+                color = barBg,
+                shadowElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                when {
-                    selectedTab == CanvasTab.CODE && showsCodeTab -> {
-                        CanvasCodeViewer(
-                            text = sourceText,
-                            artifactType = artifact.type,
-                            isDark = c.isDark
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CanvasCircleIconButton(
+                            iconRes = R.drawable.ic_back,
+                            contentDescription = "Back",
+                            bg = iconBtnBg,
+                            border = iconBtnBorder,
+                            tint = c.textPrimary,
+                            onClick = onBack
                         )
-                    }
-                    artifact.type == CanvasArtifactType.HTML -> {
-                        CanvasHtmlWebView(
-                            html = sourceText,
-                            reloadTick = reloadTick,
-                            onPageStarted = { webPageLoading = true },
-                            onPageFinished = { webPageLoading = false }
-                        )
-                    }
-                    artifact.type == CanvasArtifactType.PDF -> {
-                        CanvasPdfRendererView(
-                            hostPath = artifact.hostPath,
-                            reloadTick = reloadTick,
-                            isDark = c.isDark,
-                            onPageState = { current, total ->
-                                pdfCurrentPage = current
-                                pdfPageCount = total
-                            }
-                        )
-                    }
-                    artifact.type == CanvasArtifactType.MARKDOWN -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp)
-                        ) {
-                            RichMarkdownView(
-                                text = sourceText,
-                                isStreaming = false,
-                                onOpenFile = onOpenFileLink
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = artifact.title,
+                                color = c.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            val sub = when {
+                                isAiEditing -> "Updating with agy\u2026"
+                                artifact.type == CanvasArtifactType.PDF && pdfPageCount > 0 ->
+                                    "Page $pdfCurrentPage of $pdfPageCount"
+                                else -> ""
+                            }
+                            if (sub.isNotBlank()) {
+                                Text(
+                                    text = sub,
+                                    color = if (isAiEditing) c.accent else c.textMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        CanvasCircleIconButton(
+                            iconRes = R.drawable.ic_refresh,
+                            contentDescription = "Reload",
+                            bg = iconBtnBg,
+                            border = iconBtnBorder,
+                            tint = c.textPrimary,
+                            onClick = onReload
+                        )
+                        Box {
+                            CanvasCircleIconButton(
+                                iconRes = R.drawable.ic_more_horiz,
+                                contentDescription = "More options",
+                                bg = iconBtnBg,
+                                border = iconBtnBorder,
+                                tint = c.textPrimary,
+                                onClick = { showOverflowMenu = true }
+                            )
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                                modifier = Modifier.background(menuBg)
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Download", color = c.textPrimary, fontSize = 13.5.sp) },
+                                    leadingIcon = { CodeGramSvgIcon(R.drawable.ic_download, null, size = 16.dp, tint = c.textPrimary) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onDownload(artifact)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    enabled = canUndo,
+                                    text = {
+                                        Text(
+                                            "Undo",
+                                            color = if (canUndo) c.textPrimary else c.textMuted.copy(alpha = 0.45f),
+                                            fontSize = 13.5.sp
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        CodeGramSvgIcon(
+                                            R.drawable.ic_undo,
+                                            null,
+                                            size = 16.dp,
+                                            tint = if (canUndo) c.textPrimary else c.textMuted.copy(alpha = 0.45f)
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onUndo()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    enabled = canRedo,
+                                    text = {
+                                        Text(
+                                            "Redo",
+                                            color = if (canRedo) c.textPrimary else c.textMuted.copy(alpha = 0.45f),
+                                            fontSize = 13.5.sp
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        CodeGramSvgIcon(
+                                            R.drawable.ic_arrow_right,
+                                            null,
+                                            size = 16.dp,
+                                            tint = if (canRedo) c.textPrimary else c.textMuted.copy(alpha = 0.45f)
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onRedo()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Share", color = c.textPrimary, fontSize = 13.5.sp) },
+                                    leadingIcon = { CodeGramSvgIcon(R.drawable.ic_share, null, size = 16.dp, tint = c.textPrimary) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onShare(artifact)
+                                    }
+                                )
+                                if (showsCodeOptions) {
+                                    DropdownMenuItem(
+                                        text = { Text("View code", color = c.textPrimary, fontSize = 13.5.sp) },
+                                        leadingIcon = { CodeGramSvgIcon(R.drawable.ic_code, null, size = 16.dp, tint = c.textPrimary) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showSourceOverlay = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (artifact.type == CanvasArtifactType.TEXT) "Copy text" else "Copy code",
+                                                color = c.textPrimary,
+                                                fontSize = 13.5.sp
+                                            )
+                                        },
+                                        leadingIcon = { CodeGramSvgIcon(R.drawable.ic_copy, null, size = 16.dp, tint = c.textPrimary) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onCopyCode(artifact, sourceText)
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
-                    else -> {
-                        Text(
-                            text = sourceText.ifBlank { "File is empty." },
-                            color = c.textPrimary,
-                            fontSize = 14.sp,
-                            lineHeight = 22.sp,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp)
-                        )
-                    }
-                }
-
-                // Smooth Loading / AI-Edit Shimmer Overlay
-                val showShimmer = isLoading || isAiEditing ||
-                    (artifact.type == CanvasArtifactType.HTML && selectedTab == CanvasTab.PREVIEW && webPageLoading)
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showShimmer,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(240))
-                ) {
-                    CanvasLoadingShimmer(
-                        label = if (isAiEditing) "Updating canvas\u2026" else "Loading preview\u2026",
-                        isDark = c.isDark
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(if (c.isDark) Color.White.copy(alpha = 0.06f) else Color(0xFF0F172A).copy(alpha = 0.07f))
                     )
                 }
             }
         }
 
-        // Floating Bottom-Center AI Edit Sparkle Button + Expandable Inline Edit Bar
-        Column(
+        // Bottom-Center Floating Sparkle FAB (tucks smoothly when scrolling down) + Inline AI Edit Bar
+        AnimatedVisibility(
+            visible = (chromeVisible || aiEditExpanded) && !showSourceOverlay,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -533,112 +639,187 @@ fun CanvasViewerFullScreen(
                 .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+            exit = fadeOut(tween(140)) + shrinkVertically(tween(140))
         ) {
-            AnimatedContent(
-                targetState = aiEditExpanded,
-                transitionSpec = {
-                    (fadeIn(tween(180)) + expandVertically()) togetherWith
-                        (fadeOut(tween(140)) + shrinkVertically())
-                },
-                label = "canvasAiEditExpand"
-            ) { expanded ->
-                if (!expanded) {
-                    Surface(
-                        shape = CircleShape,
-                        color = c.accent,
-                        shadowElevation = 6.dp,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                        modifier = Modifier
-                            .size(52.dp)
-                            .pressScaleAnimation(pressedScale = 0.92f)
-                            .clip(CircleShape)
-                            .clickable { aiEditExpanded = true }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            CodeGramSvgIcon(
-                                resId = R.drawable.ic_sparkle,
-                                contentDescription = "Ask CodeGram to edit this file",
-                                size = 24.dp,
-                                tint = Color.White
-                            )
-                        }
-                    }
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(26.dp),
-                        color = if (c.isDark) Color(0xFF141A29) else Color.White,
-                        shadowElevation = 8.dp,
-                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                AnimatedContent(
+                    targetState = aiEditExpanded,
+                    transitionSpec = {
+                        (fadeIn(tween(180)) + expandVertically()) togetherWith
+                            (fadeOut(tween(140)) + shrinkVertically())
+                    },
+                    label = "canvasAiEditExpand"
+                ) { expanded ->
+                    if (!expanded) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (c.isDark) Color(0xFF1E3A8A) else c.accent,
+                            shadowElevation = 6.dp,
+                            border = BorderStroke(1.dp, Color(0xFF93C5FD).copy(alpha = 0.42f)),
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                .size(52.dp)
+                                .pressScaleAnimation(pressedScale = 0.92f)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { aiEditExpanded = true }
                         ) {
-                            CodeGramSvgIcon(
-                                resId = R.drawable.ic_sparkle,
-                                contentDescription = null,
-                                size = 18.dp,
-                                tint = c.accent
-                            )
-                            Box(modifier = Modifier.weight(1f)) {
-                                if (aiEditDraft.isEmpty()) {
-                                    Text(
-                                        text = "Ask CodeGram to edit this file\u2026",
-                                        color = c.textMuted,
-                                        fontSize = 13.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                BasicTextField(
-                                    value = aiEditDraft,
-                                    onValueChange = { aiEditDraft = it },
-                                    singleLine = true,
-                                    textStyle = TextStyle(color = c.textPrimary, fontSize = 13.5.sp),
-                                    cursorBrush = SolidColor(c.accent),
-                                    modifier = Modifier.fillMaxWidth()
+                            Box(contentAlignment = Alignment.Center) {
+                                CodeGramSvgIcon(
+                                    resId = R.drawable.ic_sparkle,
+                                    contentDescription = "Ask CodeGram to edit this",
+                                    size = 23.dp,
+                                    tint = Color.White
                                 )
                             }
-                            Box(
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(26.dp),
+                            color = if (c.isDark) Color(0xFF111829) else Color.White,
+                            shadowElevation = 8.dp,
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
                                 modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .clickable { aiEditExpanded = false },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CodeGramSvgIcon(R.drawable.ic_close, "Close", size = 16.dp, tint = c.textMuted)
-                            }
-                            val canSend = aiEditDraft.isNotBlank() && !isAiEditing
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(if (canSend) c.accent else c.chip)
-                                    .clickable(enabled = canSend) {
-                                        val instruction = aiEditDraft.trim()
-                                        aiEditDraft = ""
-                                        aiEditExpanded = false
-                                        onSubmitAiEdit(artifact, instruction)
-                                    },
-                                contentAlignment = Alignment.Center
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 CodeGramSvgIcon(
-                                    resId = R.drawable.ic_send_up,
-                                    contentDescription = "Send edit",
-                                    size = 16.dp,
-                                    tint = if (canSend) Color.White else c.textMuted
+                                    resId = R.drawable.ic_sparkle,
+                                    contentDescription = null,
+                                    size = 18.dp,
+                                    tint = c.accent
                                 )
+                                Box(modifier = Modifier.weight(1f)) {
+                                    if (aiEditDraft.isEmpty()) {
+                                        Text(
+                                            text = "Ask CodeGram to edit this\u2026",
+                                            color = c.textMuted,
+                                            fontSize = 13.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = aiEditDraft,
+                                        onValueChange = { aiEditDraft = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = c.textPrimary, fontSize = 13.5.sp),
+                                        cursorBrush = SolidColor(c.accent),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .clickable { aiEditExpanded = false },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CodeGramSvgIcon(R.drawable.ic_close, "Close", size = 16.dp, tint = c.textMuted)
+                                }
+                                val canSend = aiEditDraft.isNotBlank() && !isAiEditing
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(if (canSend) c.accent else c.chip)
+                                        .clickable(enabled = canSend) {
+                                            val instruction = aiEditDraft.trim()
+                                            aiEditDraft = ""
+                                            aiEditExpanded = false
+                                            onSubmitAiEdit(artifact, instruction)
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_send_up,
+                                        contentDescription = "Send edit",
+                                        size = 16.dp,
+                                        tint = if (canSend) Color.White else c.textMuted
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+
+        // Full-Screen Source Code View Overlay (top-left X close button)
+        AnimatedVisibility(
+            visible = showSourceOverlay && showsCodeOptions,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(if (c.isDark) Color(0xFF060A14) else Color(0xFFF8FAFC))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CanvasCircleIconButton(
+                        iconRes = R.drawable.ic_close,
+                        contentDescription = "Close source code",
+                        bg = iconBtnBg,
+                        border = iconBtnBorder,
+                        tint = c.textPrimary,
+                        onClick = { showSourceOverlay = false }
+                    )
+                    Text(
+                        text = artifact.fileName,
+                        color = c.textPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    CanvasCircleIconButton(
+                        iconRes = R.drawable.ic_copy,
+                        contentDescription = "Copy code",
+                        bg = iconBtnBg,
+                        border = iconBtnBorder,
+                        tint = c.textPrimary,
+                        onClick = { onCopyCode(artifact, sourceText) }
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(if (c.isDark) Color.White.copy(alpha = 0.06f) else Color(0xFF0F172A).copy(alpha = 0.07f))
+                )
+                CanvasCodeViewer(
+                    text = sourceText,
+                    artifactType = artifact.type,
+                    isDark = c.isDark
+                )
+            }
+        }
+
+        // Bottom Export Snackbar with working Open action
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 78.dp)
+        )
     }
 }
 
@@ -732,11 +913,17 @@ private fun CanvasCodePreviewPill(
 @Composable
 private fun CanvasHtmlWebView(
     html: String,
+    artifactHostPath: String,
     reloadTick: Int,
     onPageStarted: () -> Unit,
-    onPageFinished: () -> Unit
+    onPageFinished: () -> Unit,
+    onScrollChanged: (scrollY: Int, oldScrollY: Int) -> Unit = { _, _ -> }
 ) {
-    val safeHtml = html.ifBlank { "<html><body style='background:#0a0d14;color:#cbd5e1;font-family:sans-serif;padding:20px;'>Loading…</body></html>" }
+    val safeHtml = html.ifBlank { "<html><body style='background:#080d18;color:#cbd5e1;font-family:sans-serif;padding:24px;'>Loading\u2026</body></html>" }
+    val baseDirUrl = remember(artifactHostPath) {
+        val parent = File(artifactHostPath).parentFile
+        if (parent != null && parent.isDirectory) "file://${parent.absolutePath}/" else null
+    }
     AndroidView(
         factory = { context ->
             WebView(context).apply {
@@ -744,13 +931,17 @@ private fun CanvasHtmlWebView(
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    allowFileAccess = false
+                    allowFileAccess = baseDirUrl != null
                     allowContentAccess = false
+                    allowUniversalAccessFromFileURLs = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     loadWithOverviewMode = true
                     useWideViewPort = true
                     builtInZoomControls = true
                     displayZoomControls = false
+                }
+                setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                    onScrollChanged(scrollY, oldScrollY)
                 }
                 webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -761,7 +952,7 @@ private fun CanvasHtmlWebView(
                     }
                 }
                 tag = Pair(safeHtml.hashCode(), reloadTick)
-                loadDataWithBaseURL(null, safeHtml, "text/html", "UTF-8", null)
+                loadDataWithBaseURL(baseDirUrl, safeHtml, "text/html", "UTF-8", null)
             }
         },
         update = { webView ->
@@ -769,7 +960,7 @@ private fun CanvasHtmlWebView(
             if (webView.tag != key) {
                 webView.tag = key
                 onPageStarted()
-                webView.loadDataWithBaseURL(null, safeHtml, "text/html", "UTF-8", null)
+                webView.loadDataWithBaseURL(baseDirUrl, safeHtml, "text/html", "UTF-8", null)
             }
         },
         onRelease = { webView ->
@@ -787,16 +978,30 @@ private fun CanvasPdfRendererView(
     hostPath: String,
     reloadTick: Int,
     isDark: Boolean,
-    onPageState: (current: Int, total: Int) -> Unit
+    onPageState: (current: Int, total: Int) -> Unit,
+    onScrollDelta: (scrollingDown: Boolean) -> Unit = {}
 ) {
     var pages by remember(hostPath, reloadTick) { mutableStateOf<List<Bitmap>>(emptyList()) }
     var loadError by remember(hostPath, reloadTick) { mutableStateOf<String?>(null) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     val listState = rememberLazyListState()
+    var prevIndex by remember { mutableIntStateOf(0) }
+    var prevOffset by remember { mutableIntStateOf(0) }
 
     val currentPage by remember {
         derivedStateOf { (listState.firstVisibleItemIndex + 1).coerceAtLeast(1) }
+    }
+    LaunchedEffect(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
+        val idx = listState.firstVisibleItemIndex
+        val off = listState.firstVisibleItemScrollOffset
+        if (idx > prevIndex || (idx == prevIndex && off - prevOffset > 20)) {
+            onScrollDelta(true)
+        } else if (idx < prevIndex || (idx == prevIndex && prevOffset - off > 14)) {
+            onScrollDelta(false)
+        }
+        prevIndex = idx
+        prevOffset = off
     }
     LaunchedEffect(currentPage, pages.size) {
         if (pages.isNotEmpty()) {

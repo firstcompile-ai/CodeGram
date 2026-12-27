@@ -202,6 +202,9 @@ data class MainUiState(
     val canvasIsLoading: Boolean = false,
     val canvasAiEditPending: Boolean = false,
     val canvasReloadTick: Int = 0,
+    val canvasCanUndo: Boolean = false,
+    val canvasCanRedo: Boolean = false,
+    val canvasExportBannerMessage: String? = null,
     val showConversationFilesSheet: Boolean = false,
     val showSubagentsSheet: Boolean = false,
     val subagents: List<SubagentTaskInfo> = emptyList(),
@@ -2307,13 +2310,22 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     // --- In-App Canvas Viewer (`Code | Preview`) & Inline AI Edit ---
 
+    private val canvasRevisionStack = com.codegram.android.data.ArtifactRevisionStack()
+    private var canvasRevisionKey: String = ""
+
+    private fun artifactRevKey(artifact: com.codegram.android.data.CanvasArtifact): String =
+        artifact.guestPath.ifBlank { artifact.hostPath }.lowercase()
+
     fun openCanvasArtifact(artifact: com.codegram.android.data.CanvasArtifact) {
         _uiState.update {
             it.copy(
                 activeCanvasArtifact = artifact,
                 canvasSourceText = "",
                 canvasIsLoading = true,
-                canvasAiEditPending = false
+                canvasAiEditPending = false,
+                canvasCanUndo = false,
+                canvasCanRedo = false,
+                canvasExportBannerMessage = null
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -2327,12 +2339,23 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     hostFile = hostFile
                 ) ?: artifact
             } else artifact
+            val rawBytes = hostFile?.takeIf { it.isFile }?.let { f ->
+                runCatching { f.readBytes() }.getOrNull()
+            }
+            val revKey = artifactRevKey(refreshed)
+            val (savedRevs, savedIdx) = runCatching { db.loadArtifactRevisions(revKey) }
+                .getOrDefault(emptyList<com.codegram.android.data.ArtifactRevision>() to -1)
+            canvasRevisionKey = revKey
+            canvasRevisionStack.load(savedRevs, savedIdx)
+            if (rawBytes != null && rawBytes.isNotEmpty()) {
+                if (canvasRevisionStack.push(rawBytes)) {
+                    runCatching { db.saveArtifactRevisions(revKey, canvasRevisionStack) }
+                }
+            }
             val content = if (refreshed.type == com.codegram.android.data.CanvasArtifactType.PDF) {
                 ""
             } else {
-                hostFile?.takeIf { it.isFile }?.let { f ->
-                    runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("")
-                }.orEmpty()
+                rawBytes?.let { String(it, Charsets.UTF_8) }.orEmpty()
             }
             _uiState.update {
                 if (it.activeCanvasArtifact?.id == artifact.id) {
@@ -2340,7 +2363,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         activeCanvasArtifact = refreshed,
                         canvasSourceText = content,
                         canvasIsLoading = false,
-                        canvasReloadTick = it.canvasReloadTick + 1
+                        canvasReloadTick = it.canvasReloadTick + 1,
+                        canvasCanUndo = canvasRevisionStack.canUndo,
+                        canvasCanRedo = canvasRevisionStack.canRedo
                     )
                 } else it
             }
@@ -2353,8 +2378,71 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 activeCanvasArtifact = null,
                 canvasSourceText = "",
                 canvasIsLoading = false,
-                canvasAiEditPending = false
+                canvasAiEditPending = false,
+                canvasCanUndo = false,
+                canvasCanRedo = false,
+                canvasExportBannerMessage = null
             )
+        }
+    }
+
+    fun consumeCanvasExportBanner() {
+        _uiState.update { it.copy(canvasExportBannerMessage = null) }
+    }
+
+    fun undoCanvasRevision() {
+        val active = _uiState.value.activeCanvasArtifact ?: return
+        val rev = canvasRevisionStack.undo() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = java.io.File(active.hostPath).takeIf { it.parentFile != null }
+                ?: launcher.resolveHostFile(active.guestPath)
+            if (file != null) {
+                canvasRevisionStack.restoreToFile(file, rev)
+            }
+            if (canvasRevisionKey.isNotBlank()) {
+                runCatching { db.saveArtifactRevisions(canvasRevisionKey, canvasRevisionStack) }
+            }
+            val text = if (active.type == com.codegram.android.data.CanvasArtifactType.PDF) "" else rev.contentText
+            val updated = if (file != null && file.isFile) {
+                com.codegram.android.data.CanvasArtifactLogic.buildArtifact(active.messageId, active.guestPath, file) ?: active
+            } else active
+            _uiState.update {
+                it.copy(
+                    activeCanvasArtifact = updated,
+                    canvasSourceText = text,
+                    canvasReloadTick = it.canvasReloadTick + 1,
+                    canvasCanUndo = canvasRevisionStack.canUndo,
+                    canvasCanRedo = canvasRevisionStack.canRedo
+                )
+            }
+        }
+    }
+
+    fun redoCanvasRevision() {
+        val active = _uiState.value.activeCanvasArtifact ?: return
+        val rev = canvasRevisionStack.redo() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = java.io.File(active.hostPath).takeIf { it.parentFile != null }
+                ?: launcher.resolveHostFile(active.guestPath)
+            if (file != null) {
+                canvasRevisionStack.restoreToFile(file, rev)
+            }
+            if (canvasRevisionKey.isNotBlank()) {
+                runCatching { db.saveArtifactRevisions(canvasRevisionKey, canvasRevisionStack) }
+            }
+            val text = if (active.type == com.codegram.android.data.CanvasArtifactType.PDF) "" else rev.contentText
+            val updated = if (file != null && file.isFile) {
+                com.codegram.android.data.CanvasArtifactLogic.buildArtifact(active.messageId, active.guestPath, file) ?: active
+            } else active
+            _uiState.update {
+                it.copy(
+                    activeCanvasArtifact = updated,
+                    canvasSourceText = text,
+                    canvasReloadTick = it.canvasReloadTick + 1,
+                    canvasCanUndo = canvasRevisionStack.canUndo,
+                    canvasCanRedo = canvasRevisionStack.canRedo
+                )
+            }
         }
     }
 
@@ -2377,12 +2465,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 category = artifact.category,
                 targetFileName = artifact.fileName
             )
+            val isCode = artifact.type == com.codegram.android.data.CanvasArtifactType.HTML
             _uiState.update {
-                it.copy(
-                    statusToast = res.fold(
-                        onSuccess = { saved -> "Saved to $saved" },
-                        onFailure = { err -> err.message ?: "Download failed" }
-                    )
+                res.fold(
+                    onSuccess = {
+                        it.copy(canvasExportBannerMessage = if (isCode) "Code exported" else "File exported")
+                    },
+                    onFailure = { err ->
+                        it.copy(statusToast = err.message ?: "Download failed")
+                    }
                 )
             }
         }
@@ -2391,6 +2482,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun submitCanvasAiEdit(artifact: com.codegram.android.data.CanvasArtifact, instruction: String) {
         val clean = instruction.trim()
         if (clean.isEmpty()) return
+        val preBytes = runCatching {
+            val f = java.io.File(artifact.hostPath).takeIf { it.isFile }
+                ?: launcher.resolveHostFile(artifact.guestPath)
+            f?.readBytes()
+        }.getOrNull()
+        val revKey = artifactRevKey(artifact)
+        if (preBytes != null && preBytes.isNotEmpty()) {
+            canvasRevisionKey = revKey
+            if (canvasRevisionStack.push(preBytes)) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { db.saveArtifactRevisions(revKey, canvasRevisionStack) }
+                }
+            }
+        }
         val prompt = com.codegram.android.data.CanvasArtifactLogic.buildAiEditPrompt(artifact, clean)
         _uiState.update { it.copy(canvasAiEditPending = true) }
         app.sendCodingPrompt(
@@ -2400,7 +2505,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             bypassInterviewGate = true
         )
         viewModelScope.launch {
-            // Wait for agy to start running (up to 4s), then wait for turn completion
             var started = false
             for (i in 0 until 20) {
                 if (app.isGenerating.value) {
@@ -2414,7 +2518,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     delay(350L)
                 }
             }
-            // Reload the updated file from disk into both Preview & Code tabs live
             val active = _uiState.value.activeCanvasArtifact
             if (active != null && active.guestPath == artifact.guestPath) {
                 val updated = withContext(Dispatchers.IO) {
@@ -2428,10 +2531,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         ) ?: active
                     } else active
                     runCatching { db.upsertCanvasArtifact(art) }
+                    val newBytes = f?.takeIf { it.isFile }?.let { runCatching { it.readBytes() }.getOrNull() }
+                    if (newBytes != null && newBytes.isNotEmpty()) {
+                        if (canvasRevisionStack.push(newBytes)) {
+                            runCatching { db.saveArtifactRevisions(revKey, canvasRevisionStack) }
+                        }
+                    }
                     val txt = if (art.type == com.codegram.android.data.CanvasArtifactType.PDF) {
                         ""
                     } else {
-                        f?.takeIf { it.isFile }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrDefault("") }.orEmpty()
+                        newBytes?.let { String(it, Charsets.UTF_8) }.orEmpty()
                     }
                     art to txt
                 }
@@ -2441,6 +2550,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         canvasSourceText = updated.second,
                         canvasAiEditPending = false,
                         canvasReloadTick = it.canvasReloadTick + 1,
+                        canvasCanUndo = canvasRevisionStack.canUndo,
+                        canvasCanRedo = canvasRevisionStack.canRedo,
                         statusToast = "Canvas updated"
                     )
                 }

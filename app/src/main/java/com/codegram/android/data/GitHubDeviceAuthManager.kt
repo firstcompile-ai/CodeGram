@@ -9,6 +9,46 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+data class GitHubAccountDisplay(
+    val title: String,
+    val subtitlePrefix: String,
+    val statusWord: String = "Connected",
+    val initials: String = "GH"
+)
+
+/**
+ * Pure unit-testable display formatter ensuring displayName and @login are NEVER duplicated.
+ */
+object GitHubAccountDisplayFormatter {
+    fun format(profile: GitHubProfile?): GitHubAccountDisplay {
+        val rawName = profile?.name?.trim().orEmpty()
+        val rawLogin = profile?.login?.trim()?.removePrefix("@").orEmpty()
+        val title = when {
+            rawName.isNotBlank() -> rawName
+            rawLogin.isNotBlank() -> rawLogin
+            else -> "GitHub"
+        }
+        val isDuplicate = rawName.isBlank() ||
+            rawLogin.isBlank() ||
+            rawName.equals(rawLogin, ignoreCase = true) ||
+            rawName.equals("@$rawLogin", ignoreCase = true)
+        val subtitlePrefix = if (!isDuplicate) "@$rawLogin" else "GitHub"
+        val initials = title
+            .split(Regex("[\\s._-]+"))
+            .filter { it.isNotBlank() }
+            .take(2)
+            .joinToString("") { it.first().uppercaseChar().toString() }
+            .ifBlank { "GH" }
+            .take(2)
+        return GitHubAccountDisplay(
+            title = title,
+            subtitlePrefix = subtitlePrefix,
+            statusWord = "Connected",
+            initials = initials
+        )
+    }
+}
+
 data class GitHubProfile(
     val login: String = "",
     val name: String = "",

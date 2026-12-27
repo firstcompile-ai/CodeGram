@@ -196,6 +196,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureComposerDraftsTable(db)
         ensureBrainTables(db)
         ensureTaskExecutionTreesTable(db)
+        ensureArtifactRevisionsTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -231,6 +232,90 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureComposerDraftsTable(db)
         ensureBrainTables(db)
         ensureTaskExecutionTreesTable(db)
+        ensureArtifactRevisionsTable(db)
+    }
+
+    private fun ensureArtifactRevisionsTable(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS artifact_revisions (
+                    artifact_key TEXT NOT NULL,
+                    rev_index INTEGER NOT NULL,
+                    content_bytes BLOB NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (artifact_key, rev_index)
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS artifact_revision_cursor (
+                    artifact_key TEXT PRIMARY KEY NOT NULL,
+                    current_index INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
+    }
+
+    fun saveArtifactRevisions(artifactKey: String, stack: ArtifactRevisionStack) {
+        if (artifactKey.isBlank()) return
+        val db = writableDatabase
+        ensureArtifactRevisionsTable(db)
+        db.beginTransaction()
+        try {
+            db.delete("artifact_revisions", "artifact_key = ?", arrayOf(artifactKey))
+            stack.allRevisions.forEach { rev ->
+                val cv = ContentValues().apply {
+                    put("artifact_key", artifactKey)
+                    put("rev_index", rev.index)
+                    put("content_bytes", rev.contentBytes)
+                    put("created_at", rev.createdAt)
+                }
+                db.insert("artifact_revisions", null, cv)
+            }
+            val cursorCv = ContentValues().apply {
+                put("artifact_key", artifactKey)
+                put("current_index", stack.currentIndex.coerceAtLeast(0))
+                put("updated_at", System.currentTimeMillis())
+            }
+            val updated = db.update("artifact_revision_cursor", cursorCv, "artifact_key = ?", arrayOf(artifactKey))
+            if (updated == 0) {
+                db.insert("artifact_revision_cursor", null, cursorCv)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun loadArtifactRevisions(artifactKey: String): Pair<List<ArtifactRevision>, Int> {
+        if (artifactKey.isBlank()) return emptyList<ArtifactRevision>() to -1
+        val db = readableDatabase
+        ensureArtifactRevisionsTable(db)
+        val revs = mutableListOf<ArtifactRevision>()
+        db.rawQuery(
+            "SELECT rev_index, content_bytes, created_at FROM artifact_revisions WHERE artifact_key = ? ORDER BY rev_index ASC",
+            arrayOf(artifactKey)
+        ).use { c ->
+            while (c.moveToNext()) {
+                revs += ArtifactRevision(
+                    index = c.getInt(0),
+                    contentBytes = c.getBlob(1) ?: ByteArray(0),
+                    createdAt = c.getLong(2)
+                )
+            }
+        }
+        var cursorIdx = revs.lastIndex
+        db.rawQuery(
+            "SELECT current_index FROM artifact_revision_cursor WHERE artifact_key = ? LIMIT 1",
+            arrayOf(artifactKey)
+        ).use { c ->
+            if (c.moveToFirst()) cursorIdx = c.getInt(0)
+        }
+        return revs to cursorIdx
     }
 
     private fun ensureTaskExecutionTreesTable(db: SQLiteDatabase) {

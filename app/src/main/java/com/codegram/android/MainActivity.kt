@@ -355,6 +355,30 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun openExportedCanvasArtifact(artifact: com.codegram.android.data.CanvasArtifact) {
+        runCatching {
+            val src = java.io.File(artifact.hostPath)
+            if (!src.isFile || src.length() <= 0L) {
+                viewModel.showToast("File not found")
+                return
+            }
+            val openDir = java.io.File(cacheDir, "canvas_share").apply { mkdirs() }
+            val staged = java.io.File(openDir, src.name)
+            src.copyTo(staged, overwrite = true)
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "${packageName}.fileprovider", staged)
+            val mime = com.codegram.android.data.DeliverableManager.mimeTypeForExtension(
+                src.extension.ifBlank { artifact.type.value }
+            )
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(viewIntent, "Open ${artifact.fileName}"))
+        }.onFailure {
+            shareCanvasArtifact(artifact)
+        }
+    }
+
     private fun shareCanvasArtifact(artifact: com.codegram.android.data.CanvasArtifact) {
         runCatching {
             val src = java.io.File(artifact.hostPath)
@@ -1264,8 +1288,15 @@ class MainActivity : FragmentActivity() {
                                 isLoading = state.canvasIsLoading,
                                 isAiEditing = state.canvasAiEditPending,
                                 reloadTick = state.canvasReloadTick,
+                                canUndo = state.canvasCanUndo,
+                                canRedo = state.canvasCanRedo,
+                                exportBannerMessage = state.canvasExportBannerMessage,
+                                onConsumeExportBanner = { viewModel.consumeCanvasExportBanner() },
+                                onOpenExported = { openExportedCanvasArtifact(it) },
                                 onReload = { viewModel.reloadActiveCanvas() },
                                 onDownload = { viewModel.downloadCanvasArtifact(it) },
+                                onUndo = { viewModel.undoCanvasRevision() },
+                                onRedo = { viewModel.redoCanvasRevision() },
                                 onShare = { shareCanvasArtifact(it) },
                                 onCopyCode = { art, src -> copyCanvasCode(art, src) },
                                 onSubmitAiEdit = { art, inst -> viewModel.submitCanvasAiEdit(art, inst) },

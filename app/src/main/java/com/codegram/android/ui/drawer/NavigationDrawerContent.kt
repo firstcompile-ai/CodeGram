@@ -247,13 +247,6 @@ fun NavigationDrawerContent(
                             onClick = onOpenGit
                         )
                     }
-                    item(key = "ws-preview") {
-                        MenuWorkspaceRow(
-                            iconRes = R.drawable.ic_browser_code,
-                            label = "Preview",
-                            onClick = onOpenPreview
-                        )
-                    }
                     item(key = "ws-more") {
                         Column {
                             MenuWorkspaceRow(
