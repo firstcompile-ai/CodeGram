@@ -78,6 +78,21 @@ class InterviewPipelineFixTest {
         val (upperSpec, cleanedUpper) = InterviewBlockSanitizer.extractInterviewSpecFallback(uppercaseStreaming)
         assertNull(upperSpec)
         assertFalse(cleanedUpper.contains("project_type"))
+
+        // Small/low-effort model quirks inside codegram-interview fence (curly quotes, trailing commas, missing optional fields)
+        val quirkyRaw = "```codegram-interview\n" +
+            "// auto generated\n" +
+            "{\u201Cquestions\u201D:[{\u201Cprompt\u201D:\u201CPlatform?\u201D,\u201Cchoices\u201D:[\u201CAndroid\u201D,\u201CWeb\u201D,],},],}\n" +
+            "```"
+        val (quirkySpec, cleanedQuirky) = InterviewBlockSanitizer.extractInterviewSpecFallback(quirkyRaw)
+        assertNotNull(quirkySpec)
+        assertEquals(1, quirkySpec!!.questions.size)
+        assertEquals("Platform?", quirkySpec.questions[0].text)
+        assertEquals(listOf("Android", "Web"), quirkySpec.questions[0].options)
+        assertEquals("", cleanedQuirky)
+        val sysPrompt = CodingAgentSystemPromptEngine.buildSystemPrompt(AgentId.AGY, "/root/workspace")
+        assertTrue(sysPrompt.contains("```codegram-interview"))
+        assertTrue(sysPrompt.contains("\"multi_select\":false"))
     }
 
     @Test
