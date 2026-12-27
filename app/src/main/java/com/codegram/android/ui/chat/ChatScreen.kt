@@ -247,6 +247,8 @@ fun ChatScreen(
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
     livePlanItems: List<TaskChecklistItem> = emptyList(),
+    taskExecutionTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState> = emptyMap(),
+    onOpenTaskFileInEditor: (String) -> Unit = onOpenFilePreview,
     hasPendingInterviewConfirmation: Boolean = false,
     onConfirmPendingInterview: () -> Unit = {},
     onOpenFilesSheet: () -> Unit = {},
@@ -625,6 +627,9 @@ fun ChatScreen(
                                             buildCompletedSteps = buildCompletedSteps,
                                             buildTotalSteps = buildTotalSteps,
                                             onOpenBuildStatus = onOpenBuildStatus,
+                                            taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
+                                            onStopTask = onStop,
+                                            onOpenTaskFile = onOpenTaskFileInEditor,
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
                                     }
@@ -661,8 +666,12 @@ fun ChatScreen(
                     }
                 }
 
-                // Docked Task Checklist Pill: strictly hidden in Chat mode and never scraped from Markdown prose.
-                if (ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)) {
+                // Docked Task Checklist Pill: strictly hidden in Chat mode and when TaskExecutionTreeHud already displays the active turn's plan.
+                val lastTaskMsgId = messages.lastOrNull { it.role == "assistant" }?.id
+                val activeHudHasPlan = sessionMode == SessionMode.TASK &&
+                    lastTaskMsgId != null &&
+                    taskExecutionTrees[lastTaskMsgId]?.planSteps?.isNotEmpty() == true
+                if (!activeHudHasPlan && ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)) {
                     DockedTaskChecklistPill(
                         items = livePlanItems,
                         isRunning = isGenerating,
@@ -2312,6 +2321,9 @@ private fun AssistantTurnBlock(
     buildCompletedSteps: Int = 0,
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
+    taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
+    onStopTask: () -> Unit = {},
+    onOpenTaskFile: (String) -> Unit = onOpenFile,
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -2410,6 +2422,9 @@ private fun AssistantTurnBlock(
         if (nonImageDiffs.isNotEmpty()) UnifiedDiffParser.parseFromFileDiffs(nonImageDiffs) else null
     }
     val hasFailure = remember(message.toolSteps) { TurnActivityFormatter.hasFailure(message.toolSteps) }
+    val showTaskHud = sessionMode == SessionMode.TASK &&
+        taskExecutionTree != null &&
+        (isStreaming || taskExecutionTree.hasAnyRealData)
 
     Column(
         modifier = Modifier
@@ -2417,8 +2432,19 @@ private fun AssistantTurnBlock(
             .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Post-turn compact summary strictly in Task mode (hidden in Chat mode for Gemini-clean replies)
-        if (ChatModeClutterFilter.shouldShowCollapsedActivityHeader(
+        // Style 5: Split-Header Pro IDE HUD strictly in Task mode (single source of truth)
+        if (showTaskHud && taskExecutionTree != null) {
+            com.codegram.android.ui.components.TaskExecutionTreeHud(
+                state = taskExecutionTree,
+                onStop = onStopTask,
+                onOpenFile = onOpenTaskFile,
+                onNotify = onNotify
+            )
+        }
+
+        // Legacy post-turn summary shown ONLY when TaskExecutionTreeHud is absent (zero duplicates)
+        if (!showTaskHud &&
+            ChatModeClutterFilter.shouldShowCollapsedActivityHeader(
                 sessionMode = sessionMode,
                 hasActivitySteps = ChatDisplayGuards.shouldShowActivityCard(message.toolSteps),
                 isStreaming = isStreaming || isBackgroundBuildActive
@@ -2464,8 +2490,8 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Compact inline Multi-File Edit Summary Card strictly in Task mode (never shown in Chat mode)
-        if (ChatModeClutterFilter.shouldShowDiffCard(sessionMode, nonImageDiffs.size) && diffTotals != null) {
+        // Compact inline Multi-File Edit Summary Card strictly in Task mode when HUD is absent
+        if (!showTaskHud && ChatModeClutterFilter.shouldShowDiffCard(sessionMode, nonImageDiffs.size) && diffTotals != null) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = if (c.isDark) Color(0xFF131824) else c.card,
@@ -2497,7 +2523,7 @@ private fun AssistantTurnBlock(
             }
         }
 
-        if (message.buildMilestones.isNotEmpty()) {
+        if (!showTaskHud && message.buildMilestones.isNotEmpty()) {
             BuildMilestonesBlock(
                 milestones = message.buildMilestones,
                 isActive = isStreaming || isBackgroundBuildActive
@@ -2584,7 +2610,8 @@ private fun AssistantTurnBlock(
             lastActiveIndicator = indicatorState
         }
         AnimatedVisibility(
-            visible = indicatorState !is StreamingIndicatorState.Idle,
+            visible = indicatorState !is StreamingIndicatorState.Idle &&
+                (!showTaskHud || isBackgroundBuildActive),
             enter = fadeIn() + expandVertically(),
             exit = fadeOut(tween(180)) + shrinkVertically()
         ) {

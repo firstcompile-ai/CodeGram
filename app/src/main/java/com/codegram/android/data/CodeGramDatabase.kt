@@ -158,6 +158,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_conv ON $TABLE_MESSAGES(conversation_id, created_at)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_convs_updated ON $TABLE_CONVERSATIONS(pinned DESC, updated_at DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_agent_time ON $TABLE_AGENT_USAGE(agent_id, created_at DESC)")
+        ensureTaskExecutionTreesTable(db)
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -194,6 +195,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureCanvasArtifactsTable(db)
         ensureComposerDraftsTable(db)
         ensureBrainTables(db)
+        ensureTaskExecutionTreesTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -228,6 +230,89 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureCanvasArtifactsTable(db)
         ensureComposerDraftsTable(db)
         ensureBrainTables(db)
+        ensureTaskExecutionTreesTable(db)
+    }
+
+    private fun ensureTaskExecutionTreesTable(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS task_execution_trees (
+                    chat_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    payload_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_task_trees_chat ON task_execution_trees(chat_id, updated_at DESC)")
+        }
+    }
+
+    fun upsertTaskExecutionTree(tree: TaskExecutionTreeState) {
+        if (tree.chatId.isBlank() || tree.messageId.isBlank()) return
+        val db = writableDatabase
+        ensureTaskExecutionTreesTable(db)
+        val json = TaskExecutionTreeJson.encode(tree)
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("chat_id", tree.chatId)
+            put("message_id", tree.messageId)
+            put("status", tree.status.wireValue)
+            put("payload_json", json)
+            put("updated_at", now)
+        }
+        val updated = db.update(
+            "task_execution_trees",
+            cv,
+            "chat_id = ? AND message_id = ?",
+            arrayOf(tree.chatId, tree.messageId)
+        )
+        if (updated == 0) {
+            db.insert("task_execution_trees", null, cv)
+        }
+    }
+
+    fun getTaskExecutionTree(chatId: String, messageId: String): TaskExecutionTreeState? {
+        if (chatId.isBlank() || messageId.isBlank()) return null
+        val db = readableDatabase
+        ensureTaskExecutionTreesTable(db)
+        db.rawQuery(
+            "SELECT payload_json FROM task_execution_trees WHERE chat_id = ? AND message_id = ? LIMIT 1",
+            arrayOf(chatId, messageId)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                return TaskExecutionTreeJson.decode(c.getString(0))
+            }
+        }
+        return null
+    }
+
+    fun listTaskExecutionTreesForChat(chatId: String): Map<String, TaskExecutionTreeState> {
+        if (chatId.isBlank()) return emptyMap()
+        val db = readableDatabase
+        ensureTaskExecutionTreesTable(db)
+        val out = linkedMapOf<String, TaskExecutionTreeState>()
+        db.rawQuery(
+            "SELECT message_id, payload_json FROM task_execution_trees WHERE chat_id = ? ORDER BY updated_at ASC",
+            arrayOf(chatId)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val msgId = c.getString(0)
+                val decoded = TaskExecutionTreeJson.decode(c.getString(1))
+                if (decoded != null) out[msgId] = decoded
+            }
+        }
+        return out
+    }
+
+    fun deleteTaskExecutionTreesForChat(chatId: String) {
+        if (chatId.isBlank()) return
+        val db = writableDatabase
+        ensureTaskExecutionTreesTable(db)
+        db.delete("task_execution_trees", "chat_id = ?", arrayOf(chatId))
     }
 
     private fun ensureBrainTables(db: SQLiteDatabase) {
@@ -980,6 +1065,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 
     fun deleteConversation(id: String) {
         writableDatabase.delete(TABLE_CONVERSATIONS, "id = ?", arrayOf(id))
+        deleteTaskExecutionTreesForChat(id)
     }
 
     fun deleteMessage(id: String) {

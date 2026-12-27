@@ -755,6 +755,8 @@ def _finalize_thought(usage_state: dict) -> None:
     emit({
         "type": "thought_done",
         "duration_ms": duration_ms,
+        "durationMs": duration_ms,
+        "text": mask_secrets(str(usage_state.get("thoughts_acc", ""))),
         "timestamp_ms": int(time.time() * 1000),
     })
 

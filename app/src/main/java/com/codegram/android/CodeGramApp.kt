@@ -153,6 +153,10 @@ class CodeGramApp : Application() {
                     }
                     _usageUpdatedTick.value = System.currentTimeMillis()
                 }
+
+                override suspend fun upsertTaskExecutionTree(tree: com.codegram.android.data.TaskExecutionTreeState) {
+                    runCatching { database.upsertTaskExecutionTree(tree) }
+                }
             },
             turnRunner = object : SessionTurnRunner {
                 override suspend fun runTurn(
@@ -520,6 +524,9 @@ class CodeGramApp : Application() {
 
     private val _activePlanItems = MutableStateFlow<List<TaskChecklistItem>>(emptyList())
     val activePlanItems: StateFlow<List<TaskChecklistItem>> = _activePlanItems.asStateFlow()
+
+    private val _activeTaskExecutionTrees = MutableStateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>>(emptyMap())
+    val activeTaskExecutionTrees: StateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>> = _activeTaskExecutionTrees.asStateFlow()
 
     private val _detectedBuiltApks = MutableStateFlow<List<BuiltApkInfo>>(emptyList())
     val detectedBuiltApks: StateFlow<List<BuiltApkInfo>> = _detectedBuiltApks.asStateFlow()
@@ -962,6 +969,7 @@ class CodeGramApp : Application() {
         _isStopping.value = false
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
+        _activeTaskExecutionTrees.value = emptyMap()
         _activeCiStatus.value = ""
         _pendingInterviewConfirmation.value = null
     }
@@ -985,6 +993,7 @@ class CodeGramApp : Application() {
             _isStopping.value = liveHandle.isStopping.value
             _pendingApproval.value = liveHandle.pendingApproval.value
             _activePlanItems.value = liveHandle.activePlanItems.value
+            _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) liveHandle.executionTrees.value else emptyMap()
             _activeCiStatus.value = liveHandle.ciStatusText.value
             activeViewObserverJob = appScope.launch {
                 launch {
@@ -1023,6 +1032,13 @@ class CodeGramApp : Application() {
                     }
                 }
                 launch {
+                    liveHandle.executionTrees.collect { trees ->
+                        if (_activeConversationId.value == chatId) {
+                            _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) trees else emptyMap()
+                        }
+                    }
+                }
+                launch {
                     liveHandle.liveContextPercent.collect { pct ->
                         if (_activeConversationId.value == chatId && pct > 0) {
                             _liveContextPercent.value = pct
@@ -1045,8 +1061,15 @@ class CodeGramApp : Application() {
         _isStopping.value = false
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
+        _activeTaskExecutionTrees.value = emptyMap()
         _activeCiStatus.value = ""
         activeViewObserverJob = appScope.launch {
+            val convMode = runCatching { database.getConversation(chatId)?.sessionMode }.getOrNull() ?: _activeSessionMode.value
+            val restoredTrees = if (convMode == SessionMode.TASK) {
+                runCatching { database.listTaskExecutionTreesForChat(chatId) }.getOrDefault(emptyMap())
+            } else {
+                emptyMap()
+            }
             val rawLoaded = database.listMessages(chatId)
             val repaired = rawLoaded.mapNotNull { msg ->
                 if (msg.role == "assistant") {
@@ -1066,6 +1089,7 @@ class CodeGramApp : Application() {
             }
             if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
                 _activeMessages.value = repaired
+                _activeTaskExecutionTrees.value = restoredTrees
             }
         }
     }

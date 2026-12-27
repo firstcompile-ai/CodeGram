@@ -470,10 +470,87 @@ def _extract_diff_text(update: dict) -> str:
                 old_t = str(item.get("oldText") or "")
                 new_t = str(item.get("newText") or "")
                 path = str(item.get("path") or "")
-                diffs.append(f"--- {path}\n+++ {path}\n- {old_t[:600]}\n+ {new_t[:600]}")
+                if old_t or new_t:
+                    old_lines = old_t.splitlines()
+                    new_lines = new_t.splitlines()
+                    import difflib
+                    uni = list(difflib.unified_diff(
+                        old_lines,
+                        new_lines,
+                        fromfile=f"a/{os.path.basename(path) or path}",
+                        tofile=f"b/{os.path.basename(path) or path}",
+                        lineterm="",
+                    ))
+                    diffs.append("\n".join(uni[:200]) if uni else f"--- {path}\n+++ {path}\n- {old_t[:600]}\n+ {new_t[:600]}")
         if diffs:
-            return "\n".join(diffs)[:4000]
+            return "\n".join(diffs)[:8000]
     return ""
+
+
+def _count_diff_lines(diff_text: str) -> tuple[int, int]:
+    added = 0
+    removed = 0
+    for ln in (diff_text or "").splitlines():
+        if ln.startswith("+++") or ln.startswith("---") or ln.startswith("@@"):
+            continue
+        if ln.startswith("+"):
+            added += 1
+        elif ln.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def _compute_real_git_diff(workspace: str, path: str) -> str:
+    if not workspace or not path or not os.path.isdir(workspace):
+        return ""
+    try:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            return ""
+        rel_target = path
+        if os.path.isabs(path):
+            try:
+                rel_target = os.path.relpath(path, workspace)
+            except ValueError:
+                rel_target = path
+        res = subprocess.run(
+            [git_bin, "diff", "-U3", "--", rel_target],
+            cwd=workspace,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            lines = [
+                ln for ln in res.stdout.splitlines()
+                if not ln.startswith("diff --git") and not ln.startswith("index ")
+            ]
+            return "\n".join(lines[:220])[:8000]
+    except Exception:
+        pass
+    return ""
+
+
+def _classify_tool_category(tool_name: str, kind: str) -> str:
+    n = str(tool_name or "").lower().strip()
+    k = str(kind or "").lower().strip()
+    if k in ("execute",) or n in ("run_command", "run_shell_command", "bash", "shell", "execute"):
+        return "command"
+    if k in ("edit", "write") or n in SAFE_EDIT_TOOLS:
+        return "edit"
+    if k in ("read", "search") or n in SAFE_READ_TOOLS or n in ("glob", "rg", "grep"):
+        return "explore"
+    return "other"
+
+
+def _explore_action_label(tool_name: str, kind: str) -> str:
+    n = str(tool_name or "").lower().strip()
+    if n in ("list_dir", "find_by_name", "glob"):
+        return "list"
+    if n in ("grep_search", "rg", "grep") or kind == "search":
+        return "search"
+    return "read"
 
 
 def _split_model_and_effort(model_id: str, fallback_effort: str) -> tuple[str, str]:
@@ -769,11 +846,21 @@ class AgyAcpClient:
         self._active_thinking_text = ""
         self._active_thinking_start = 0.0
         if emitted_any:
+            final_text = self.mask(self._active_thinking_text)
+            self._active_thinking_id = None
+            self._active_thinking_text = ""
+            self._active_thinking_start = 0.0
             self.emit({
                 "type": "thought_done",
                 "duration_ms": duration_ms,
+                "durationMs": duration_ms,
+                "text": final_text,
                 "timestamp_ms": int(time.time() * 1000),
             })
+        else:
+            self._active_thinking_id = None
+            self._active_thinking_text = ""
+            self._active_thinking_start = 0.0
 
     def _emit_thought_delta(self, raw_chunk: str, from_transcript: bool = False) -> None:
         if not raw_chunk:
@@ -936,15 +1023,26 @@ class AgyAcpClient:
         if kind == "plan":
             entries = update.get("entries")
             if isinstance(entries, list):
-                cleaned_entries = [
-                    {
-                        "label": self.mask(str(e.get("content") or e.get("title") or "").strip()),
-                        "status": str(e.get("status") or "pending").lower(),
-                    }
-                    for e in entries
-                    if isinstance(e, dict) and str(e.get("content") or e.get("title") or "").strip()
-                ]
+                cleaned_entries = []
+                plan_steps = []
+                for idx, e in enumerate(entries):
+                    if not isinstance(e, dict):
+                        continue
+                    title = self.mask(str(e.get("content") or e.get("title") or "").strip())
+                    if not title:
+                        continue
+                    st_raw = str(e.get("status") or "pending").lower()
+                    if st_raw in ("completed", "done"):
+                        norm_st = "completed"
+                    elif st_raw in ("in_progress", "running", "active"):
+                        norm_st = "in_progress"
+                    else:
+                        norm_st = "pending"
+                    step_id = str(e.get("id") or f"acp-plan-{idx}")
+                    cleaned_entries.append({"id": step_id, "label": title, "status": norm_st})
+                    plan_steps.append({"id": step_id, "title": title, "status": norm_st})
                 self.emit({"type": "plan", "entries": cleaned_entries})
+                self.emit({"type": "plan_update", "steps": plan_steps})
             return
 
         if kind in ("tool_call", "tool_call_update"):
@@ -965,11 +1063,14 @@ class AgyAcpClient:
                     "command": "",
                     "cwd": self._active_workspace,
                     "output": "",
+                    "emitted_output_len": 0,
                     "diff_text": "",
                     "exit_code": None,
                     "started_at": time.monotonic(),
                     "status": "running",
                     "ended_emitted": False,
+                    "explore_emitted": False,
+                    "cmd_started_emitted": False,
                 }
                 self._tool_states[tid] = st
 
@@ -1006,6 +1107,40 @@ class AgyAcpClient:
             if status_raw:
                 st["status"] = when_status(status_raw)
             elapsed_ms = int((time.monotonic() - st["started_at"]) * 1000)
+            category = _classify_tool_category(st["name"], st["kind"])
+            raw_paths = _extract_paths(args_obj if isinstance(args_obj, dict) else {})
+            target_path = raw_paths[0] if raw_paths else (st["command"] if category in ("explore", "edit") else "")
+
+            # Emit real structured execution-tree events strictly from live ACP tool_call/tool_call_update
+            if category == "explore" and not st["explore_emitted"] and target_path:
+                st["explore_emitted"] = True
+                self.emit({
+                    "type": "file_explore",
+                    "id": tid,
+                    "path": self.mask(target_path),
+                    "action": _explore_action_label(st["name"], st["kind"]),
+                })
+            elif category == "command":
+                if not st["cmd_started_emitted"]:
+                    st["cmd_started_emitted"] = True
+                    self.emit({
+                        "type": "command_start",
+                        "id": tid,
+                        "command": st["command"][:1000] or st["summary"],
+                        "cwd": st["cwd"],
+                    })
+                if out_txt:
+                    prev_len = int(st.get("emitted_output_len", 0))
+                    if len(out_txt) > prev_len:
+                        delta = self.mask(out_txt[prev_len:])
+                        st["emitted_output_len"] = len(out_txt)
+                        self.emit({
+                            "type": "command_output",
+                            "id": tid,
+                            "command": st["command"][:1000] or st["summary"],
+                            "stdoutDelta": delta,
+                            "stderrDelta": "",
+                        })
 
             if is_new or st["status"] == "running":
                 self.emit({
@@ -1019,6 +1154,28 @@ class AgyAcpClient:
                 })
             if st["status"] in ("done", "error", "stopped") and (not st["ended_emitted"] or out_txt or diff_txt):
                 st["ended_emitted"] = True
+                if category == "command":
+                    self.emit({
+                        "type": "command_done",
+                        "id": tid,
+                        "command": st["command"][:1000] or st["summary"],
+                        "exitCode": st["exit_code"],
+                        "durationMs": elapsed_ms,
+                        "cwd": st["cwd"],
+                    })
+                elif category == "edit" and target_path:
+                    final_diff = st["diff_text"] or _compute_real_git_diff(self._active_workspace, target_path)
+                    if final_diff:
+                        st["diff_text"] = self.mask(final_diff)
+                    added_n, removed_n = _count_diff_lines(st["diff_text"])
+                    self.emit({
+                        "type": "file_edit",
+                        "id": tid,
+                        "path": self.mask(target_path),
+                        "addedLines": added_n,
+                        "removedLines": removed_n,
+                        "unifiedDiff": st["diff_text"][:8000],
+                    })
                 # Fast in-place reveal: scan immediately when an image-gen tool completes
                 # instead of waiting for trailing prose or CLI turn exit.
                 if st["status"] == "done" and any(
@@ -1327,6 +1484,7 @@ class AgyAcpClient:
                 emit_thought=lambda txt: self._emit_thought_delta(txt, from_transcript=True),
             )
             tailer.start()
+            self.emit({"type": "run_status", "status": "running"})
             try:
                 resp, perr = self._rpc(
                     "session/prompt",
@@ -1345,7 +1503,9 @@ class AgyAcpClient:
                 msg = f"agy acp prompt failed: {perr or 'empty response'}"
                 if stderr:
                     msg += f"\n{stderr}"
-                return {"ok": False, "error": self.mask(msg), "usage": dict(self._active_usage)}
+                masked_err = self.mask(msg)
+                self.emit({"type": "run_status", "status": "failed", "errorMessage": masked_err[:400]})
+                return {"ok": False, "error": masked_err, "usage": dict(self._active_usage)}
 
             result = resp.get("result") or {}
             if isinstance(result, dict):
@@ -1358,6 +1518,7 @@ class AgyAcpClient:
 
             out_chars = self._active_usage.get("output_chars", 0)
             if stop_reason == "cancelled":
+                self.emit({"type": "run_status", "status": "stopped", "errorMessage": "Cancelled"})
                 return {
                     "ok": False,
                     "cancelled": True,
@@ -1366,6 +1527,7 @@ class AgyAcpClient:
                 }
             if out_chars == 0:
                 if self._active_denied_count > 0:
+                    self.emit({"type": "run_status", "status": "failed", "errorMessage": "Permission denied"})
                     return {
                         "ok": False,
                         "error": "Permission denied — the command or action was not executed.",
@@ -1375,8 +1537,11 @@ class AgyAcpClient:
                 msg = "agy acp returned an empty response with no output."
                 if stderr:
                     msg += f"\n{stderr}"
-                return {"ok": False, "error": self.mask(msg), "usage": dict(self._active_usage)}
+                masked_err = self.mask(msg)
+                self.emit({"type": "run_status", "status": "failed", "errorMessage": masked_err[:400]})
+                return {"ok": False, "error": masked_err, "usage": dict(self._active_usage)}
 
+            self.emit({"type": "run_status", "status": "completed"})
             return {"ok": True, "error": "", "usage": dict(self._active_usage)}
 
     def shutdown(self) -> None:

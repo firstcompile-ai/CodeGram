@@ -1,0 +1,129 @@
+package com.codegram.android
+
+import com.codegram.android.data.ExecutionEventGroup
+import com.codegram.android.data.ExploredFileRecord
+import com.codegram.android.data.FileEditRecord
+import com.codegram.android.data.PlanStepStatus
+import com.codegram.android.data.TaskExecutionFormatters
+import com.codegram.android.data.TaskExecutionTreeReducer
+import com.codegram.android.data.TaskExecutionTreeState
+import com.codegram.android.data.TaskRunStatus
+import com.codegram.android.pty.AgentEvent
+import com.codegram.android.pty.StdioAgentBridge
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TaskExecutionEventParserTest {
+
+    @Test
+    fun parsesAllStructuredTaskExecutionEventsAndStripsAnsi() {
+        val td = StdioAgentBridge.parseEventLine(
+            """{"type":"thought_delta","text":"**Checking build**\nInspecting gradle","heading":"Checking build","elapsed_ms":1250}"""
+        ) as AgentEvent.ThoughtDelta
+        assertEquals("Checking build", td.heading)
+        assertEquals(1250L, td.elapsedMs)
+
+        val tdone = StdioAgentBridge.parseEventLine(
+            """{"type":"thought_done","durationMs":4200,"text":"Final reasoning"}"""
+        ) as AgentEvent.ThoughtDone
+        assertEquals(4200L, tdone.durationMs)
+        assertEquals("Final reasoning", tdone.text)
+
+        val exp = StdioAgentBridge.parseEventLine(
+            """{"type":"file_explore","id":"e1","path":"/root/repo/MainActivity.kt","action":"read"}"""
+        ) as AgentEvent.FileExplore
+        assertEquals("e1", exp.id)
+        assertEquals("/root/repo/MainActivity.kt", exp.path)
+        assertEquals("read", exp.action)
+
+        val cs = StdioAgentBridge.parseEventLine(
+            """{"type":"command_start","id":"c1","command":"./gradlew testDebugUnitTest","cwd":"/root/repo"}"""
+        ) as AgentEvent.CommandStart
+        assertEquals("c1", cs.id)
+        assertEquals("./gradlew testDebugUnitTest", cs.command)
+
+        val co = StdioAgentBridge.parseEventLine(
+            """{"type":"command_output","id":"c1","stdoutDelta":"\u001b[32mBUILD SUCCESSFUL\u001b[0m\n","stderrDelta":""}"""
+        ) as AgentEvent.CommandOutput
+        assertTrue(co.stdoutDelta.contains("BUILD SUCCESSFUL"))
+
+        val cd = StdioAgentBridge.parseEventLine(
+            """{"type":"command_done","id":"c1","exitCode":0,"durationMs":18500}"""
+        ) as AgentEvent.CommandDone
+        assertEquals(0, cd.exitCode)
+        assertEquals(18500L, cd.durationMs)
+
+        val edit = StdioAgentBridge.parseEventLine(
+            """{"type":"file_edit","id":"ed1","path":"/root/repo/App.kt","addedLines":12,"removedLines":3,"unifiedDiff":"@@ -1 +1 @@\n-old\n+new"}"""
+        ) as AgentEvent.FileEdit
+        assertEquals(12, edit.addedLines)
+        assertEquals(3, edit.removedLines)
+
+        val plan = StdioAgentBridge.parseEventLine(
+            """{"type":"plan_update","steps":[{"id":"s1","title":"Inspect repo","status":"completed"},{"id":"s2","title":"Edit code","status":"in_progress"},{"id":"s3","title":"Verify CI","status":"pending"}]}"""
+        ) as AgentEvent.PlanUpdate
+        assertEquals(3, plan.items.size)
+        assertTrue(plan.items[0].done)
+        assertTrue(plan.items[1].active)
+        assertFalse(plan.items[2].done)
+
+        val rs = StdioAgentBridge.parseEventLine(
+            """{"type":"run_status","status":"completed"}"""
+        ) as AgentEvent.RunStatus
+        assertEquals("completed", rs.status)
+    }
+
+    @Test
+    fun groupsConsecutiveEventsDeduplicatesByIdAndCapsOutput() {
+        var state = TaskExecutionTreeState(chatId = "chat-1", messageId = "msg-1", startedAtMs = 1000L)
+        state = TaskExecutionTreeReducer.applyThoughtDelta(state, "\u001b[36mAnalyzing repo\u001b[0m", "Analyzing", 1500L)
+        state = TaskExecutionTreeReducer.upsertExplore(state, ExploredFileRecord("e1", "/repo/FileA.kt", "read"))
+        state = TaskExecutionTreeReducer.upsertExplore(state, ExploredFileRecord("e2", "/repo/FileB.kt", "read"))
+        state = TaskExecutionTreeReducer.upsertExplore(state, ExploredFileRecord("e3", "/repo/FileC.kt", "read"))
+        // Upsert same ID must NOT duplicate
+        state = TaskExecutionTreeReducer.upsertExplore(state, ExploredFileRecord("e2", "/repo/FileB.kt", "search"))
+
+        state = TaskExecutionTreeReducer.upsertCommandStart(state, "c1", "ls -la", "/repo")
+        state = TaskExecutionTreeReducer.appendCommandOutput(state, "c1", "ls -la", "\u001b[32mfile.kt\u001b[0m\n", "")
+        state = TaskExecutionTreeReducer.finishCommand(state, "c1", "ls -la", 0, 220L, "/repo")
+        state = TaskExecutionTreeReducer.upsertCommandStart(state, "c2", "git status", "/repo")
+        state = TaskExecutionTreeReducer.finishCommand(state, "c2", "git status", 0, 140L, "/repo")
+
+        state = TaskExecutionTreeReducer.upsertFileEdit(state, FileEditRecord("ed1", "/repo/Main.kt", 10, 2, "+val a = 1"))
+        state = TaskExecutionTreeReducer.upsertFileEdit(state, FileEditRecord("ed2", "/repo/Util.kt", 5, 1, "+val b = 2"))
+        state = TaskExecutionTreeReducer.upsertFileEdit(state, FileEditRecord("ed3", "/repo/Ui.kt", 3, 0, "+val c = 3"))
+
+        state = TaskExecutionTreeReducer.applyRunStatus(state, TaskRunStatus.COMPLETED, nowMs = 8000L)
+
+        // ANSI stripped cleanly
+        assertFalse(state.thought.text.contains("\u001b"))
+        val groups = state.groupedRows()
+        assertEquals(3, groups.size)
+
+        val expGroup = groups[0] as ExecutionEventGroup.ExploredFiles
+        assertEquals(3, expGroup.files.size)
+        assertEquals("Explored 3 files (FileA.kt, FileB.kt, +1)", expGroup.summaryLabel)
+
+        val cmdGroup = groups[1] as ExecutionEventGroup.RanCommands
+        assertEquals(2, cmdGroup.commands.size)
+        assertFalse(cmdGroup.commands[0].stdout.contains("\u001b"))
+        assertEquals("Ran 2 commands (ls -la · git status)", cmdGroup.summaryLabel)
+
+        val editGroup = groups[2] as ExecutionEventGroup.EditedFiles
+        assertEquals(3, editGroup.edits.size)
+        assertEquals("Edited 3 files (Main.kt, Util.kt, +1)", editGroup.summaryLabel)
+
+        // Capping large output preserves head + tail and flags truncated
+        val huge = "A".repeat(10_000) + "MIDDLE" + "Z".repeat(25_000)
+        val (capped, truncated) = TaskExecutionTreeReducer.capOutput(huge)
+        assertTrue(truncated)
+        assertTrue(capped.startsWith("AAAA"))
+        assertTrue(capped.endsWith("ZZZZ"))
+        assertTrue(capped.contains("truncated"))
+        assertNotNull(TaskExecutionFormatters.formatElapsed(state.elapsedMs()))
+        assertEquals("7s", TaskExecutionFormatters.formatElapsed(state.elapsedMs()))
+    }
+}

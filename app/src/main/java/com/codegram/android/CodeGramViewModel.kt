@@ -186,6 +186,7 @@ data class MainUiState(
     val activeInterview: com.codegram.android.data.InterviewWizardState? = null,
     val pendingInterviewConfirmation: com.codegram.android.data.InterviewWizardState? = null,
     val activePlanItems: List<com.codegram.android.data.TaskChecklistItem> = emptyList(),
+    val taskExecutionTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState> = emptyMap(),
     val apkArtifacts: Map<String, com.codegram.android.data.ApkArtifactMeta> = emptyMap(),
     val apkDownloadProgress: Map<String, Int> = emptyMap(),
     val apkDownloadErrors: Map<String, String> = emptyMap(),
@@ -434,6 +435,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.activePlanItems.collect { plan ->
                 _uiState.update { it.copy(activePlanItems = plan) }
+            }
+        }
+        viewModelScope.launch {
+            app.activeTaskExecutionTrees.collect { trees ->
+                _uiState.update { it.copy(taskExecutionTrees = trees) }
             }
         }
         viewModelScope.launch {

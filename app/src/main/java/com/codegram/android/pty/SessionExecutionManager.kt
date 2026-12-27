@@ -7,12 +7,18 @@ import com.codegram.android.data.BuildMilestoneTracker
 import com.codegram.android.data.CanvasArtifact
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.CommandRunRecord
 import com.codegram.android.data.Conversation
+import com.codegram.android.data.ExploredFileRecord
 import com.codegram.android.data.FileDiff
+import com.codegram.android.data.FileEditRecord
 import com.codegram.android.data.PastedPromptBlock
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TaskChecklistItem
+import com.codegram.android.data.TaskExecutionTreeReducer
+import com.codegram.android.data.TaskExecutionTreeState
+import com.codegram.android.data.TaskRunStatus
 import com.codegram.android.data.ThoughtHeadingParser
 import com.codegram.android.data.ToolStep
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +61,7 @@ interface SessionPersistence {
     suspend fun listMessages(chatId: String): List<ChatMessage>
     suspend fun updateCliSessionId(chatId: String, cliSessionId: String)
     suspend fun recordUsage(chatId: String, event: AgentEvent.Usage)
+    suspend fun upsertTaskExecutionTree(tree: TaskExecutionTreeState) {}
 }
 
 interface SessionLifecycleCallbacks {
@@ -84,6 +91,7 @@ class ActiveSessionHandle(
     val agentId: AgentId,
     val workspacePath: String,
     val repoSlug: String = "",
+    val sessionMode: SessionMode = SessionMode.CHAT,
     initialMessages: List<ChatMessage> = emptyList()
 ) {
     val messages: MutableStateFlow<List<ChatMessage>> = MutableStateFlow(initialMessages)
@@ -91,6 +99,7 @@ class ActiveSessionHandle(
     val isStopping: MutableStateFlow<Boolean> = MutableStateFlow(false)
     val pendingApproval: MutableStateFlow<ApprovalRequest?> = MutableStateFlow(null)
     val activePlanItems: MutableStateFlow<List<TaskChecklistItem>> = MutableStateFlow(emptyList())
+    val executionTrees: MutableStateFlow<Map<String, TaskExecutionTreeState>> = MutableStateFlow(emptyMap())
     val liveContextPercent: MutableStateFlow<Int> = MutableStateFlow(0)
     val ciStatusText: MutableStateFlow<String> = MutableStateFlow("")
     val activeThoughtBuffer: MutableStateFlow<String> = MutableStateFlow("")
@@ -220,9 +229,20 @@ class SessionExecutionManager(
             agentId = request.agentId,
             workspacePath = request.workspacePath,
             repoSlug = request.repoSlug,
+            sessionMode = request.sessionMode,
             initialMessages = seeded
         ).also {
             it.currentAssistantMsgId = assistantMsg.id
+            if (request.sessionMode == SessionMode.TASK) {
+                it.executionTrees.value = mapOf(
+                    assistantMsg.id to TaskExecutionTreeState(
+                        chatId = request.chatId,
+                        messageId = assistantMsg.id,
+                        status = TaskRunStatus.RUNNING,
+                        startedAtMs = request.createdAt
+                    )
+                )
+            }
         }
 
         activeSessions[request.chatId] = handle
@@ -279,6 +299,9 @@ class SessionExecutionManager(
                                     thinkingDurationMs = maxOf(msg.thinkingDurationMs, event.elapsedMs)
                                 )
                             }
+                            updateTaskTree(handle, flushNow = false) { tree ->
+                                TaskExecutionTreeReducer.applyThoughtDelta(tree, event.text, event.heading, event.elapsedMs)
+                            }
                             scheduleDebouncedPersist(handle)
                         }
                         is AgentEvent.ThoughtDone -> {
@@ -286,7 +309,66 @@ class SessionExecutionManager(
                             updateAssistant(handle) { msg ->
                                 msg.copy(thinkingDurationMs = maxOf(msg.thinkingDurationMs, event.durationMs))
                             }
+                            updateTaskTree(handle, flushNow = true) { tree ->
+                                TaskExecutionTreeReducer.applyThoughtDone(tree, event.durationMs, event.text)
+                            }
                             flushAssistantNow(handle)
+                        }
+                        is AgentEvent.FileExplore -> {
+                            updateTaskTree(handle, flushNow = false) { tree ->
+                                TaskExecutionTreeReducer.upsertExplore(
+                                    tree,
+                                    ExploredFileRecord(id = event.id, path = event.path, action = event.action)
+                                )
+                            }
+                        }
+                        is AgentEvent.CommandStart -> {
+                            updateTaskTree(handle, flushNow = false) { tree ->
+                                TaskExecutionTreeReducer.upsertCommandStart(tree, event.id, event.command, event.cwd)
+                            }
+                        }
+                        is AgentEvent.CommandOutput -> {
+                            updateTaskTree(handle, flushNow = false) { tree ->
+                                TaskExecutionTreeReducer.appendCommandOutput(
+                                    tree,
+                                    event.id,
+                                    event.command,
+                                    event.stdoutDelta,
+                                    event.stderrDelta
+                                )
+                            }
+                        }
+                        is AgentEvent.CommandDone -> {
+                            updateTaskTree(handle, flushNow = true) { tree ->
+                                TaskExecutionTreeReducer.finishCommand(
+                                    tree,
+                                    event.id,
+                                    event.command,
+                                    event.exitCode,
+                                    event.durationMs,
+                                    event.cwd
+                                )
+                            }
+                        }
+                        is AgentEvent.FileEdit -> {
+                            updateTaskTree(handle, flushNow = true) { tree ->
+                                TaskExecutionTreeReducer.upsertFileEdit(
+                                    tree,
+                                    FileEditRecord(
+                                        id = event.id,
+                                        path = event.path,
+                                        addedLines = event.addedLines,
+                                        removedLines = event.removedLines,
+                                        unifiedDiff = event.unifiedDiff
+                                    )
+                                )
+                            }
+                        }
+                        is AgentEvent.RunStatus -> {
+                            val mapped = TaskRunStatus.fromWire(event.status)
+                            updateTaskTree(handle, flushNow = mapped.isTerminal) { tree ->
+                                TaskExecutionTreeReducer.applyRunStatus(tree, mapped, event.errorMessage)
+                            }
                         }
                         is AgentEvent.ToolStart -> {
                             val step = ToolStep(
@@ -298,6 +380,22 @@ class SessionExecutionManager(
                                 cwd = event.cwd
                             )
                             upsertToolStep(handle, step, flushNow = false)
+                            val lowerTool = event.tool.lowercase()
+                            val lowerKind = event.kind.lowercase()
+                            if (lowerKind in listOf("read", "search") || lowerTool in listOf("read_file", "view_file", "list_dir", "grep_search", "find_by_name")) {
+                                if (event.detail.isNotBlank()) {
+                                    updateTaskTree(handle, flushNow = false) { tree ->
+                                        TaskExecutionTreeReducer.upsertExplore(
+                                            tree,
+                                            ExploredFileRecord(id = event.callId, path = event.detail, action = lowerKind.ifBlank { "read" })
+                                        )
+                                    }
+                                }
+                            } else if (lowerKind == "execute" || lowerTool in listOf("run_command", "run_shell_command", "bash", "shell", "execute")) {
+                                updateTaskTree(handle, flushNow = false) { tree ->
+                                    TaskExecutionTreeReducer.upsertCommandStart(tree, event.callId, event.detail.ifBlank { event.summary }, event.cwd)
+                                }
+                            }
                         }
                         is AgentEvent.ToolEnd -> {
                             val step = ToolStep(
@@ -313,6 +411,47 @@ class SessionExecutionManager(
                                 diffText = event.diffText
                             )
                             upsertToolStep(handle, step, flushNow = true)
+                            val lowerTool = event.tool.lowercase()
+                            val lowerKind = event.kind.lowercase()
+                            if (lowerKind == "execute" || lowerTool in listOf("run_command", "run_shell_command", "bash", "shell", "execute")) {
+                                updateTaskTree(handle, flushNow = true) { tree ->
+                                    var next = tree
+                                    val existingCmd = next.entries
+                                        .filterIsInstance<com.codegram.android.data.ExecutionTimelineEntry.Command>()
+                                        .firstOrNull { it.record.id == event.callId }?.record
+                                    val alreadyHasOutput = existingCmd != null && (existingCmd.stdout.isNotBlank() || existingCmd.stderr.isNotBlank())
+                                    if (!alreadyHasOutput && event.outputPreview.isNotBlank()) {
+                                        next = TaskExecutionTreeReducer.appendCommandOutput(
+                                            next,
+                                            event.callId,
+                                            event.detail.ifBlank { event.summary },
+                                            stdoutDelta = event.outputPreview,
+                                            stderrDelta = ""
+                                        )
+                                    }
+                                    TaskExecutionTreeReducer.finishCommand(
+                                        next,
+                                        event.callId,
+                                        event.detail.ifBlank { event.summary },
+                                        event.exitCode,
+                                        event.durationMs,
+                                        event.cwd
+                                    )
+                                }
+                            } else if (lowerKind in listOf("edit", "write") || lowerTool in listOf("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content")) {
+                                if (event.detail.isNotBlank()) {
+                                    updateTaskTree(handle, flushNow = true) { tree ->
+                                        TaskExecutionTreeReducer.upsertFileEdit(
+                                            tree,
+                                            FileEditRecord(
+                                                id = event.callId,
+                                                path = event.detail,
+                                                unifiedDiff = event.diffText
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                         }
                         is AgentEvent.Step -> {
                             upsertToolStep(handle, event.toolStep, flushNow = event.toolStep.status != StepStatus.RUNNING)
@@ -334,6 +473,9 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.PlanUpdate -> {
                             handle.activePlanItems.value = event.items
+                            updateTaskTree(handle, flushNow = false) { tree ->
+                                TaskExecutionTreeReducer.applyPlan(tree, event.items)
+                            }
                         }
                         is AgentEvent.SessionId -> {
                             persistence.updateCliSessionId(handle.chatId, event.cliSessionId)
@@ -381,6 +523,15 @@ class SessionExecutionManager(
                 appendErrorAndFlush(handle, finishError!!)
             } finally {
                 handle.pendingPersistJob?.cancel()
+                val finalStatus = when {
+                    wasStopped -> TaskRunStatus.STOPPED
+                    !finishError.isNullOrBlank() -> TaskRunStatus.FAILED
+                    else -> TaskRunStatus.COMPLETED
+                }
+                updateTaskTree(handle, flushNow = false) { tree ->
+                    TaskExecutionTreeReducer.applyRunStatus(tree, finalStatus, finishError.orEmpty())
+                }
+                flushTaskTreeNow(handle)
                 flushAssistantNow(handle)
                 handle.isStopping.value = false
                 handle.isGenerating.value = false
@@ -585,9 +736,40 @@ class SessionExecutionManager(
         }
     }
 
+    private fun updateTaskTree(
+        handle: ActiveSessionHandle,
+        flushNow: Boolean,
+        transform: (TaskExecutionTreeState) -> TaskExecutionTreeState
+    ) {
+        if (handle.sessionMode != SessionMode.TASK) return
+        val msgId = handle.currentAssistantMsgId ?: return
+        handle.executionTrees.update { map ->
+            val current = map[msgId] ?: TaskExecutionTreeState(
+                chatId = handle.chatId,
+                messageId = msgId,
+                status = TaskRunStatus.RUNNING
+            )
+            map + (msgId to transform(current))
+        }
+        if (flushNow) {
+            scope.launch { flushTaskTreeNow(handle) }
+        }
+    }
+
+    private suspend fun flushTaskTreeNow(handle: ActiveSessionHandle) {
+        if (handle.sessionMode != SessionMode.TASK) return
+        val msgId = handle.currentAssistantMsgId ?: return
+        val tree = handle.executionTrees.value[msgId] ?: return
+        if (!tree.hasAnyRealData && tree.status == TaskRunStatus.RUNNING) return
+        runCatching { persistence.upsertTaskExecutionTree(tree) }
+    }
+
     private suspend fun flushAssistantNow(handle: ActiveSessionHandle) {
         val id = handle.currentAssistantMsgId ?: return
         val snap = handle.messages.value.firstOrNull { it.id == id } ?: return
         runCatching { persistence.upsertMessage(snap) }
+        if (handle.sessionMode == SessionMode.TASK) {
+            flushTaskTreeNow(handle)
+        }
     }
 }

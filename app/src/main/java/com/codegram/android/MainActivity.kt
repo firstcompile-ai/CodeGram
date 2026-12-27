@@ -873,6 +873,11 @@ class MainActivity : FragmentActivity() {
                                 buildTotalSteps = state.liveBuildSnapshot.totalSteps,
                                 onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
                                 livePlanItems = state.activePlanItems,
+                                taskExecutionTrees = state.taskExecutionTrees,
+                                onOpenTaskFileInEditor = { path ->
+                                    viewModel.openEditorFile(path, null)
+                                    viewModel.navigateTo(AppScreen.FILES)
+                                },
                                 hasPendingInterviewConfirmation = state.pendingInterviewConfirmation != null,
                                 onConfirmPendingInterview = { viewModel.confirmPendingInterviewAndGenerate() },
                                 onOpenFilesSheet = { viewModel.openConversationFilesSheet() },

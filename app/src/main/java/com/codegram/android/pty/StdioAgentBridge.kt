@@ -34,7 +34,42 @@ sealed interface AgentEvent {
     ) : AgentEvent
     data class ThoughtDone(
         val durationMs: Long = 0L,
-        val timestampMs: Long = 0L
+        val timestampMs: Long = 0L,
+        val text: String = ""
+    ) : AgentEvent
+    data class FileExplore(
+        val id: String,
+        val path: String,
+        val action: String = "read"
+    ) : AgentEvent
+    data class CommandStart(
+        val id: String,
+        val command: String,
+        val cwd: String = ""
+    ) : AgentEvent
+    data class CommandOutput(
+        val id: String,
+        val command: String = "",
+        val stdoutDelta: String = "",
+        val stderrDelta: String = ""
+    ) : AgentEvent
+    data class CommandDone(
+        val id: String,
+        val command: String = "",
+        val exitCode: Int? = null,
+        val durationMs: Long = 0L,
+        val cwd: String = ""
+    ) : AgentEvent
+    data class FileEdit(
+        val id: String,
+        val path: String,
+        val addedLines: Int = 0,
+        val removedLines: Int = 0,
+        val unifiedDiff: String = ""
+    ) : AgentEvent
+    data class RunStatus(
+        val status: String,
+        val errorMessage: String = ""
     ) : AgentEvent
     data class ToolStart(
         val callId: String,
@@ -220,9 +255,67 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     )
                 }
                 "thought_done" -> AgentEvent.ThoughtDone(
-                    durationMs = obj.optLong("duration_ms", 0L),
-                    timestampMs = obj.optLong("timestamp_ms", 0L)
+                    durationMs = obj.optLong("duration_ms", obj.optLong("durationMs", 0L)),
+                    timestampMs = obj.optLong("timestamp_ms", obj.optLong("timestampMs", 0L)),
+                    text = obj.optString("text", "")
                 )
+                "file_explore" -> {
+                    val path = obj.optString("path", "").trim()
+                    if (path.isEmpty()) null else AgentEvent.FileExplore(
+                        id = obj.optString("id", obj.optString("call_id", path)),
+                        path = path,
+                        action = obj.optString("action", "read").ifBlank { "read" }
+                    )
+                }
+                "command_start" -> {
+                    val id = obj.optString("id", obj.optString("call_id", "")).trim()
+                    val cmd = obj.optString("command", "")
+                    if (id.isEmpty() && cmd.isEmpty()) null else AgentEvent.CommandStart(
+                        id = id.ifBlank { cmd },
+                        command = cmd,
+                        cwd = obj.optString("cwd", "")
+                    )
+                }
+                "command_output" -> {
+                    val id = obj.optString("id", obj.optString("call_id", "")).trim()
+                    if (id.isEmpty()) null else AgentEvent.CommandOutput(
+                        id = id,
+                        command = obj.optString("command", ""),
+                        stdoutDelta = obj.optString("stdoutDelta", obj.optString("stdout_delta", "")),
+                        stderrDelta = obj.optString("stderrDelta", obj.optString("stderr_delta", ""))
+                    )
+                }
+                "command_done" -> {
+                    val id = obj.optString("id", obj.optString("call_id", "")).trim()
+                    if (id.isEmpty()) null else AgentEvent.CommandDone(
+                        id = id,
+                        command = obj.optString("command", ""),
+                        exitCode = when {
+                            obj.has("exitCode") && !obj.isNull("exitCode") -> obj.optInt("exitCode")
+                            obj.has("exit_code") && !obj.isNull("exit_code") -> obj.optInt("exit_code")
+                            else -> null
+                        },
+                        durationMs = obj.optLong("durationMs", obj.optLong("duration_ms", 0L)),
+                        cwd = obj.optString("cwd", "")
+                    )
+                }
+                "file_edit" -> {
+                    val path = obj.optString("path", "").trim()
+                    if (path.isEmpty()) null else AgentEvent.FileEdit(
+                        id = obj.optString("id", obj.optString("call_id", path)),
+                        path = path,
+                        addedLines = obj.optInt("addedLines", obj.optInt("added_lines", 0)),
+                        removedLines = obj.optInt("removedLines", obj.optInt("removed_lines", 0)),
+                        unifiedDiff = obj.optString("unifiedDiff", obj.optString("unified_diff", ""))
+                    )
+                }
+                "run_status" -> {
+                    val st = obj.optString("status", "").trim().lowercase()
+                    if (st.isEmpty()) null else AgentEvent.RunStatus(
+                        status = st,
+                        errorMessage = obj.optString("errorMessage", obj.optString("error_message", ""))
+                    )
+                }
                 "tool_start" -> {
                     val cid = obj.optString("call_id", obj.optString("id"))
                     val tool = obj.optString("tool", "tool")
@@ -282,21 +375,22 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     )
                     AgentEvent.Step(step)
                 }
-                "plan" -> {
-                    val arr = obj.optJSONArray("entries")
+                "plan", "plan_update" -> {
+                    val arr = obj.optJSONArray("steps") ?: obj.optJSONArray("entries")
                     if (arr != null) {
                         val items = buildList {
                             for (i in 0 until arr.length()) {
                                 val o = arr.optJSONObject(i) ?: continue
-                                val lbl = o.optString("label").trim()
+                                val lbl = o.optString("title", o.optString("label", "")).trim()
                                 if (lbl.isEmpty()) continue
                                 val st = o.optString("status", "pending").lowercase()
+                                val itemId = o.optString("id", "acp-plan-$i").ifBlank { "acp-plan-$i" }
                                 add(
                                     com.codegram.android.data.TaskChecklistItem(
-                                        id = "acp-plan-$i",
+                                        id = itemId,
                                         label = lbl,
                                         done = st == "completed" || st == "done",
-                                        active = st == "in_progress" || st == "running"
+                                        active = st == "in_progress" || st == "running" || st == "active"
                                     )
                                 )
                             }
