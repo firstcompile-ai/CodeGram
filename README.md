@@ -60,7 +60,7 @@ No relay server. No localhost HTTP ports. No monthly backend cost. Built OLED-fi
 
 - **PRoot Terminal** — Ubuntu 24.04 ARM64 with `terminal-emulator:v0.118.3`, multi-session `pty_shell.py`, 3-line Menu Extra-Key, and session drawer.
 - **Files, Git &amp; Web Preview** — Async `FilesEditorScreen` (with binary / large-file guard and image viewer), `GitControlScreen`, zero-port `WebPreviewScreen`, and 1:1 gesture push drawer.
-- **Canvas Viewer (`Code | Preview`)** — Renders `.html`, `.pdf`, `.md`, and `.txt` deliverables with A4 pagination (`PdfRenderer` + `LruCache`), `1x`&ndash;`5x` pinch zoom, double-tap `2.5x`, and 4-way pan.
+- **Canvas Viewer (`Code | Preview`)** — Renders `.html`, `.pdf`, `.md`, `.txt`, and image deliverables with A4 pagination (`PdfRenderer` + `LruCache`), `1x`&ndash;`5x` pinch zoom, double-tap `2.5x`, and 4-way pan; HTML/website deliverables show cached sandboxed snapshot thumbnails in chat and open straight into Preview served strictly through `WebViewAssetLoader` (no device file access, no network, no JS bridge).
 - **Rich Markdown &amp; Selection** — Clean H1&ndash;H6 headings, syntax-highlighted code blocks with block-level Copy, clickable filename links, and per-bubble native `SelectionContainer` handles.
 - **Offline Vosk Voice &amp; Local Brain** — Silent 16 kHz `AudioRecord` + `vosk-android:0.3.75` (`en-IN` ~36 MB / `hi-IN` ~42 MB on demand). `codegram.db` (SQLite WAL + FTS5/FTS4) stores global and per-repo memories.
 - **Biometric Guard &amp; Updater** — Hard-gated `BiometricGuardController` lock screen, Keystore AES-256-GCM `TokenCipher`, and in-app updater checking `releases/latest`.

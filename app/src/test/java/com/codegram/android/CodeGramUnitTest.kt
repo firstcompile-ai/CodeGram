@@ -4451,13 +4451,20 @@ class CodeGramUnitTest {
         assertTrue(editPdf.contains("/root/workspace/report.pdf"))
         assertTrue(editPdf.contains("ReportLab/WeasyPrint"))
 
-        // 7. Source contracts: sandboxed WebView, native PdfRenderer, 3-item menu, SQLite persistence, ViewModel AI edit
+        // 7. Source contracts: sandboxed WebViewAssetLoader, native PdfRenderer, menu, SQLite persistence, AI edit
         val uiSrc = resolveSource("com/codegram/android/ui/chat/CanvasArtifactUi.kt").readText()
         assertTrue(uiSrc.contains("fun CanvasArtifactCardView("))
         assertTrue(uiSrc.contains("fun CanvasViewerFullScreen("))
-        assertTrue(uiSrc.contains("allowFileAccess = baseDirUrl != null"))
-        assertTrue(uiSrc.contains("allowUniversalAccessFromFileURLs = false"))
-        assertTrue(uiSrc.contains("loadDataWithBaseURL("))
+        assertTrue(uiSrc.contains("HtmlPreviewThumbnail("))
+        assertTrue(uiSrc.contains("HtmlPreviewSandbox.configureSandboxWebView"))
+        assertTrue(uiSrc.contains("loadDataWithBaseURL(HtmlPreviewLogic.ORIGIN_BASE_URL"))
+        assertFalse(uiSrc.contains("allowFileAccess = baseDirUrl != null"))
+        assertFalse(uiSrc.contains("file://\${parent.absolutePath}"))
+        val sandboxSrc = resolveSource("com/codegram/android/ui/chat/HtmlPreviewSandbox.kt").readText()
+        assertTrue(sandboxSrc.contains("allowFileAccess = false"))
+        assertTrue(sandboxSrc.contains("allowUniversalAccessFromFileURLs = false"))
+        assertTrue(sandboxSrc.contains("blockNetworkLoads = true"))
+        assertTrue(sandboxSrc.contains("WebViewAssetLoader.Builder()"))
         assertTrue(uiSrc.contains("PdfRenderer("))
         assertTrue(uiSrc.contains("statusBarsPadding()"))
         assertTrue(uiSrc.contains("navigationBarsPadding()"))
@@ -5780,6 +5787,132 @@ class CodeGramUnitTest {
         val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
         assertTrue(drawerSrc.contains("draftChatIds: Set<String>"))
         assertTrue(drawerSrc.contains("text = \"Draft\""))
+    }
+
+    @Test
+    fun htmlDeliverableLivePreviewCard_cachedSandboxSnapshotAndPreviewNavigation() {
+        val logic = com.codegram.android.data.HtmlPreviewLogic
+        val htmlArt = com.codegram.android.data.CanvasArtifact(
+            id = "h1", messageId = "m1", title = "Landing Page", fileName = "index.html",
+            guestPath = "/root/workspace/index.html", hostPath = "/files/workspace/index.html",
+            type = com.codegram.android.data.CanvasArtifactType.HTML, sizeBytes = 2048L,
+            category = com.codegram.android.data.DeliverableCategory.DOCS,
+            savedDisplayPath = "Downloads/CodeGram/docs/index.html"
+        )
+        val htmArt = htmlArt.copy(
+            id = "h2", fileName = "landing.htm", type = com.codegram.android.data.CanvasArtifactType.TEXT,
+            guestPath = "/root/workspace/landing.htm", hostPath = "/files/workspace/landing.htm"
+        )
+        val pdfArt = htmlArt.copy(
+            id = "h3", fileName = "guide.pdf", type = com.codegram.android.data.CanvasArtifactType.PDF,
+            guestPath = "/root/workspace/guide.pdf", hostPath = "/files/workspace/guide.pdf"
+        )
+
+        // Any .html/.htm/index.html deliverable gets HTML preview card; others keep Open
+        assertTrue(logic.isHtmlArtifact(htmlArt))
+        assertTrue(logic.isHtmlArtifact(htmArt))
+        assertFalse(logic.isHtmlArtifact(pdfArt))
+        assertEquals("Preview", logic.cardActionLabel(htmlArt))
+        assertEquals("Open", logic.cardActionLabel(pdfArt))
+        assertEquals(com.codegram.android.data.CanvasTab.PREVIEW, com.codegram.android.data.CanvasArtifactLogic.defaultTabFor(htmlArt.type))
+
+        // Ephemeral asset-loader origin only (no file://, no external hosts, https only)
+        assertEquals(
+            "https://appassets.androidplatform.net/codegram-preview/index.html",
+            logic.previewUrl("/root/workspace/index.html")
+        )
+        assertTrue(logic.isAllowedPreviewUrl("https://appassets.androidplatform.net/codegram-preview/index.html?v=3"))
+        assertTrue(logic.isAllowedPreviewUrl("https://appassets.androidplatform.net/codegram-preview/css/site.css"))
+        assertFalse(logic.isAllowedPreviewUrl("http://appassets.androidplatform.net/codegram-preview/index.html"))
+        assertFalse(logic.isAllowedPreviewUrl("file:///etc/passwd"))
+        assertFalse(logic.isAllowedPreviewUrl("https://example.com/codegram-preview/index.html"))
+        assertFalse(logic.isAllowedPreviewUrl("https://appassets.androidplatform.net/other/index.html"))
+
+        // Strict on-disk containment for local CSS/JS/images via PathHandler
+        val dir = Files.createTempDirectory("cg-html-preview").toFile()
+        val htmlFile = File(dir, "index.html").apply { writeText("<!doctype html><html><body>Hello</body></html>") }
+        val cssDir = File(dir, "css").apply { mkdirs() }
+        val cssFile = File(cssDir, "site.css").apply { writeText("body{color:#000}") }
+        assertEquals(htmlFile.canonicalFile, logic.resolveAllowedFile(dir, "index.html"))
+        assertEquals(cssFile.canonicalFile, logic.resolveAllowedFile(dir, "css/site.css"))
+        assertEquals(htmlFile.canonicalFile, logic.resolveAllowedFile(dir, "/codegram-preview/index.html"))
+        assertNull(logic.resolveAllowedFile(dir, "../outside.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "..%2Foutside.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "css/../../outside.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "missing.css"))
+        val outside = Files.createTempDirectory("cg-html-outside").toFile()
+        val secret = File(outside, "secret.txt").apply { writeText("nope") }
+        runCatching { Files.createSymbolicLink(File(dir, "escape.txt").toPath(), secret.toPath()) }
+        assertNull(logic.resolveAllowedFile(dir, "escape.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "index\u0000.html"))
+
+        // Local asset MIME types
+        assertEquals("text/html", logic.mimeTypeForFile(File("index.html")))
+        assertEquals("text/css", logic.mimeTypeForFile(File("site.css")))
+        assertEquals("application/javascript", logic.mimeTypeForFile(File("app.js")))
+        assertEquals("image/svg+xml", logic.mimeTypeForFile(File("logo.svg")))
+        assertEquals("image/png", logic.mimeTypeForFile(File("hero.png")))
+
+        // Snapshot cache key/state is derived from real disk metadata and stored as PNG cache files
+        val k1 = logic.snapshotCacheKey("/files/index.html", 100L, 500L)
+        val k2 = logic.snapshotCacheKey("/files/index.html", 101L, 500L)
+        val k3 = logic.snapshotCacheKey("/files/index.html", 100L, 501L)
+        assertNotEquals(k1, k2)
+        assertNotEquals(k1, k3)
+        val cacheFile = logic.snapshotCacheFile(File("/cache"), "/files/index.html", 100L, 500L)
+        assertEquals("html_preview_snapshots", cacheFile.parentFile.name)
+        assertTrue(cacheFile.name.endsWith(".png"))
+
+        // Security + architecture source contracts
+        val gradleFile = File("build.gradle.kts").takeIf { it.exists() } ?: File("app/build.gradle.kts")
+        assertTrue(gradleFile.readText().contains("androidx.webkit:webkit:"))
+        val sandboxSrc = resolveSource("com/codegram/android/ui/chat/HtmlPreviewSandbox.kt").readText()
+        assertTrue(sandboxSrc.contains("WebViewAssetLoader.Builder()"))
+        assertTrue(sandboxSrc.contains("addPathHandler(HtmlPreviewLogic.PREVIEW_PATH_PREFIX"))
+        assertTrue(sandboxSrc.contains("blockNetworkLoads = true"))
+        assertTrue(sandboxSrc.contains("allowFileAccess = false"))
+        assertTrue(sandboxSrc.contains("allowContentAccess = false"))
+        assertTrue(sandboxSrc.contains("allowUniversalAccessFromFileURLs = false"))
+        assertTrue(sandboxSrc.contains("override fun shouldInterceptRequest("))
+        assertTrue(sandboxSrc.contains("shouldOverrideUrlLoading"))
+        assertTrue(sandboxSrc.contains("blockedResponse()"))
+        assertFalse(sandboxSrc.contains("addJavascriptInterface"))
+        assertFalse(sandboxSrc.contains("file://"))
+        assertFalse(sandboxSrc.contains("loadUrl(\"http"))
+
+        val snapSrc = resolveSource("com/codegram/android/ui/chat/HtmlPreviewSnapshot.kt").readText()
+        assertTrue(snapSrc.contains("LruCache"))
+        assertTrue(snapSrc.contains("HtmlPreviewSnapshotRenderer"))
+        assertTrue(snapSrc.contains("HtmlPreviewLogic.snapshotCacheFile("))
+        assertTrue(snapSrc.contains("renderMutex"))
+        assertTrue(snapSrc.contains("webView?.destroy()"))
+        assertTrue(snapSrc.contains("Image("))
+        assertFalse(snapSrc.contains("AndroidView("))
+        assertFalse(snapSrc.contains("addJavascriptInterface"))
+        val thumbStart = snapSrc.indexOf("fun HtmlPreviewThumbnail(")
+        assertTrue(thumbStart >= 0)
+        val thumbSrc = snapSrc.substring(thumbStart)
+        assertFalse(thumbSrc.contains("AndroidView("))
+        assertFalse(thumbSrc.contains("WebView("))
+
+        val uiSrc = resolveSource("com/codegram/android/ui/chat/CanvasArtifactUi.kt").readText()
+        assertTrue(uiSrc.contains("initialTab: CanvasTab = CanvasTab.PREVIEW"))
+        assertTrue(uiSrc.contains("HtmlPreviewLogic.cardActionLabel(artifact)"))
+        assertTrue(uiSrc.contains("HtmlPreviewLogic.previewUrl("))
+        assertTrue(uiSrc.contains("HtmlPreviewLogic.ORIGIN_BASE_URL"))
+        assertFalse(uiSrc.contains("addJavascriptInterface"))
+        assertFalse(uiSrc.contains("allowFileAccess = baseDirUrl != null"))
+        val cardStart = uiSrc.indexOf("fun CanvasArtifactCardView(")
+        val cardEnd = uiSrc.indexOf("fun CanvasViewerFullScreen(")
+        assertTrue(cardStart >= 0 && cardEnd > cardStart)
+        val cardSrc = uiSrc.substring(cardStart, cardEnd)
+        assertTrue(cardSrc.contains("HtmlPreviewThumbnail("))
+        assertFalse(cardSrc.contains("AndroidView("))
+        assertFalse(cardSrc.contains("WebView("))
+
+        val logicSrc = resolveSource("com/codegram/android/data/HtmlPreviewLogic.kt").readText()
+        assertTrue(logicSrc.contains("\"Preview\""))
+        assertTrue(logicSrc.contains("\"Open\""))
     }
 
     private fun resolveSource(relJavaPath: String): File {
