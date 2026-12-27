@@ -184,7 +184,7 @@ data class MainUiState(
     val turnActivitySteps: List<ToolStep>? = null,
     val activeInterview: com.codegram.android.data.InterviewWizardState? = null,
     val pendingInterviewConfirmation: com.codegram.android.data.InterviewWizardState? = null,
-    val activePlanItems: List<TaskChecklistItem> = emptyList(),
+    val activePlanItems: List<com.codegram.android.data.TaskChecklistItem> = emptyList(),
     val apkArtifacts: Map<String, com.codegram.android.data.ApkArtifactMeta> = emptyMap(),
     val apkDownloadProgress: Map<String, Int> = emptyMap(),
     val apkDownloadErrors: Map<String, String> = emptyMap(),
