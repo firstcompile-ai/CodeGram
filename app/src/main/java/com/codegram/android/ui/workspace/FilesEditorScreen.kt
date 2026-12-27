@@ -48,8 +48,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import kotlinx.coroutines.Dispatchers
+import java.io.File
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +94,10 @@ fun FilesEditorScreen(
     searchMatches: List<RgSearchMatch>,
     isSearching: Boolean,
     openFilePath: String?,
+    editorFileKind: com.codegram.android.workspace.FileViewerKind = com.codegram.android.workspace.FileViewerKind.TEXT_EDITABLE,
+    editorBinaryHostPath: String = "",
+    editorBinarySizeBytes: Long = 0L,
+    editorBinaryReason: String = "",
     editorText: String,
     isEditorDirty: Boolean,
     canUndo: Boolean,
@@ -556,6 +566,145 @@ fun FilesEditorScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            } else if (editorFileKind == com.codegram.android.workspace.FileViewerKind.IMAGE) {
+                val ctx = LocalContext.current
+                val imgName = openFilePath.substringAfterLast('/')
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(if (c.isDark) Color(0xFF05070B) else Color(0xFFFAFAFC))
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "$imgName · ${WorkspaceFileManager.formatBytes(editorBinarySizeBytes)}",
+                            color = c.textMuted,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (c.isDark) Color(0xFF142142) else c.accent.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
+                            modifier = Modifier.clickable { onAskAgentAboutFile(openFilePath, null) }
+                        ) {
+                            Text(
+                                text = "Ask Agent",
+                                color = c.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (c.isDark) Color(0xFF0B0F1A) else c.card),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (editorBinaryHostPath.isNotBlank() && File(editorBinaryHostPath).isFile) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(ctx)
+                                    .data(File(editorBinaryHostPath))
+                                    .size(1600)
+                                    .crossfade(180)
+                                    .dispatcher(Dispatchers.IO)
+                                    .build(),
+                                contentDescription = imgName,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize().padding(8.dp)
+                            )
+                        } else {
+                            Text("Image preview unavailable for this path.", color = c.textMuted, fontSize = 13.sp)
+                        }
+                    }
+                }
+            } else if (editorFileKind == com.codegram.android.workspace.FileViewerKind.BINARY_UNSUPPORTED ||
+                editorFileKind == com.codegram.android.workspace.FileViewerKind.TOO_LARGE
+            ) {
+                val fileName = openFilePath.substringAfterLast('/')
+                val fileExt = fileName.substringAfterLast('.', "bin").uppercase()
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(if (c.isDark) Color(0xFF05070B) else Color(0xFFFAFAFC))
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = c.card,
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(c.accent.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 24.dp, tint = c.accent)
+                            }
+                            Text(
+                                text = fileName,
+                                color = c.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$fileExt · ${WorkspaceFileManager.formatBytes(editorBinarySizeBytes)}",
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Text(
+                                text = editorBinaryReason.ifBlank {
+                                    "Cannot open this file in the text editor to keep CodeGram fast and responsive."
+                                },
+                                color = c.textMuted,
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (c.isDark) Color(0xFF142142) else c.accent.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
+                                modifier = Modifier.clickable { onAskAgentAboutFile(openFilePath, null) }
+                            ) {
+                                Text(
+                                    text = "Ask Agent",
+                                    color = c.accent,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                                )
                             }
                         }
                     }

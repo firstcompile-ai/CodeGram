@@ -257,6 +257,10 @@ data class MainUiState(
     val rgSearchMatches: List<com.codegram.android.workspace.RgSearchMatch> = emptyList(),
     val isSearchingRg: Boolean = false,
     val editorOpenFilePath: String? = null,
+    val editorFileKind: com.codegram.android.workspace.FileViewerKind = com.codegram.android.workspace.FileViewerKind.TEXT_EDITABLE,
+    val editorBinaryHostPath: String = "",
+    val editorBinarySizeBytes: Long = 0L,
+    val editorBinaryReason: String = "",
     val editorText: String = "",
     val editorSavedText: String = "",
     val editorHighlightLine: Int? = null,
@@ -632,6 +636,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.activeWorkspacePath.collect { path ->
                 _uiState.update { it.copy(workspacePath = path) }
                 refreshContextualProjectSignals(path)
+                val syncedSlug = settings.githubRepoSlug.trim()
+                if (syncedSlug.isNotBlank() && _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK) {
+                    if (_uiState.value.githubRepoSlug != syncedSlug) {
+                        _uiState.update { it.copy(githubRepoSlug = syncedSlug) }
+                    }
+                    startLiveBuildPolling()
+                }
             }
         }
         viewModelScope.launch {
@@ -1198,18 +1209,41 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun openEditorFile(guestPath: String, lineNumber: Int?) {
         viewModelScope.launch(Dispatchers.IO) {
-            com.codegram.android.workspace.WorkspaceFileManager.readFileContent(launcher, guestPath)
-                .onSuccess { text ->
-                    editorHistory.reset(text)
-                    _uiState.update {
-                        it.copy(
-                            editorOpenFilePath = guestPath,
-                            editorText = text,
-                            editorSavedText = text,
-                            editorHighlightLine = lineNumber,
-                            editorCanUndo = false,
-                            editorCanRedo = false
-                        )
+            com.codegram.android.workspace.WorkspaceFileManager.openFileSafely(launcher, guestPath)
+                .onSuccess { res ->
+                    if (res.kind == com.codegram.android.workspace.FileViewerKind.TEXT_EDITABLE) {
+                        editorHistory.reset(res.textContent)
+                        _uiState.update {
+                            it.copy(
+                                editorOpenFilePath = guestPath,
+                                editorFileKind = res.kind,
+                                editorBinaryHostPath = res.hostPath,
+                                editorBinarySizeBytes = res.sizeBytes,
+                                editorBinaryReason = "",
+                                editorText = res.textContent,
+                                editorSavedText = res.textContent,
+                                editorHighlightLine = lineNumber,
+                                editorCanUndo = false,
+                                editorCanRedo = false
+                            )
+                        }
+                    } else {
+                        // Never load binary or >512 KB content into BasicTextField / SyntaxHighlighter
+                        editorHistory.reset("")
+                        _uiState.update {
+                            it.copy(
+                                editorOpenFilePath = guestPath,
+                                editorFileKind = res.kind,
+                                editorBinaryHostPath = res.hostPath,
+                                editorBinarySizeBytes = res.sizeBytes,
+                                editorBinaryReason = res.reason,
+                                editorText = "",
+                                editorSavedText = "",
+                                editorHighlightLine = null,
+                                editorCanUndo = false,
+                                editorCanRedo = false
+                            )
+                        }
                     }
                 }
                 .onFailure { err -> showToast(err.message ?: "Could not open file") }
@@ -1221,6 +1255,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 editorOpenFilePath = null,
+                editorFileKind = com.codegram.android.workspace.FileViewerKind.TEXT_EDITABLE,
+                editorBinaryHostPath = "",
+                editorBinarySizeBytes = 0L,
+                editorBinaryReason = "",
                 editorText = "",
                 editorSavedText = "",
                 editorHighlightLine = null,
@@ -2949,7 +2987,24 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             if (rel.contains("..")) return@launch
             val candidate = File(activeHost, rel)
             val content = if (candidate.isFile && candidate.canRead()) {
-                runCatching { candidate.readText().take(64_000) }.getOrDefault("Unable to read file.")
+                val header = ByteArray(4096)
+                val readLen = runCatching { candidate.inputStream().use { it.read(header) } }.getOrDefault(0).coerceAtLeast(0)
+                val kind = com.codegram.android.workspace.WorkspaceFileManager.classifyFile(
+                    name = candidate.name,
+                    sizeBytes = candidate.length(),
+                    headerBytes = header,
+                    headerLen = readLen
+                )
+                when (kind) {
+                    com.codegram.android.workspace.FileViewerKind.IMAGE ->
+                        "Image file (${com.codegram.android.workspace.WorkspaceFileManager.formatBytes(candidate.length())}). Open it from the Files tab to view it."
+                    com.codegram.android.workspace.FileViewerKind.BINARY_UNSUPPORTED ->
+                        "Binary file (${com.codegram.android.workspace.WorkspaceFileManager.formatBytes(candidate.length())}). Text preview disabled to prevent freezing."
+                    com.codegram.android.workspace.FileViewerKind.TOO_LARGE ->
+                        "File exceeds 512 KB preview limit (${com.codegram.android.workspace.WorkspaceFileManager.formatBytes(candidate.length())})."
+                    com.codegram.android.workspace.FileViewerKind.TEXT_EDITABLE ->
+                        runCatching { candidate.readText().take(64_000) }.getOrDefault("Unable to read file.")
+                }
             } else {
                 "File not found in active workspace:\n$rel"
             }

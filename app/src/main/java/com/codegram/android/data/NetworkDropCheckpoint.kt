@@ -53,6 +53,8 @@ data class InterruptedCheckpoint(
     val modifiedFiles: List<String> = emptyList(),
     val partialAssistantOutput: String = "",
     val repoFullName: String = "",
+    val branch: String = "main",
+    val lastBuildState: String = "",
     val workspacePath: String = "/root/workspace",
     val interruptedAtMs: Long = System.currentTimeMillis()
 )
@@ -66,13 +68,20 @@ data class InterruptedCheckpoint(
  */
 object InterruptedCheckpointFormatter {
     fun buildContextBlock(checkpoint: InterruptedCheckpoint): String = buildString {
-        appendLine("[PREVIOUS_TURN_INTERRUPTED_BY_NETWORK_CHECKPOINT]")
-        appendLine("Your previous turn in this conversation was interrupted by a network connection loss.")
-        appendLine("Use this factual state to interpret the user's next message naturally:")
-        appendLine("- If the user wants to pick up where you stopped, inspect the files already on disk and continue strictly from the remaining work without redoing completed steps.")
+        appendLine("[PREVIOUS_TURN_INTERRUPTED_CHECKPOINT]")
+        appendLine("The previous task session in this conversation was interrupted before finishing.")
+        appendLine("Use this factual SQLite checkpoint to resume accurately without restarting completed work:")
+        appendLine("- First run `git status` in the workspace to verify current on-disk state.")
+        appendLine("- If the user wants to continue, pick up strictly from the exact remaining steps without redoing completed steps.")
         appendLine("- If the user is asking a different question or new request, answer the new request directly.")
         if (checkpoint.repoFullName.isNotBlank()) {
             appendLine("- Active repository: ${checkpoint.repoFullName}")
+        }
+        if (checkpoint.branch.isNotBlank()) {
+            appendLine("- Active branch: ${checkpoint.branch}")
+        }
+        if (checkpoint.lastBuildState.isNotBlank()) {
+            appendLine("- Last build state: ${checkpoint.lastBuildState}")
         }
         appendLine("- Workspace path: ${checkpoint.workspacePath}")
         if (checkpoint.originalUserPrompt.isNotBlank()) {
@@ -94,7 +103,7 @@ object InterruptedCheckpointFormatter {
             appendLine("- Partial output already shown to user (tail):")
             appendLine(checkpoint.partialAssistantOutput.takeLast(1200))
         }
-        append("[/PREVIOUS_TURN_INTERRUPTED_BY_NETWORK_CHECKPOINT]")
+        append("[/PREVIOUS_TURN_INTERRUPTED_CHECKPOINT]")
     }
 }
 
@@ -109,6 +118,8 @@ object InterruptedCheckpointJson {
             .put("modifiedFiles", JSONArray(cp.modifiedFiles))
             .put("partialAssistantOutput", cp.partialAssistantOutput.takeLast(4000))
             .put("repoFullName", cp.repoFullName)
+            .put("branch", cp.branch)
+            .put("lastBuildState", cp.lastBuildState)
             .put("workspacePath", cp.workspacePath)
             .put("interruptedAtMs", cp.interruptedAtMs)
             .toString()
@@ -131,6 +142,8 @@ object InterruptedCheckpointJson {
                 modifiedFiles = readList("modifiedFiles"),
                 partialAssistantOutput = o.optString("partialAssistantOutput"),
                 repoFullName = o.optString("repoFullName"),
+                branch = o.optString("branch", "main").ifBlank { "main" },
+                lastBuildState = o.optString("lastBuildState", ""),
                 workspacePath = o.optString("workspacePath", "/root/workspace"),
                 interruptedAtMs = o.optLong("interruptedAtMs", 0L)
             )

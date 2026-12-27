@@ -361,6 +361,7 @@ class SessionExecutionManager(
                                     event.cwd
                                 )
                             }
+                            persistStepCheckpointAsync(handle, request)
                         }
                         is AgentEvent.FileEdit -> {
                             updateTaskTree(handle, flushNow = true) { tree ->
@@ -375,12 +376,14 @@ class SessionExecutionManager(
                                     )
                                 )
                             }
+                            persistStepCheckpointAsync(handle, request)
                         }
                         is AgentEvent.RunStatus -> {
                             val mapped = TaskRunStatus.fromWire(event.status)
                             updateTaskTree(handle, flushNow = mapped.isTerminal) { tree ->
                                 TaskExecutionTreeReducer.applyRunStatus(tree, mapped, event.errorMessage)
                             }
+                            persistStepCheckpointAsync(handle, request)
                             if (mapped.isTerminal) {
                                 // Immediately unlock composer Stop -> Send arrow before post-turn housekeeping.
                                 releaseComposerRunningStateImmediately(handle)
@@ -440,6 +443,7 @@ class SessionExecutionManager(
                                 diffText = event.diffText
                             )
                             upsertToolStep(handle, step, flushNow = true)
+                            persistStepCheckpointAsync(handle, request)
                             val lowerTool = event.tool.lowercase()
                             val lowerKind = event.kind.lowercase()
                             if (lowerKind == "execute" || lowerTool in listOf("run_command", "run_shell_command", "bash", "shell", "execute")) {
@@ -505,6 +509,7 @@ class SessionExecutionManager(
                             updateTaskTree(handle, flushNow = false) { tree ->
                                 TaskExecutionTreeReducer.applyPlan(tree, event.items)
                             }
+                            persistStepCheckpointAsync(handle, request)
                         }
                         is AgentEvent.SessionId -> {
                             persistence.updateCliSessionId(handle.chatId, event.cliSessionId)
@@ -696,6 +701,13 @@ class SessionExecutionManager(
         }
     }
 
+    private fun persistStepCheckpointAsync(handle: ActiveSessionHandle, request: SessionTurnRequest) {
+        if (handle.sessionMode != SessionMode.TASK) return
+        scope.launch(Dispatchers.IO) {
+            persistCheckpoint(handle, request)
+        }
+    }
+
     private suspend fun persistCheckpoint(handle: ActiveSessionHandle, request: SessionTurnRequest) {
         val msgId = handle.currentAssistantMsgId
         val tree = if (msgId != null) handle.executionTrees.value[msgId] else null
@@ -704,7 +716,8 @@ class SessionExecutionManager(
             handle = handle,
             originalPrompt = request.visibleUserText.ifBlank { request.promptText },
             tree = tree,
-            partialOutput = partial
+            partialOutput = partial,
+            branch = request.branch
         )
         runCatching { persistence.saveInterruptedCheckpoint(cp) }
     }
@@ -713,7 +726,8 @@ class SessionExecutionManager(
         handle: ActiveSessionHandle,
         originalPrompt: String,
         tree: TaskExecutionTreeState?,
-        partialOutput: String
+        partialOutput: String,
+        branch: String = "main"
     ): InterruptedCheckpoint {
         val completedSteps = buildList {
             tree?.planSteps?.filter { it.status == PlanStepStatus.COMPLETED }?.forEach { add(it.title) }
@@ -741,6 +755,9 @@ class SessionExecutionManager(
             }
             msg?.diffs?.forEach { d -> if (d.file.isNotBlank() && d.file !in this) add(d.file) }
         }.distinct()
+        val lastBuild = handle.ciStatusText.value.ifBlank {
+            tree?.status?.name.orEmpty()
+        }
         return InterruptedCheckpoint(
             chatId = handle.chatId,
             sessionMode = handle.sessionMode,
@@ -750,6 +767,8 @@ class SessionExecutionManager(
             modifiedFiles = modifiedFiles,
             partialAssistantOutput = partialOutput.replace(NETWORK_DROP_WARNING_TEXT, "").trim(),
             repoFullName = handle.repoSlug,
+            branch = branch.ifBlank { "main" },
+            lastBuildState = lastBuild,
             workspacePath = handle.workspacePath
         )
     }

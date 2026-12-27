@@ -71,6 +71,23 @@ class EditorUndoRedoStack(private val maxDepth: Int = 60) {
     }
 }
 
+enum class FileViewerKind {
+    TEXT_EDITABLE,
+    IMAGE,
+    BINARY_UNSUPPORTED,
+    TOO_LARGE
+}
+
+data class FileOpenResult(
+    val kind: FileViewerKind,
+    val guestPath: String,
+    val hostPath: String = "",
+    val sizeBytes: Long = 0L,
+    val extension: String = "",
+    val textContent: String = "",
+    val reason: String = ""
+)
+
 /**
  * Pure filesystem + ripgrep search helpers for CodeGram's Files Explorer & Code Editor.
  * Uses direct host File I/O for `/root/workspace` and `/sdcard`, with PRoot fallback for
@@ -80,7 +97,47 @@ object WorkspaceFileManager {
     private val IGNORED_SEARCH_DIRS = setOf(
         ".git", ".gradle", ".codegram_shadow", "node_modules", "build", ".codegram_uploads"
     )
-    private const val MAX_EDITABLE_BYTES = 512 * 1024 // 512 KB cap for smooth mobile editing
+    const val MAX_EDITABLE_BYTES = 512 * 1024 // 512 KB cap for smooth mobile editing
+    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif")
+    private val BINARY_EXTENSIONS = setOf(
+        "apk", "aab", "zip", "tar", "gz", "bz2", "xz", "7z", "rar",
+        "so", "jar", "aar", "class", "dex", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "mp3", "wav", "ogg", "m4a", "flac", "mp4", "mkv", "avi", "mov", "webm",
+        "db", "sqlite", "sqlite3", "realm", "ttf", "otf", "woff", "woff2",
+        "ico", "bmp", "heic", "heif", "bin", "exe", "o", "a", "pyc", "wasm", "keystore", "jks"
+    )
+
+    fun isImageExtension(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
+
+    fun looksBinary(headerBytes: ByteArray?, length: Int = headerBytes?.size ?: 0): Boolean {
+        if (headerBytes == null || length <= 0) return false
+        val count = length.coerceAtMost(headerBytes.size).coerceAtMost(4096)
+        var suspicious = 0
+        for (i in 0 until count) {
+            val b = headerBytes[i].toInt() and 0xFF
+            if (b == 0) return true
+            if (b < 0x09 || (b in 0x0E..0x1F) || b == 0x7F) {
+                suspicious++
+            }
+        }
+        return suspicious > count * 0.15
+    }
+
+    fun classifyFile(name: String, sizeBytes: Long, headerBytes: ByteArray? = null, headerLen: Int = headerBytes?.size ?: 0): FileViewerKind {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext in IMAGE_EXTENSIONS) return FileViewerKind.IMAGE
+        if (ext in BINARY_EXTENSIONS) return FileViewerKind.BINARY_UNSUPPORTED
+        if (sizeBytes > MAX_EDITABLE_BYTES) return FileViewerKind.TOO_LARGE
+        if (looksBinary(headerBytes, headerLen)) return FileViewerKind.BINARY_UNSUPPORTED
+        return FileViewerKind.TEXT_EDITABLE
+    }
+
+    fun formatBytes(sizeBytes: Long): String = when {
+        sizeBytes < 1024L -> "$sizeBytes B"
+        sizeBytes < 1024L * 1024L -> "${sizeBytes / 1024L} KB"
+        else -> String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
+    }
 
     fun shellQuote(raw: String): String = "'" + raw.replace("'", "'\"'\"'") + "'"
 
@@ -159,27 +216,128 @@ object WorkspaceFileManager {
         return Result.success(entries)
     }
 
-    fun readFileContent(launcher: PRootLauncher, guestPath: String): Result<String> {
+    fun openFileSafely(launcher: PRootLauncher, guestPath: String): Result<FileOpenResult> {
+        val cleanName = guestPath.substringAfterLast('/')
+        val ext = cleanName.substringAfterLast('.', "").lowercase()
         val host = launcher.resolveHostFile(guestPath)
         if (host != null && host.isFile) {
             return runCatching {
-                if (host.length() > MAX_EDITABLE_BYTES) {
-                    host.inputStream().bufferedReader(Charsets.UTF_8).use { r ->
-                        val buf = CharArray(MAX_EDITABLE_BYTES)
-                        val n = r.read(buf)
-                        if (n > 0) String(buf, 0, n) else ""
+                val size = host.length()
+                val preKind = classifyFile(cleanName, size, null, 0)
+                when (preKind) {
+                    FileViewerKind.IMAGE -> FileOpenResult(
+                        kind = FileViewerKind.IMAGE,
+                        guestPath = guestPath,
+                        hostPath = host.absolutePath,
+                        sizeBytes = size,
+                        extension = ext
+                    )
+                    FileViewerKind.BINARY_UNSUPPORTED -> FileOpenResult(
+                        kind = FileViewerKind.BINARY_UNSUPPORTED,
+                        guestPath = guestPath,
+                        hostPath = host.absolutePath,
+                        sizeBytes = size,
+                        extension = ext,
+                        reason = "Binary file cannot be opened in the text editor."
+                    )
+                    FileViewerKind.TOO_LARGE -> FileOpenResult(
+                        kind = FileViewerKind.TOO_LARGE,
+                        guestPath = guestPath,
+                        hostPath = host.absolutePath,
+                        sizeBytes = size,
+                        extension = ext,
+                        reason = "File is ${formatBytes(size)}, exceeding the 512 KB text editor limit."
+                    )
+                    FileViewerKind.TEXT_EDITABLE -> {
+                        val header = ByteArray(4096)
+                        val readLen = host.inputStream().use { it.read(header) }.coerceAtLeast(0)
+                        if (looksBinary(header, readLen)) {
+                            FileOpenResult(
+                                kind = FileViewerKind.BINARY_UNSUPPORTED,
+                                guestPath = guestPath,
+                                hostPath = host.absolutePath,
+                                sizeBytes = size,
+                                extension = ext,
+                                reason = "Binary content detected — text editor disabled to prevent freezing."
+                            )
+                        } else {
+                            FileOpenResult(
+                                kind = FileViewerKind.TEXT_EDITABLE,
+                                guestPath = guestPath,
+                                hostPath = host.absolutePath,
+                                sizeBytes = size,
+                                extension = ext,
+                                textContent = host.readText(Charsets.UTF_8)
+                            )
+                        }
                     }
-                } else {
-                    host.readText(Charsets.UTF_8)
                 }
             }
+        }
+        // Guest-only fallback: check size & binary extension first before reading bytes
+        val preKind = classifyFile(cleanName, 0L, null, 0)
+        if (preKind == FileViewerKind.IMAGE || preKind == FileViewerKind.BINARY_UNSUPPORTED) {
+            val (_, sizeOut) = launcher.runGuestCommand("stat -c%s ${shellQuote(guestPath)} 2>/dev/null || echo 0", inactivityTimeoutMs = 10_000L)
+            val size = sizeOut.trim().toLongOrNull() ?: 0L
+            return Result.success(
+                FileOpenResult(
+                    kind = preKind,
+                    guestPath = guestPath,
+                    hostPath = "",
+                    sizeBytes = size,
+                    extension = ext,
+                    reason = if (preKind == FileViewerKind.IMAGE) "" else "Binary file cannot be opened in the text editor."
+                )
+            )
+        }
+        val (_, sizeOut) = launcher.runGuestCommand("stat -c%s ${shellQuote(guestPath)} 2>/dev/null || echo -1", inactivityTimeoutMs = 10_000L)
+        val size = sizeOut.trim().toLongOrNull() ?: -1L
+        if (size > MAX_EDITABLE_BYTES) {
+            return Result.success(
+                FileOpenResult(
+                    kind = FileViewerKind.TOO_LARGE,
+                    guestPath = guestPath,
+                    sizeBytes = size,
+                    extension = ext,
+                    reason = "File is ${formatBytes(size)}, exceeding the 512 KB text editor limit."
+                )
+            )
         }
         val (code, out) = launcher.runGuestCommand(
             shellCommand = "head -c $MAX_EDITABLE_BYTES ${shellQuote(guestPath)}",
             inactivityTimeoutMs = 15_000L
         )
-        return if (code == 0) Result.success(out) else Result.failure(IllegalStateException(out.ifBlank { "Read failed" }))
+        if (code != 0) return Result.failure(IllegalStateException(out.ifBlank { "Read failed" }))
+        val sample = out.toByteArray(Charsets.UTF_8)
+        if (looksBinary(sample, sample.size.coerceAtMost(4096))) {
+            return Result.success(
+                FileOpenResult(
+                    kind = FileViewerKind.BINARY_UNSUPPORTED,
+                    guestPath = guestPath,
+                    sizeBytes = if (size >= 0) size else sample.size.toLong(),
+                    extension = ext,
+                    reason = "Binary content detected — text editor disabled to prevent freezing."
+                )
+            )
+        }
+        return Result.success(
+            FileOpenResult(
+                kind = FileViewerKind.TEXT_EDITABLE,
+                guestPath = guestPath,
+                sizeBytes = if (size >= 0) size else sample.size.toLong(),
+                extension = ext,
+                textContent = out
+            )
+        )
     }
+
+    fun readFileContent(launcher: PRootLauncher, guestPath: String): Result<String> =
+        openFileSafely(launcher, guestPath).mapCatching { res ->
+            if (res.kind != FileViewerKind.TEXT_EDITABLE) {
+                error(res.reason.ifBlank { "Cannot open ${res.extension} file as text" })
+            }
+            res.textContent
+        }
 
     fun writeFileContent(launcher: PRootLauncher, guestPath: String, content: String): Result<Unit> {
         val host = launcher.resolveHostFile(guestPath)
