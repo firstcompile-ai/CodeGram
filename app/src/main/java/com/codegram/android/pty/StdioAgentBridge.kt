@@ -596,6 +596,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         systemPrompt: String = "",
         attachments: List<ChatAttachment> = emptyList(),
         cliSessionId: String = "",
+        authActive: Boolean = false,
         extraEnv: Map<String, String> = emptyMap()
     ) {
         sessionPolicies[sessionId] = policy
@@ -628,6 +629,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("effort", effort)
             .put("system_prompt", systemPrompt)
             .put("cli_session_id", cliSessionId)
+            .put("auth_active", authActive)
             .put("attachments", attArr)
         writeJson(payload)
     }

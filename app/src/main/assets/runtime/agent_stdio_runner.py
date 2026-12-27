@@ -1238,6 +1238,7 @@ def execute_chat(msg: dict) -> None:
     effort = str(msg.get("effort", "")).strip()
     approval_policy = str(msg.get("approval_policy", "ask"))
     cli_session_id = str(msg.get("cli_session_id", "")).strip()
+    auth_active = bool(msg.get("auth_active", False))
     turn_id = str(msg.get("turn_id", uuid.uuid4()))
 
     os.makedirs(workspace, exist_ok=True)
@@ -1265,6 +1266,7 @@ def execute_chat(msg: dict) -> None:
             effort=effort,
             cli_session_id=cli_session_id,
             turn_id=turn_id,
+            auth_active=auth_active,
         )
         return
 
@@ -1430,8 +1432,9 @@ def _execute_agy_acp_turn(
     effort: str,
     cli_session_id: str,
     turn_id: str,
+    auth_active: bool = False,
 ) -> None:
-    """Runs `agy` via long-lived `agy acp --stdio` (no --print, no --dangerously-skip-permissions, no system wrapper)."""
+    """Runs `agy` via long-lived `agy acp --stdio` (no --dangerously-skip-permissions, no system wrapper)."""
     client = get_agy_acp_client()
     if client is None:
         emit({"type": "error", "message": "Agent binary 'agy' is not installed in the Linux runtime."})
@@ -1452,6 +1455,8 @@ def _execute_agy_acp_turn(
         effort=effort,
         resume_cli_sid=cli_session_id,
         turn_id=turn_id,
+        is_image_intent=skip_shadow,
+        auth_active=auth_active,
     )
 
     # Guarantee turn_done is emitted & flushed immediately before shadow-git diff / usage housekeeping

@@ -427,9 +427,16 @@ class PRootLauncher(private val context: Context) {
      */
     fun copyToGeneratedImages(guestPath: String, displayNameHint: String = ""): File? {
         val srcFile = resolveHostFile(guestPath) ?: return null
-        if (!srcFile.isFile || srcFile.length() <= 0L) return null
-        val ext = srcFile.extension.lowercase().let {
-            if (it in setOf("jpg", "jpeg", "png", "webp")) it else "png"
+        if (!srcFile.isFile || srcFile.length() <= 1024L) return null
+        val sniffedMime = com.codegram.android.data.DeliverableDetectionLogic.probeMimeType(srcFile)
+        if (!sniffedMime.startsWith("image/")) return null
+        val ext = when (sniffedMime.lowercase()) {
+            "image/jpeg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/png" -> "png"
+            else -> srcFile.extension.lowercase().let {
+                if (it in setOf("jpg", "jpeg", "png", "webp")) it else return null
+            }
         }
         generatedImagesDir.mkdirs()
         // If already stored inside filesDir/generated_images/, return directly without duplicating.
@@ -439,19 +446,18 @@ class PRootLauncher(private val context: Context) {
             return srcFile
         }
         val hashSuffix = com.codegram.android.data.GeneratedImageExtractor.computeSha256(srcFile)
-            .take(20)
+            .take(8)
             .ifBlank { Integer.toHexString(canonicalSrc.hashCode() xor srcFile.length().toInt()) }
-        val destFile = File(generatedImagesDir, "$hashSuffix.$ext")
+        val destFile = File(generatedImagesDir, "img_${System.currentTimeMillis()}_$hashSuffix.$ext")
         return runCatching {
-            if (!destFile.isFile || destFile.length() != srcFile.length()) {
-                srcFile.inputStream().use { inp ->
-                    destFile.outputStream().use { out -> inp.copyTo(out) }
-                }
-                destFile.setLastModified(srcFile.lastModified())
-            } else if (srcFile.lastModified() > destFile.lastModified()) {
-                destFile.setLastModified(srcFile.lastModified())
+            srcFile.inputStream().use { inp ->
+                destFile.outputStream().use { out -> inp.copyTo(out) }
             }
-            if (destFile.isFile && destFile.length() > 0L) destFile else null
+            destFile.setLastModified(srcFile.lastModified())
+            if (destFile.isFile && destFile.length() > 1024L) destFile else {
+                destFile.delete()
+                null
+            }
         }.getOrNull()
     }
 

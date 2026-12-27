@@ -1494,12 +1494,20 @@ class CodeGramApp : Application() {
                 when (event) {
                     is AgentEvent.Ready -> Unit
                     is AgentEvent.GeneratedImage -> {
-                        if (DeliverableDetectionLogic.isSupportedDeliverableName(event.localPath) &&
+                        val candidateHost = prootLauncher.resolveHostFile(event.localPath)
+                        val isValidImg = candidateHost != null &&
+                            candidateHost.isFile &&
+                            candidateHost.length() > 1024L &&
+                            DeliverableDetectionLogic.probeMimeType(candidateHost).startsWith("image/")
+                        if (isValidImg &&
+                            DeliverableDetectionLogic.isSupportedDeliverableName(event.localPath) &&
                             !DeliverableDetectionLogic.isIgnoredPath(event.localPath)
                         ) {
                             generatedImageTargets.add(event.localPath)
                         }
-                        appendGeneratedImageToHandle(handle, event.localPath, event.alt)
+                        if (isValidImg) {
+                            appendGeneratedImageToHandle(handle, event.localPath, event.alt)
+                        }
                     }
                     is AgentEvent.Token -> {
                         val delSlug = com.codegram.android.data.DeleteRepoConfirmationValidator.extractDeleteRequestSlug(event.text)
@@ -1844,6 +1852,7 @@ class CodeGramApp : Application() {
                 systemPrompt = "",
                 attachments = attachments,
                 cliSessionId = cliSessionId,
+                authActive = ptyAuthManager.isLiveSessionRunning(),
                 extraEnv = buildAgentEnv()
             )
             shouldRetryAfterBypass = turnDone.await()
@@ -1882,16 +1891,13 @@ class CodeGramApp : Application() {
         val id = handle.currentAssistantMsgId ?: return
         val turnStartedAtMillis = handle.messages.value.firstOrNull { it.id == id }?.createdAt ?: 0L
         val srcFile = prootLauncher.resolveHostFile(guestPath) ?: return
-        if (!srcFile.isFile || srcFile.length() <= 0L) return
+        if (!srcFile.isFile || srcFile.length() <= 1024L) return
+        val sniffedMime = DeliverableDetectionLogic.probeMimeType(srcFile)
+        if (!sniffedMime.startsWith("image/")) return
         if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), turnStartedAtMillis)) return
         val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
-        if (!hostFile.exists() || hostFile.length() <= 0L) return
-        val ext = hostFile.extension.lowercase()
-        val mime = when (ext) {
-            "jpg", "jpeg" -> "image/jpeg"
-            "webp" -> "image/webp"
-            else -> "image/png"
-        }
+        if (!hostFile.exists() || hostFile.length() <= 1024L) return
+        val mime = sniffedMime
         val att = ChatAttachment(
             id = "gen-${UUID.randomUUID().toString().take(8)}",
             displayName = alt.ifBlank { hostFile.name },
@@ -1933,14 +1939,13 @@ class CodeGramApp : Application() {
         var changed = newAtts.size != msg.attachments.size
         for (ref in extracted.refs) {
             val srcFile = prootLauncher.resolveHostFile(ref.guestPath) ?: continue
-            if (!srcFile.isFile || srcFile.length() <= 0L) continue
+            if (!srcFile.isFile || srcFile.length() <= 1024L) continue
+            val sniffedMime = DeliverableDetectionLogic.probeMimeType(srcFile)
+            if (!sniffedMime.startsWith("image/")) continue
             if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), msg.createdAt)) continue
             val copied = prootLauncher.copyToGeneratedImages(ref.guestPath, ref.alt) ?: continue
-            val mime = when (copied.extension.lowercase()) {
-                "jpg", "jpeg" -> "image/jpeg"
-                "webp" -> "image/webp"
-                else -> "image/png"
-            }
+            if (!copied.isFile || copied.length() <= 1024L) continue
+            val mime = sniffedMime
             val candidate = ChatAttachment(
                 id = "gen-${UUID.randomUUID().toString().take(8)}",
                 displayName = ref.alt.ifBlank { copied.name },
@@ -2462,16 +2467,13 @@ class CodeGramApp : Application() {
         val id = currentAssistantMsgId ?: return
         val turnStartedAtMillis = _activeMessages.value.firstOrNull { it.id == id }?.createdAt ?: 0L
         val srcFile = prootLauncher.resolveHostFile(guestPath) ?: return
-        if (!srcFile.isFile || srcFile.length() <= 0L) return
+        if (!srcFile.isFile || srcFile.length() <= 1024L) return
+        val sniffedMime = DeliverableDetectionLogic.probeMimeType(srcFile)
+        if (!sniffedMime.startsWith("image/")) return
         if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), turnStartedAtMillis)) return
         val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
-        if (!hostFile.exists() || hostFile.length() <= 0L) return
-        val ext = hostFile.extension.lowercase()
-        val mime = when (ext) {
-            "jpg", "jpeg" -> "image/jpeg"
-            "webp" -> "image/webp"
-            else -> "image/png"
-        }
+        if (!hostFile.exists() || hostFile.length() <= 1024L) return
+        val mime = sniffedMime
         val att = ChatAttachment(
             id = "gen-${UUID.randomUUID().toString().take(8)}",
             displayName = alt.ifBlank { hostFile.name },
