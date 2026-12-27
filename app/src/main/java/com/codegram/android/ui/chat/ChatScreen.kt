@@ -190,6 +190,10 @@ fun ChatScreen(
     isGenerating: Boolean,
     isStopping: Boolean = false,
     isListeningVoice: Boolean,
+    liveVoiceState: com.codegram.android.runtime.LiveVoiceState = com.codegram.android.runtime.LiveVoiceState(),
+    onCancelVoice: () -> Unit = {},
+    onStopVoice: () -> Unit = {},
+    onSendVoice: () -> Unit = {},
     activeConversationPinned: Boolean = false,
     activeConversationArchived: Boolean = false,
     statusToast: String?,
@@ -985,7 +989,15 @@ fun ChatScreen(
                     }
                 }
 
-                // 2-Row Rounded OLED Composer Card (#161820, 24.dp corners, #242A3A border)
+                // 2-Row Rounded OLED Composer Card (swaps seamlessly into 2C Prism Halo Voice Composer when listening)
+                if (liveVoiceState.isListening) {
+                    com.codegram.android.ui.components.PrismHaloVoiceComposer(
+                        voiceState = liveVoiceState,
+                        onCancel = onCancelVoice,
+                        onStop = onStopVoice,
+                        onSend = onSendVoice
+                    )
+                } else {
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = if (c.isDark) Color(0xFF161820) else c.composer,
@@ -1252,6 +1264,7 @@ fun ChatScreen(
                             }
                         }
                     }
+                }
                 }
             }
 

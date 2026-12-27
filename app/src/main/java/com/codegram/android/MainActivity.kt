@@ -11,9 +11,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -120,7 +117,12 @@ class MainActivity : FragmentActivity() {
     private val viewModel: CodeGramViewModel by viewModels()
     private var notificationPermissionRequestedOnce = false
     private var pendingCameraUri: Uri? = null
-    private var speechRecognizer: SpeechRecognizer? = null
+    private val liveVoiceTranscriber by lazy {
+        com.codegram.android.runtime.LiveVoiceTranscriber(this) { msg ->
+            viewModel.setVoiceListening(false)
+            viewModel.showToast(msg)
+        }
+    }
     private var biometricUnlockedThisSession = false
 
     private fun promptBiometricUnlockIfNeeded() {
@@ -260,9 +262,10 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun toggleVoiceInput() {
-        if (viewModel.uiState.value.isListeningVoice) {
-            runCatching { speechRecognizer?.stopListening() }
+        if (liveVoiceTranscriber.state.value.isListening) {
+            val combined = liveVoiceTranscriber.stopAndKeepTranscript()
             viewModel.setVoiceListening(false)
+            viewModel.updateDraft(combined)
             return
         }
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -270,48 +273,9 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun startSpeechRecognition() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            viewModel.showToast("Speech recognition unavailable on this device")
-            return
-        }
-        runCatching {
-            speechRecognizer?.destroy()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        viewModel.setVoiceListening(true)
-                    }
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {
-                        viewModel.setVoiceListening(false)
-                    }
-                    override fun onError(error: Int) {
-                        viewModel.setVoiceListening(false)
-                    }
-                    override fun onResults(results: Bundle?) {
-                        viewModel.setVoiceListening(false)
-                        val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                        if (!spoken.isNullOrBlank()) {
-                            val current = viewModel.uiState.value.draftText
-                            val next = if (current.isBlank()) spoken else "$current $spoken"
-                            viewModel.updateDraft(next)
-                        }
-                    }
-                    override fun onPartialResults(partialResults: Bundle?) {}
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-            }
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            }
-            speechRecognizer?.startListening(intent)
-        }.onFailure {
-            viewModel.setVoiceListening(false)
-            viewModel.showToast("Voice input failed to start")
-        }
+        val currentDraft = viewModel.uiState.value.draftText
+        viewModel.setVoiceListening(true)
+        liveVoiceTranscriber.start(currentDraft)
     }
 
     private fun requestBatteryOptimizationExemption() {
@@ -512,14 +476,18 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        if (liveVoiceTranscriber.state.value.isListening) {
+            val combined = liveVoiceTranscriber.stopAndKeepTranscript()
+            viewModel.setVoiceListening(false)
+            viewModel.updateDraft(combined)
+        }
         viewModel.flushCurrentDraftNow()
         super.onStop()
     }
 
     override fun onDestroy() {
         viewModel.flushCurrentDraftNow()
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
+        liveVoiceTranscriber.destroy()
         super.onDestroy()
     }
 
@@ -832,6 +800,25 @@ class MainActivity : FragmentActivity() {
                                 isGenerating = state.isGenerating,
                                 isStopping = state.isStopping,
                                 isListeningVoice = state.isListeningVoice,
+                                liveVoiceState = liveVoiceTranscriber.state.collectAsState().value,
+                                onCancelVoice = {
+                                    val restored = liveVoiceTranscriber.cancel()
+                                    viewModel.setVoiceListening(false)
+                                    viewModel.updateDraft(restored)
+                                },
+                                onStopVoice = {
+                                    val combined = liveVoiceTranscriber.stopAndKeepTranscript()
+                                    viewModel.setVoiceListening(false)
+                                    viewModel.updateDraft(combined)
+                                },
+                                onSendVoice = {
+                                    val combined = liveVoiceTranscriber.stopAndKeepTranscript().trim()
+                                    viewModel.setVoiceListening(false)
+                                    if (combined.isNotBlank()) {
+                                        viewModel.updateDraft("")
+                                        viewModel.sendPrompt(combined)
+                                    }
+                                },
                                 activeConversationPinned = activeConv?.pinned == true,
                                 activeConversationArchived = activeConv?.archived == true,
                                 statusToast = state.statusToast,
