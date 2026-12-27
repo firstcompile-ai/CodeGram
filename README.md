@@ -1,11 +1,11 @@
 <div align="center">
 
-<img src="docs/assets/codegram-banner.svg" alt="CodeGram v2.0.0 — Autonomous Android Linux Coding Workspace" width="100%" />
+<img src="docs/assets/codegram-banner.svg" alt="CodeGram v2.0.2 — Autonomous Android Linux Coding Workspace" width="100%" />
 
 <h3>Build, debug, preview, and ship real software straight from your phone.</h3>
 
 <p>
-  <a href="https://github.com/firstcompile-ai/CodeGram/releases/tag/v2.0.0"><img src="docs/assets/badge-release.svg" alt="Release v2.0.0" height="28" /></a>
+  <a href="https://github.com/firstcompile-ai/CodeGram/releases/tag/v2.0.2"><img src="docs/assets/badge-release.svg" alt="Release v2.0.2" height="28" /></a>
   <img src="docs/assets/badge-kotlin.svg" alt="Kotlin 2.0.21" height="28" />
   <img src="docs/assets/badge-compose.svg" alt="Compose M3" height="28" />
   <img src="docs/assets/badge-android.svg" alt="Android API 26+ arm64" height="28" />
@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://github.com/firstcompile-ai/CodeGram/releases/latest">
-    <img src="docs/assets/cta-download.svg" alt="Download Latest APK v2.0.0" width="320" />
+    <img src="docs/assets/cta-download.svg" alt="Download Latest APK v2.0.2" width="320" />
   </a>
 </p>
 
@@ -92,7 +92,7 @@ CodeGram/
 
 ## Quick Start
 
-1. **Install APK** — Grab [`CodeGram-v2.0.0.apk`](https://github.com/firstcompile-ai/CodeGram/releases/latest) (`arm64-v8a`, Android 8.0 / API 26+). Permanent signing keeps upgrades in place.
+1. **Install APK** — Grab [`CodeGram-v2.0.2.apk`](https://github.com/firstcompile-ai/CodeGram/releases/latest) (`arm64-v8a`, Android 8.0 / API 26+). Permanent signing keeps upgrades in place.
 2. **Bootstrap &amp; Sign In** — Let CodeGram set up Ubuntu 24.04 ARM64 PRoot, then install and authenticate **Antigravity CLI (`agy`)** in Settings &rarr; Agents Manager.
 3. **Optional: Connect GitHub** — Sign in via Device Flow (`github.com/login/device`) for repo creation, Actions monitoring, `Re-run All`, job logs, and APK cards.
 4. **Pick a Mode** — Use **`Chat`** for Q&amp;A and Canvas deliverables, or **`Task`** for repo-locked builds and live CI monitoring.
@@ -112,8 +112,8 @@ python3 -m py_compile app/src/main/assets/runtime/*.py
 | `android-debug.yml` | Push to `main` | Unit tests + signed debug APK |
 | `release.yml` | Tag `v*` / dispatch | `CodeGram-<tag>.apk` + `.sha256` |
 
-**`v2.0.0` checksum (`14.06 MiB`):**
-`6f7cc6ca6a008000289c1efb5f80ebc334572aa15c00796c51bf69e4fd444ee0`
+**`v2.0.2` checksum (`14.07 MiB`):**
+`f14dea0814ab3d78c1ab0bd0904c3ec1688b93fd6d24b3be868dc82406aeba37`
 
 See [AGENTS.md](AGENTS.md) and [LOCKED_WORKING_FEATURES.md](LOCKED_WORKING_FEATURES.md) for engineering guardrails.
 
