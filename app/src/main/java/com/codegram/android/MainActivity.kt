@@ -78,6 +78,7 @@ import com.codegram.android.ui.chat.SelectBranchBottomSheet
 import com.codegram.android.ui.chat.SubagentsBottomSheet
 import com.codegram.android.ui.chat.SyntaxFileViewerFullScreen
 import com.codegram.android.ui.chat.TurnActivityBottomSheet
+import com.codegram.android.ui.drawer.InteractivePushDrawerContainer
 import com.codegram.android.ui.drawer.NavigationDrawerContent
 import com.codegram.android.ui.onboarding.AgentPickerScreen
 import com.codegram.android.ui.onboarding.AgentSignInScreen
@@ -840,8 +841,21 @@ class MainActivity : FragmentActivity() {
                         val selectedModelLabel = com.codegram.android.data.AgentModelDiscoveryParser
                             .shortModelDisplayName(state.selectedModelId, state.availableModels)
 
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            ChatScreen(
+                        // Priority 2: Full-screen interactive 1:1 push Navigation Drawer
+                        BackHandler(enabled = isMenuOpen) {
+                            doubleBackExit.reset()
+                            isMenuOpen = false
+                        }
+                        InteractivePushDrawerContainer(
+                            isOpen = isMenuOpen,
+                            onOpenChange = { open ->
+                                if (biometricState.drawerGesturesEnabled || !open) {
+                                    isMenuOpen = open
+                                }
+                            },
+                            gesturesEnabled = biometricState.drawerGesturesEnabled,
+                            mainContent = {
+                                ChatScreen(
                                 activeAgentId = state.activeAgentId,
                                 activeConversationTitle = activeConv?.title,
                                 sessionMode = state.sessionMode,
@@ -1048,17 +1062,8 @@ class MainActivity : FragmentActivity() {
                                     }
                                 }
                             )
-
-                            // Priority 2: Full-screen History Menu Overlay
-                            BackHandler(enabled = isMenuOpen) {
-                                doubleBackExit.reset()
-                                isMenuOpen = false
-                            }
-                            AnimatedVisibility(
-                                visible = isMenuOpen,
-                                enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { -it / 4 },
-                                exit = fadeOut(tween(160)) + slideOutHorizontally(tween(200)) { -it / 4 }
-                            ) {
+                            },
+                            drawerContent = {
                                 NavigationDrawerContent(
                                     searchQuery = state.searchQuery,
                                     filter = state.conversationFilter,
@@ -1104,7 +1109,7 @@ class MainActivity : FragmentActivity() {
                                     onClose = { isMenuOpen = false }
                                 )
                             }
-                        }
+                        )
 
                         if (state.showProjectSheet || state.showFolderPicker) {
                             ProjectBottomSheet(
