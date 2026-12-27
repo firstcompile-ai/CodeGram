@@ -367,11 +367,17 @@ class LiveVoiceTranscriber(
     @Volatile
     private var activeLang: VoiceLang = VoiceLang.EN_IN
 
+    private data class ActiveAudioSession(
+        val generation: Long,
+        val recorder: AudioRecord,
+        val recognizer: Recognizer
+    )
+
     private val engineLock = Any()
     private var loadedModelLang: VoiceLang? = null
     private var loadedModel: Model? = null
-    private var activeRecognizer: Recognizer? = null
-    private var activeAudioRecord: AudioRecord? = null
+    @Volatile
+    private var activeAudioSession: ActiveAudioSession? = null
 
     private var setupJob: Job? = null
     private var captureJob: Job? = null
@@ -527,10 +533,8 @@ class LiveVoiceTranscriber(
             return
         }
 
-        synchronized(engineLock) {
-            activeRecognizer = recognizer
-            activeAudioRecord = recorder
-        }
+        val audioSession = ActiveAudioSession(generation, recorder, recognizer)
+        activeAudioSession = audioSession
 
         val startedOk = runCatching {
             recorder.startRecording()
@@ -579,7 +583,9 @@ class LiveVoiceTranscriber(
                     // Feed raw 16kHz PCM directly to Vosk streaming recognizer on Dispatchers.IO
                     val outcome = synchronized(engineLock) {
                         if (!keepListening || generation != controller.currentGeneration) return@synchronized null
-                        val rec = activeRecognizer ?: return@synchronized null
+                        val currentSession = activeAudioSession
+                        if (currentSession == null || currentSession.generation != generation) return@synchronized null
+                        val rec = currentSession.recognizer
                         val isFinal = rec.acceptWaveForm(pcmBuffer, bytesRead)
                         if (isFinal) {
                             Pair(true, rec.result.orEmpty())
@@ -615,54 +621,33 @@ class LiveVoiceTranscriber(
         }
     }
 
-    /** Cancels listening immediately, discards spoken text, resets state, and restores exact [preVoiceDraft]. */
+    /** Cancels listening immediately (non-blocking on UI thread), discards spoken text, resets state, and restores [preVoiceDraft]. */
     fun cancel(): String {
         val restored = controller.cancel(activeLang)
-        stopStreamsOnly(cancelSetup = true)
+        stopStreamsAsync(cancelSetup = true)
         return restored
     }
 
     fun stop(): String = stopAndKeepTranscript()
 
     /**
-     * Stops `AudioRecord`, flushes trailing spoken words via `recognizer.finalResult`,
-     * resets all transient state cleanly, and returns full combined text (`preVoiceDraft + spoken`).
+     * Stops listening IMMEDIATELY (non-blocking on the UI thread), resets all transient
+     * voice state cleanly (`committedText`, `livePartialText`, `elapsedSeconds`, `normalizedRms`),
+     * releases `AudioRecord` + `Recognizer` asynchronously on `Dispatchers.IO`, and returns
+     * the full combined transcript (`preVoiceDraft + spoken`).
      */
     fun stopAndKeepTranscript(): String {
         val snapshot = state.value
-        keepListening = false
-        controller.invalidateForStop()
-        val flushedFinalJson = stopAudioAndFlushFinalJson()
-        val finalText = VoskJsonParser.parseResultText(flushedFinalJson)
-        return controller.completeStop(activeLang, finalText, snapshot)
+        val combined = if (!snapshot.isListening && !keepListening) {
+            ""
+        } else {
+            controller.completeStop(activeLang, "", snapshot)
+        }
+        stopStreamsAsync(cancelSetup = true)
+        return combined
     }
 
-    private fun stopAudioAndFlushFinalJson(): String {
-        setupJob?.cancel()
-        setupJob = null
-        timerJob?.cancel()
-        timerJob = null
-        captureJob?.cancel()
-        captureJob = null
-
-        val recToRelease: AudioRecord?
-        synchronized(engineLock) {
-            recToRelease = activeAudioRecord
-            activeAudioRecord = null
-        }
-        runCatching { recToRelease?.stop() }
-        runCatching { recToRelease?.release() }
-
-        return synchronized(engineLock) {
-            val vRec = activeRecognizer
-            activeRecognizer = null
-            val flushed = runCatching { vRec?.finalResult.orEmpty() }.getOrDefault("")
-            runCatching { vRec?.close() }
-            flushed
-        }
-    }
-
-    private fun stopStreamsOnly(cancelSetup: Boolean) {
+    private fun stopStreamsAsync(cancelSetup: Boolean) {
         keepListening = false
         if (cancelSetup) {
             setupJob?.cancel()
@@ -673,17 +658,21 @@ class LiveVoiceTranscriber(
         captureJob?.cancel()
         captureJob = null
 
-        val recToRelease: AudioRecord?
-        val vRecToClose: Recognizer?
-        synchronized(engineLock) {
-            recToRelease = activeAudioRecord
-            activeAudioRecord = null
-            vRecToClose = activeRecognizer
-            activeRecognizer = null
+        val sessionToRelease = activeAudioSession
+        activeAudioSession = null
+        if (sessionToRelease != null) {
+            ioScope.launch {
+                runCatching { sessionToRelease.recorder.stop() }
+                runCatching { sessionToRelease.recorder.release() }
+                synchronized(engineLock) {
+                    runCatching { sessionToRelease.recognizer.close() }
+                }
+            }
         }
-        runCatching { recToRelease?.stop() }
-        runCatching { recToRelease?.release() }
-        runCatching { vRecToClose?.close() }
+    }
+
+    private fun stopStreamsOnly(cancelSetup: Boolean) {
+        stopStreamsAsync(cancelSetup)
     }
 
     fun destroy() {

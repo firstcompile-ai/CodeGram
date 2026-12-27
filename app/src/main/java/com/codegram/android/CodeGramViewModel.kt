@@ -3773,10 +3773,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     // --- Phase 1 Flagship Shell: Drafts, Filter, Conversation Actions, Models, Browser, Mentions, Voice ---
 
-    fun updateDraft(text: String) {
+    fun updateDraft(text: String, hydrateComposer: Boolean = false) {
         val key = _uiState.value.activeConversationId ?: "new"
         settings.saveDraft(key, text)
-        _uiState.update { it.copy(draftText = text) }
+        _uiState.update {
+            it.copy(
+                draftText = text,
+                draftHydrationVersion = if (hydrateComposer) it.draftHydrationVersion + 1 else it.draftHydrationVersion
+            )
+        }
         scheduleDraftAutoSave()
     }
 

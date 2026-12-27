@@ -108,6 +108,8 @@ import com.codegram.android.ui.update.AppUpdateScreen
 import com.codegram.android.update.AgyCliUpdateState
 import com.codegram.android.update.AppUpdateDownloadService
 import com.codegram.android.update.AppUpdateUiState
+import com.codegram.android.security.BiometricGuardController
+import com.codegram.android.ui.security.CodeGramBiometricLockScreen
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramTheme
 import com.codegram.android.ui.theme.CodeGramThemeTokens
@@ -123,26 +125,46 @@ class MainActivity : FragmentActivity() {
             viewModel.showToast(msg)
         }
     }
-    private var biometricUnlockedThisSession = false
+    private val biometricGuardController by lazy {
+        BiometricGuardController(
+            initialEnabled = (application as CodeGramApp).settings.biometricLockEnabled
+        )
+    }
 
-    private fun promptBiometricUnlockIfNeeded() {
-        if (biometricUnlockedThisSession) return
-        val enabled = (application as CodeGramApp).settings.biometricLockEnabled
-        if (!enabled) return
+    private fun triggerBiometricPrompt(manual: Boolean = false) {
+        val guardState = biometricGuardController.state.value
+        if (!guardState.isLocked || guardState.isPromptShowing) return
+        if (!manual && !biometricGuardController.consumeAutoPromptOnForeground()) return
         val manager = BiometricManager.from(this)
         val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        if (manager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) return
+        if (manager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+            biometricGuardController.onBiometricUnavailable(
+                "Biometric or device screen lock is unavailable on this device."
+            )
+            return
+        }
         val executor = ContextCompat.getMainExecutor(this)
         val prompt = BiometricPrompt(
             this,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    biometricUnlockedThisSession = true
+                    biometricGuardController.onAuthSucceeded()
                 }
+
+                override fun onAuthenticationFailed() {
+                    biometricGuardController.onAuthFailed("Authentication failed. Try again.")
+                }
+
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    viewModel.showToast("Unlock required: $errString")
+                    val userCancelled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                    biometricGuardController.onAuthErrorOrCancelled(
+                        isUserCancelled = userCancelled,
+                        message = errString.toString()
+                    )
                 }
             }
         )
@@ -151,7 +173,13 @@ class MainActivity : FragmentActivity() {
             .setSubtitle("Verify your identity to access your workspace & tokens")
             .setAllowedAuthenticators(authenticators)
             .build()
-        prompt.authenticate(info)
+        biometricGuardController.onPromptLaunched()
+        runCatching { prompt.authenticate(info) }.onFailure { err ->
+            biometricGuardController.onAuthErrorOrCancelled(
+                isUserCancelled = false,
+                message = err.message ?: "Unable to start biometric prompt"
+            )
+        }
     }
 
     private val notifPermissionLauncher = registerForActivityResult(
@@ -265,7 +293,7 @@ class MainActivity : FragmentActivity() {
         if (liveVoiceTranscriber.state.value.isListening) {
             val combined = liveVoiceTranscriber.stopAndKeepTranscript()
             viewModel.setVoiceListening(false)
-            viewModel.updateDraft(combined)
+            viewModel.updateDraft(combined, hydrateComposer = true)
             return
         }
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -462,6 +490,14 @@ class MainActivity : FragmentActivity() {
         viewModel.showToast("Crash log copied")
     }
 
+    override fun onStart() {
+        super.onStart()
+        biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
+        if (biometricGuardController.isLocked) {
+            triggerBiometricPrompt(manual = false)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.refreshBatteryOptAndCrashState()
@@ -479,9 +515,11 @@ class MainActivity : FragmentActivity() {
         if (liveVoiceTranscriber.state.value.isListening) {
             val combined = liveVoiceTranscriber.stopAndKeepTranscript()
             viewModel.setVoiceListening(false)
-            viewModel.updateDraft(combined)
+            viewModel.updateDraft(combined, hydrateComposer = true)
         }
         viewModel.flushCurrentDraftNow()
+        // Re-lock on background without interrupting foreground-service background builds.
+        biometricGuardController.onAppBackgrounded()
         super.onStop()
     }
 
@@ -521,11 +559,12 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        promptBiometricUnlockIfNeeded()
+        biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
         handleIncomingIntent(intent)
 
         setContent {
             val state by viewModel.uiState.collectAsState()
+            val biometricState by biometricGuardController.state.collectAsState()
             val appInstance = application as CodeGramApp
             val appUpdateMgr = appInstance.appUpdateManager
             val appUpdateState by appUpdateMgr.state.collectAsState()
@@ -534,6 +573,9 @@ class MainActivity : FragmentActivity() {
             val agyUpdateState by agyUpdateMgr.state.collectAsState()
             val agyUpdateScreenVisible by agyUpdateMgr.isScreenVisible.collectAsState()
             var isMenuOpen by remember { mutableStateOf(false) }
+            LaunchedEffect(biometricState.isLocked) {
+                if (biometricState.isLocked) isMenuOpen = false
+            }
             val doubleBackExit = remember { DoubleBackExitController() }
             LaunchedEffect(state.currentScreen, isMenuOpen, state.showReviewChanges, state.fullFileViewerPath, state.activeCanvasArtifact) {
                 if (state.currentScreen != AppScreen.MAIN_CHAT || isMenuOpen || state.showReviewChanges || state.fullFileViewerPath != null || state.activeCanvasArtifact != null) {
@@ -578,6 +620,16 @@ class MainActivity : FragmentActivity() {
             }
 
             CodeGramTheme(darkTheme = effectiveDark) {
+                // Hard Security Gate: when locked, NEVER compose Home, Chat, Drawer, or Settings underneath.
+                if (biometricState.isLocked) {
+                    BackHandler(enabled = true) { finish() }
+                    CodeGramBiometricLockScreen(
+                        authError = biometricState.lastAuthError,
+                        onUnlock = { triggerBiometricPrompt(manual = true) }
+                    )
+                    return@CodeGramTheme
+                }
+
                 if (appUpdateScreenVisible) {
                     AppUpdateScreen(
                         updateState = appUpdateState,
@@ -804,18 +856,18 @@ class MainActivity : FragmentActivity() {
                                 onCancelVoice = {
                                     val restored = liveVoiceTranscriber.cancel()
                                     viewModel.setVoiceListening(false)
-                                    viewModel.updateDraft(restored)
+                                    viewModel.updateDraft(restored, hydrateComposer = true)
                                 },
                                 onStopVoice = {
                                     val combined = liveVoiceTranscriber.stopAndKeepTranscript()
                                     viewModel.setVoiceListening(false)
-                                    viewModel.updateDraft(combined)
+                                    viewModel.updateDraft(combined, hydrateComposer = true)
                                 },
                                 onSendVoice = {
                                     val combined = liveVoiceTranscriber.stopAndKeepTranscript().trim()
                                     viewModel.setVoiceListening(false)
                                     if (combined.isNotBlank()) {
-                                        viewModel.updateDraft("")
+                                        viewModel.updateDraft("", hydrateComposer = true)
                                         viewModel.sendPrompt(combined)
                                     }
                                 },
@@ -844,7 +896,7 @@ class MainActivity : FragmentActivity() {
                                 modelDiscoveryError = state.modelDiscoveryError,
                                 workspaceFiles = state.workspaceFiles,
                                 onDraftChange = { viewModel.updateDraft(it) },
-                                onOpenDrawer = { isMenuOpen = true },
+                                onOpenDrawer = { if (biometricState.drawerGesturesEnabled) isMenuOpen = true },
                                 onNewChat = { viewModel.startNewChat() },
                                 onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                                 onOpenFilesSection = { viewModel.navigateTo(AppScreen.FILES) },
@@ -1529,7 +1581,10 @@ class MainActivity : FragmentActivity() {
                         SecurityScreen(
                             biometricEnabled = state.biometricLockEnabled,
                             hasGitHubToken = state.isGitHubAuthorized,
-                            onToggleBiometric = { viewModel.setBiometricLockEnabled(it) },
+                            onToggleBiometric = { enabled ->
+                                viewModel.setBiometricLockEnabled(enabled)
+                                biometricGuardController.onConfigChanged(enabled)
+                            },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
                     }
