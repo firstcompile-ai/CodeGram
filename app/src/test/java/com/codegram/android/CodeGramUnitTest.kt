@@ -2868,11 +2868,11 @@ class CodeGramUnitTest {
         assertTrue(prootSrc.contains("clean.startsWith(\"/root/.gemini/\")"))
         assertTrue(prootSrc.contains("fun copyToGeneratedImages("))
 
-        // 5. ChatScreen uses clean LiveImageStatusLine (no flat placeholder card), Crossfade, MediaStore Q+, legacy Android 8/9 permission, SnackbarHost & compact thinking
+        // 5. ChatScreen routes image status into the unified live indicator (zero duplicate LiveImageStatusLine), Crossfade, MediaStore Q+, legacy Android 8/9 permission, SnackbarHost & compact thinking
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertFalse(chatSrc.contains("fun GeminiImagePlaceholderCard("))
-        assertTrue(chatSrc.contains("private fun LiveImageStatusLine("))
-        assertTrue(chatSrc.contains("Creating image"))
+        assertFalse(chatSrc.contains("private fun LiveImageStatusLine("))
+        assertTrue(chatSrc.contains("imageStatusLabel = if (showImagePlaceholder) liveImageState.statusText else \"\""))
         assertTrue(chatSrc.contains("Crossfade("))
         assertTrue(chatSrc.contains("SnackbarHost("))
         assertTrue(chatSrc.contains("WRITE_EXTERNAL_STORAGE"))
