@@ -1,6 +1,7 @@
 package com.codegram.android.ui.workspace
 
 import android.annotation.SuppressLint
+import android.view.MotionEvent
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -253,6 +254,19 @@ fun WebPreviewScreen(
                                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 settings.builtInZoomControls = true
                                 settings.displayZoomControls = false
+                                isVerticalScrollBarEnabled = true
+                                overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
+                                setOnTouchListener { v, event ->
+                                    when (event.actionMasked) {
+                                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                                        }
+                                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                                        }
+                                    }
+                                    false
+                                }
                                 webViewClient = WebViewClient()
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
