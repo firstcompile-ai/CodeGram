@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1262,51 +1263,53 @@ private fun FencedCodeBlockCard(language: String, code: String) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(if (c.isDark) Color(0xFF141925) else Color(0xFFEBEEF3))
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = com.codegram.android.data.ChatCopyButtonPolicy.formatBlockHeaderLabel(language),
-                    color = if (c.isDark) Color(0xFF9BA3B4) else Color(0xFF5F6368),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.6.sp
-                )
-                AnimatedContent(
-                    targetState = copied,
-                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
-                    label = "copyCodeMorph"
-                ) { isCopied ->
-                    Row(
-                        modifier = Modifier
-                            .pressScaleAnimation(pressedScale = 0.92f)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable {
-                                clipboard.setText(AnnotatedString(code))
-                                copied = true
-                            }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CodeGramSvgIcon(
-                            resId = if (isCopied) R.drawable.ic_check else R.drawable.ic_copy,
-                            contentDescription = "Copy code",
-                            size = 14.dp,
-                            tint = if (isCopied) c.success else c.textMuted
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = if (isCopied) "Copied" else "Copy",
-                            color = if (isCopied) c.success else c.textMuted,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+            DisableSelection {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (c.isDark) Color(0xFF141925) else Color(0xFFEBEEF3))
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = com.codegram.android.data.ChatCopyButtonPolicy.formatBlockHeaderLabel(language),
+                        color = if (c.isDark) Color(0xFF9BA3B4) else Color(0xFF5F6368),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.6.sp
+                    )
+                    AnimatedContent(
+                        targetState = copied,
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        label = "copyCodeMorph"
+                    ) { isCopied ->
+                        Row(
+                            modifier = Modifier
+                                .pressScaleAnimation(pressedScale = 0.92f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(code))
+                                    copied = true
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CodeGramSvgIcon(
+                                resId = if (isCopied) R.drawable.ic_check else R.drawable.ic_copy,
+                                contentDescription = "Copy code",
+                                size = 14.dp,
+                                tint = if (isCopied) c.success else c.textMuted
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isCopied) "Copied" else "Copy",
+                                color = if (isCopied) c.success else c.textMuted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
             }

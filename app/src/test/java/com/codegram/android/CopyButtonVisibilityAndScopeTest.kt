@@ -47,6 +47,7 @@ class CopyButtonVisibilityAndScopeTest {
             File("app/src/main/java/com/codegram/android/ui/chat/ChatScreen.kt")
         ).first { it.exists() }.readText()
         assertFalse("Message-level Copy button must be removed from ChatScreen.kt", chatSrc.contains("\"Copy response\""))
-        assertTrue(chatSrc.contains("extractSingleMessageCopyPayload("))
+        assertTrue("Each message bubble must use native SelectionContainer", chatSrc.contains("SelectionContainer {"))
+        assertFalse("Message bubbles must not intercept long-press with combinedClickable", chatSrc.contains(".combinedClickable(\n                onClick = {},\n                onLongClick ="))
     }
 }

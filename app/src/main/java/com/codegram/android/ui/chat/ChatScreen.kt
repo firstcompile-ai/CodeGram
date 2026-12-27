@@ -94,6 +94,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -1973,18 +1974,19 @@ private fun UserBubble(
         }
 
         if (text.isNotBlank()) {
-            // Borderless open right-aligned user text (zero card/box fill or border)
-            Text(
-                text = text,
-                color = c.textPrimary,
-                fontSize = 15.5.sp,
-                lineHeight = 22.5.sp,
-                textAlign = TextAlign.End,
-                modifier = Modifier
-                    .widthIn(max = 310.dp)
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .combinedClickable(onClick = {}, onLongClick = onLongPress)
-            )
+            // Borderless open right-aligned user text with native per-message drag-handle selection
+            SelectionContainer {
+                Text(
+                    text = text,
+                    color = c.textPrimary,
+                    fontSize = 15.5.sp,
+                    lineHeight = 22.5.sp,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier
+                        .widthIn(max = 310.dp)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
         }
     }
 }
@@ -2517,23 +2519,7 @@ private fun AssistantTurnBlock(
         (isStreaming || taskExecutionTree.hasAnyRealData)
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(
-                onClick = {},
-                onLongClick = {
-                    val singleMsg = ChatCopyButtonPolicy.extractSingleMessageCopyPayload(
-                        cleanDisplayContent = cleanDisplayContent,
-                        fallbackMessageContent = message.content
-                    )
-                    if (singleMsg.isNotBlank()) {
-                        clipboard.setText(AnnotatedString(singleMsg))
-                        onNotify("Copied")
-                    } else {
-                        onLongPress()
-                    }
-                }
-            ),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Style 5: Split-Header Pro IDE HUD strictly in Task mode (single source of truth)
@@ -2666,11 +2652,14 @@ private fun AssistantTurnBlock(
                 cleanDisplayContent
             }
             if (bodyWithoutWarning.isNotBlank()) {
-                RichMarkdownView(
-                    text = bodyWithoutWarning,
-                    isStreaming = isStreaming,
-                    onOpenFile = onOpenFile
-                )
+                // Per-message SelectionContainer: native Android drag handles, Copy / Select all / Share
+                SelectionContainer {
+                    RichMarkdownView(
+                        text = bodyWithoutWarning,
+                        isStreaming = isStreaming,
+                        onOpenFile = onOpenFile
+                    )
+                }
             }
             if (hasNetworkWarning) {
                 Text(

@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -155,9 +157,15 @@ fun CodeGramTheme(
         )
     }
 
+    val selectionColors = TextSelectionColors(
+        handleColor = Color(0xFF4C8BF5),
+        backgroundColor = Color(0xFF4C8BF5).copy(alpha = 0.30f)
+    )
+
     CompositionLocalProvider(
         LocalCodeGramColors provides palette,
-        LocalContentColor provides palette.textPrimary
+        LocalContentColor provides palette.textPrimary,
+        LocalTextSelectionColors provides selectionColors
     ) {
         CodeGramShimmerHost {
             MaterialTheme(colorScheme = materialScheme) {
@@ -166,7 +174,10 @@ fun CodeGramTheme(
                     color = palette.canvasTop,
                     contentColor = palette.textPrimary
                 ) {
-                    CompositionLocalProvider(LocalContentColor provides palette.textPrimary) {
+                    CompositionLocalProvider(
+                        LocalContentColor provides palette.textPrimary,
+                        LocalTextSelectionColors provides selectionColors
+                    ) {
                         content()
                     }
                 }
