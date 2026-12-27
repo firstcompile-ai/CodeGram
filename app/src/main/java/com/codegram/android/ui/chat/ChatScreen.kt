@@ -553,6 +553,7 @@ fun ChatScreen(
                                         AssistantTurnBlock(
                                             message = msg,
                                             userPrompt = userPrompt,
+                                            sessionMode = sessionMode,
                                             isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
                                             onUndo = { onUndo(msg) },
                                             onOpenFile = onOpenFilePreview,
@@ -1443,50 +1444,6 @@ private fun copyImageToClipboard(
 /**
  * Gemini-style live status line ABOVE the placeholder card driven strictly by real CLI events.
  */
-@Composable
-private fun LiveImageStatusLine(statusText: String) {
-    val c = CodeGramThemeTokens.colors
-    val infinite = rememberInfiniteTransition(label = "liveImgStatusSparkle")
-    val pulse by infinite.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
-        label = "liveImgSparkleAlpha"
-    )
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 2.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        CodeGramSvgIcon(
-            resId = R.drawable.ic_sparkle,
-            contentDescription = null,
-            size = 15.dp,
-            tint = c.accent,
-            modifier = Modifier.alpha(pulse)
-        )
-        AnimatedContent(
-            targetState = statusText.ifBlank { "Creating image\u2026" },
-            transitionSpec = {
-                (slideInHorizontally(tween(220)) { it / 6 } + fadeIn(tween(200))) togetherWith
-                    (slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(150)))
-            },
-            label = "liveImgStatusText"
-        ) { label ->
-            Text(
-                text = label,
-                color = c.textPrimary.copy(alpha = 0.88f),
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
 private data class GallerySaveResult(val ok: Boolean, val message: String)
 
 @Composable
@@ -2250,6 +2207,7 @@ private fun StreamingSparkleHeaderContent(label: String) {
 private fun AssistantTurnBlock(
     message: ChatMessage,
     userPrompt: String = "",
+    sessionMode: SessionMode = SessionMode.CHAT,
     isStreaming: Boolean,
     onUndo: () -> Unit,
     onOpenFile: (String) -> Unit,
@@ -2330,23 +2288,14 @@ private fun AssistantTurnBlock(
                 mode = thoughtMode,
                 onOpenTurnActivity = onOpenTurnActivity
             )
-        } else if (showUnifiedCard && !showImagePlaceholder) {
-            // Minimal compact indicator when no thought text exists (e.g. tool-only or waiting)
+        } else if (!isStreaming && !isBackgroundBuildActive && showUnifiedCard && !showImagePlaceholder) {
+            // Post-turn compact summary link ONLY (never stacked with the live status row while streaming)
             UnifiedReasoningActivityCard(
                 message = message,
-                isStreaming = isStreaming,
+                isStreaming = false,
                 hasFailure = hasFailure,
                 onOpenTurnActivity = onOpenTurnActivity
             )
-        }
-
-        // Clean live status line ONLY (no ugly rectangle placeholder card; hidden once final image renders)
-        AnimatedVisibility(
-            visible = showImagePlaceholder,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(220))
-        ) {
-            LiveImageStatusLine(statusText = liveImageState.statusText)
         }
 
         // Real Error / Cancelled image-generation state with working Retry button
@@ -2420,57 +2369,81 @@ private fun AssistantTurnBlock(
                 isStreaming = isStreaming,
                 onOpenFile = onOpenFile
             )
-        } else if (isStreaming && !showUnifiedCard && !showImagePlaceholder && message.attachments.none { it.isImage }) {
-            ThinkingPill()
         }
 
-        // State-aware streaming indicator (mutually exclusive: pulse dot OR slim background progress bar; ZERO vertical cursor)
+        // Single unified borderless live status indicator (zero stacked duplicates, zero boxy card):
+        // - Chat mode -> Option 1: LiquidShimmerIndicatorRow
+        // - Task mode -> Option 5: DotMatrixWaveIndicatorRow
         val activeTool = remember(message.toolSteps) {
             message.toolSteps.lastOrNull { it.status == StepStatus.RUNNING }
         }
+        val realToolsCount = remember(message.toolSteps) {
+            TurnActivityFormatter.realToolSteps(message.toolSteps).size
+        }
+        val liveStartedAtMs = remember(message.id) { System.currentTimeMillis() }
         val indicatorState = remember(
+            sessionMode,
             isStreaming,
             cleanDisplayContent,
             isBackgroundBuildActive,
             activeCiStatus,
             activeTool?.label,
+            showImagePlaceholder,
+            liveImageState.statusText,
             buildCompletedSteps,
-            buildTotalSteps
+            buildTotalSteps,
+            realToolsCount,
+            thoughtMode,
+            liveStartedAtMs
         ) {
             StreamingIndicatorLogic.resolve(
+                sessionMode = sessionMode,
                 isStreaming = isStreaming,
                 hasTextContent = cleanDisplayContent.isNotBlank(),
                 isBackgroundBuildActive = isBackgroundBuildActive,
                 activeCiLabel = activeCiStatus,
                 activeToolLabel = activeTool?.label.orEmpty(),
+                imageStatusLabel = if (showImagePlaceholder) liveImageState.statusText else "",
                 completedSteps = buildCompletedSteps,
-                totalSteps = buildTotalSteps
+                totalSteps = buildTotalSteps,
+                startedAtMs = liveStartedAtMs,
+                hasRealTools = realToolsCount > 0,
+                suppressForLiveThought = thoughtMode == ThoughtDisplayMode.LIVE_STREAMING && !showImagePlaceholder
             )
         }
-        AnimatedVisibility(
-            visible = indicatorState is StreamingIndicatorState.StreamingTextDot,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut(tween(180)) + shrinkVertically()
-        ) {
-            StreamingGlowPulseDot()
+        var lastActiveIndicator by remember { mutableStateOf<StreamingIndicatorState>(StreamingIndicatorState.Idle) }
+        if (indicatorState !is StreamingIndicatorState.Idle) {
+            lastActiveIndicator = indicatorState
         }
         AnimatedVisibility(
-            visible = indicatorState is StreamingIndicatorState.BackgroundBuildProgressBar,
+            visible = indicatorState !is StreamingIndicatorState.Idle,
             enter = fadeIn() + expandVertically(),
             exit = fadeOut(tween(180)) + shrinkVertically()
         ) {
-            val bgState = indicatorState as? StreamingIndicatorState.BackgroundBuildProgressBar
-            if (bgState != null) {
-                LiveBackgroundProgressStrip(
-                    state = bgState,
-                    onClick = {
-                        if (bgState.opensBuildStatus) {
-                            onOpenBuildStatus()
-                        } else {
-                            onOpenTurnActivity(TurnActivityFormatter.realToolSteps(message.toolSteps))
+            when (val active = if (indicatorState !is StreamingIndicatorState.Idle) indicatorState else lastActiveIndicator) {
+                is StreamingIndicatorState.LiquidShimmerIndicator -> {
+                    LiquidShimmerIndicatorRow(
+                        state = active,
+                        onClick = {
+                            if (active.opensDetails) {
+                                onOpenTurnActivity(TurnActivityFormatter.realToolSteps(message.toolSteps))
+                            }
                         }
-                    }
-                )
+                    )
+                }
+                is StreamingIndicatorState.DotMatrixWaveIndicator -> {
+                    DotMatrixWaveIndicatorRow(
+                        state = active,
+                        onClick = {
+                            if (active.opensBuildStatus) {
+                                onOpenBuildStatus()
+                            } else {
+                                onOpenTurnActivity(TurnActivityFormatter.realToolSteps(message.toolSteps))
+                            }
+                        }
+                    )
+                }
+                StreamingIndicatorState.Idle -> Unit
             }
         }
 

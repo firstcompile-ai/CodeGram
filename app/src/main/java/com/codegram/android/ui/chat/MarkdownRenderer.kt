@@ -53,21 +53,26 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.FileDiff
+import com.codegram.android.data.SessionMode
 import com.codegram.android.data.ToolStep
 import com.codegram.android.ui.components.CodeGramSvgIcon
-import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import kotlin.math.PI
+import kotlin.math.sin
 import kotlinx.coroutines.delay
 
 /**
@@ -102,13 +107,21 @@ object ChatDisplayGuards {
 
 sealed interface StreamingIndicatorState {
     data object Idle : StreamingIndicatorState
-    data object StreamingTextDot : StreamingIndicatorState
-    data class BackgroundBuildProgressBar(
-        val liveStepLabel: String,
-        val completedSteps: Int = 0,
-        val totalSteps: Int = 0,
+
+    /** Option 1 (Chat mode): borderless metallic liquid shimmer text + morphing SVG sparkle + elapsed timer. */
+    data class LiquidShimmerIndicator(
+        val label: String,
         val startedAtMs: Long = 0L,
-        val opensBuildStatus: Boolean = false
+        val opensDetails: Boolean = false
+    ) : StreamingIndicatorState
+
+    /** Option 5 (Task mode): borderless 3x3 micro-LED dot matrix wave + monospace stage + elapsed timer. */
+    data class DotMatrixWaveIndicator(
+        val stageLabel: String,
+        val startedAtMs: Long = 0L,
+        val opensBuildStatus: Boolean = false,
+        val completedSteps: Int = 0,
+        val totalSteps: Int = 0
     ) : StreamingIndicatorState {
         val progressFraction: Float?
             get() = if (totalSteps > 0) (completedSteps.toFloat() / totalSteps.toFloat()).coerceIn(0f, 1f) else null
@@ -116,44 +129,80 @@ sealed interface StreamingIndicatorState {
 }
 
 /**
- * Pure JVM-testable mutually exclusive state selector replacing the old blinking vertical cursor.
+ * Pure JVM-testable mutually exclusive live indicator selector.
+ * Ensures strictly ONE unified borderless live row per active turn (never duplicate stacked rows):
+ * - Chat mode -> Option 1 (LiquidShimmerIndicator)
+ * - Task mode -> Option 5 (DotMatrixWaveIndicator)
+ * - Finished / Stopped / Failed -> Idle
  */
 object StreamingIndicatorLogic {
+    fun formatTaskStage(raw: String, completedSteps: Int = 0, totalSteps: Int = 0): String {
+        val cleaned = raw
+            .replace(Regex("(?i)^working in background\\s*[·•\\-:]\\s*"), "")
+            .trim()
+            .removeSuffix("...")
+            .removeSuffix("\u2026")
+            .trim()
+        val base = if (cleaned.isBlank()) "PREPARING WORKSPACE" else cleaned.uppercase()
+        val hasRatio = Regex("""\b\d+\s*/\s*\d+\b""").containsMatchIn(base)
+        val withProgress = if (totalSteps > 0 && !hasRatio) {
+            "$base ($completedSteps/$totalSteps)"
+        } else {
+            base
+        }
+        return "${withProgress}..."
+    }
+
     fun resolve(
+        sessionMode: SessionMode = SessionMode.CHAT,
         isStreaming: Boolean,
         hasTextContent: Boolean,
         isBackgroundBuildActive: Boolean,
         activeCiLabel: String,
         activeToolLabel: String,
+        imageStatusLabel: String = "",
         completedSteps: Int = 0,
         totalSteps: Int = 0,
-        startedAtMs: Long = 0L
+        startedAtMs: Long = 0L,
+        hasRealTools: Boolean = false,
+        suppressForLiveThought: Boolean = false
     ): StreamingIndicatorState {
-        if (!isStreaming && !isBackgroundBuildActive) return StreamingIndicatorState.Idle
-
-        if (isBackgroundBuildActive || activeCiLabel.isNotBlank() || activeToolLabel.isNotBlank()) {
-            val detail = when {
-                activeCiLabel.isNotBlank() -> activeCiLabel.trim()
-                activeToolLabel.isNotBlank() -> activeToolLabel.trim()
-                else -> "Build running"
-            }
-            val label = if (detail.startsWith("Working in background", ignoreCase = true)) {
-                detail
-            } else {
-                "Working in background \u00b7 $detail"
-            }
-            return StreamingIndicatorState.BackgroundBuildProgressBar(
-                liveStepLabel = label,
-                completedSteps = completedSteps,
-                totalSteps = totalSteps,
-                startedAtMs = startedAtMs,
-                opensBuildStatus = isBackgroundBuildActive || activeCiLabel.isNotBlank()
-            )
+        val effectiveBgActive = sessionMode == SessionMode.TASK && isBackgroundBuildActive
+        if (!isStreaming && !effectiveBgActive) return StreamingIndicatorState.Idle
+        if (suppressForLiveThought && !effectiveBgActive && activeCiLabel.isBlank()) {
+            return StreamingIndicatorState.Idle
         }
 
-        if (isStreaming && hasTextContent) return StreamingIndicatorState.StreamingTextDot
-
-        return StreamingIndicatorState.Idle
+        return if (sessionMode == SessionMode.CHAT) {
+            val label = when {
+                imageStatusLabel.isNotBlank() -> imageStatusLabel.trim()
+                activeToolLabel.isNotBlank() -> activeToolLabel.trim()
+                activeCiLabel.isNotBlank() -> activeCiLabel.trim()
+                hasTextContent -> "Writing response\u2026"
+                else -> "Thinking\u2026"
+            }
+            StreamingIndicatorState.LiquidShimmerIndicator(
+                label = label,
+                startedAtMs = startedAtMs,
+                opensDetails = hasRealTools || activeToolLabel.isNotBlank()
+            )
+        } else {
+            val rawStage = when {
+                activeCiLabel.isNotBlank() -> activeCiLabel.trim()
+                imageStatusLabel.isNotBlank() -> imageStatusLabel.trim()
+                activeToolLabel.isNotBlank() -> activeToolLabel.trim()
+                hasTextContent && effectiveBgActive -> "Building in background"
+                hasTextContent -> "Generating changes"
+                else -> "Preparing workspace"
+            }
+            StreamingIndicatorState.DotMatrixWaveIndicator(
+                stageLabel = formatTaskStage(rawStage, completedSteps, totalSteps),
+                startedAtMs = startedAtMs,
+                opensBuildStatus = effectiveBgActive || activeCiLabel.isNotBlank(),
+                completedSteps = completedSteps,
+                totalSteps = totalSteps
+            )
+        }
     }
 }
 
@@ -728,74 +777,18 @@ fun RichMarkdownView(
 }
 
 /**
- * State A — sleek glowing circular pulse dot shown ONLY while text tokens actively stream
- * (zero harsh square blink, zero vertical rectangle).
+ * Option 1 (Chat mode) — borderless Liquid Shimmer Text row.
+ * Morphing/rotating 4-point SVG sparkle + continuous metallic gradient sweep (2100ms) + monospace elapsed timer.
  */
 @Composable
-fun StreamingGlowPulseDot(modifier: Modifier = Modifier) {
-    val c = CodeGramThemeTokens.colors
-    val infinite = rememberInfiniteTransition(label = "glowPulseDot")
-    val breath by infinite.animateFloat(
-        initialValue = 0.42f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(720, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "pulseBreath"
-    )
-    val scale by infinite.animateFloat(
-        initialValue = 0.84f,
-        targetValue = 1.12f,
-        animationSpec = infiniteRepeatable(tween(720, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "pulseScale"
-    )
-    val coreColor = if (c.isDark) Color(0xFF4F8BFF) else c.accent
-    Row(
-        modifier = modifier.padding(top = 2.dp, start = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Box(
-            modifier = Modifier.size(12.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(12.dp)
-                    .graphicsLayer {
-                        scaleX = scale * 1.15f
-                        scaleY = scale * 1.15f
-                        alpha = breath * 0.28f
-                    }
-                    .clip(CircleShape)
-                    .background(coreColor)
-            )
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        alpha = breath
-                    }
-                    .clip(CircleShape)
-                    .background(coreColor)
-            )
-        }
-    }
-}
-
-/**
- * State B — sleek compact inline Live Background Progress Strip shown whenever text streaming
- * pauses while a PRoot command, tool, or GitHub Actions cloud build runs.
- */
-@Composable
-fun LiveBackgroundProgressStrip(
-    state: StreamingIndicatorState.BackgroundBuildProgressBar,
-    onClick: () -> Unit,
+fun LiquidShimmerIndicatorRow(
+    state: StreamingIndicatorState.LiquidShimmerIndicator,
+    onClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
-    var elapsedSec by remember(state.liveStepLabel) { mutableLongStateOf(0L) }
-    LaunchedEffect(state.liveStepLabel, state.startedAtMs) {
+    var elapsedSec by remember(state.startedAtMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(state.startedAtMs) {
         val origin = if (state.startedAtMs > 0L) state.startedAtMs else System.currentTimeMillis()
         while (true) {
             elapsedSec = ((System.currentTimeMillis() - origin) / 1000L).coerceAtLeast(0L)
@@ -803,110 +796,181 @@ fun LiveBackgroundProgressStrip(
         }
     }
 
-    val infinite = rememberInfiniteTransition(label = "bgBuildStrip")
-    val rot by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
-        label = "bgSparkleRot"
+    val infinite = rememberInfiniteTransition(label = "liquidShimmerChat")
+    val shimmerX by infinite.animateFloat(
+        initialValue = -220f,
+        targetValue = 780f,
+        animationSpec = infiniteRepeatable(tween(2100, easing = LinearEasing), RepeatMode.Restart),
+        label = "shimmerSweepX"
     )
-    val sweep by infinite.animateFloat(
-        initialValue = -0.35f,
-        targetValue = 1.35f,
-        animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart),
-        label = "bgBarSweep"
+    val sparkleScale by infinite.animateFloat(
+        initialValue = 0.88f,
+        targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(tween(1150, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "sparkleScale"
     )
-    val detProgress = state.progressFraction
-    val animatedFill by animateFloatAsState(
-        targetValue = detProgress ?: 0f,
-        animationSpec = tween(260),
-        label = "bgDetFill"
+    val sparkleRot by infinite.animateFloat(
+        initialValue = -16f,
+        targetValue = 16f,
+        animationSpec = infiniteRepeatable(tween(1900, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "sparkleRot"
     )
 
-    val sapphire = Color(0xFF3B82F6)
-    val cyan = Color(0xFF22D3EE)
-    val trackBg = if (c.isDark) Color(0xFF1A2233) else Color(0xFFE2E8F0)
+    val shimmerColors = if (c.isDark) {
+        listOf(
+            Color(0xFF64748B),
+            Color(0xFFE2F1FF),
+            Color(0xFF60A5FA),
+            Color(0xFF64748B)
+        )
+    } else {
+        listOf(
+            Color(0xFF475569),
+            Color(0xFF1D4ED8),
+            Color(0xFF3B82F6),
+            Color(0xFF475569)
+        )
+    }
+    val shimmerBrush = Brush.linearGradient(
+        colors = shimmerColors,
+        start = Offset(shimmerX - 200f, 0f),
+        end = Offset(shimmerX + 200f, 0f)
+    )
+    val sparkleTint = if (c.isDark) Color(0xFF60A5FA) else c.accent
 
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (c.isDark) Color(0xFF0E1422) else Color(0xFFF1F5FC),
-        border = BorderStroke(1.dp, c.accent.copy(alpha = if (c.isDark) 0.34f else 0.28f)),
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .pressScaleAnimation(pressedScale = 0.985f)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = state.opensDetails, onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                CodeGramSvgIcon(
-                    resId = R.drawable.ic_sparkle,
-                    contentDescription = null,
-                    size = 13.dp,
-                    tint = c.accent,
-                    modifier = Modifier.graphicsLayer { rotationZ = rot }
-                )
-                Text(
-                    text = state.liveStepLabel,
-                    color = c.textPrimary.copy(alpha = 0.9f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "${elapsedSec}s",
-                    color = c.accent,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium
-                )
+        CodeGramSvgIcon(
+            resId = R.drawable.ic_sparkle,
+            contentDescription = null,
+            size = 18.dp,
+            tint = sparkleTint,
+            modifier = Modifier.graphicsLayer {
+                scaleX = sparkleScale
+                scaleY = sparkleScale
+                rotationZ = sparkleRot
             }
+        )
+        AnimatedContent(
+            targetState = state.label,
+            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+            modifier = Modifier.weight(1f),
+            label = "liquidShimmerLabel"
+        ) { label ->
+            Text(
+                text = label,
+                style = TextStyle(
+                    brush = shimmerBrush,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "${elapsedSec}s",
+            color = c.textMuted.copy(alpha = 0.85f),
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
 
-            // Slim 3dp rounded-cap animated Sapphire/Cyan progress bar
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp)
-            ) {
-                val radius = CornerRadius(size.height / 2f, size.height / 2f)
-                drawRoundRect(color = trackBg, cornerRadius = radius)
-                if (detProgress != null) {
-                    val fillW = (size.width * animatedFill.coerceIn(0.03f, 1f))
-                    drawRoundRect(
-                        brush = Brush.horizontalGradient(listOf(sapphire, cyan)),
-                        topLeft = Offset.Zero,
-                        size = Size(fillW, size.height),
-                        cornerRadius = radius
+/**
+ * Option 5 (Task mode) — borderless 3x3 micro-LED Dot Matrix Wave row (Pro Dev style).
+ * Diagonal cascade wave via Compose Canvas + crisp monospace stage label + elapsed timer.
+ */
+@Composable
+fun DotMatrixWaveIndicatorRow(
+    state: StreamingIndicatorState.DotMatrixWaveIndicator,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    var elapsedSec by remember(state.startedAtMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(state.startedAtMs) {
+        val origin = if (state.startedAtMs > 0L) state.startedAtMs else System.currentTimeMillis()
+        while (true) {
+            elapsedSec = ((System.currentTimeMillis() - origin) / 1000L).coerceAtLeast(0L)
+            delay(1_000L)
+        }
+    }
+
+    val infinite = rememberInfiniteTransition(label = "dotMatrixWave")
+    val phase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
+        label = "matrixPhase"
+    )
+
+    val mutedDot = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.28f) else Color(0xFF94A3B8).copy(alpha = 0.35f)
+    val brightDot = if (c.isDark) Color(0xFFE0F2FE) else Color(0xFF2563EB)
+    val stageColor = if (c.isDark) Color(0xFFCBD5E1) else Color(0xFF1E293B)
+    val timerColor = if (c.isDark) Color(0xFF60A5FA) else c.accent
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 3x3 micro-LED dot matrix: 4dp dots with 3dp spacing = 18dp total
+        Canvas(modifier = Modifier.size(18.dp)) {
+            val dotPx = 4.dp.toPx()
+            val gapPx = 3.dp.toPx()
+            val radiusPx = dotPx / 2f
+            for (row in 0..2) {
+                for (col in 0..2) {
+                    val diag = row + col
+                    val wave = ((sin((phase * 2.0 * PI) - (diag * 0.85)) + 1.0) / 2.0).toFloat()
+                    val dotColor = lerp(mutedDot, brightDot, wave)
+                    val cx = col * (dotPx + gapPx) + radiusPx
+                    val cy = row * (dotPx + gapPx) + radiusPx
+                    drawCircle(
+                        color = dotColor,
+                        radius = radiusPx * (0.82f + 0.20f * wave),
+                        center = Offset(cx, cy)
                     )
-                } else {
-                    val span = size.width * 0.42f
-                    val centerX = sweep * size.width
-                    val startX = (centerX - span / 2f).coerceIn(0f, size.width)
-                    val endX = (centerX + span / 2f).coerceIn(0f, size.width)
-                    if (endX > startX) {
-                        drawRoundRect(
-                            brush = Brush.horizontalGradient(
-                                colors = listOf(Color.Transparent, sapphire, cyan, Color.Transparent),
-                                startX = centerX - span / 2f,
-                                endX = centerX + span / 2f
-                            ),
-                            topLeft = Offset(startX, 0f),
-                            size = Size(endX - startX, size.height),
-                            cornerRadius = radius
-                        )
-                    }
                 }
             }
         }
+        AnimatedContent(
+            targetState = state.stageLabel,
+            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+            modifier = Modifier.weight(1f),
+            label = "dotMatrixStage"
+        ) { stage ->
+            Text(
+                text = stage,
+                color = stageColor,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 0.4.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "${elapsedSec}s",
+            color = timerColor,
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 

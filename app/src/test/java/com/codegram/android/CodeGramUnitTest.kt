@@ -4168,11 +4168,14 @@ class CodeGramUnitTest {
     @Test
     fun streamingIndicator_mutuallyExclusiveStatesAndNoVerticalCursor() {
         val logic = com.codegram.android.ui.chat.StreamingIndicatorLogic
+        val chatMode = com.codegram.android.data.SessionMode.CHAT
+        val taskMode = com.codegram.android.data.SessionMode.TASK
 
         // Idle when neither streaming nor background build active
         assertEquals(
             com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
             logic.resolve(
+                sessionMode = chatMode,
                 isStreaming = false,
                 hasTextContent = true,
                 isBackgroundBuildActive = false,
@@ -4180,50 +4183,10 @@ class CodeGramUnitTest {
                 activeToolLabel = ""
             )
         )
-
-        // State A: Glowing pulse dot ONLY while text tokens actively stream
-        assertEquals(
-            com.codegram.android.ui.chat.StreamingIndicatorState.StreamingTextDot,
-            logic.resolve(
-                isStreaming = true,
-                hasTextContent = true,
-                isBackgroundBuildActive = false,
-                activeCiLabel = "",
-                activeToolLabel = ""
-            )
-        )
-
-        // State B: Active tool step hides dot and shows indeterminate progress bar
-        val toolBar = logic.resolve(
-            isStreaming = true,
-            hasTextContent = true,
-            isBackgroundBuildActive = false,
-            activeCiLabel = "",
-            activeToolLabel = "Running Gradle check"
-        ) as com.codegram.android.ui.chat.StreamingIndicatorState.BackgroundBuildProgressBar
-        assertTrue(toolBar.liveStepLabel.contains("Running Gradle check"))
-        assertNull(toolBar.progressFraction)
-        assertFalse(toolBar.opensBuildStatus)
-
-        // State B: Active GitHub Actions CI build shows determinate fill (3 / 5 = 0.6f)
-        val ciBar = logic.resolve(
-            isStreaming = false,
-            hasTextContent = true,
-            isBackgroundBuildActive = true,
-            activeCiLabel = "Build Signed Debug APK",
-            activeToolLabel = "",
-            completedSteps = 3,
-            totalSteps = 5
-        ) as com.codegram.android.ui.chat.StreamingIndicatorState.BackgroundBuildProgressBar
-        assertTrue(ciBar.liveStepLabel.contains("Working in background"))
-        assertTrue(ciBar.liveStepLabel.contains("Build Signed Debug APK"))
-        assertEquals(0.6f, ciBar.progressFraction!!, 0.001f)
-        assertTrue(ciBar.opensBuildStatus)
-
-        // Transition back to Idle on finish/stop clears everything immediately
         assertEquals(
             com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
             logic.resolve(
+                sessionMode = taskMode,
                 isStreaming = false,
                 hasTextContent = true,
                 isBackgroundBuildActive = false,
@@ -4232,16 +4195,109 @@ class CodeGramUnitTest {
             )
         )
 
-        // Old blinking vertical rectangle cursor permanently deleted
+        // Chat Mode -> Option 1: LiquidShimmerIndicator (preparing / thinking / image / responding)
+        val chatThinking = logic.resolve(
+            sessionMode = chatMode,
+            isStreaming = true,
+            hasTextContent = false,
+            isBackgroundBuildActive = false,
+            activeCiLabel = "",
+            activeToolLabel = ""
+        ) as com.codegram.android.ui.chat.StreamingIndicatorState.LiquidShimmerIndicator
+        assertEquals("Thinking\u2026", chatThinking.label)
+
+        val chatImage = logic.resolve(
+            sessionMode = chatMode,
+            isStreaming = true,
+            hasTextContent = false,
+            isBackgroundBuildActive = false,
+            activeCiLabel = "",
+            activeToolLabel = "",
+            imageStatusLabel = "Preparing request\u2026"
+        ) as com.codegram.android.ui.chat.StreamingIndicatorState.LiquidShimmerIndicator
+        assertEquals("Preparing request\u2026", chatImage.label)
+
+        val chatResponding = logic.resolve(
+            sessionMode = chatMode,
+            isStreaming = true,
+            hasTextContent = true,
+            isBackgroundBuildActive = false,
+            activeCiLabel = "",
+            activeToolLabel = ""
+        ) as com.codegram.android.ui.chat.StreamingIndicatorState.LiquidShimmerIndicator
+        assertEquals("Writing response\u2026", chatResponding.label)
+
+        // Task background build never hijacks Chat mode once chat streaming stops
+        assertEquals(
+            com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
+            logic.resolve(
+                sessionMode = chatMode,
+                isStreaming = false,
+                hasTextContent = true,
+                isBackgroundBuildActive = true,
+                activeCiLabel = "Build Signed Debug APK",
+                activeToolLabel = ""
+            )
+        )
+
+        // Task Mode -> Option 5: DotMatrixWaveIndicator (monospace uppercase live stage)
+        val taskPrep = logic.resolve(
+            sessionMode = taskMode,
+            isStreaming = true,
+            hasTextContent = false,
+            isBackgroundBuildActive = false,
+            activeCiLabel = "",
+            activeToolLabel = ""
+        ) as com.codegram.android.ui.chat.StreamingIndicatorState.DotMatrixWaveIndicator
+        assertEquals("PREPARING WORKSPACE...", taskPrep.stageLabel)
+        assertFalse(taskPrep.opensBuildStatus)
+
+        val taskCi = logic.resolve(
+            sessionMode = taskMode,
+            isStreaming = false,
+            hasTextContent = true,
+            isBackgroundBuildActive = true,
+            activeCiLabel = "Working in background \u00b7 Building APK (Run #1)",
+            activeToolLabel = "",
+            completedSteps = 3,
+            totalSteps = 5
+        ) as com.codegram.android.ui.chat.StreamingIndicatorState.DotMatrixWaveIndicator
+        assertEquals("BUILDING APK (RUN #1) (3/5)...", taskCi.stageLabel)
+        assertFalse(taskCi.stageLabel.contains("WORKING IN BACKGROUND"))
+        assertEquals(0.6f, taskCi.progressFraction!!, 0.001f)
+        assertTrue(taskCi.opensBuildStatus)
+
+        // Suppresses duplicate indicator when real live thought card is actively streaming
+        assertEquals(
+            com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
+            logic.resolve(
+                sessionMode = chatMode,
+                isStreaming = true,
+                hasTextContent = false,
+                isBackgroundBuildActive = false,
+                activeCiLabel = "",
+                activeToolLabel = "",
+                suppressForLiveThought = true
+            )
+        )
+
+        // Old blinking vertical rectangle cursor & boxy Working-in-background card permanently deleted
         val mdSrc = resolveSource("com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
         assertFalse(mdSrc.contains("streamCursor"))
         assertFalse(mdSrc.contains("cursorAlpha"))
         assertFalse(mdSrc.contains("width = 8.dp, height = 16.dp"))
-        assertTrue(mdSrc.contains("fun StreamingGlowPulseDot("))
-        assertTrue(mdSrc.contains("fun LiveBackgroundProgressStrip("))
+        assertFalse(mdSrc.contains("fun LiveBackgroundProgressStrip("))
+        assertTrue(mdSrc.contains("fun LiquidShimmerIndicatorRow("))
+        assertTrue(mdSrc.contains("fun DotMatrixWaveIndicatorRow("))
+        assertTrue(mdSrc.contains("Brush.linearGradient("))
+        assertTrue(mdSrc.contains("2100"))
 
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("StreamingIndicatorLogic.resolve("))
+        assertTrue(chatSrc.contains("LiquidShimmerIndicatorRow("))
+        assertTrue(chatSrc.contains("DotMatrixWaveIndicatorRow("))
+        assertFalse(chatSrc.contains("LiveImageStatusLine(statusText ="))
+        assertFalse(chatSrc.contains("ThinkingPill()"))
         assertTrue(chatSrc.contains("fadeOut(tween(180)) + shrinkVertically()"))
     }
 
