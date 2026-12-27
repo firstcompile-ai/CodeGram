@@ -905,6 +905,12 @@ class CodeGramApp : Application() {
                     is AgentEvent.PlanUpdate -> {
                         _activePlanItems.value = event.items
                     }
+                    is AgentEvent.FileExplore,
+                    is AgentEvent.CommandStart,
+                    is AgentEvent.CommandOutput,
+                    is AgentEvent.CommandDone,
+                    is AgentEvent.FileEdit,
+                    is AgentEvent.RunStatus -> Unit
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
                     is AgentEvent.SessionId -> {
                         appScope.launch {
