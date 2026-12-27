@@ -1833,9 +1833,13 @@ class CodeGramApp : Application() {
                                             list.map { msg ->
                                                 if (msg.id == updatedRaw.id) {
                                                     val mergedSteps = (msg.toolSteps + pdfStepLines).distinctBy { it.id }
+                                                    val cleanedDeliverables = CanvasArtifactLogic.filterOutDuplicateInlineImages(
+                                                        persistedArtifacts,
+                                                        msg.attachments
+                                                    )
                                                     val updated = msg.copy(
                                                         toolSteps = mergedSteps,
-                                                        deliverables = persistedArtifacts
+                                                        deliverables = cleanedDeliverables
                                                     )
                                                     runCatching { database.upsertMessage(updated) }
                                                     updated

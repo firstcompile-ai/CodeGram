@@ -2634,8 +2634,9 @@ private fun AssistantTurnBlock(
     }
     // Real persisted deliverables ONLY (persisted from real successful tool calls / workspace diff).
     // Never regex-extract card candidates from assistant prose or tool text.
-    val canvasArtifacts = remember(message.deliverables) {
-        CanvasArtifactLogic.deduplicateArtifacts(message.deliverables)
+    // Suppress duplicate IMG deliverable cards when the inline generated image preview already renders.
+    val canvasArtifacts = remember(message.deliverables, generatedImages) {
+        CanvasArtifactLogic.filterOutDuplicateInlineImages(message.deliverables, generatedImages)
     }
     val primaryDeliverableCardState = remember(
         sessionMode,
