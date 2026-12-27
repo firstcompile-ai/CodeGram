@@ -5258,23 +5258,34 @@ class CodeGramUnitTest {
         assertEquals("Quick questions first:\n\nLet me know!", cleanedFenced)
         assertFalse(cleanedFenced.contains("allow_custom"))
 
-        // 3. Raw unfenced JSON object with interview schema keys
+        // 3. Raw unfenced JSON is NOT matched: only codegram-interview/codegram_interview fences match
         val rawUnfenced = """
             Before generating:
             {"project_type":"master_prompt","title":"Notes App","questions":[{"id":"q1","text":"Theme?","allow_custom":true}]}
         """.trimIndent()
         val (fallbackSpec, cleanedRaw) = san.extractInterviewSpecFallback(rawUnfenced)
-        assertNotNull(fallbackSpec)
-        assertEquals("master_prompt", fallbackSpec!!.projectType)
-        assertEquals("Before generating:", cleanedRaw)
-        assertFalse(cleanedRaw.contains("questions"))
+        assertNull(fallbackSpec)
+        assertEquals(rawUnfenced, cleanedRaw)
+        assertFalse(san.containsAnyInterviewSchema(rawUnfenced))
+        assertFalse(san.containsInProgressInterviewBlock(rawUnfenced))
 
-        // 4. Partial raw streaming JSON without fence
+        // 4. Partial raw streaming JSON without fence stays untouched
         val partialRaw = """{"project_type":"pdf","questions":[{"id":"q1","text":"Style?","allow_custom":true"""
-        assertTrue(san.containsInProgressInterviewBlock(partialRaw))
-        assertEquals("", san.sanitizeForDisplay(partialRaw))
+        assertFalse(san.containsInProgressInterviewBlock(partialRaw))
+        assertEquals(partialRaw, san.sanitizeForDisplay(partialRaw))
 
-        // 5. Normal kotlin, python, and unrelated json code blocks remain 100% untouched
+        // 4b. Case-insensitive codegram fences incl. mid-stream before closing fence
+        val upperPartial = "Working...\n```CODEGRAM_INTERVIEW\n{\"project_type\":\"pdf\",\"questions\":[{\"text\":\"Theme?\""
+        assertTrue(san.containsInProgressInterviewBlock(upperPartial))
+        assertEquals("Working...", san.sanitizeForDisplay(upperPartial))
+        val upperComplete = "Intro\n```CodeGram-Interview\n{\"project_type\":\"pdf\",\"title\":\"X\",\"questions\":[{\"id\":\"q1\",\"text\":\"Theme?\",\"options\":[\"Dark\"]}]}\n```\nDone"
+        val (upperSpec, upperCleaned) = san.extractInterviewSpecFallback(upperComplete)
+        assertNotNull(upperSpec)
+        assertEquals("Theme?", upperSpec!!.questions[0].text)
+        assertEquals("Intro\n\nDone", upperCleaned)
+        assertFalse(san.containsUnparsedInterviewBlock(upperComplete))
+
+        // 5. Normal kotlin, python, and JSON blocks (even with questions schema keys) remain 100% untouched
         val normalCode = """
             ```kotlin
             fun hello() = "world"
@@ -5283,17 +5294,36 @@ class CodeGramUnitTest {
             print({"status": "ok"})
             ```
             ```json
-            {"name": "CodeGram", "version": "1.0", "private": true}
+            {"name": "CodeGram", "version": "1.0", "private": true, "questions": [{"text": "Q?", "options": ["A"]}]}
             ```
+            {"project_type":"pdf","questions":[{"id":"q1","text":"Theme?","allow_custom":true}]}
         """.trimIndent()
         assertFalse(san.containsInProgressInterviewBlock(normalCode))
         assertFalse(san.containsAnyInterviewSchema(normalCode))
         assertEquals(normalCode, san.sanitizeForDisplay(normalCode))
+        val (normalSpec, _) = san.extractInterviewSpecFallback(normalCode)
+        assertNull(normalSpec)
 
-        // ChatScreen uses InterviewBlockSanitizer and shows Preparing questions...
+        // 6. Invalid codegram-interview JSON is sanitized (hidden) and flagged for inline Retry error
+        val invalidBlock = "Intro\n```codegram-interview\n{ \"questions\": [ ] }\n```"
+        assertTrue(san.containsUnparsedInterviewBlock(invalidBlock))
+        assertEquals("Intro", san.sanitizeForDisplay(invalidBlock))
+
+        // ChatScreen uses InterviewBlockSanitizer (always sanitized, never raw JSON), shows Preparing questions...
+        // and inline Retry error card wired to retryInvalidInterview.
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("InterviewBlockSanitizer.sanitizeForDisplay"))
         assertTrue(chatSrc.contains("PREPARING_QUESTIONS_LABEL"))
+        assertFalse(chatSrc.contains("if (hasUnparsedInterview) {\n            strippedImages"))
+        assertTrue(chatSrc.contains("onRetryInterviewFallback"))
+        val interviewUiSrc = resolveSource("com/codegram/android/ui/chat/InterviewAndDeliverableUi.kt").readText()
+        assertTrue(interviewUiSrc.contains("text = \"Retry\""))
+        assertTrue(interviewUiSrc.contains("Questions could not be loaded"))
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("fun retryInvalidInterview("))
+        assertTrue(appSrc.contains("Interview JSON Retry"))
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertTrue(vmSrc.contains("fun retryInvalidInterview("))
     }
 
     @Test

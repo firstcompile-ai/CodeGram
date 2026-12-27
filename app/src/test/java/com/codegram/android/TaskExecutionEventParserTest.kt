@@ -15,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class TaskExecutionEventParserTest {
 
@@ -168,5 +169,41 @@ class TaskExecutionEventParserTest {
         assertEquals(PlanStepStatus.COMPLETED, failed.planSteps[0].status)
         assertEquals(PlanStepStatus.FAILED, failed.planSteps[1].status)
         assertEquals(PlanStepStatus.PENDING, failed.planSteps[2].status)
+    }
+
+    @Test
+    fun liveThoughtAndToolStepNeverFreezeOnFirstLine() {
+        var state = TaskExecutionTreeState(chatId = "c-live", messageId = "m-live", startedAtMs = 100L)
+        state = TaskExecutionTreeReducer.applyThoughtDelta(state, "**Inspecting**\nStep one", "Inspecting", 500L)
+        assertEquals("Step one", state.thought.latestLinePreview)
+        assertEquals("Step one", state.livePreviewText)
+        state = TaskExecutionTreeReducer.applyThoughtDelta(state, "\nStep two: reading manifest", "Inspecting", 900L)
+        assertEquals("Step two: reading manifest", state.thought.latestLinePreview)
+        assertEquals("Step two: reading manifest", state.livePreviewText)
+        state = TaskExecutionTreeReducer.upsertCommandStart(state, "cmd1", "./gradlew testDebugUnitTest", "/repo")
+        assertEquals("./gradlew testDebugUnitTest", state.livePreviewText)
+        assertEquals("Step two: reading manifest", state.thought.latestLinePreview)
+        state = TaskExecutionTreeReducer.finishCommand(state, "cmd1", "./gradlew testDebugUnitTest", 0, 1200L, "/repo")
+        assertEquals("Step two: reading manifest", state.livePreviewText)
+        state = TaskExecutionTreeReducer.applyPlan(
+            state,
+            listOf(
+                com.codegram.android.data.TaskChecklistItem("p1", "Build APK", done = false, active = true),
+                com.codegram.android.data.TaskChecklistItem("p2", "Verify", done = false)
+            )
+        )
+        assertEquals("Build APK", state.livePreviewText)
+
+        val hudSrc = resolveSource("com/codegram/android/ui/components/TaskExecutionTreeHud.kt").readText()
+        assertTrue(hudSrc.contains("state.thought.latestLinePreview"))
+        assertTrue(hudSrc.contains("state.livePreviewText"))
+    }
+
+    private fun resolveSource(relJavaPath: String): File {
+        val fromApp = File("src/main/java/$relJavaPath")
+        if (fromApp.exists()) return fromApp
+        val fromRoot = File("app/src/main/java/$relJavaPath")
+        assertTrue("Expected source file not found: $relJavaPath", fromRoot.exists())
+        return fromRoot
     }
 }

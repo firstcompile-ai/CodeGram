@@ -2725,6 +2725,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(turnActivitySteps = steps) }
     }
 
+    /** Retries a turn whose assistant reply contained invalid codegram-interview JSON. */
+    fun retryInvalidInterview(userPrompt: String) {
+        app.retryInvalidInterview(userPrompt)
+    }
+
     fun stepBackInterview(selectedOptions: List<String>, customText: String) {
         app.stepBackInterview(selectedOptions, customText)
     }

@@ -265,6 +265,7 @@ fun ChatScreen(
     hasPendingInterviewConfirmation: Boolean = false,
     onConfirmPendingInterview: () -> Unit = {},
     onOpenInterviewFallback: (String, String) -> Unit = { _, _ -> },
+    onRetryInterviewFallback: (String) -> Unit = {},
     onSkipInterviewFallback: (String) -> Unit = {},
     onOpenFilesSheet: () -> Unit = {},
     onOpenSubagentsSheet: () -> Unit = {},
@@ -806,6 +807,7 @@ fun ChatScreen(
                                             allowApkCard = msg.id in apkCardOwners,
                                             allowCiChip = msg.id in ciChipOwners,
                                             onOpenInterviewFallback = { rawContent -> onOpenInterviewFallback(rawContent, userPrompt) },
+                                            onRetryInterviewFallback = { onRetryInterviewFallback(userPrompt) },
                                             onSkipInterviewFallback = { onSkipInterviewFallback(userPrompt) },
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
@@ -2539,6 +2541,7 @@ private fun AssistantTurnBlock(
     allowApkCard: Boolean = true,
     allowCiChip: Boolean = true,
     onOpenInterviewFallback: (String) -> Unit = {},
+    onRetryInterviewFallback: () -> Unit = {},
     onSkipInterviewFallback: () -> Unit = {},
     onLongPress: () -> Unit
 ) {
@@ -2560,13 +2563,10 @@ private fun AssistantTurnBlock(
     val hasUnparsedInterview = remember(message.content, isStreaming) {
         !isStreaming && com.codegram.android.data.InterviewBlockSanitizer.containsUnparsedInterviewBlock(message.content)
     }
-    val sanitizedContentForExtraction = remember(message.content, hasUnparsedInterview) {
+    // Raw codegram-interview JSON must NEVER be rendered in a chat bubble, even when invalid.
+    val sanitizedContentForExtraction = remember(message.content) {
         val strippedImages = GeneratedImageExtractor.stripImageLinks(message.content)
-        if (hasUnparsedInterview) {
-            strippedImages
-        } else {
-            com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
-        }
+        com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
     }
     val cleanDisplayContent = remember(sanitizedContentForExtraction, sessionMode) {
         LinkSanitizer.stripBrokenFileLinks(
@@ -2800,7 +2800,7 @@ private fun AssistantTurnBlock(
 
         if (hasUnparsedInterview) {
             InterviewFallbackActionCard(
-                onOpenQuestions = { onOpenInterviewFallback(message.content) },
+                onRetry = onRetryInterviewFallback,
                 onSkipAndBuild = onSkipInterviewFallback
             )
         }

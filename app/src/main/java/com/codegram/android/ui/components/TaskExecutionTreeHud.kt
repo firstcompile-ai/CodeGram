@@ -147,7 +147,6 @@ fun TaskExecutionTreeHud(
             }
             val headerText = when {
                 state.status == TaskRunStatus.FAILED && state.errorMessage.isNotBlank() -> state.errorMessage
-                state.status == TaskRunStatus.RUNNING && state.thought.firstLinePreview.isNotBlank() -> state.thought.firstLinePreview
                 state.status == TaskRunStatus.RUNNING -> state.livePreviewText.ifBlank {
                     if (state.totalSteps > 0) "${state.completedSteps}/${state.totalSteps} steps" else ""
                 }
@@ -190,7 +189,11 @@ fun TaskExecutionTreeHud(
                 if (hasThought) {
                     ThoughtHudRow(
                         thoughtText = state.thought.text,
-                        preview = state.thought.firstLinePreview,
+                        preview = if (state.status == TaskRunStatus.RUNNING) {
+                            state.livePreviewText.ifBlank { state.thought.latestLinePreview }
+                        } else {
+                            state.thought.latestLinePreview.ifBlank { state.thought.firstLinePreview }
+                        },
                         durationMs = state.thought.durationMs,
                         isRunning = state.status == TaskRunStatus.RUNNING && groups.isEmpty(),
                         expanded = thoughtExpanded,

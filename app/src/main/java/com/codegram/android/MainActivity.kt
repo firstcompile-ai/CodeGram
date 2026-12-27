@@ -1013,6 +1013,9 @@ class MainActivity : FragmentActivity() {
                                 onOpenInterviewFallback = { rawContent, userPrompt ->
                                     viewModel.openInterviewFallback(rawContent, userPrompt)
                                 },
+                                onRetryInterviewFallback = { userPrompt ->
+                                    viewModel.retryInvalidInterview(userPrompt)
+                                },
                                 onSkipInterviewFallback = { userPrompt ->
                                     viewModel.skipUnparsedInterviewAndBuildNow(userPrompt)
                                 },

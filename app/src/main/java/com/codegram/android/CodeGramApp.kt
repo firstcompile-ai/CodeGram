@@ -531,6 +531,49 @@ class CodeGramApp : Application() {
         )
     }
 
+    /**
+     * Retry button for invalid `codegram-interview` JSON: hides/removes the broken interview
+     * payload and asks agy to regenerate ONLY a valid fenced interview block.
+     */
+    fun retryInvalidInterview(userPrompt: String) {
+        val orig = userPrompt.trim().ifBlank { "the user's request" }
+        // Clear the previous invalid interview message (its raw JSON is never shown in chat).
+        val invalidMsg = _activeMessages.value.lastOrNull { msg ->
+            msg.role == "assistant" && InterviewBlockSanitizer.containsUnparsedInterviewBlock(msg.content)
+        }
+        if (invalidMsg != null) {
+            val cleaned = InterviewBlockSanitizer.sanitizeForDisplay(invalidMsg.content)
+            val handle = sessionManager.getHandle(invalidMsg.conversationId)
+            if (cleaned.isBlank()) {
+                _activeMessages.update { list -> list.filterNot { it.id == invalidMsg.id } }
+                handle?.messages?.update { list -> list.filterNot { it.id == invalidMsg.id } }
+                appScope.launch { runCatching { database.deleteMessage(invalidMsg.id) } }
+            } else if (cleaned != invalidMsg.content) {
+                val updated = invalidMsg.copy(content = cleaned)
+                _activeMessages.update { list -> list.map { if (it.id == invalidMsg.id) updated else it } }
+                handle?.messages?.update { list -> list.map { if (it.id == invalidMsg.id) updated else it } }
+                appScope.launch { runCatching { database.upsertMessage(updated) } }
+            }
+        }
+        val retryInstruction = buildString {
+            appendLine("[Interview JSON Retry]")
+            appendLine("Your previous reply contained an invalid codegram-interview JSON block.")
+            appendLine("Emit ONLY one valid fenced ```codegram-interview JSON block (no other fences, no commentary) for this request:")
+            appendLine(orig)
+            appendLine()
+            appendLine("Schema: {\"project_type\":\"android_app|website|master_prompt|pdf|document\",\"title\":\"...\",\"language\":\"en|hi|hinglish\",\"questions\":[{\"id\":\"q1\",\"text\":\"...\",\"options\":[\"...\"],\"multi_select\":false,\"allow_custom\":true}]}")
+            appendLine("Use 3 to 6 sharp non-duplicate questions with valid JSON (no trailing commas, proper quotes).")
+        }.trim()
+        sendCodingPrompt(
+            rawPrompt = orig,
+            attachments = emptyList(),
+            agentId = currentCodingAgentId,
+            hiddenBackendPrompt = retryInstruction,
+            bypassInterviewGate = false,
+            skipUserMessageInsert = true
+        )
+    }
+
     /** Immediately bypasses an unparseable/stuck interview and kicks off coding/building. */
     fun skipUnparsedInterviewAndBuildNow(userPrompt: String) {
         if (!interviewDispatchGuard.tryAcquire()) return
@@ -1394,15 +1437,20 @@ class CodeGramApp : Application() {
             val rawLoaded = database.listMessages(chatId)
             val repaired = rawLoaded.mapNotNull { msg ->
                 if (msg.role == "assistant") {
-                    val sanitized = InterviewBlockSanitizer.sanitizeForDisplay(msg.content)
-                    val updated = if (sanitized != msg.content) msg.copy(content = sanitized) else msg
-                    if (sanitized != msg.content && updated.content.isBlank() &&
-                        updated.attachments.isEmpty() && updated.diffs.isEmpty() &&
-                        updated.buildMilestones.isEmpty()
-                    ) {
-                        null
+                    // Invalid interview JSON stays hidden from UI and keeps its inline Retry error card.
+                    if (InterviewBlockSanitizer.containsUnparsedInterviewBlock(msg.content)) {
+                        repairAssistantImageRefs(msg)
                     } else {
-                        repairAssistantImageRefs(updated)
+                        val sanitized = InterviewBlockSanitizer.sanitizeForDisplay(msg.content)
+                        val updated = if (sanitized != msg.content) msg.copy(content = sanitized) else msg
+                        if (sanitized != msg.content && updated.content.isBlank() &&
+                            updated.attachments.isEmpty() && updated.diffs.isEmpty() &&
+                            updated.buildMilestones.isEmpty()
+                        ) {
+                            null
+                        } else {
+                            repairAssistantImageRefs(updated)
+                        }
                     }
                 } else {
                     msg
