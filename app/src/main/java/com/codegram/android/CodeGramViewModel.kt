@@ -678,6 +678,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(detectedBuiltApks = apks) }
             }
         }
+        viewModelScope.launch {
+            app.conversationsUpdatedTick.collect { tick ->
+                if (tick > 0L) {
+                    val convs = withContext(Dispatchers.IO) {
+                        db.listConversations(_uiState.value.searchQuery)
+                    }
+                    _uiState.update { it.copy(conversations = convs) }
+                }
+            }
+        }
     }
 
     private fun runSafeStartup() {

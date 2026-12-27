@@ -250,6 +250,9 @@ class CodeGramApp : Application() {
                         // Non-heuristic Chat output contract: exact requested deliverable only, never fake/substitute files.
                         promptForCli = "${ChatModeClutterFilter.buildChatModeDeliverableDirective()}\n\n$promptForCli"
                     }
+                    if (request.isTurn1) {
+                        promptForCli = "${CodingAgentSystemPromptEngine.buildTurn1TitleDirective()}\n\n$promptForCli"
+                    }
                     if (settings.brainEnabled) {
                         val brainCtx = runCatching {
                             SmartBrainContextBuilder.buildContextEnvelope(
@@ -281,6 +284,7 @@ class CodeGramApp : Application() {
                         sessionMode = request.sessionMode,
                         bypassInterviewGate = request.bypassInterviewGate,
                         allowInterviewAutoRetry = request.bypassInterviewGate,
+                        isTurn1 = request.isTurn1,
                         onEvent = onEvent
                     )
                 }
@@ -362,6 +366,9 @@ class CodeGramApp : Application() {
 
     private val _activeCiStatus = MutableStateFlow("")
     val activeCiStatus: StateFlow<String> = _activeCiStatus.asStateFlow()
+
+    private val _conversationsUpdatedTick = MutableStateFlow(0L)
+    val conversationsUpdatedTick: StateFlow<Long> = _conversationsUpdatedTick.asStateFlow()
 
     data class DetectedRepoSignal(
         val chatId: String,
@@ -1473,10 +1480,24 @@ class CodeGramApp : Application() {
         sessionMode: SessionMode = SessionMode.CHAT,
         bypassInterviewGate: Boolean = false,
         allowInterviewAutoRetry: Boolean = false,
+        isTurn1: Boolean = false,
         onEvent: suspend (AgentEvent) -> Unit
     ) {
         val bridge = StdioAgentBridge(prootLauncher)
         perChatBridges[handle.chatId] = bridge
+        val smartTitleApplied = java.util.concurrent.atomic.AtomicBoolean(false)
+        val titleMarkerFilter = com.codegram.android.data.StreamingTitleMarkerFilter { extractedTitle ->
+            if (isTurn1 && smartTitleApplied.compareAndSet(false, true)) {
+                appScope.launch(Dispatchers.IO) {
+                    val updated = runCatching {
+                        database.updateAutoTitleIfNotUserRenamed(handle.chatId, extractedTitle)
+                    }.getOrDefault(false)
+                    if (updated) {
+                        _conversationsUpdatedTick.value += 1L
+                    }
+                }
+            }
+        }
         // Real deliverable detection: snapshot the project workspace before the turn and diff on success.
         val hostWorkspaceDir = DeliverableDetectionLogic.resolveHostWorkspaceDir(
             guestWorkspace = workspace,
@@ -1510,14 +1531,16 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.Token -> {
-                        val delSlug = com.codegram.android.data.DeleteRepoConfirmationValidator.extractDeleteRequestSlug(event.text)
+                        val filteredChunk = titleMarkerFilter.feed(event.text)
+                        if (filteredChunk.isEmpty()) return@collect
+                        val delSlug = com.codegram.android.data.DeleteRepoConfirmationValidator.extractDeleteRequestSlug(filteredChunk)
                         if (delSlug != null) {
                             _pendingDeleteRepoSlug.value = delSlug
                         }
                         val scrubbed = if (delSlug != null) {
-                            com.codegram.android.data.DeleteRepoConfirmationValidator.stripDeleteRequestTags(event.text)
+                            com.codegram.android.data.DeleteRepoConfirmationValidator.stripDeleteRequestTags(filteredChunk)
                         } else {
-                            event.text
+                            filteredChunk
                         }
                         if (scrubbed.isNotEmpty()) {
                             handleLiveRepoAndPushDetection(handle, sessionMode, scrubbed, workspace)
@@ -1533,6 +1556,10 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.Done -> {
+                        val flushedTitleTail = titleMarkerFilter.finish()
+                        if (flushedTitleTail.isNotEmpty()) {
+                            onEvent(AgentEvent.Token(flushedTitleTail))
+                        }
                         var triggerBypassRetry = false
                         handle.currentAssistantMsgId?.let { id ->
                             val raw = handle.messages.value.firstOrNull { it.id == id }
@@ -1781,6 +1808,10 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.TurnDone -> {
+                        val flushedTail = titleMarkerFilter.finish()
+                        if (flushedTail.isNotEmpty()) {
+                            onEvent(AgentEvent.Token(flushedTail))
+                        }
                         // Immediately forward turn_done so Stop resets to Send arrow (<50ms).
                         onEvent(event)
                         if (sessionMode == SessionMode.TASK) {
@@ -2170,6 +2201,7 @@ class CodeGramApp : Application() {
             val activeBranch = binding.branch
             val workspace = binding.workspacePath
             val isExistingLockedProject = binding.isExistingLockedProject
+            val isTurn1 = existing == null && existingMessagesSnap.none { it.role == "user" }
             val convTitle = existing?.title ?: (trimmed.ifBlank { pastedBlocks.firstOrNull()?.previewSnippet(1)?.take(42) ?: attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42)
             if (existing == null) {
                 database.upsertConversation(
@@ -2253,6 +2285,7 @@ class CodeGramApp : Application() {
                 approvalPolicy = turnApprovalPolicy,
                 createdAt = now,
                 isExistingLockedProject = isExistingLockedProject,
+                isTurn1 = isTurn1 && existing?.titleUserRenamed != true,
                 onUserMessagePersisted = onUserMessagePersisted
             )
             if (bypassInterviewGate) {

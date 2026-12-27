@@ -62,6 +62,7 @@ data class SessionTurnRequest(
     val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     val createdAt: Long = System.currentTimeMillis(),
     val isExistingLockedProject: Boolean = false,
+    val isTurn1: Boolean = false,
     val onUserMessagePersisted: (() -> Unit)? = null
 )
 

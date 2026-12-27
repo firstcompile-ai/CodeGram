@@ -2564,8 +2564,9 @@ private fun AssistantTurnBlock(
         !isStreaming && com.codegram.android.data.InterviewBlockSanitizer.containsUnparsedInterviewBlock(message.content)
     }
     // Raw codegram-interview JSON must NEVER be rendered in a chat bubble, even when invalid.
-    val sanitizedContentForExtraction = remember(message.content) {
-        val strippedImages = GeneratedImageExtractor.stripImageLinks(message.content)
+    val sanitizedContentForExtraction = remember(message.content, isStreaming) {
+        val strippedTitle = com.codegram.android.data.ChatTitleMarkerLogic.stripTitleMarkers(message.content, isStreaming = isStreaming)
+        val strippedImages = GeneratedImageExtractor.stripImageLinks(strippedTitle)
         com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
     }
     val cleanDisplayContent = remember(sanitizedContentForExtraction, sessionMode) {

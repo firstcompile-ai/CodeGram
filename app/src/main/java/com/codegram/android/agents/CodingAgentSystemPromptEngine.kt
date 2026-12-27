@@ -38,6 +38,15 @@ object CodingAgentSystemPromptEngine {
         }.trim()
     }
 
+    fun buildTurn1TitleDirective(): String {
+        return buildString {
+            appendLine("[Turn 1 Smart Title]")
+            appendLine("- On this first turn ONLY, emit ONE hidden marker at the very beginning of your reply: `<!--codegram-title: Short Title Here-->`")
+            appendLine("- Rules: 3 to 5 words, <= 48 characters, match the user's prompt language (Hinglish or English), zero emojis, zero quotes.")
+            appendLine("- Immediately continue with your normal helpful response right after the marker.")
+        }.trim()
+    }
+
     fun buildSystemPrompt(
         agentId: AgentId,
         workspacePath: String,
