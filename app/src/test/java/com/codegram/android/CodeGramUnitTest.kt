@@ -607,7 +607,7 @@ class CodeGramUnitTest {
         assertTrue(ghSrc.contains("fun createRepo("))
         assertTrue(ghSrc.contains("https://api.github.com/user/repos"))
         val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
-        assertTrue(vmSrc.contains("Authorize GitHub before creating a repository."))
+        assertTrue(vmSrc.contains("executeGitHubWithRecovery"))
 
         // #12 Real MCP stdio & streamable-http serialization + delete
         val stdioEntry = com.codegram.android.data.McpServerEntry(
