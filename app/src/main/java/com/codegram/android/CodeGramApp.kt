@@ -30,6 +30,7 @@ import com.codegram.android.runtime.NativeHtmlToPdfConverter
 import com.codegram.android.data.SmartBrainContextBuilder
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
+import com.codegram.android.data.GitHubRestClient
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.InterviewBlockSanitizer
 import com.codegram.android.data.InterviewDispatchGuard
@@ -437,7 +438,7 @@ class CodeGramApp : Application() {
 
     private fun dispatchInterviewKickoff(state: InterviewWizardState) {
         val payload = interviewDispatchGuard.buildPayload(state, _activeSessionMode.value)
-        val combinedMeta = "${state.originalPrompt} ${state.spec.projectType} ${state.answers.values.joinToString(" ")}".lowercase()
+        val combinedMeta = "${state.originalPrompt} ${state.spec.projectType} ${state.answers.joinToString(" ") { it.formatValue() }}".lowercase()
         val isNewAppIntent = listOf("android", "app", "apk", "mobile app", "web app", "react", "flutter", "kotlin", "next.js", "new app", "banana hai")
             .any { combinedMeta.contains(it) } &&
             !combinedMeta.contains("pdf") &&
@@ -446,12 +447,12 @@ class CodeGramApp : Application() {
         val noProjectAttached = settings.githubRepoSlug.isBlank()
 
         if (isNewAppIntent && noProjectAttached) {
-            val rawName = state.answers.entries.firstOrNull { (k, _) ->
-                val kl = k.lowercase()
+            val rawName = state.answers.firstOrNull { ans ->
+                val kl = "${ans.questionId} ${ans.questionText}".lowercase()
                 kl.contains("name") || kl.contains("repo") || kl.contains("slug") || kl.contains("title")
-            }?.value?.firstOrNull().orEmpty().ifBlank { state.originalPrompt.take(36) }
+            }?.formatValue().orEmpty().ifBlank { state.originalPrompt.take(36) }
             val slug = com.codegram.android.data.TaskRepoLockPolicy.sanitizeAppSlug(rawName)
-            val wantsPrivate = state.answers.values.flatten().any { it.contains("private", ignoreCase = true) }
+            val wantsPrivate = state.answers.any { it.formatValue().contains("private", ignoreCase = true) }
             val token = settings.githubToken
 
             appScope.launch {
@@ -461,7 +462,7 @@ class CodeGramApp : Application() {
                 settings.lastActiveMode = SessionMode.TASK
 
                 if (token.isNotBlank()) {
-                    val created = GitHubRestClient().createRepo(
+                    val created = GitHubRestClient.createRepo(
                         token = token,
                         name = slug,
                         description = "Built with CodeGram",

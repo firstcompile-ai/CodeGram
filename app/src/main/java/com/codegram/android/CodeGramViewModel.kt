@@ -2110,7 +2110,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
         _uiState.update { it.copy(isDeletingRepo = true, deleteRepoError = "") }
         viewModelScope.launch(Dispatchers.IO) {
-            val res = GitHubRestClient().deleteRepo(token, slug)
+            val res = GitHubRestClient.deleteRepo(token, slug)
             res.onSuccess {
                 val activeConvId = _uiState.value.activeConversationId
                 if (_uiState.value.githubRepoSlug.equals(slug, ignoreCase = true)) {
