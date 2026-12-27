@@ -6,6 +6,7 @@ import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.FileDiff
+import com.codegram.android.data.PastedPromptBlock
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TaskChecklistItem
 import com.codegram.android.data.ThoughtHeadingParser
@@ -33,9 +34,11 @@ data class SessionTurnRequest(
     val promptText: String,
     val visibleUserText: String,
     val attachments: List<ChatAttachment> = emptyList(),
+    val pastedBlocks: List<PastedPromptBlock> = emptyList(),
     val existingMessages: List<ChatMessage> = emptyList(),
     val cliSessionId: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val onUserMessagePersisted: (() -> Unit)? = null
 )
 
 interface SessionPersistence {
@@ -155,7 +158,8 @@ class SessionExecutionManager(
             role = "user",
             content = request.visibleUserText,
             createdAt = request.createdAt,
-            attachments = request.attachments
+            attachments = request.attachments,
+            pastedBlocks = request.pastedBlocks
         )
         val assistantMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
@@ -204,6 +208,7 @@ class SessionExecutionManager(
                 )
                 persistence.upsertMessage(userMsg)
                 persistence.upsertMessage(assistantMsg)
+                request.onUserMessagePersisted?.invoke()
 
                 turnRunner.runTurn(handle, request) { event ->
                     when (event) {

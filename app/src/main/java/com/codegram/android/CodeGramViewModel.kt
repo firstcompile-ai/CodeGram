@@ -133,6 +133,9 @@ data class MainUiState(
     val sessionMode: com.codegram.android.data.SessionMode = com.codegram.android.data.SessionMode.CHAT,
     val actionMenuConversation: Conversation? = null,
     val draftText: String = "",
+    val pastedBlocks: List<com.codegram.android.data.PastedPromptBlock> = emptyList(),
+    val activeDraftKey: String = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT,
+    val draftHydrationVersion: Int = 0,
     val profileDisplayName: String? = null,
     val selectedModelId: String = "",
     val selectedEffort: EffortLevel = EffortLevel.HIGH,
@@ -279,6 +282,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private var deviceCountdownJob: Job? = null
     private var liveQuotaFetchJob: Job? = null
     private var liveBuildPollJob: Job? = null
+    private var draftSaveJob: Job? = null
+    private var isDraftDirty: Boolean = false
     private var pendingDeepLinkTarget: String? = null
     private var hasPendingDeepLink: Boolean = false
     private val verifyMachine = VerifyButtonStateMachine()
@@ -594,7 +599,25 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         if (selectedModel != storedModel && selectedModel.isNotBlank()) {
                             settings.setSelectedModelId(activeAgent, selectedModel)
                         }
-                        val newChatDraft = settings.getDraft("new")
+                        val resumeChatId = settings.lastActiveChatId
+                        val resumeConv = if (!resumeChatId.isNullOrBlank()) {
+                            runCatching { db.getConversation(resumeChatId) }.getOrNull()
+                        } else null
+                        val resumeMode = resumeConv?.sessionMode ?: settings.lastActiveMode
+                        val resumeDraftKey = com.codegram.android.data.ComposerDraftKeys.resolve(resumeConv?.id, resumeMode)
+                        val savedComposerDraft = runCatching { db.getComposerDraft(resumeDraftKey) }.getOrNull()
+                        val newChatDraft = savedComposerDraft?.inputText
+                            ?: settings.getDraft(if (resumeConv != null) resumeConv.id else "new")
+                        val restoredPasted = savedComposerDraft?.pastedBlocks.orEmpty()
+                        val restoredAttachments = savedComposerDraft?.attachments.orEmpty()
+                        val resumeMessages = if (resumeConv != null) {
+                            runCatching { db.listMessages(resumeConv.id) }.getOrDefault(emptyList())
+                        } else emptyList()
+                        if (resumeConv != null) {
+                            app.openConversation(resumeConv)
+                        } else {
+                            app.setActiveSessionMode(resumeMode)
+                        }
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
 
@@ -636,6 +659,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             agentInstalls = app.agentInstalls.value,
                             approvalPolicy = policy,
                             draftText = newChatDraft,
+                            pastedBlocks = restoredPasted,
+                            attachments = restoredAttachments,
+                            activeDraftKey = resumeDraftKey,
+                            draftHydrationVersion = 1,
+                            sessionMode = resumeMode,
                             profileDisplayName = profileName,
                             selectedModelId = selectedModel,
                             selectedEffort = effort,
@@ -644,8 +672,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             approvalRules = rules,
                             workspacePath = workspace,
                             conversations = convs,
-                            activeConversationId = app.activeConversationId.value,
-                            messages = app.activeMessages.value,
+                            activeConversationId = resumeConv?.id ?: app.activeConversationId.value,
+                            messages = if (resumeConv != null && app.activeMessages.value.isEmpty()) resumeMessages else app.activeMessages.value,
                             isGenerating = app.isGenerating.value,
                             pendingApproval = app.pendingApproval.value,
                             terminalTabs = app.terminalTabs.value,
@@ -1753,24 +1781,92 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun snapshotCurrentDraft(st: MainUiState = _uiState.value): com.codegram.android.data.ComposerDraft {
+        return com.codegram.android.data.ComposerDraft(
+            draftKey = st.activeDraftKey,
+            mode = st.sessionMode,
+            inputText = st.draftText,
+            pastedBlocks = st.pastedBlocks,
+            attachments = st.attachments,
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+
+    private fun scheduleDraftAutoSave() {
+        isDraftDirty = true
+        draftSaveJob?.cancel()
+        draftSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(200L)
+            val snap = snapshotCurrentDraft()
+            runCatching { db.saveComposerDraft(snap) }
+            isDraftDirty = false
+        }
+    }
+
+    /** Synchronous lifecycle flush for ON_PAUSE / ON_STOP and screen/tab switches. */
+    fun flushCurrentDraftNow() {
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        val snap = snapshotCurrentDraft()
+        if (isDraftDirty || !snap.isEmpty) {
+            runCatching { db.saveComposerDraft(snap) }
+            isDraftDirty = false
+        }
+    }
+
+    private fun loadDraftIntoUi(draftKey: String, mode: com.codegram.android.data.SessionMode) {
+        val loaded = runCatching { db.getComposerDraft(draftKey) }.getOrNull()
+        val legacyText = if (loaded == null) {
+            settings.getDraft(if (draftKey.startsWith("__home_")) "new" else draftKey)
+        } else ""
+        _uiState.update { st ->
+            st.copy(
+                activeDraftKey = draftKey,
+                sessionMode = mode,
+                draftText = loaded?.inputText ?: legacyText,
+                pastedBlocks = loaded?.pastedBlocks.orEmpty(),
+                attachments = loaded?.attachments.orEmpty(),
+                draftHydrationVersion = st.draftHydrationVersion + 1
+            )
+        }
+        isDraftDirty = false
+    }
+
     fun setSessionMode(mode: com.codegram.android.data.SessionMode) {
-        app.setActiveSessionMode(mode)
-        _uiState.update { it.copy(sessionMode = mode) }
+        val st = _uiState.value
+        val activeConvId = st.activeConversationId
+        if (activeConvId == null && st.sessionMode != mode) {
+            flushCurrentDraftNow()
+            app.setActiveSessionMode(mode)
+            val nextKey = com.codegram.android.data.ComposerDraftKeys.resolve(null, mode)
+            loadDraftIntoUi(nextKey, mode)
+        } else {
+            app.setActiveSessionMode(mode)
+            _uiState.update { it.copy(sessionMode = mode) }
+            scheduleDraftAutoSave()
+        }
     }
 
     fun startNewChat() {
+        flushCurrentDraftNow()
         app.startNewChat()
-        val draft = settings.getDraft("new")
+        val nextKey = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
+        val loaded = runCatching { db.getComposerDraft(nextKey) }.getOrNull()
+        val legacyDraft = if (loaded == null) settings.getDraft("new") else ""
         _uiState.update {
             it.copy(
                 activeConversationId = null,
                 messages = emptyList(),
-                attachments = emptyList(),
-                draftText = draft,
+                attachments = loaded?.attachments.orEmpty(),
+                pastedBlocks = loaded?.pastedBlocks.orEmpty(),
+                draftText = loaded?.inputText ?: legacyDraft,
+                activeDraftKey = nextKey,
+                draftHydrationVersion = it.draftHydrationVersion + 1,
                 sessionMode = com.codegram.android.data.SessionMode.CHAT,
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }
+        isDraftDirty = false
     }
 
     fun openConversationById(chatId: String) {
@@ -1784,20 +1880,28 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openConversation(conv: Conversation) {
+        flushCurrentDraftNow()
         app.openConversation(conv)
-        val draft = settings.getDraft(conv.id)
+        val loaded = runCatching { db.getComposerDraft(conv.id) }.getOrNull()
+        val legacyDraft = if (loaded == null) settings.getDraft(conv.id) else ""
         val modelId = settings.getSelectedModelId(conv.agentId)
         val models = buildModelOptions(settings.getCachedModels(conv.agentId))
         _uiState.update {
             it.copy(
                 activeAgentId = conv.agentId,
-                draftText = draft,
+                activeConversationId = conv.id,
+                activeDraftKey = conv.id,
+                draftText = loaded?.inputText ?: legacyDraft,
+                pastedBlocks = loaded?.pastedBlocks.orEmpty(),
+                attachments = loaded?.attachments.orEmpty(),
+                draftHydrationVersion = it.draftHydrationVersion + 1,
                 selectedModelId = modelId,
                 availableModels = models,
                 sessionMode = conv.sessionMode,
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }
+        isDraftDirty = false
     }
 
     fun attachUri(uri: Uri, displayName: String, isImage: Boolean) {
@@ -1805,6 +1909,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val saved = app.copyAttachmentToWorkspace(uri, displayName, isImage)
             if (saved != null) {
                 _uiState.update { it.copy(attachments = it.attachments + saved) }
+                scheduleDraftAutoSave()
             } else {
                 _uiState.update { it.copy(statusToast = "Could not attach file.") }
             }
@@ -1813,6 +1918,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun removeAttachment(id: String) {
         _uiState.update { it.copy(attachments = it.attachments.filterNot { a -> a.id == id }) }
+        scheduleDraftAutoSave()
+    }
+
+    fun addPastedBlock(block: com.codegram.android.data.PastedPromptBlock) {
+        _uiState.update { it.copy(pastedBlocks = it.pastedBlocks + block) }
+        // Immediately persist pasted card so nothing is lost on abrupt kill
+        flushCurrentDraftNow()
+    }
+
+    fun removePastedBlock(id: String) {
+        _uiState.update { it.copy(pastedBlocks = it.pastedBlocks.filterNot { b -> b.id == id }) }
+        flushCurrentDraftNow()
     }
 
     fun sendPrompt(rawPrompt: String) {
@@ -1823,11 +1940,34 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
-        val key = _uiState.value.activeConversationId ?: "new"
-        settings.saveDraft(key, "")
+        val outgoingKey = _uiState.value.activeDraftKey
+        val legacyKey = _uiState.value.activeConversationId ?: "new"
         val attached = _uiState.value.attachments
-        _uiState.update { it.copy(attachments = emptyList(), draftText = "", currentScreen = AppScreen.MAIN_CHAT) }
-        app.sendCodingPrompt(rawPrompt, attached, _uiState.value.activeAgentId)
+        val pasted = _uiState.value.pastedBlocks
+        if (rawPrompt.isBlank() && attached.isEmpty() && pasted.isEmpty()) return
+
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        isDraftDirty = false
+        settings.saveDraft(legacyKey, "")
+        _uiState.update {
+            it.copy(
+                attachments = emptyList(),
+                pastedBlocks = emptyList(),
+                draftText = "",
+                draftHydrationVersion = it.draftHydrationVersion + 1,
+                currentScreen = AppScreen.MAIN_CHAT
+            )
+        }
+        app.sendCodingPrompt(
+            rawPrompt = rawPrompt,
+            attachments = attached,
+            agentId = _uiState.value.activeAgentId,
+            pastedBlocks = pasted,
+            onUserMessagePersisted = {
+                runCatching { db.deleteComposerDraft(outgoingKey) }
+            }
+        )
     }
 
     fun stopActiveTurn() = app.stopActiveTurn()
@@ -3088,6 +3228,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         val key = _uiState.value.activeConversationId ?: "new"
         settings.saveDraft(key, text)
         _uiState.update { it.copy(draftText = text) }
+        scheduleDraftAutoSave()
     }
 
     fun setConversationFilter(filter: ConversationFilter) {

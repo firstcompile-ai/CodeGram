@@ -42,6 +42,8 @@ import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InterviewParser
+import com.codegram.android.data.PasteDetectionLogic
+import com.codegram.android.data.PastedPromptBlock
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.SessionModeLogic
 import kotlinx.coroutines.launch
@@ -73,9 +75,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -184,6 +190,10 @@ fun ChatScreen(
     activeBranch: String = "Default",
     profileDisplayName: String?,
     draftText: String,
+    pastedBlocks: List<PastedPromptBlock> = emptyList(),
+    draftHydrationVersion: Int = 0,
+    onAddPastedBlock: (PastedPromptBlock) -> Unit = {},
+    onRemovePastedBlock: (String) -> Unit = {},
     selectedModelLabel: String,
     selectedModelId: String,
     selectedEffort: EffortLevel,
@@ -269,6 +279,10 @@ fun ChatScreen(
     var showPermissionsMenu by remember { mutableStateOf(false) }
     var showProjectPillPopup by remember { mutableStateOf(false) }
     var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
+    var previewPastedBlock by remember { mutableStateOf<PastedPromptBlock?>(null) }
+    var composerFieldValue by remember(draftHydrationVersion) {
+        mutableStateOf(TextFieldValue(text = draftText, selection = TextRange(draftText.length)))
+    }
     var overflowExpanded by remember { mutableStateOf(false) }
     var userScrolledUp by remember { mutableStateOf(false) }
     val animatedMessageIds = remember { mutableSetOf<String>() }
@@ -498,7 +512,10 @@ fun ChatScreen(
                                         ModeQuickSuggestionRow(
                                             iconRes = iconRes,
                                             label = label,
-                                            onClick = { onDraftChange(label) }
+                                            onClick = {
+                                                composerFieldValue = TextFieldValue(label, TextRange(label.length))
+                                                onDraftChange(label)
+                                            }
                                         )
                                     }
                                 }
@@ -544,8 +561,10 @@ fun ChatScreen(
                                             UserBubble(
                                                 text = msg.content,
                                                 attachments = msg.attachments,
+                                                pastedBlocks = msg.pastedBlocks,
                                                 onOpenImage = { att -> previewImageAttachment = att },
                                                 onOpenFile = onOpenFilePreview,
+                                                onOpenPastedBlock = { block -> previewPastedBlock = block },
                                                 onLongPress = { onMessageLongPress(msg) }
                                             )
                                         }
@@ -642,17 +661,22 @@ fun ChatScreen(
                     )
                 }
 
-                // Composer Pending Tray (72dp x 72dp real thumbnails decoded on Dispatchers.IO)
-                if (attachments.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                // Unified Horizontal Scrollable Attachment & Pasted-Prompt Card Strip (directly above input bar)
+                if (pastedBlocks.isNotEmpty() || attachments.isNotEmpty()) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        attachments.forEach { att ->
+                        items(pastedBlocks, key = { "paste_${it.id}" }) { block ->
+                            PastedPromptComposerCard(
+                                block = block,
+                                onPreview = { previewPastedBlock = block },
+                                onRemove = { onRemovePastedBlock(block.id) }
+                            )
+                        }
+                        items(attachments, key = { "att_${it.id}" }) { att ->
                             if (att.isImage) {
                                 val thumbBmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
                                     value = withContext(Dispatchers.IO) {
@@ -865,7 +889,7 @@ fun ChatScreen(
                                 .fillMaxWidth()
                                 .padding(end = 6.dp, bottom = 10.dp)
                         ) {
-                            if (draftText.isEmpty()) {
+                            if (composerFieldValue.text.isEmpty()) {
                                 Text(
                                     text = when {
                                         isActiveConversation -> "Steer or ask"
@@ -877,8 +901,21 @@ fun ChatScreen(
                                 )
                             }
                             BasicTextField(
-                                value = draftText,
-                                onValueChange = onDraftChange,
+                                value = composerFieldValue,
+                                onValueChange = { next ->
+                                    val detected = PasteDetectionLogic.detectBulkPaste(composerFieldValue.text, next.text)
+                                    if (detected != null) {
+                                        composerFieldValue = TextFieldValue(
+                                            text = detected.remainingText,
+                                            selection = TextRange(detected.newCursorPosition)
+                                        )
+                                        onAddPastedBlock(detected.extractedBlock)
+                                        onDraftChange(detected.remainingText)
+                                    } else {
+                                        composerFieldValue = next
+                                        onDraftChange(next.text)
+                                    }
+                                },
                                 maxLines = 6,
                                 textStyle = TextStyle(
                                     color = c.textPrimary,
@@ -1054,7 +1091,7 @@ fun ChatScreen(
                             Spacer(modifier = Modifier.width(6.dp))
 
                             // Circular Send -> Stop animated morph button (muted when composer empty)
-                            val canSend = draftText.isNotBlank() || attachments.isNotEmpty()
+                            val canSend = composerFieldValue.text.isNotBlank() || pastedBlocks.isNotEmpty() || attachments.isNotEmpty()
                             val sendBg = when {
                                 isGenerating -> c.danger
                                 canSend -> c.ctaFill
@@ -1074,8 +1111,8 @@ fun ChatScreen(
                                         if (isGenerating) {
                                             onStop()
                                         } else if (canSend) {
-                                            val toSend = draftText
-                                            onDraftChange("")
+                                            val toSend = composerFieldValue.text
+                                            composerFieldValue = TextFieldValue("")
                                             onSendPrompt(toSend)
                                         }
                                     },
@@ -1135,7 +1172,14 @@ fun ChatScreen(
             )
         }
 
-        previewImageAttachment?.let { att ->
+        previewPastedBlock?.let { block ->
+        PastedPromptPreviewSheet(
+            block = block,
+            onDismiss = { previewPastedBlock = null }
+        )
+    }
+
+    previewImageAttachment?.let { att ->
             val ctx = LocalContext.current
             var zoom by remember(att.id) { mutableFloatStateOf(1f) }
             var panX by remember(att.id) { mutableFloatStateOf(0f) }
@@ -1313,7 +1357,11 @@ fun ChatScreen(
         if (showMentionsSheet) {
             MentionsPickerSheet(
                 files = workspaceFiles,
-                onSelectMention = { token -> onDraftChange(draftText + token) },
+                onSelectMention = { token ->
+                    val updated = composerFieldValue.text + token
+                    composerFieldValue = TextFieldValue(updated, TextRange(updated.length))
+                    onDraftChange(updated)
+                },
                 onDismiss = { showMentionsSheet = false }
             )
         }
@@ -1690,8 +1738,10 @@ private fun saveImageToGallery(context: android.content.Context, attachment: Cha
 private fun UserBubble(
     text: String,
     attachments: List<ChatAttachment> = emptyList(),
+    pastedBlocks: List<PastedPromptBlock> = emptyList(),
     onOpenImage: (ChatAttachment) -> Unit = {},
     onOpenFile: (String) -> Unit = {},
+    onOpenPastedBlock: (PastedPromptBlock) -> Unit = {},
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -1794,6 +1844,13 @@ private fun UserBubble(
                     }
                 }
             }
+        }
+
+        pastedBlocks.forEach { block ->
+            PastedPromptSentCard(
+                block = block,
+                onPreview = { onOpenPastedBlock(block) }
+            )
         }
 
         if (text.isNotBlank()) {

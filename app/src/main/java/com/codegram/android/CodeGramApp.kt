@@ -25,8 +25,10 @@ import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.InterviewParser
 import com.codegram.android.data.InterviewWizardState
 import com.codegram.android.data.ModelOption
+import com.codegram.android.data.PastedPromptBlock
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.SessionModeLogic
+import com.codegram.android.data.SentPromptAssembly
 import com.codegram.android.data.SettingsStore
 import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.StepStatus
@@ -368,9 +370,13 @@ class CodeGramApp : Application() {
 
     fun setActiveSessionMode(mode: SessionMode) {
         _activeSessionMode.value = mode
+        settings.lastActiveMode = mode
         val cid = _activeConversationId.value
         if (cid != null) {
+            settings.lastActiveChatId = cid
             appScope.launch { runCatching { database.updateConversationMode(cid, mode) } }
+        } else {
+            settings.lastActiveChatId = null
         }
     }
 
@@ -844,6 +850,8 @@ class CodeGramApp : Application() {
         activeViewObserverJob = null
         _activeConversationId.value = null
         _activeSessionMode.value = SessionMode.CHAT
+        settings.lastActiveChatId = null
+        settings.lastActiveMode = SessionMode.CHAT
         _activeMessages.value = emptyList()
         _isGenerating.value = false
         _isStopping.value = false
@@ -856,6 +864,8 @@ class CodeGramApp : Application() {
         val targetId = conv.id
         _activeConversationId.value = targetId
         _activeSessionMode.value = conv.sessionMode
+        settings.lastActiveChatId = targetId
+        settings.lastActiveMode = conv.sessionMode
         attachUiObserverToChat(targetId)
     }
 
@@ -1142,16 +1152,23 @@ class CodeGramApp : Application() {
         _runtimeToast.value = null
     }
 
-    fun sendCodingPrompt(rawPrompt: String, attachments: List<ChatAttachment>, agentId: AgentId) {
+    fun sendCodingPrompt(
+        rawPrompt: String,
+        attachments: List<ChatAttachment>,
+        agentId: AgentId,
+        pastedBlocks: List<PastedPromptBlock> = emptyList(),
+        onUserMessagePersisted: (() -> Unit)? = null
+    ) {
         val trimmed = rawPrompt.trim()
-        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (trimmed.isEmpty() && attachments.isEmpty() && pastedBlocks.isEmpty()) return
         val currentId = _activeConversationId.value
         if (currentId != null && sessionManager.isRunning(currentId)) return
         ensureAgentBridgeObserver()
         currentCodingAgentId = agentId
 
-        // Keep UI bubble text clean: empty string when user sends image/file with no caption.
-        val cliPromptText = trimmed.ifBlank {
+        // Keep UI bubble text clean: empty string when user sends pasted cards/image/file with no caption.
+        val combinedPrompt = SentPromptAssembly.combineForCli(trimmed, pastedBlocks)
+        val cliPromptText = combinedPrompt.ifBlank {
             if (attachments.any { it.isImage }) {
                 "Inspect and deeply analyze the attached image(s) directly using your file/image reading tool. Describe exact visible text, UI layout, errors, code, colors, and actionable details."
             } else {
@@ -1161,7 +1178,7 @@ class CodeGramApp : Application() {
 
         val now = System.currentTimeMillis()
         val workspace = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
-        val effectiveMode = SessionModeLogic.resolveModeForPrompt(_activeSessionMode.value, trimmed)
+        val effectiveMode = SessionModeLogic.resolveModeForPrompt(_activeSessionMode.value, combinedPrompt)
         val promotedToTask = effectiveMode == SessionMode.TASK && _activeSessionMode.value == SessionMode.CHAT
         _activeSessionMode.value = effectiveMode
         val repoSlug = if (effectiveMode == SessionMode.TASK) settings.githubRepoSlug.trim() else ""
@@ -1175,9 +1192,12 @@ class CodeGramApp : Application() {
             role = "user",
             content = trimmed,
             createdAt = now,
-            attachments = attachments
+            attachments = attachments,
+            pastedBlocks = pastedBlocks
         )
         _activeConversationId.value = convId
+        settings.lastActiveChatId = convId
+        settings.lastActiveMode = effectiveMode
         _activePlanItems.value = emptyList()
         _isGenerating.value = true
         // Append-only state update: never drop or overwrite prior turns in the active thread.
@@ -1191,7 +1211,7 @@ class CodeGramApp : Application() {
 
         appScope.launch {
             val existing = database.getConversation(convId)
-            val convTitle = existing?.title ?: (trimmed.ifBlank { attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42)
+            val convTitle = existing?.title ?: (trimmed.ifBlank { pastedBlocks.firstOrNull()?.previewSnippet(1)?.take(42) ?: attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42)
             if (existing == null) {
                 database.upsertConversation(
                     Conversation(
@@ -1232,9 +1252,11 @@ class CodeGramApp : Application() {
                 promptText = cliPromptText,
                 visibleUserText = trimmed,
                 attachments = attachments,
+                pastedBlocks = pastedBlocks,
                 existingMessages = existingMessagesSnap,
                 cliSessionId = resumeCliSessionId,
-                createdAt = now
+                createdAt = now,
+                onUserMessagePersisted = onUserMessagePersisted
             )
 
             val handle = sessionManager.startSession(

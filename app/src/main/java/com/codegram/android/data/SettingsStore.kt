@@ -154,6 +154,22 @@ class SettingsStore(context: Context) {
         }
     }
 
+    var lastActiveChatId: String?
+        get() = prefs.getString("last_active_chat_id", null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove("last_active_chat_id").commit()
+            } else {
+                prefs.edit().putString("last_active_chat_id", value).commit()
+            }
+        }
+
+    var lastActiveMode: SessionMode
+        get() = SessionMode.fromValue(prefs.getString("last_active_mode", SessionMode.CHAT.value))
+        set(value) {
+            prefs.edit().putString("last_active_mode", value.value).commit()
+        }
+
     fun setApiKey(agentId: AgentId, key: String) {
         val clean = key.trim()
         if (clean.isEmpty()) {

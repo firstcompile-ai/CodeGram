@@ -1024,7 +1024,8 @@ data class ChatMessage(
     val attachments: List<ChatAttachment> = emptyList(),
     val thoughtsText: String = "",
     val currentThoughtHeading: String = "",
-    val thinkingDurationMs: Long = 0L
+    val thinkingDurationMs: Long = 0L,
+    val pastedBlocks: List<PastedPromptBlock> = emptyList()
 ) {
     val hasFileChanges: Boolean get() = diffs.isNotEmpty()
     val changedFileCount: Int get() = diffs.size

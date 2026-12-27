@@ -466,7 +466,18 @@ class MainActivity : FragmentActivity() {
         (application as CodeGramApp).updateManager.onResumeCheckPendingInstall()
     }
 
+    override fun onPause() {
+        viewModel.flushCurrentDraftNow()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        viewModel.flushCurrentDraftNow()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        viewModel.flushCurrentDraftNow()
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         super.onDestroy()
@@ -756,6 +767,10 @@ class MainActivity : FragmentActivity() {
                                 activeBranch = state.activeBranch,
                                 profileDisplayName = state.profileDisplayName,
                                 draftText = state.draftText,
+                                pastedBlocks = state.pastedBlocks,
+                                draftHydrationVersion = state.draftHydrationVersion,
+                                onAddPastedBlock = { viewModel.addPastedBlock(it) },
+                                onRemovePastedBlock = { viewModel.removePastedBlock(it) },
                                 selectedModelLabel = selectedModelLabel,
                                 selectedModelId = state.selectedModelId,
                                 selectedEffort = state.selectedEffort,

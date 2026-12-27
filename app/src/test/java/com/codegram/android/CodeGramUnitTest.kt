@@ -4465,6 +4465,124 @@ class CodeGramUnitTest {
         assertTrue(interviewSrc.contains("ReportLab or WeasyPrint"))
     }
 
+    @Test
+    fun composerDraftRepository_savesRestoresDeletesAndResumesLastSession() {
+        val backing = mutableMapOf<String, com.codegram.android.data.ComposerDraft>()
+        val draftStore = object : com.codegram.android.data.ComposerDraftStore {
+            override fun saveComposerDraft(draft: com.codegram.android.data.ComposerDraft) {
+                if (draft.isEmpty) backing.remove(draft.draftKey) else backing[draft.draftKey] = draft
+            }
+            override fun getComposerDraft(draftKey: String) = backing[draftKey]
+            override fun deleteComposerDraft(draftKey: String) { backing.remove(draftKey) }
+        }
+        val resumeStore = object : com.codegram.android.data.ResumeStateStore {
+            override var lastActiveChatId: String? = null
+            override var lastActiveMode: com.codegram.android.data.SessionMode = com.codegram.android.data.SessionMode.CHAT
+        }
+        val mgr = com.codegram.android.data.ComposerDraftManager(draftStore, resumeStore)
+
+        val block = com.codegram.android.data.PastedPromptBlock("p1", "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8", 47, 8, 100L)
+        val att = com.codegram.android.data.ChatAttachment("a1", "spec.png", "/root/.codegram_uploads/spec.png", true, 4096L, "/data/user/0/spec.png", "image/png")
+
+        // Separate isolated drafts per key: __home_chat__, __home_task__, chatId
+        mgr.saveDraft(com.codegram.android.data.ComposerDraft(com.codegram.android.data.ComposerDraftKeys.HOME_CHAT, com.codegram.android.data.SessionMode.CHAT, "chat home draft", listOf(block), emptyList(), 1L))
+        mgr.saveDraft(com.codegram.android.data.ComposerDraft(com.codegram.android.data.ComposerDraftKeys.HOME_TASK, com.codegram.android.data.SessionMode.TASK, "task home draft", emptyList(), listOf(att), 2L))
+        mgr.saveDraft(com.codegram.android.data.ComposerDraft("chat-42", com.codegram.android.data.SessionMode.TASK, "thread draft", listOf(block), listOf(att), 3L))
+
+        assertEquals("chat home draft", mgr.loadDraft("__home_chat__", com.codegram.android.data.SessionMode.CHAT).inputText)
+        assertEquals(1, mgr.loadDraft("__home_chat__", com.codegram.android.data.SessionMode.CHAT).pastedBlocks.size)
+        assertEquals("task home draft", mgr.loadDraft("__home_task__", com.codegram.android.data.SessionMode.TASK).inputText)
+        assertEquals(1, mgr.loadDraft("__home_task__", com.codegram.android.data.SessionMode.TASK).attachments.size)
+        assertEquals("thread draft", mgr.loadDraft("chat-42", com.codegram.android.data.SessionMode.TASK).inputText)
+
+        // JSON round-trip for PastedPromptBlock
+        val encoded = com.codegram.android.data.PastedBlocksJson.encode(listOf(block))
+        val decoded = com.codegram.android.data.PastedBlocksJson.decode(encoded)
+        assertEquals(1, decoded.size)
+        assertEquals(block.id, decoded.first().id)
+        assertEquals(block.content, decoded.first().content)
+        assertEquals(8, decoded.first().lineCount)
+
+        // Resume exact last active chat
+        mgr.recordOpenChat("chat-42", com.codegram.android.data.SessionMode.TASK)
+        val openChat = mgr.resolveLaunchTarget { id -> if (id == "chat-42") com.codegram.android.data.SessionMode.TASK else null }
+        assertTrue(openChat is com.codegram.android.data.LaunchResumeTarget.OpenChat)
+        assertEquals("chat-42", (openChat as com.codegram.android.data.LaunchResumeTarget.OpenChat).chatId)
+        assertEquals("thread draft", openChat.draft?.inputText)
+
+        // Deleted chat falls back cleanly to Home in saved mode with that tab's draft
+        val fallback = mgr.resolveLaunchTarget { null }
+        assertTrue(fallback is com.codegram.android.data.LaunchResumeTarget.OpenHome)
+        assertEquals(com.codegram.android.data.SessionMode.TASK, (fallback as com.codegram.android.data.LaunchResumeTarget.OpenHome).mode)
+        assertEquals("task home draft", fallback.draft?.inputText)
+
+        // Atomic clear after send removes only that key
+        mgr.clearAfterSend("chat-42")
+        assertNull(draftStore.getComposerDraft("chat-42"))
+        assertEquals("chat home draft", draftStore.getComposerDraft("__home_chat__")?.inputText)
+    }
+
+    @Test
+    fun pasteDetection_bulkPasteTriggersCardWhileTypingAndShortPasteStayInInput() {
+        val det = com.codegram.android.data.PasteDetectionLogic
+
+        // Normal single-character typing stays in input
+        assertNull(det.detectBulkPaste("Hello", "Hello "))
+        assertNull(det.detectBulkPaste("Hello ", "Hello w"))
+
+        // Short paste (< 400 chars and < 8 lines) stays in input
+        assertNull(det.detectBulkPaste("", "Short pasted text\nLine 2\nLine 3"))
+        assertNull(det.detectBulkPaste("", "a".repeat(399)))
+
+        // Bulk paste >= 400 chars triggers PastedPromptBlock and preserves surrounding text
+        val bigSingleLine = "x".repeat(420)
+        val charRes = det.detectBulkPaste("Intro  end", "Intro $bigSingleLine end", nowMs = 55L, idFactory = { "b1" })
+        assertNotNull(charRes)
+        assertEquals("Intro  end", charRes!!.remainingText)
+        assertEquals(6, charRes.newCursorPosition)
+        assertEquals("b1", charRes.extractedBlock.id)
+        assertEquals(420, charRes.extractedBlock.charCount)
+        assertEquals(bigSingleLine, charRes.extractedBlock.content)
+
+        // Bulk paste >= 8 lines (7 newlines) triggers PastedPromptBlock even if < 400 chars
+        val eightLines = (1..8).joinToString("\n") { "item $it" }
+        val lineRes = det.detectBulkPaste("", eightLines, nowMs = 99L, idFactory = { "b2" })
+        assertNotNull(lineRes)
+        assertEquals("", lineRes!!.remainingText)
+        assertEquals(8, lineRes.extractedBlock.lineCount)
+        assertEquals("PASTED \u00b7 8 lines", lineRes.extractedBlock.badgeLabel())
+    }
+
+    @Test
+    fun sentPromptAssembly_sendsFullPayloadWhileUiKeepsCompactCards() {
+        val p1 = com.codegram.android.data.PastedPromptBlock("1", "FIRST BLOCK\nDETAIL A", 20, 2, 1L)
+        val p2 = com.codegram.android.data.PastedPromptBlock("2", "SECOND BLOCK\nDETAIL B", 21, 2, 2L)
+        val combined = com.codegram.android.data.SentPromptAssembly.combineForCli("Please review:", listOf(p1, p2))
+        assertEquals("Please review:\n\nFIRST BLOCK\nDETAIL A\n\nSECOND BLOCK\nDETAIL B", combined)
+
+        // Pasted-only send with empty typed text
+        val pastedOnly = com.codegram.android.data.SentPromptAssembly.combineForCli("", listOf(p1))
+        assertEquals("FIRST BLOCK\nDETAIL A", pastedOnly)
+
+        // Source contracts: SQLite composer_drafts + pasted_blocks_json + lifecycle flush + LazyRow cards
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("CREATE TABLE IF NOT EXISTS composer_drafts"))
+        assertTrue(dbSrc.contains("pasted_blocks_json TEXT NOT NULL DEFAULT '[]'"))
+        assertTrue(dbSrc.contains("fun saveComposerDraft("))
+
+        val actSrc = resolveSource("com/codegram/android/MainActivity.kt").readText()
+        assertTrue(actSrc.contains("override fun onPause()"))
+        assertTrue(actSrc.contains("override fun onStop()"))
+        assertTrue(actSrc.contains("viewModel.flushCurrentDraftNow()"))
+
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("LazyRow("))
+        assertTrue(chatSrc.contains("PastedPromptComposerCard("))
+        assertTrue(chatSrc.contains("PastedPromptSentCard("))
+        assertTrue(chatSrc.contains("PastedPromptPreviewSheet("))
+        assertTrue(chatSrc.contains("PasteDetectionLogic.detectBulkPaste("))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp
