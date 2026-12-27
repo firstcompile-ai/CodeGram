@@ -36,6 +36,8 @@ from typing import Callable
 GENERATED_IMAGES_DIR = "/root/.codegram_generated_images"
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 MIN_VALID_IMAGE_BYTES = 1024
+SESSION_PROMPT_IDLE_TIMEOUT_SEC = 300.0
+SESSION_PROMPT_HARD_CAP_SEC = 3600.0
 
 
 class BuiltinTools:
@@ -838,6 +840,8 @@ class AgyAcpClient:
         self._pending_permission_meta: dict[str, dict] = {}
         self._denied_request_ids: set[str] = set()
         self._perm_lock = threading.Lock()
+        self._last_activity_mono: float = 0.0
+        self._cancel_event = threading.Event()
 
         # Live thinking & tool step tracking matched strictly by ID
         self._active_thinking_id: str | None = None
@@ -1166,9 +1170,80 @@ class AgyAcpClient:
             self._active_thinking_text = ""
             self._active_thinking_start = 0.0
 
+    def _touch_activity(self) -> None:
+        self._last_activity_mono = time.monotonic()
+
+    def _rpc_with_activity_timeout(
+        self,
+        method: str,
+        params: dict,
+        idle_timeout: float = SESSION_PROMPT_IDLE_TIMEOUT_SEC,
+        hard_cap: float = SESSION_PROMPT_HARD_CAP_SEC,
+        poll_interval: float = 0.25,
+    ) -> tuple[dict | None, str]:
+        """Waits on an RPC using an activity-based idle timeout plus a hard safety cap.
+        Aborts promptly on user Stop/Cancel (`self._cancel_event`).
+        """
+        with self._pending_lock:
+            rid = self._next_id
+            self._next_id += 1
+            q: queue.Queue = queue.Queue()
+            self._pending_rpcs[rid] = q
+
+        if not self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}):
+            with self._pending_lock:
+                self._pending_rpcs.pop(rid, None)
+            return None, f"ACP stdin closed before sending {method}"
+
+        start_mono = time.monotonic()
+        self._last_activity_mono = start_mono
+        resp = None
+        while True:
+            if self._cancel_event.is_set():
+                try:
+                    resp = q.get(timeout=0.75)
+                except queue.Empty:
+                    with self._pending_lock:
+                        self._pending_rpcs.pop(rid, None)
+                    return {"result": {"stopReason": "cancelled"}}, ""
+                break
+            now = time.monotonic()
+            remaining_cap = hard_cap - (now - start_mono)
+            if remaining_cap <= 0:
+                with self._pending_lock:
+                    self._pending_rpcs.pop(rid, None)
+                sid = self._active_acp_sid
+                if sid and self.is_alive():
+                    self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+                return None, f"ACP request '{method}' exceeded hard cap of {int(hard_cap)}s"
+            remaining_idle = idle_timeout - (now - self._last_activity_mono)
+            if remaining_idle <= 0:
+                with self._pending_lock:
+                    self._pending_rpcs.pop(rid, None)
+                sid = self._active_acp_sid
+                if sid and self.is_alive():
+                    self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+                return None, f"ACP request '{method}' timed out after {int(idle_timeout)}s idle"
+            wait_s = max(0.01, min(poll_interval, remaining_idle, remaining_cap))
+            try:
+                resp = q.get(timeout=wait_s)
+                break
+            except queue.Empty:
+                continue
+
+        if resp is None:
+            return None, f"agy acp process exited during '{method}'"
+        if "error" in resp and resp["error"]:
+            err_obj = resp["error"]
+            if isinstance(err_obj, dict):
+                return resp, str(err_obj.get("message") or json.dumps(err_obj))
+            return resp, str(err_obj)
+        return resp, ""
+
     def _emit_thought_delta(self, raw_chunk: str, from_transcript: bool = False) -> None:
         if not raw_chunk:
             return
+        self._touch_activity()
         cleaned = self.mask(raw_chunk)
         if not cleaned.strip() and not cleaned:
             return
@@ -1299,6 +1374,7 @@ class AgyAcpClient:
         # before the new session/prompt call begins.
         if not self._accepting_prompt_output:
             return
+        self._touch_activity()
         update = params.get("update")
         if not isinstance(update, dict):
             return
@@ -1552,6 +1628,7 @@ class AgyAcpClient:
         })
 
     def _handle_permission_request(self, rpc_id, params: dict) -> None:
+        self._touch_activity()
         tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         options = params.get("options") if isinstance(params.get("options"), list) else []
         workspace = self._active_workspace
@@ -1750,6 +1827,7 @@ class AgyAcpClient:
         return False
 
     def cancel_active(self) -> bool:
+        self._cancel_event.set()
         with self._perm_lock:
             for q in self._active_permission_waiters.values():
                 q.put("__cancelled__")
@@ -1929,11 +2007,13 @@ class AgyAcpClient:
             current_turn_id = self._active_turn_id or ""
             turn_done_emitted = False
             try:
+                self._cancel_event.clear()
                 self._accepting_prompt_output = True
-                resp, perr = self._rpc(
+                resp, perr = self._rpc_with_activity_timeout(
                     "session/prompt",
                     {"sessionId": acp_sid, "prompt": blocks},
-                    timeout=600.0,
+                    idle_timeout=SESSION_PROMPT_IDLE_TIMEOUT_SEC,
+                    hard_cap=SESSION_PROMPT_HARD_CAP_SEC,
                 )
                 self._accepting_prompt_output = False
                 # Emit & flush explicit turn_done IMMEDIATELY when session/prompt returns,
