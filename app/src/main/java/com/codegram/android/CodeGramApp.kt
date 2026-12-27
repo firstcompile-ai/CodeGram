@@ -1156,7 +1156,15 @@ class CodeGramApp : Application() {
                         _agentDiagnostics.value = event.requestId to event.text
                     }
                     is AgentEvent.PlanUpdate -> {
-                        _activePlanItems.value = event.items
+                        val activeCid = _activeConversationId.value
+                        val matchesActive = activeCid != null && if (event.sessionId.isNotBlank()) {
+                            event.sessionId == activeCid
+                        } else {
+                            currentAssistantMsgId != null && sessionManager.getHandle(activeCid) == null
+                        }
+                        if (matchesActive) {
+                            _activePlanItems.value = event.items
+                        }
                     }
                     is AgentEvent.FileExplore,
                     is AgentEvent.CommandStart,

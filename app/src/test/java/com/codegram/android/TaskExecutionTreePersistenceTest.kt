@@ -141,4 +141,77 @@ class TaskExecutionTreePersistenceTest {
         assertEquals(2, persisted.entries.size)
         assertEquals("Real thought", persisted.thought.text)
     }
+
+    @Test
+    fun planUpdateFlushesTaskTreeImmediatelyAndPreservesFailedStoppedStatuses() = runBlocking {
+        val savedTrees = linkedMapOf<Pair<String, String>, TaskExecutionTreeState>()
+        val midTurnFlush = kotlinx.coroutines.CompletableDeferred<TaskExecutionTreeState>()
+        var doneEmitted = false
+        val persistence = object : SessionPersistence {
+            override suspend fun ensureConversation(conv: Conversation, isExisting: Boolean) {}
+            override suspend fun upsertMessage(message: ChatMessage) {}
+            override suspend fun listMessages(chatId: String): List<ChatMessage> = emptyList()
+            override suspend fun updateCliSessionId(chatId: String, cliSessionId: String) {}
+            override suspend fun recordUsage(chatId: String, event: AgentEvent.Usage) {}
+            override suspend fun upsertTaskExecutionTree(tree: TaskExecutionTreeState) {
+                savedTrees[tree.chatId to tree.messageId] = tree
+                if (tree.chatId == "task-plan-1" && !doneEmitted && tree.planSteps.size == 3 && !midTurnFlush.isCompleted) {
+                    midTurnFlush.complete(tree)
+                }
+            }
+        }
+        val runner = object : SessionTurnRunner {
+            override suspend fun runTurn(
+                handle: com.codegram.android.pty.ActiveSessionHandle,
+                request: SessionTurnRequest,
+                onEvent: suspend (AgentEvent) -> Unit
+            ) {
+                onEvent(
+                    AgentEvent.PlanUpdate(
+                        items = listOf(
+                            TaskChecklistItem("p1", "Prepare", done = true),
+                            TaskChecklistItem("p2", "Compile", done = false, failed = true),
+                            TaskChecklistItem("p3", "Upload", done = false, stopped = true)
+                        ),
+                        sessionId = request.chatId
+                    )
+                )
+                val flushed = kotlinx.coroutines.withTimeout(2_000L) { midTurnFlush.await() }
+                assertEquals(3, flushed.planSteps.size)
+                doneEmitted = true
+                onEvent(AgentEvent.Done("t2", ""))
+            }
+            override fun stop(chatId: String) {}
+            override fun sendApproval(chatId: String, requestId: String, decision: String) {}
+        }
+        val callbacks = object : SessionLifecycleCallbacks {
+            override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {}
+            override fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean) {}
+            override fun onApprovalNeeded(chatId: String, request: com.codegram.android.data.ApprovalRequest) {}
+            override fun onToast(message: String) {}
+        }
+
+        val mgr = SessionExecutionManager(persistence, runner, callbacks)
+        val handle = mgr.startSession(
+            SessionTurnRequest(
+                chatId = "task-plan-1",
+                title = "Plan Flush",
+                agentId = AgentId.AGY,
+                workspacePath = "/root/workspace",
+                sessionMode = SessionMode.TASK,
+                promptText = "Build app",
+                visibleUserText = "Build app"
+            ),
+            isExistingConversation = false
+        )
+        handle.job?.join()
+
+        assertTrue(midTurnFlush.isCompleted)
+        val roundTripped = TaskExecutionTreeJson.decode(
+            TaskExecutionTreeJson.encode(savedTrees["task-plan-1" to handle.currentAssistantMsgId!!]!!)
+        )!!
+        assertEquals(PlanStepStatus.COMPLETED, roundTripped.planSteps[0].status)
+        assertEquals(PlanStepStatus.FAILED, roundTripped.planSteps[1].status)
+        assertEquals(PlanStepStatus.STOPPED, roundTripped.planSteps[2].status)
+    }
 }

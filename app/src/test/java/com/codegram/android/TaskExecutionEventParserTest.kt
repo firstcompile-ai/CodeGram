@@ -126,4 +126,47 @@ class TaskExecutionEventParserTest {
         assertNotNull(TaskExecutionFormatters.formatElapsed(state.elapsedMs()))
         assertEquals("7s", TaskExecutionFormatters.formatElapsed(state.elapsedMs()))
     }
+
+    @Test
+    fun parsesPlanContentStringsFailedStoppedAndSessionId() {
+        val plan = StdioAgentBridge.parseEventLine(
+            """{"type":"plan","session_id":"chat-42","entries":[{"id":"p1","content":"Clone repo","status":"completed"},{"id":"p2","label":"Run tests","status":"failed"},{"id":"p3","title":"Deploy","status":"cancelled"},"Verify APK"]}"""
+        ) as AgentEvent.PlanUpdate
+        assertEquals("chat-42", plan.sessionId)
+        assertEquals(4, plan.items.size)
+        assertEquals("Clone repo", plan.items[0].label)
+        assertTrue(plan.items[0].done)
+        assertEquals("Run tests", plan.items[1].label)
+        assertTrue(plan.items[1].failed)
+        assertFalse(plan.items[1].done)
+        assertEquals("Deploy", plan.items[2].label)
+        assertTrue(plan.items[2].stopped)
+        assertEquals("Verify APK", plan.items[3].label)
+        assertFalse(plan.items[3].done)
+        assertFalse(plan.items[3].active)
+        assertFalse(plan.items[3].failed)
+        assertFalse(plan.items[3].stopped)
+    }
+
+    @Test
+    fun transitionsInProgressPlanStepsOnFailedAndStoppedRunStatus() {
+        var state = TaskExecutionTreeState(chatId = "c1", messageId = "m1", startedAtMs = 100L)
+        state = TaskExecutionTreeReducer.applyPlan(
+            state,
+            listOf(
+                com.codegram.android.data.TaskChecklistItem("s1", "Setup", done = true),
+                com.codegram.android.data.TaskChecklistItem("s2", "Build", done = false, active = true),
+                com.codegram.android.data.TaskChecklistItem("s3", "Ship", done = false)
+            )
+        )
+        val stopped = TaskExecutionTreeReducer.applyRunStatus(state, TaskRunStatus.STOPPED, nowMs = 500L)
+        assertEquals(PlanStepStatus.COMPLETED, stopped.planSteps[0].status)
+        assertEquals(PlanStepStatus.STOPPED, stopped.planSteps[1].status)
+        assertEquals(PlanStepStatus.PENDING, stopped.planSteps[2].status)
+
+        val failed = TaskExecutionTreeReducer.applyRunStatus(state, TaskRunStatus.FAILED, "boom", nowMs = 600L)
+        assertEquals(PlanStepStatus.COMPLETED, failed.planSteps[0].status)
+        assertEquals(PlanStepStatus.FAILED, failed.planSteps[1].status)
+        assertEquals(PlanStepStatus.PENDING, failed.planSteps[2].status)
+    }
 }

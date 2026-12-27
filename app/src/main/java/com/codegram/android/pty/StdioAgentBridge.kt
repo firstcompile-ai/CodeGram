@@ -103,7 +103,10 @@ sealed interface AgentEvent {
         val options: List<ApprovalOption> = emptyList()
     ) : AgentEvent
     data class Diagnostics(val requestId: String, val text: String) : AgentEvent
-    data class PlanUpdate(val items: List<com.codegram.android.data.TaskChecklistItem>) : AgentEvent
+    data class PlanUpdate(
+        val items: List<com.codegram.android.data.TaskChecklistItem>,
+        val sessionId: String = ""
+    ) : AgentEvent
     data class TurnDone(val turnId: String, val status: String = "completed") : AgentEvent
     data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
     data class SessionId(val sessionId: String, val cliSessionId: String, val agentId: AgentId) : AgentEvent
@@ -481,25 +484,60 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         }
 
         private fun parsePlanUpdate(obj: JSONObject): AgentEvent.PlanUpdate? {
-            val arr = obj.optJSONArray("steps") ?: obj.optJSONArray("entries") ?: return null
+            val arr = obj.optJSONArray("steps")
+                ?: obj.optJSONArray("entries")
+                ?: obj.optJSONArray("todos")
+                ?: obj.optJSONArray("items")
+                ?: return null
             val items = buildList {
                 for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val lbl = o.optString("title", o.optString("label", "")).trim()
+                    val rawElem = arr.opt(i) ?: continue
+                    if (rawElem is String) {
+                        val lbl = rawElem.trim()
+                        if (lbl.isNotEmpty()) {
+                            add(
+                                com.codegram.android.data.TaskChecklistItem(
+                                    id = "acp-plan-$i",
+                                    label = lbl,
+                                    done = false,
+                                    active = false
+                                )
+                            )
+                        }
+                        continue
+                    }
+                    val o = rawElem as? JSONObject ?: continue
+                    val lbl = sequenceOf("title", "content", "label", "step", "text", "description")
+                        .map { key -> o.optString(key, "").trim() }
+                        .firstOrNull { it.isNotEmpty() }
+                        .orEmpty()
                     if (lbl.isEmpty()) continue
-                    val st = o.optString("status", "pending").lowercase()
-                    val itemId = o.optString("id", "acp-plan-$i").ifBlank { "acp-plan-$i" }
+                    val explicitStatus = o.optString("status", o.optString("state", "")).trim().lowercase()
+                    val isFailed = explicitStatus in setOf("failed", "error", "errored") ||
+                        (explicitStatus.isEmpty() && o.optBoolean("failed", false))
+                    val isStopped = explicitStatus in setOf("stopped", "cancelled", "canceled", "skipped", "aborted") ||
+                        (explicitStatus.isEmpty() && (o.optBoolean("stopped", false) || o.optBoolean("cancelled", false) || o.optBoolean("canceled", false)))
+                    val isDone = explicitStatus in setOf("completed", "done", "finished", "success", "succeeded", "passed") ||
+                        (explicitStatus.isEmpty() && (o.optBoolean("done", false) || o.optBoolean("completed", false)))
+                    val isActive = explicitStatus in setOf("in_progress", "running", "active", "working", "started") ||
+                        (explicitStatus.isEmpty() && o.optBoolean("active", false))
+                    val itemId = o.optString("id", o.optString("step_id", "acp-plan-$i")).ifBlank { "acp-plan-$i" }
                     add(
                         com.codegram.android.data.TaskChecklistItem(
                             id = itemId,
                             label = lbl,
-                            done = st == "completed" || st == "done",
-                            active = st == "in_progress" || st == "running" || st == "active"
+                            done = isDone && !isFailed && !isStopped,
+                            active = isActive && !isDone && !isFailed && !isStopped,
+                            failed = isFailed,
+                            stopped = isStopped && !isFailed
                         )
                     )
                 }
             }
-            return AgentEvent.PlanUpdate(items)
+            return AgentEvent.PlanUpdate(
+                items = items,
+                sessionId = obj.optString("session_id", "").trim()
+            )
         }
     }
 

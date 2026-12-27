@@ -506,7 +506,7 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.PlanUpdate -> {
                             handle.activePlanItems.value = event.items
-                            updateTaskTree(handle, flushNow = false) { tree ->
+                            updateTaskTree(handle, flushNow = true) { tree ->
                                 TaskExecutionTreeReducer.applyPlan(tree, event.items)
                             }
                             persistStepCheckpointAsync(handle, request)

@@ -726,7 +726,9 @@ data class TaskChecklistItem(
     val id: String,
     val label: String,
     val done: Boolean,
-    val active: Boolean = false
+    val active: Boolean = false,
+    val failed: Boolean = false,
+    val stopped: Boolean = false
 )
 
 data class SubagentTaskInfo(

@@ -21,12 +21,16 @@ enum class TaskRunStatus(val wireValue: String) {
 enum class PlanStepStatus(val wireValue: String) {
     COMPLETED("completed"),
     IN_PROGRESS("in_progress"),
-    PENDING("pending");
+    PENDING("pending"),
+    FAILED("failed"),
+    STOPPED("stopped");
 
     companion object {
         fun fromWire(value: String): PlanStepStatus = when (value.trim().lowercase()) {
-            "completed", "done" -> COMPLETED
-            "in_progress", "running", "active" -> IN_PROGRESS
+            "completed", "done", "finished", "success", "succeeded", "passed" -> COMPLETED
+            "in_progress", "running", "active", "working", "started" -> IN_PROGRESS
+            "failed", "error", "errored" -> FAILED
+            "stopped", "cancelled", "canceled", "skipped", "aborted" -> STOPPED
             else -> PENDING
         }
     }
@@ -445,6 +449,8 @@ object TaskExecutionTreeReducer {
         items.forEachIndexed { idx, item ->
             val key = item.id.ifBlank { "plan-$idx" }
             val status = when {
+                item.failed -> PlanStepStatus.FAILED
+                item.stopped -> PlanStepStatus.STOPPED
                 item.done -> PlanStepStatus.COMPLETED
                 item.active -> PlanStepStatus.IN_PROGRESS
                 else -> PlanStepStatus.PENDING
@@ -467,11 +473,21 @@ object TaskExecutionTreeReducer {
                 } else entry
             }
         } else state.entries
+        val finalizedPlanSteps = when (status) {
+            TaskRunStatus.STOPPED -> state.planSteps.map { step ->
+                if (step.status == PlanStepStatus.IN_PROGRESS) step.copy(status = PlanStepStatus.STOPPED) else step
+            }
+            TaskRunStatus.FAILED -> state.planSteps.map { step ->
+                if (step.status == PlanStepStatus.IN_PROGRESS) step.copy(status = PlanStepStatus.FAILED) else step
+            }
+            else -> state.planSteps
+        }
         return state.copy(
             status = status,
             finishedAtMs = if (status.isTerminal) (state.finishedAtMs ?: nowMs) else null,
             errorMessage = errorMessage.ifBlank { state.errorMessage },
-            entries = finalizedEntries
+            entries = finalizedEntries,
+            planSteps = finalizedPlanSteps
         )
     }
 

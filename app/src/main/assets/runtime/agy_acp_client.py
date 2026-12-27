@@ -166,6 +166,18 @@ SAFE_READ_TOOLS = frozenset({
     "grep_search",
     "find_by_name",
 })
+PLAN_TOOL_NAMES = frozenset({
+    "update_plan",
+    "update_steps",
+    "todo",
+    "todo_write",
+    "todowrite",
+    "manage_todo",
+    "manage_todos",
+    "set_plan",
+    "write_plan",
+    "write_todos",
+})
 PATH_PARAM_KEYS = ("Path", "TargetFile", "file_path", "path", "DirectoryPath", "SearchPath", "AbsolutePath")
 BOLD_HEADING_RE = re.compile(r"\*\*([^*]{3,72})\*\*")
 MD_HEADING_RE = re.compile(r"(?m)^#{1,4}\s+([^\n]{3,72})$")
@@ -530,6 +542,107 @@ def _compute_real_git_diff(workspace: str, path: str) -> str:
     except Exception:
         pass
     return ""
+
+
+def _normalize_plan_status(raw: object) -> str:
+    st_raw = str(raw or "pending").strip().lower()
+    if st_raw in ("completed", "done", "finished", "success", "succeeded", "passed"):
+        return "completed"
+    if st_raw in ("in_progress", "running", "active", "working", "started"):
+        return "in_progress"
+    if st_raw in ("failed", "error", "errored"):
+        return "failed"
+    if st_raw in ("stopped", "cancelled", "canceled", "skipped", "aborted"):
+        return "stopped"
+    return "pending"
+
+
+def _normalize_plan_entries(entries: list, mask_fn: Callable[[str], str]) -> list[dict]:
+    cleaned: list[dict] = []
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, str):
+            title = mask_fn(entry.strip())
+            if not title:
+                continue
+            cleaned.append({"id": f"acp-plan-{idx}", "label": title, "status": "pending"})
+            continue
+        if not isinstance(entry, dict):
+            continue
+        raw_title = (
+            entry.get("content")
+            or entry.get("title")
+            or entry.get("label")
+            or entry.get("step")
+            or entry.get("text")
+            or entry.get("description")
+            or ""
+        )
+        title = mask_fn(str(raw_title).strip())
+        if not title:
+            continue
+        raw_status = entry.get("status")
+        if raw_status is None or str(raw_status).strip() == "":
+            raw_status = entry.get("state")
+        if raw_status is None or str(raw_status).strip() == "":
+            if entry.get("failed") is True:
+                raw_status = "failed"
+            elif entry.get("stopped") is True or entry.get("cancelled") is True or entry.get("canceled") is True:
+                raw_status = "stopped"
+            elif entry.get("done") is True or entry.get("completed") is True:
+                raw_status = "completed"
+            elif entry.get("active") is True:
+                raw_status = "in_progress"
+            else:
+                raw_status = "pending"
+        step_id = str(entry.get("id") or entry.get("step_id") or f"acp-plan-{idx}").strip() or f"acp-plan-{idx}"
+        cleaned.append({"id": step_id, "label": title, "status": _normalize_plan_status(raw_status)})
+    return cleaned
+
+
+def _is_plan_tool(tool_name: str, kind: str) -> bool:
+    k = str(kind or "").lower().strip()
+    if k == "plan":
+        return True
+    n = str(tool_name or "").lower().strip()
+    if not n:
+        return False
+    if n in PLAN_TOOL_NAMES:
+        return True
+    leaf = re.split(r"[:./]", n)[-1]
+    return leaf in PLAN_TOOL_NAMES
+
+
+def _extract_plan_entries_from_tool(
+    args_obj: object,
+    update: dict,
+    mask_fn: Callable[[str], str],
+) -> list[dict]:
+    parsed_args = args_obj
+    if isinstance(parsed_args, str):
+        stripped = parsed_args.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed_args = json.loads(stripped)
+            except Exception:
+                parsed_args = {}
+    candidates: list[list] = []
+    if isinstance(parsed_args, list):
+        candidates.append(parsed_args)
+    elif isinstance(parsed_args, dict):
+        for key in ("steps", "entries", "plan", "todos", "items", "tasks"):
+            val = parsed_args.get(key)
+            if isinstance(val, list):
+                candidates.append(val)
+    if isinstance(update, dict):
+        for key in ("entries", "steps", "todos", "plan"):
+            val = update.get(key)
+            if isinstance(val, list):
+                candidates.append(val)
+    for raw_list in candidates:
+        normalized = _normalize_plan_entries(raw_list, mask_fn)
+        if normalized:
+            return normalized
+    return []
 
 
 def _classify_tool_category(tool_name: str, kind: str) -> str:
@@ -984,6 +1097,13 @@ class AgyAcpClient:
                     except OSError:
                         continue
 
+    def _emit_plan_entries(self, entries: list[dict]) -> None:
+        payload: dict = {"type": "plan", "entries": entries}
+        conv_id = getattr(self, "_active_conv_id", "")
+        if conv_id:
+            payload["session_id"] = conv_id
+        self.emit(payload)
+
     def _handle_session_update(self, params: dict) -> None:
         # Strict gate: drop ALL historical replay notifications emitted during session/load
         # (agent_thought_chunk, tool_call, tool_call_update, plan, agent_message_chunk)
@@ -1037,31 +1157,14 @@ class AgyAcpClient:
 
         if kind == "plan":
             entries = update.get("entries")
+            if not isinstance(entries, list):
+                entries = update.get("steps")
             if isinstance(entries, list):
-                cleaned_entries = []
-                plan_steps = []
-                for idx, e in enumerate(entries):
-                    if not isinstance(e, dict):
-                        continue
-                    title = self.mask(str(e.get("content") or e.get("title") or "").strip())
-                    if not title:
-                        continue
-                    st_raw = str(e.get("status") or "pending").lower()
-                    if st_raw in ("completed", "done"):
-                        norm_st = "completed"
-                    elif st_raw in ("in_progress", "running", "active"):
-                        norm_st = "in_progress"
-                    else:
-                        norm_st = "pending"
-                    step_id = str(e.get("id") or f"acp-plan-{idx}")
-                    cleaned_entries.append({"id": step_id, "label": title, "status": norm_st})
-                    plan_steps.append({"id": step_id, "title": title, "status": norm_st})
-                self.emit({"type": "plan", "entries": cleaned_entries})
-                self.emit({"type": "plan_update", "steps": plan_steps})
+                cleaned_entries = _normalize_plan_entries(entries, self.mask)
+                self._emit_plan_entries(cleaned_entries)
             return
 
         if kind in ("tool_call", "tool_call_update"):
-            self._finalize_active_thinking()
             self._finalize_active_thinking()
             tid = str(update.get("toolCallId") or update.get("id") or "")
             if not tid:
@@ -1086,6 +1189,7 @@ class AgyAcpClient:
                     "ended_emitted": False,
                     "explore_emitted": False,
                     "cmd_started_emitted": False,
+                    "last_plan_sig": "",
                 }
                 self._tool_states[tid] = st
 
@@ -1096,6 +1200,14 @@ class AgyAcpClient:
             if update.get("title"):
                 st["title"] = str(update["title"]).strip()
             args_obj = update.get("args") or update.get("rawInput") or {}
+            if _is_plan_tool(st["name"], st["kind"]):
+                plan_entries = _extract_plan_entries_from_tool(args_obj, update, self.mask)
+                if plan_entries:
+                    sig = json.dumps(plan_entries, sort_keys=True, ensure_ascii=False)
+                    if sig != st.get("last_plan_sig", ""):
+                        st["last_plan_sig"] = sig
+                        self._emit_plan_entries(plan_entries)
+                return
             summary, detail = summarize_tool_call(st["name"], args_obj if isinstance(args_obj, dict) else {}, st["title"])
             if summary:
                 st["summary"] = self.mask(summary)

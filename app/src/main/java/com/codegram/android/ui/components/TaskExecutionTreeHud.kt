@@ -2,6 +2,7 @@ package com.codegram.android.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -255,10 +256,20 @@ fun TaskExecutionTreeHud(
 
                 if (state.planSteps.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(2.dp))
+                    val livePlanStatus = state.planSteps
+                        .firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }?.title
+                        ?.ifBlank { state.livePreviewText }
+                        ?: state.livePreviewText.ifBlank {
+                            if (state.status == TaskRunStatus.RUNNING) "Working" else ""
+                        }
                     PlanChecklistTree(
                         steps = state.planSteps,
+                        isRunning = state.status == TaskRunStatus.RUNNING,
+                        liveStatus = livePlanStatus,
+                        sapphireBright = sapphireBright,
                         emerald = emerald,
                         amber = amber,
+                        red = red,
                         connectorColor = if (c.isDark) Color(0xFF243356) else Color(0xFFCBD5E1)
                     )
                 }
@@ -868,19 +879,92 @@ private fun FileEditDiffCard(
 }
 
 @Composable
+private fun PulsingStepDot(color: Color, sizeDp: Float = 12f) {
+    val infinite = rememberInfiniteTransition(label = "planStepPulse")
+    val pulse by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "planStepPulsePhase"
+    )
+    Canvas(modifier = Modifier.size(sizeDp.dp)) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val outerR = size.minDimension * (0.34f + 0.14f * pulse)
+        val innerR = size.minDimension * 0.24f
+        drawCircle(
+            color = color.copy(alpha = 0.20f + 0.22f * pulse),
+            radius = outerR,
+            center = center
+        )
+        drawCircle(
+            color = color.copy(alpha = 0.80f + 0.20f * pulse),
+            radius = innerR,
+            center = center
+        )
+    }
+}
+
+@Composable
 private fun PlanChecklistTree(
     steps: List<PlanStepRecord>,
+    isRunning: Boolean,
+    liveStatus: String,
+    sapphireBright: Color,
     emerald: Color,
     amber: Color,
+    red: Color,
     connectorColor: Color
 ) {
     val c = CodeGramThemeTokens.colors
+    val completedCount = steps.count { it.status == PlanStepStatus.COMPLETED }
+    val failedCount = steps.count { it.status == PlanStepStatus.FAILED }
+    val stoppedCount = steps.count { it.status == PlanStepStatus.STOPPED }
+    val headerLabel = when {
+        isRunning -> "$completedCount/${steps.size} steps \u00b7 ${liveStatus.ifBlank { "Working" }}"
+        failedCount > 0 -> "$completedCount/${steps.size} steps \u00b7 $failedCount failed"
+        stoppedCount > 0 -> "$completedCount/${steps.size} steps \u00b7 Stopped"
+        else -> "$completedCount/${steps.size} steps"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = 6.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
+        // Compact borderless <completed>/<total> steps · <live status> header always visible above checklist
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            when {
+                isRunning -> PulsingStepDot(color = sapphireBright)
+                failedCount > 0 -> CodeGramSvgIcon(R.drawable.ic_error_circle, null, size = 12.dp, tint = red)
+                stoppedCount > 0 -> CodeGramSvgIcon(R.drawable.ic_stop_square, null, size = 11.dp, tint = amber)
+                else -> CodeGramSvgIcon(R.drawable.ic_check_circle, null, size = 12.dp, tint = emerald)
+            }
+            Text(
+                text = headerLabel,
+                color = when {
+                    isRunning -> c.textPrimary
+                    failedCount > 0 -> red
+                    stoppedCount > 0 -> amber
+                    else -> c.textMuted
+                },
+                fontSize = 11.8.sp,
+                fontWeight = if (isRunning) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
         steps.forEach { step ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -907,7 +991,17 @@ private fun PlanChecklistTree(
                         CodeGramSvgIcon(R.drawable.ic_check_circle, null, size = 13.dp, tint = emerald)
                     }
                     PlanStepStatus.IN_PROGRESS -> {
-                        Box(modifier = Modifier.size(8.dp).background(amber, CircleShape))
+                        if (isRunning) {
+                            PulsingStepDot(color = amber)
+                        } else {
+                            Box(modifier = Modifier.size(8.dp).background(amber, CircleShape))
+                        }
+                    }
+                    PlanStepStatus.FAILED -> {
+                        CodeGramSvgIcon(R.drawable.ic_error_circle, null, size = 13.dp, tint = red)
+                    }
+                    PlanStepStatus.STOPPED -> {
+                        CodeGramSvgIcon(R.drawable.ic_stop_square, null, size = 12.dp, tint = amber)
                     }
                     PlanStepStatus.PENDING -> {
                         HollowCircleDot(color = c.textMuted.copy(alpha = 0.65f))
@@ -918,10 +1012,16 @@ private fun PlanChecklistTree(
                     color = when (step.status) {
                         PlanStepStatus.COMPLETED -> c.textMuted
                         PlanStepStatus.IN_PROGRESS -> c.textPrimary
+                        PlanStepStatus.FAILED -> red
+                        PlanStepStatus.STOPPED -> amber
                         PlanStepStatus.PENDING -> c.textMuted.copy(alpha = 0.78f)
                     },
                     fontSize = 11.8.sp,
-                    fontWeight = if (step.status == PlanStepStatus.IN_PROGRESS) FontWeight.Medium else FontWeight.Normal,
+                    fontWeight = if (step.status == PlanStepStatus.IN_PROGRESS || step.status == PlanStepStatus.FAILED) {
+                        FontWeight.Medium
+                    } else {
+                        FontWeight.Normal
+                    },
                     textDecoration = if (step.status == PlanStepStatus.COMPLETED) TextDecoration.LineThrough else TextDecoration.None,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
