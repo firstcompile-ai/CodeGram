@@ -406,7 +406,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureBrainTables(db)
         runCatching {
             val placeholders = ids.joinToString(",") { "?" }
-            val args = arrayOf<Any>(accessedAtMs) + ids.toTypedArray()
+            val args = Array<Any>(ids.size + 1) { idx -> if (idx == 0) accessedAtMs else ids[idx - 1] }
             db.execSQL(
                 "UPDATE brain_memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id IN ($placeholders)",
                 args

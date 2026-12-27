@@ -53,8 +53,8 @@ import com.codegram.android.data.BrainCategory
 import com.codegram.android.data.BrainMemory
 import com.codegram.android.data.BrainScope
 import com.codegram.android.data.BrainStats
-import com.codegram.android.ui.components.AmbientGlowBackground
 import com.codegram.android.ui.components.CodeGramSvgIcon
+import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 enum class BrainFilterTab(val label: String) {
