@@ -2103,7 +2103,7 @@ private fun UserBubble(
                     color = c.textPrimary,
                     fontSize = 15.5.sp,
                     lineHeight = 22.5.sp,
-                    textAlign = TextAlign.End,
+                    textAlign = TextAlign.Start,
                     modifier = Modifier
                         .widthIn(max = 310.dp)
                         .padding(horizontal = 4.dp, vertical = 2.dp)
