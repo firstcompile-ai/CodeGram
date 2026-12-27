@@ -381,6 +381,23 @@ class SessionExecutionManager(
                             updateTaskTree(handle, flushNow = mapped.isTerminal) { tree ->
                                 TaskExecutionTreeReducer.applyRunStatus(tree, mapped, event.errorMessage)
                             }
+                            if (mapped.isTerminal) {
+                                // Immediately unlock composer Stop -> Send arrow before post-turn housekeeping.
+                                releaseComposerRunningStateImmediately(handle)
+                            }
+                        }
+                        is AgentEvent.TurnDone -> {
+                            if (event.turnId.isBlank() || event.turnId == handle.activeTurnId) {
+                                val mapped = TaskRunStatus.fromWire(event.status)
+                                if (mapped == TaskRunStatus.STOPPED) {
+                                    wasStopped = true
+                                }
+                                updateTaskTree(handle, flushNow = false) { tree ->
+                                    TaskExecutionTreeReducer.applyRunStatus(tree, mapped, "")
+                                }
+                                // Unlock composer Stop -> Send arrow instantaneously (<5ms).
+                                releaseComposerRunningStateImmediately(handle)
+                            }
                         }
                         is AgentEvent.ToolStart -> {
                             val step = ToolStep(
@@ -514,6 +531,8 @@ class SessionExecutionManager(
                             markStoppedAndFlush(handle)
                         }
                         is AgentEvent.Done -> {
+                            // Unlock composer immediately while persistence/housekeeping finishes asynchronously.
+                            releaseComposerRunningStateImmediately(handle)
                             val finalized = synchronized(handle.turnBuffer) {
                                 val source = if (handle.turnBuffer.isNotEmpty()) handle.turnBuffer.toString() else ""
                                 source
@@ -531,8 +550,15 @@ class SessionExecutionManager(
                     }
                 }
 
+                // Release composer running state immediately before any git/CI housekeeping.
+                releaseComposerRunningStateImmediately(handle)
+
                 if (!wasStopped && !handle.isStopping.value && !isAutoFixSuppressed(handle.chatId) && finishError == null && postTurnCiHook != null) {
-                    postTurnCiHook(handle, request.promptText)
+                    val promptSnap = request.promptText
+                    handle.ciWatchJob?.cancel()
+                    handle.ciWatchJob = scope.launch(Dispatchers.IO) {
+                        runCatching { postTurnCiHook(handle, promptSnap) }
+                    }
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
                 wasStopped = true
@@ -547,6 +573,9 @@ class SessionExecutionManager(
                     !finishError.isNullOrBlank() -> TaskRunStatus.FAILED
                     else -> TaskRunStatus.COMPLETED
                 }
+                // Ensure composer is unlocked FIRST before awaiting SQLite flush housekeeping.
+                releaseComposerRunningStateImmediately(handle)
+                handle.ciStatusText.value = ""
                 if (wasNetworkDrop) {
                     persistCheckpoint(handle, request)
                 } else if (!wasStopped && finishError.isNullOrBlank()) {
@@ -557,13 +586,6 @@ class SessionExecutionManager(
                 }
                 flushTaskTreeNow(handle)
                 flushAssistantNow(handle)
-                handle.isStopping.value = false
-                handle.isGenerating.value = false
-                handle.ciStatusText.value = ""
-                handle.activeThoughtBuffer.value = ""
-                handle.pendingApproval.value = null
-                activeSessions.remove(request.chatId)
-                refreshRunningIds("")
                 callbacks.onBuildFinished(
                     chatId = request.chatId,
                     title = request.title,
@@ -871,6 +893,18 @@ class SessionExecutionManager(
         val tree = handle.executionTrees.value[msgId] ?: return
         if (!tree.hasAnyRealData && tree.status == TaskRunStatus.RUNNING) return
         runCatching { persistence.upsertTaskExecutionTree(tree) }
+    }
+
+    private fun releaseComposerRunningStateImmediately(handle: ActiveSessionHandle) {
+        val wasActive = handle.isGenerating.value || handle.isStopping.value || activeSessions.containsKey(handle.chatId)
+        handle.isStopping.value = false
+        handle.isGenerating.value = false
+        handle.activeThoughtBuffer.value = ""
+        handle.pendingApproval.value = null
+        activeSessions.remove(handle.chatId)
+        if (wasActive) {
+            refreshRunningIds("")
+        }
     }
 
     private suspend fun flushAssistantNow(handle: ActiveSessionHandle) {

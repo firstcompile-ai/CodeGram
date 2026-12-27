@@ -1482,6 +1482,10 @@ class CodeGramApp : Application() {
                         } ?: onEvent(event)
                         if (!turnDone.isCompleted) turnDone.complete(triggerBypassRetry)
                     }
+                    is AgentEvent.TurnDone -> {
+                        // Immediately forward turn_done so Stop resets to Send arrow (<50ms).
+                        onEvent(event)
+                    }
                     is AgentEvent.Stopped -> {
                         onEvent(event)
                         if (!turnDone.isCompleted) turnDone.complete(false)
@@ -1515,7 +1519,12 @@ class CodeGramApp : Application() {
             shouldRetryAfterBypass = turnDone.await()
         } finally {
             collectorJob.cancel()
-            perChatBridges.remove(handle.chatId)?.shutdown()
+            val removed = perChatBridges.remove(handle.chatId, bridge)
+            if (removed) {
+                appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { bridge.shutdown() }
+                }
+            }
         }
         if (shouldRetryAfterBypass) {
             // Clear stale leaked content & turnBuffer before auto-retry so output never concatenates 2x/3x

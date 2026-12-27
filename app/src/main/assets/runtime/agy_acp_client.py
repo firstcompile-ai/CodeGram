@@ -1499,13 +1499,37 @@ class AgyAcpClient:
             )
             tailer.start()
             self.emit({"type": "run_status", "status": "running"})
+            current_turn_id = self._active_turn_id or ""
+            turn_done_emitted = False
             try:
                 resp, perr = self._rpc(
                     "session/prompt",
                     {"sessionId": acp_sid, "prompt": blocks},
                     timeout=600.0,
                 )
+                # Emit & flush explicit turn_done IMMEDIATELY when session/prompt returns,
+                # BEFORE tailer.stop(), image scanning, usage math, or any cleanup.
+                quick_stop_reason = ""
+                if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
+                    quick_stop_reason = str(resp["result"].get("stopReason") or "")
+                quick_status = (
+                    "stopped"
+                    if quick_stop_reason == "cancelled"
+                    else ("failed" if (perr or not isinstance(resp, dict)) else "completed")
+                )
+                self.emit({
+                    "type": "turn_done",
+                    "turn_id": current_turn_id,
+                    "status": quick_status,
+                })
+                turn_done_emitted = True
             finally:
+                if not turn_done_emitted:
+                    self.emit({
+                        "type": "turn_done",
+                        "turn_id": current_turn_id,
+                        "status": "failed",
+                    })
                 tailer.stop()
                 self._finalize_active_thinking()
                 self._scan_workspace_new_images(workspace)

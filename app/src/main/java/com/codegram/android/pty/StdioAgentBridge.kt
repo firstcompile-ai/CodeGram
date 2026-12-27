@@ -104,6 +104,7 @@ sealed interface AgentEvent {
     ) : AgentEvent
     data class Diagnostics(val requestId: String, val text: String) : AgentEvent
     data class PlanUpdate(val items: List<com.codegram.android.data.TaskChecklistItem>) : AgentEvent
+    data class TurnDone(val turnId: String, val status: String = "completed") : AgentEvent
     data class Done(val turnId: String, val shadowGitRef: String) : AgentEvent
     data class SessionId(val sessionId: String, val cliSessionId: String, val agentId: AgentId) : AgentEvent
     data class Stopped(val sessionId: String, val killed: Boolean) : AgentEvent
@@ -416,6 +417,10 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 "diagnostics" -> AgentEvent.Diagnostics(
                     requestId = obj.optString("request_id"),
                     text = obj.optString("text", "")
+                )
+                "turn_done" -> AgentEvent.TurnDone(
+                    turnId = obj.optString("turn_id"),
+                    status = obj.optString("status", "completed")
                 )
                 "done" -> AgentEvent.Done(
                     turnId = obj.optString("turn_id"),

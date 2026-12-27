@@ -1338,6 +1338,13 @@ def execute_chat(msg: dict) -> None:
         tot_tok = inp_tok + out_tok
         estimated = True
 
+    # Emit & flush turn_done immediately before diff/usage/cleanup housekeeping
+    emit({
+        "type": "turn_done",
+        "turn_id": turn_id,
+        "status": "failed" if (rc != 0 or usage_state["result_error"] or usage_state["output_chars"] == 0) else "completed",
+    })
+
     if usage_state["context_percent"] >= 0:
         ctx_pct = usage_state["context_percent"]
     else:
@@ -1430,6 +1437,18 @@ def _execute_agy_acp_turn(
         resume_cli_sid=cli_session_id,
         turn_id=turn_id,
     )
+
+    # Guarantee turn_done is emitted & flushed immediately before shadow-git diff / usage housekeeping
+    early_status = (
+        "completed"
+        if outcome.get("ok")
+        else ("stopped" if outcome.get("cancelled") else "failed")
+    )
+    emit({
+        "type": "turn_done",
+        "turn_id": turn_id,
+        "status": early_status,
+    })
 
     if shadow and base_ref:
         for diff in shadow.compute_diffs(base_ref):

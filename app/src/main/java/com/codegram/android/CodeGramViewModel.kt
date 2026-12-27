@@ -414,22 +414,25 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             app.runningChatIds.collect { ids ->
-                val convs = withContext(Dispatchers.IO) {
-                    runCatching { db.listConversations(_uiState.value.searchQuery) }.getOrDefault(_uiState.value.conversations)
-                }
+                // Flip Stop -> Send arrow IMMEDIATELY before refreshing conversation rows from SQLite.
                 _uiState.update { st ->
                     val activeId = st.activeConversationId
                     val stillGenerating = when {
                         activeId != null && activeId in ids -> true
-                        activeId != null && !app.isGenerating.value -> false
+                        activeId != null && activeId !in ids -> false
                         else -> st.isGenerating && app.isGenerating.value
                     }
                     st.copy(
                         runningConversationIds = ids,
-                        conversations = convs,
                         isGenerating = stillGenerating,
                         isStopping = if (stillGenerating) st.isStopping else false
                     )
+                }
+                launch(Dispatchers.IO) {
+                    val convs = runCatching { db.listConversations(_uiState.value.searchQuery) }.getOrNull()
+                    if (convs != null) {
+                        _uiState.update { it.copy(conversations = convs) }
+                    }
                 }
             }
         }
