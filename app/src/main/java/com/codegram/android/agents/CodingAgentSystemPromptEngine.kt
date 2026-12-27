@@ -1,6 +1,7 @@
 package com.codegram.android.agents
 
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.SessionMode
 import com.codegram.android.runtime.AndroidBuildHelper
 
 /**
@@ -47,11 +48,21 @@ object CodingAgentSystemPromptEngine {
         }.trim()
     }
 
+    fun buildTaskPlanChecklistDirective(): String {
+        return buildString {
+            appendLine("[Task Mode Automatic Plan Checklist]")
+            appendLine("- On EVERY multi-step coding, debugging, refactoring, or build task, you MUST automatically call your plan/checklist tool (`update_plan`, `update_steps`, or `todo`) with clear ordered steps BEFORE writing or editing any files — even when the user prompt does NOT mention `update_steps`, `update_plan`, or `todo`.")
+            appendLine("- Update each step's status live (`pending` -> `in_progress` -> `completed`, or `failed` on error) as you execute so CodeGram's real `X/Y steps` checklist stays accurate.")
+            appendLine("- Never mark a step `completed` until the real file change or verification command actually succeeds.")
+        }.trim()
+    }
+
     fun buildSystemPrompt(
         agentId: AgentId,
         workspacePath: String,
         activeBranch: String = "main",
-        hasAllFilesAccess: Boolean = false
+        hasAllFilesAccess: Boolean = false,
+        sessionMode: SessionMode = SessionMode.CHAT
     ): String {
         val storageNote = if (hasAllFilesAccess) {
             "Shared Android storage is mounted at /sdcard (host /storage/emulated/0)."
@@ -79,6 +90,9 @@ object CodingAgentSystemPromptEngine {
             appendLine("12. Concrete Spec Immediate Execution: When the user's prompt already specifies concrete app details (app name, tech stack, features, and workflow/build target), DO NOT block behind an unnecessary interview or ask clarifying questions — start creating the repository/project files and writing real code immediately. Emit a fenced `codegram-interview` JSON block ONLY when critical requirements are genuinely missing or ambiguous.")
             appendLine("13. Existing Locked Project Follow-Up Rule: When continuing inside an existing locked repository or local project workspace, ALWAYS explore, search, read, and make minimal surgical edits to only the relevant existing files. NEVER run `gh repo create`, NEVER create a duplicate repository, and NEVER re-scaffold or overwrite the app from scratch. Commit and push to the same repository/branch, then monitor and verify the updated APK build (`Run #2+`) on GitHub Actions until `conclusion == \"success\"`.")
             appendLine("14. Exact Requested Deliverable Only: Generate strictly the exact file type, extension, and content the user requested. NEVER substitute Markdown, HTML, TXT, or any unrequested file format for a requested PDF, image, or website. NEVER create extra unrequested deliverable files. Only report that a file is ready after a real non-empty file has actually been written to disk by a real tool call.")
+            if (sessionMode == SessionMode.TASK) {
+                appendLine(buildTaskPlanChecklistDirective())
+            }
         }.trim()
     }
 

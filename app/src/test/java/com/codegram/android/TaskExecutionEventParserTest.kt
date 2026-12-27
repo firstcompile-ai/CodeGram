@@ -199,6 +199,25 @@ class TaskExecutionEventParserTest {
         assertTrue(hudSrc.contains("state.livePreviewText"))
     }
 
+    @Test
+    fun taskModePromptEnforcesAutomaticPlanChecklistOnlyInTaskMode() {
+        val taskPrompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = com.codegram.android.data.AgentId.AGY,
+            workspacePath = "/root/workspace",
+            sessionMode = com.codegram.android.data.SessionMode.TASK
+        )
+        val chatPrompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = com.codegram.android.data.AgentId.AGY,
+            workspacePath = "/root/workspace",
+            sessionMode = com.codegram.android.data.SessionMode.CHAT
+        )
+        assertTrue(taskPrompt.contains("update_plan"))
+        assertTrue(taskPrompt.contains("update_steps"))
+        assertTrue(taskPrompt.contains("todo"))
+        assertTrue(taskPrompt.contains("X/Y steps"))
+        assertFalse(chatPrompt.contains("[Task Mode Automatic Plan Checklist]"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

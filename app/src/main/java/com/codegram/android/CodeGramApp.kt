@@ -249,6 +249,9 @@ class CodeGramApp : Application() {
                     if (request.sessionMode == SessionMode.CHAT) {
                         // Non-heuristic Chat output contract: exact requested deliverable only, never fake/substitute files.
                         promptForCli = "${ChatModeClutterFilter.buildChatModeDeliverableDirective()}\n\n$promptForCli"
+                    } else {
+                        // Task mode only: auto-emit real X/Y plan checklist via update_plan/update_steps/todo before editing.
+                        promptForCli = "${CodingAgentSystemPromptEngine.buildTaskPlanChecklistDirective()}\n\n$promptForCli"
                     }
                     if (request.isTurn1) {
                         promptForCli = "${CodingAgentSystemPromptEngine.buildTurn1TitleDirective()}\n\n$promptForCli"
