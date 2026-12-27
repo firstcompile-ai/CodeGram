@@ -2627,11 +2627,29 @@ private fun AssistantTurnBlock(
         }
 
         if (cleanDisplayContent.isNotBlank()) {
-            RichMarkdownView(
-                text = cleanDisplayContent,
-                isStreaming = isStreaming,
-                onOpenFile = onOpenFile
-            )
+            val netWarn = com.codegram.android.data.NETWORK_DROP_WARNING_TEXT
+            val hasNetworkWarning = cleanDisplayContent.contains(netWarn)
+            val bodyWithoutWarning = if (hasNetworkWarning) {
+                cleanDisplayContent.replace(netWarn, "").trim()
+            } else {
+                cleanDisplayContent
+            }
+            if (bodyWithoutWarning.isNotBlank()) {
+                RichMarkdownView(
+                    text = bodyWithoutWarning,
+                    isStreaming = isStreaming,
+                    onOpenFile = onOpenFile
+                )
+            }
+            if (hasNetworkWarning) {
+                Text(
+                    text = netWarn,
+                    color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    lineHeight = 19.sp
+                )
+            }
         }
 
         // Single unified borderless live status indicator (zero stacked duplicates, zero boxy card):

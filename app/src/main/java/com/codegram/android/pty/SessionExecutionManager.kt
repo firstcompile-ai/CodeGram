@@ -12,7 +12,11 @@ import com.codegram.android.data.Conversation
 import com.codegram.android.data.ExploredFileRecord
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.FileEditRecord
+import com.codegram.android.data.InterruptedCheckpoint
+import com.codegram.android.data.NETWORK_DROP_WARNING_TEXT
+import com.codegram.android.data.NetworkErrorClassifier
 import com.codegram.android.data.PastedPromptBlock
+import com.codegram.android.data.PlanStepStatus
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TaskChecklistItem
@@ -62,6 +66,9 @@ interface SessionPersistence {
     suspend fun updateCliSessionId(chatId: String, cliSessionId: String)
     suspend fun recordUsage(chatId: String, event: AgentEvent.Usage)
     suspend fun upsertTaskExecutionTree(tree: TaskExecutionTreeState) {}
+    suspend fun saveInterruptedCheckpoint(checkpoint: InterruptedCheckpoint) {}
+    suspend fun getInterruptedCheckpoint(chatId: String): InterruptedCheckpoint? = null
+    suspend fun clearInterruptedCheckpoint(chatId: String) {}
 }
 
 interface SessionLifecycleCallbacks {
@@ -251,6 +258,7 @@ class SessionExecutionManager(
         handle.job = scope.launch {
             var finishError: String? = null
             var wasStopped = false
+            var wasNetworkDrop = false
             try {
                 // Zero-loss rule: persist conversation + user + initial assistant rows BEFORE spawning CLI.
                 persistence.ensureConversation(
@@ -487,8 +495,15 @@ class SessionExecutionManager(
                             persistence.recordUsage(handle.chatId, event)
                         }
                         is AgentEvent.Error -> {
-                            finishError = event.message
-                            appendErrorAndFlush(handle, event.message)
+                            if (NetworkErrorClassifier.isNetworkFailure(event.message)) {
+                                wasNetworkDrop = true
+                                finishError = NETWORK_DROP_WARNING_TEXT
+                                persistCheckpoint(handle, request)
+                                appendErrorAndFlush(handle, NETWORK_DROP_WARNING_TEXT)
+                            } else {
+                                finishError = event.message
+                                appendErrorAndFlush(handle, event.message)
+                            }
                         }
                         is AgentEvent.Stopped -> {
                             wasStopped = true
@@ -527,6 +542,11 @@ class SessionExecutionManager(
                     wasStopped -> TaskRunStatus.STOPPED
                     !finishError.isNullOrBlank() -> TaskRunStatus.FAILED
                     else -> TaskRunStatus.COMPLETED
+                }
+                if (wasNetworkDrop) {
+                    persistCheckpoint(handle, request)
+                } else if (!wasStopped && finishError.isNullOrBlank()) {
+                    runCatching { persistence.clearInterruptedCheckpoint(handle.chatId) }
                 }
                 updateTaskTree(handle, flushNow = false) { tree ->
                     TaskExecutionTreeReducer.applyRunStatus(tree, finalStatus, finishError.orEmpty())
@@ -621,6 +641,91 @@ class SessionExecutionManager(
 
     fun stopAllSessions() {
         activeSessions.keys.toList().forEach { stopSession(it) }
+    }
+
+    /**
+     * Immediately halts every running session when Android ConnectivityManager reports
+     * validated internet loss, preserving partial output/tree/files and saving a factual checkpoint.
+     */
+    fun handleNetworkLostOnAllActive() {
+        activeSessions.values.toList().forEach { handle ->
+            if (!handle.isGenerating.value) return@forEach
+            val msgId = handle.currentAssistantMsgId
+            val tree = if (msgId != null) handle.executionTrees.value[msgId] else null
+            val partial = if (msgId != null) handle.messages.value.firstOrNull { it.id == msgId }?.content.orEmpty() else ""
+            val cp = buildCheckpointFromHandle(handle, originalPrompt = "", tree = tree, partialOutput = partial)
+            scope.launch {
+                runCatching { persistence.saveInterruptedCheckpoint(cp) }
+                appendErrorAndFlush(handle, NETWORK_DROP_WARNING_TEXT)
+            }
+            updateTaskTree(handle, flushNow = true) { t ->
+                TaskExecutionTreeReducer.applyRunStatus(t, TaskRunStatus.FAILED, NETWORK_DROP_WARNING_TEXT)
+            }
+            turnRunner.stop(handle.chatId)
+            handle.job?.cancel()
+            handle.activeThoughtBuffer.value = ""
+            handle.ciStatusText.value = ""
+            handle.isGenerating.value = false
+            handle.isStopping.value = false
+        }
+    }
+
+    private suspend fun persistCheckpoint(handle: ActiveSessionHandle, request: SessionTurnRequest) {
+        val msgId = handle.currentAssistantMsgId
+        val tree = if (msgId != null) handle.executionTrees.value[msgId] else null
+        val partial = if (msgId != null) handle.messages.value.firstOrNull { it.id == msgId }?.content.orEmpty() else ""
+        val cp = buildCheckpointFromHandle(
+            handle = handle,
+            originalPrompt = request.visibleUserText.ifBlank { request.promptText },
+            tree = tree,
+            partialOutput = partial
+        )
+        runCatching { persistence.saveInterruptedCheckpoint(cp) }
+    }
+
+    private fun buildCheckpointFromHandle(
+        handle: ActiveSessionHandle,
+        originalPrompt: String,
+        tree: TaskExecutionTreeState?,
+        partialOutput: String
+    ): InterruptedCheckpoint {
+        val completedSteps = buildList {
+            tree?.planSteps?.filter { it.status == PlanStepStatus.COMPLETED }?.forEach { add(it.title) }
+            if (isEmpty() && tree != null) {
+                tree.entries.forEach { entry ->
+                    when (entry) {
+                        is com.codegram.android.data.ExecutionTimelineEntry.Explore -> add("Explored ${entry.record.displayName}")
+                        is com.codegram.android.data.ExecutionTimelineEntry.Command ->
+                            if (!entry.record.isRunning) add("Ran ${entry.record.shortLabel}")
+                        is com.codegram.android.data.ExecutionTimelineEntry.Edit -> add("Edited ${entry.record.displayName}")
+                    }
+                }
+            }
+        }
+        val remainingSteps = tree?.planSteps
+            ?.filter { it.status != PlanStepStatus.COMPLETED }
+            ?.map { it.title }
+            .orEmpty()
+        val modifiedFiles = buildList {
+            tree?.entries
+                ?.filterIsInstance<com.codegram.android.data.ExecutionTimelineEntry.Edit>()
+                ?.forEach { add(it.record.path) }
+            val msg = handle.currentAssistantMsgId?.let { id ->
+                handle.messages.value.firstOrNull { it.id == id }
+            }
+            msg?.diffs?.forEach { d -> if (d.file.isNotBlank() && d.file !in this) add(d.file) }
+        }.distinct()
+        return InterruptedCheckpoint(
+            chatId = handle.chatId,
+            sessionMode = handle.sessionMode,
+            originalUserPrompt = originalPrompt,
+            completedSteps = completedSteps,
+            remainingSteps = remainingSteps,
+            modifiedFiles = modifiedFiles,
+            partialAssistantOutput = partialOutput.replace(NETWORK_DROP_WARNING_TEXT, "").trim(),
+            repoFullName = handle.repoSlug,
+            workspacePath = handle.workspacePath
+        )
     }
 
     fun respondToApproval(chatId: String, requestId: String, decision: String) {

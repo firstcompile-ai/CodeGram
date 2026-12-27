@@ -103,6 +103,11 @@ class CodeGramApp : Application() {
     val updateManager: UpdateManager by lazy { UpdateManager(this) }
     val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(this, settings) }
     val agyCliUpdateManager: AgyCliUpdateManager by lazy { AgyCliUpdateManager(this, prootLauncher, settings) }
+    val networkMonitor: com.codegram.android.runtime.NetworkConnectivityMonitor by lazy {
+        com.codegram.android.runtime.NetworkConnectivityMonitor(this) {
+            sessionManager.handleNetworkLostOnAllActive()
+        }
+    }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var baseSetupJob: Job? = null
@@ -158,6 +163,18 @@ class CodeGramApp : Application() {
                 override suspend fun upsertTaskExecutionTree(tree: com.codegram.android.data.TaskExecutionTreeState) {
                     runCatching { database.upsertTaskExecutionTree(tree) }
                 }
+
+                override suspend fun saveInterruptedCheckpoint(checkpoint: com.codegram.android.data.InterruptedCheckpoint) {
+                    runCatching { database.saveInterruptedCheckpoint(checkpoint) }
+                }
+
+                override suspend fun getInterruptedCheckpoint(chatId: String): com.codegram.android.data.InterruptedCheckpoint? {
+                    return runCatching { database.getInterruptedCheckpoint(chatId) }.getOrNull()
+                }
+
+                override suspend fun clearInterruptedCheckpoint(chatId: String) {
+                    runCatching { database.clearInterruptedCheckpoint(chatId) }
+                }
             },
             turnRunner = object : SessionTurnRunner {
                 override suspend fun runTurn(
@@ -175,6 +192,12 @@ class CodeGramApp : Application() {
                         request.workspacePath
                     }
                     var promptForCli = request.hiddenBackendPrompt?.takeIf { it.isNotBlank() } ?: request.promptText
+                    // Automatically attach saved factual network-drop checkpoint (ZERO keyword checks).
+                    val savedCheckpoint = runCatching { database.getInterruptedCheckpoint(request.chatId) }.getOrNull()
+                    if (savedCheckpoint != null) {
+                        val cpBlock = com.codegram.android.data.InterruptedCheckpointFormatter.buildContextBlock(savedCheckpoint)
+                        promptForCli = "$cpBlock\n\n$promptForCli"
+                    }
                     if (request.repoSlug.isNotBlank() && prootLauncher.isRootfsReady()) {
                         handle.ciStatusText.value = "Preparing workspace for ${request.repoSlug}..."
                         val cloneCmd = ChatWorkspaceAutomation.buildCloneOrPullCommand(effectiveWorkspace, request.repoSlug)
@@ -1681,7 +1704,58 @@ class CodeGramApp : Application() {
         }
 
         ensureAgentBridgeObserver()
+        networkMonitor.start()
         currentCodingAgentId = agentId
+
+        // Live connectivity pre-check: halt cleanly with exact red warning if offline right now.
+        if (!networkMonitor.isCurrentlyOnline()) {
+            val offlineConvId = currentId ?: UUID.randomUUID().toString()
+            _activeConversationId.value = offlineConvId
+            val userMsg = if (!skipUserMessageInsert) {
+                ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = offlineConvId,
+                    role = "user",
+                    content = trimmed,
+                    createdAt = System.currentTimeMillis(),
+                    attachments = attachments,
+                    pastedBlocks = pastedBlocks
+                )
+            } else null
+            val warnMsg = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                conversationId = offlineConvId,
+                role = "assistant",
+                content = com.codegram.android.data.NETWORK_DROP_WARNING_TEXT,
+                createdAt = System.currentTimeMillis() + 1L
+            )
+            _activeMessages.update { prev ->
+                val list = prev.filter { it.conversationId == offlineConvId }.toMutableList()
+                if (userMsg != null) list += userMsg
+                list += warnMsg
+                list
+            }
+            appScope.launch {
+                if (database.getConversation(offlineConvId) == null) {
+                    database.upsertConversation(
+                        Conversation(
+                            id = offlineConvId,
+                            title = trimmed.take(40).ifBlank { "New conversation" },
+                            agentId = agentId,
+                            workspacePath = settings.activeWorkspacePath,
+                            pinned = false,
+                            createdAt = System.currentTimeMillis(),
+                            updatedAt = System.currentTimeMillis(),
+                            sessionMode = _activeSessionMode.value
+                        )
+                    )
+                }
+                if (userMsg != null) database.upsertMessage(userMsg)
+                database.upsertMessage(warnMsg)
+            }
+            onUserMessagePersisted?.invoke()
+            return
+        }
 
         // Keep UI bubble text clean: empty string when user sends pasted cards/image/file with no caption.
         val combinedPrompt = SentPromptAssembly.combineForCli(trimmed, pastedBlocks)

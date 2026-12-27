@@ -199,6 +199,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureBrainTables(db)
         ensureTaskExecutionTreesTable(db)
         ensureArtifactRevisionsTable(db)
+        ensureInterruptedCheckpointsTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -236,6 +237,56 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureBrainTables(db)
         ensureTaskExecutionTreesTable(db)
         ensureArtifactRevisionsTable(db)
+        ensureInterruptedCheckpointsTable(db)
+    }
+
+    private fun ensureInterruptedCheckpointsTable(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS interrupted_checkpoints (
+                    chat_id TEXT PRIMARY KEY NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
+    }
+
+    fun saveInterruptedCheckpoint(checkpoint: InterruptedCheckpoint) {
+        if (checkpoint.chatId.isBlank()) return
+        val db = writableDatabase
+        ensureInterruptedCheckpointsTable(db)
+        val cv = ContentValues().apply {
+            put("chat_id", checkpoint.chatId)
+            put("payload_json", InterruptedCheckpointJson.encode(checkpoint))
+            put("updated_at", System.currentTimeMillis())
+        }
+        val updated = db.update("interrupted_checkpoints", cv, "chat_id = ?", arrayOf(checkpoint.chatId))
+        if (updated == 0) {
+            db.insert("interrupted_checkpoints", null, cv)
+        }
+    }
+
+    fun getInterruptedCheckpoint(chatId: String): InterruptedCheckpoint? {
+        if (chatId.isBlank()) return null
+        val db = readableDatabase
+        ensureInterruptedCheckpointsTable(db)
+        db.rawQuery(
+            "SELECT payload_json FROM interrupted_checkpoints WHERE chat_id = ? LIMIT 1",
+            arrayOf(chatId)
+        ).use { c ->
+            if (c.moveToFirst()) return InterruptedCheckpointJson.decode(c.getString(0))
+        }
+        return null
+    }
+
+    fun clearInterruptedCheckpoint(chatId: String) {
+        if (chatId.isBlank()) return
+        val db = writableDatabase
+        ensureInterruptedCheckpointsTable(db)
+        db.delete("interrupted_checkpoints", "chat_id = ?", arrayOf(chatId))
     }
 
     private fun ensureArtifactRevisionsTable(db: SQLiteDatabase) {
@@ -1174,6 +1225,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun deleteConversation(id: String) {
         writableDatabase.delete(TABLE_CONVERSATIONS, "id = ?", arrayOf(id))
         deleteTaskExecutionTreesForChat(id)
+        clearInterruptedCheckpoint(id)
     }
 
     fun deleteMessage(id: String) {
