@@ -5624,7 +5624,10 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("HIDDEN on Home (activeChatId == null)"))
         assertTrue(chatSrc.contains("Borderless open right-aligned user text"))
         assertTrue(chatSrc.contains("LinkSanitizer.stripBrokenFileLinks("))
-        assertTrue(chatSrc.contains("extractSingleMessageCopyPayload("))
+        assertTrue(chatSrc.contains("SelectionContainer {"))
+        val themeSrc = resolveSource("com/codegram/android/ui/theme/CodeGramTheme.kt").readText()
+        assertTrue(themeSrc.contains("LocalTextSelectionColors provides selectionColors"))
+        assertTrue(themeSrc.contains("0xFF4C8BF5"))
 
         // Cold launch lands cleanly on Chat Home while History menu shows Draft badge & restores per-chat SQLite draft
         val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
