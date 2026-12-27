@@ -394,8 +394,10 @@ def decide_permission_policy(
     """Returns ('auto_allow' | 'ask', option_id_if_auto) for Ask / Auto Edit / Full Access."""
     policy = str(approval_policy or "ask").lower().strip()
     if policy in FULL_ACCESS_MODES:
+        # Never guess an option id that the server did not offer; if none exists the
+        # handler safely cancels instead of opening a UI prompt in Full Access mode.
         allow_id = pick_option_id(options, want_allow=True)
-        return ("auto_allow", allow_id) if allow_id else ("auto_allow", "allow_once")
+        return ("auto_allow", allow_id)
 
     kind = str(tool_call.get("kind", "")).lower()
     name = str(tool_call.get("name", "")).lower()
@@ -1369,13 +1371,22 @@ class AgyAcpClient:
         decision_mode, auto_opt_id = decide_permission_policy(
             tool_call, options, workspace, self._active_policy
         )
-        if decision_mode == "auto_allow" and auto_opt_id:
-            self._log_permission_event(tool_name, preview, f"auto_allow({self._active_policy})", auto_opt_id)
-            self._send({
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "result": {"outcome": {"outcome": "selected", "optionId": auto_opt_id}},
-            })
+        if decision_mode == "auto_allow":
+            if auto_opt_id:
+                self._log_permission_event(tool_name, preview, f"auto_allow({self._active_policy})", auto_opt_id)
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {"outcome": {"outcome": "selected", "optionId": auto_opt_id}},
+                })
+            else:
+                self._active_denied_count += 1
+                self._log_permission_event(tool_name, preview, "auto_cancel_no_allow_option", None)
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {"outcome": {"outcome": "cancelled"}},
+                })
             return
 
         req_id = f"acp-{rpc_id}"
@@ -1386,9 +1397,11 @@ class AgyAcpClient:
         self.emit({
             "type": "approval_request",
             "request_id": req_id,
+            "session_id": str(self._active_conv_id or ""),
             "command": preview,
             "cwd": workspace,
             "tool_name": tool_name,
+            "tool_kind": str(tool_call.get("kind") or ""),
             "options": [
                 {
                     "option_id": str(o.get("optionId", "")),

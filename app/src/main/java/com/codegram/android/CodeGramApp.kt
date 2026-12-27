@@ -1184,6 +1184,7 @@ class CodeGramApp : Application() {
                             cwd = event.cwd,
                             agentName = currentCodingAgentId.displayName,
                             toolName = event.toolName,
+                            kind = event.kind,
                             options = event.options
                         )
                         _pendingApproval.value = req
@@ -1737,7 +1738,7 @@ class CodeGramApp : Application() {
                 workspace = workspace,
                 prompt = promptText,
                 turnId = handle.activeTurnId,
-                policy = settings.approvalPolicy,
+                policy = handle.approvalPolicy,
                 modelId = selectedModel,
                 effort = selectedEffort.id,
                 systemPrompt = "",
@@ -2013,6 +2014,8 @@ class CodeGramApp : Application() {
         }
 
         val now = System.currentTimeMillis()
+        // Snapshot the permission mode for this turn; changing it mid-turn must not alter enforcement.
+        val turnApprovalPolicy = settings.approvalPolicy
         val effectiveMode = SessionModeLogic.resolveModeForPrompt(_activeSessionMode.value, combinedPrompt)
         val promotedToTask = effectiveMode == SessionMode.TASK && _activeSessionMode.value == SessionMode.CHAT
         _activeSessionMode.value = effectiveMode
@@ -2142,6 +2145,7 @@ class CodeGramApp : Application() {
                 pastedBlocks = pastedBlocks,
                 existingMessages = existingMessagesSnap,
                 cliSessionId = resumeCliSessionId,
+                approvalPolicy = turnApprovalPolicy,
                 createdAt = now,
                 isExistingLockedProject = isExistingLockedProject,
                 onUserMessagePersisted = onUserMessagePersisted
@@ -2330,10 +2334,15 @@ class CodeGramApp : Application() {
     fun respondToApproval(decision: String) {
         val req = _pendingApproval.value ?: return
         val convId = _activeConversationId.value
-        if (convId != null && sessionManager.isRunning(convId)) {
+        val accepted = if (convId != null && sessionManager.isRunning(convId)) {
             sessionManager.respondToApproval(convId, req.requestId, decision)
         } else {
             stdioAgentBridge.sendApprovalDecision(req.requestId, decision)
+        }
+        // Ignore stale / duplicate decisions for approvals that are no longer pending.
+        if (!accepted) {
+            _pendingApproval.value = null
+            return
         }
         if (decision == "allow_session") {
             appScope.launch { database.addApprovalRule(req.command.take(80), "session") }

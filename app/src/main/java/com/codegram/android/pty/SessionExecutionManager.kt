@@ -1,6 +1,8 @@
 package com.codegram.android.pty
 
 import com.codegram.android.data.AgentId
+import com.codegram.android.data.ApprovalDecisionResolver
+import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.data.AssistantStreamAccumulator
 import com.codegram.android.data.BuildMilestoneTracker
@@ -16,6 +18,8 @@ import com.codegram.android.data.InterruptedCheckpoint
 import com.codegram.android.data.NETWORK_DROP_WARNING_TEXT
 import com.codegram.android.data.NetworkErrorClassifier
 import com.codegram.android.data.PastedPromptBlock
+import com.codegram.android.data.PermissionDecision
+import com.codegram.android.data.PermissionPolicyClassifier
 import com.codegram.android.data.PlanStepStatus
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.StepStatus
@@ -55,6 +59,7 @@ data class SessionTurnRequest(
     val pastedBlocks: List<PastedPromptBlock> = emptyList(),
     val existingMessages: List<ChatMessage> = emptyList(),
     val cliSessionId: String = "",
+    val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     val createdAt: Long = System.currentTimeMillis(),
     val isExistingLockedProject: Boolean = false,
     val onUserMessagePersisted: (() -> Unit)? = null
@@ -100,6 +105,7 @@ class ActiveSessionHandle(
     val workspacePath: String,
     val repoSlug: String = "",
     val sessionMode: SessionMode = SessionMode.CHAT,
+    val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     initialMessages: List<ChatMessage> = emptyList()
 ) {
     val messages: MutableStateFlow<List<ChatMessage>> = MutableStateFlow(initialMessages)
@@ -238,6 +244,7 @@ class SessionExecutionManager(
             workspacePath = request.workspacePath,
             repoSlug = request.repoSlug,
             sessionMode = request.sessionMode,
+            approvalPolicy = request.approvalPolicy,
             initialMessages = seeded
         ).also {
             it.currentAssistantMsgId = assistantMsg.id
@@ -500,8 +507,43 @@ class SessionExecutionManager(
                                 cwd = event.cwd,
                                 agentName = request.agentId.displayName,
                                 toolName = event.toolName,
+                                kind = event.kind,
                                 options = event.options
                             )
+                            // Genuine per-turn policy enforcement (defense-in-depth over the Python ACP client).
+                            // Full Access never surfaces cards; Auto Edit only auto-allows classifier-safe actions.
+                            val autoAllow = when (handle.approvalPolicy) {
+                                ApprovalPolicy.AUTO -> true
+                                ApprovalPolicy.AUTO_EDIT -> PermissionPolicyClassifier.decide(
+                                    policy = handle.approvalPolicy,
+                                    toolName = req.toolName,
+                                    kind = req.kind,
+                                    targetOrCommand = req.command,
+                                    workspacePath = handle.workspacePath
+                                ) == PermissionDecision.ALLOW
+                                ApprovalPolicy.ASK -> false
+                            }
+                            if (autoAllow) {
+                                val allowId = ApprovalDecisionResolver.allowOptionId(req.options)
+                                    ?: if (req.options.isEmpty()) "allow_once" else null
+                                // If the server offered no allow option, cancel instead of guessing.
+                                turnRunner.sendApproval(
+                                    handle.chatId,
+                                    req.requestId,
+                                    allowId ?: ApprovalDecisionResolver.CANCEL
+                                )
+                                return@runTurn
+                            }
+                            // Never leave an earlier approval dangling unanswered.
+                            handle.pendingApproval.value?.let { prev ->
+                                if (prev.requestId != req.requestId) {
+                                    turnRunner.sendApproval(
+                                        handle.chatId,
+                                        prev.requestId,
+                                        ApprovalDecisionResolver.resolve(prev.options, ApprovalDecisionResolver.CANCEL)
+                                    )
+                                }
+                            }
                             handle.pendingApproval.value = req
                             callbacks.onApprovalNeeded(handle.chatId, req)
                         }
@@ -655,10 +697,7 @@ class SessionExecutionManager(
         synchronized(handle.queuedSteerPrompts) {
             handle.queuedSteerPrompts.clear()
         }
-        handle.pendingApproval.value?.let { req ->
-            turnRunner.sendApproval(chatId, req.requestId, "__cancelled__")
-            handle.pendingApproval.value = null
-        }
+        cancelPendingApproval(handle)
         turnRunner.stop(chatId)
         handle.job?.cancel()
         handle.activeThoughtBuffer.value = ""
@@ -774,9 +813,22 @@ class SessionExecutionManager(
         )
     }
 
-    fun respondToApproval(chatId: String, requestId: String, decision: String) {
-        turnRunner.sendApproval(chatId, requestId, decision)
-        activeSessions[chatId]?.pendingApproval?.value = null
+    fun respondToApproval(chatId: String, requestId: String, decision: String): Boolean {
+        val handle = activeSessions[chatId] ?: return false
+        val pending = handle.pendingApproval.value ?: return false
+        if (pending.requestId != requestId) return false
+        // Unknown/blank/denied decisions always resolve to a real reject option or cancel.
+        val resolved = ApprovalDecisionResolver.resolve(pending.options, decision)
+        turnRunner.sendApproval(chatId, requestId, resolved)
+        handle.pendingApproval.value = null
+        return true
+    }
+
+    private fun cancelPendingApproval(handle: ActiveSessionHandle) {
+        val pending = handle.pendingApproval.value ?: return
+        val resolved = ApprovalDecisionResolver.resolve(pending.options, ApprovalDecisionResolver.CANCEL)
+        turnRunner.sendApproval(handle.chatId, pending.requestId, resolved)
+        handle.pendingApproval.value = null
     }
 
     private fun refreshRunningIds(latestTitle: String) {
@@ -917,6 +969,7 @@ class SessionExecutionManager(
 
     private fun releaseComposerRunningStateImmediately(handle: ActiveSessionHandle) {
         val wasActive = handle.isGenerating.value || handle.isStopping.value || activeSessions.containsKey(handle.chatId)
+        cancelPendingApproval(handle)
         handle.isStopping.value = false
         handle.isGenerating.value = false
         handle.activeThoughtBuffer.value = ""

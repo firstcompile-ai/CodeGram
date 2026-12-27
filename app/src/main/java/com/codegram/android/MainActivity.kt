@@ -1732,6 +1732,13 @@ class MainActivity : FragmentActivity() {
                 }
                 }
 
+                if (state.showFullAccessWarning) {
+                    com.codegram.android.ui.settings.FullAccessWarningDialog(
+                        onConfirm = { viewModel.confirmFullAccessWarning() },
+                        onDismiss = { viewModel.dismissFullAccessWarning() }
+                    )
+                }
+
                 AnimatedVisibility(
                     visible = showSplashOverlay,
                     enter = androidx.compose.animation.EnterTransition.None,

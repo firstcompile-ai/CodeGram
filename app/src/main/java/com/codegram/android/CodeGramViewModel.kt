@@ -113,6 +113,7 @@ data class MainUiState(
     val activeAgentId: AgentId = AgentId.AGY,
     val agentInstalls: Map<AgentId, AgentInstallProgress> = emptyMap(),
     val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
+    val showFullAccessWarning: Boolean = false,
     val approvalRules: List<ApprovalRule> = emptyList(),
     val workspacePath: String = "/root/workspace",
     val conversations: List<Conversation> = emptyList(),
@@ -3353,8 +3354,26 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     // --- Settings, Soft-Repair, Backup & Restore ---
 
     fun setApprovalPolicy(policy: ApprovalPolicy) {
+        if (policy.isFullAccess && !settings.fullAccessWarningAcknowledged) {
+            _uiState.update { it.copy(showFullAccessWarning = true) }
+            return
+        }
+        applyApprovalPolicy(policy)
+    }
+
+    private fun applyApprovalPolicy(policy: ApprovalPolicy) {
         settings.approvalPolicy = policy
         _uiState.update { it.copy(approvalPolicy = policy) }
+    }
+
+    fun confirmFullAccessWarning() {
+        settings.fullAccessWarningAcknowledged = true
+        _uiState.update { it.copy(showFullAccessWarning = false) }
+        applyApprovalPolicy(ApprovalPolicy.AUTO)
+    }
+
+    fun dismissFullAccessWarning() {
+        _uiState.update { it.copy(showFullAccessWarning = false) }
     }
 
     fun deleteApprovalRule(id: Long) {

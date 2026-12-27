@@ -114,6 +114,10 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_KEEP_SCREEN_AWAKE, false)
         set(value) = prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE, value).apply()
 
+    var fullAccessWarningAcknowledged: Boolean
+        get() = prefs.getBoolean(KEY_FULL_ACCESS_WARNING_ACK, false)
+        set(value) = prefs.edit().putBoolean(KEY_FULL_ACCESS_WARNING_ACK, value).apply()
+
     var terminalFontSizeSp: Float
         get() = prefs.getFloat(KEY_TERMINAL_FONT_SIZE, 13f).coerceIn(8f, 26f)
         set(value) = prefs.edit().putFloat(KEY_TERMINAL_FONT_SIZE, value.coerceIn(8f, 26f)).apply()
@@ -316,6 +320,7 @@ class SettingsStore(context: Context) {
         private const val KEY_BASE_RUNTIME_READY = "base_runtime_ready"
         private const val KEY_ACTIVE_AGENT = "active_agent"
         private const val KEY_APPROVAL_POLICY = "approval_policy"
+        private const val KEY_FULL_ACCESS_WARNING_ACK = "full_access_warning_ack"
         private const val KEY_WORKSPACE_PATH = "workspace_path"
         private const val KEY_GITHUB_REPO = "github_repo"
         private const val KEY_ACTIVE_BRANCH = "active_branch"
