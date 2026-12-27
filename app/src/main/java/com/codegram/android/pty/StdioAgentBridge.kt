@@ -270,16 +270,14 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             val policy = sessionPolicies[event.sessionId] ?: latestGlobalPolicy ?: sessionPolicies.values.lastOrNull()
             val workspace = sessionWorkspaces[event.sessionId].orEmpty()
             val autoAllow = policy != null && (
-                policy == ApprovalPolicy.AUTO || (
-                    policy == ApprovalPolicy.AUTO_EDIT &&
-                        PermissionPolicyClassifier.decide(
-                            policy = policy,
-                            toolName = event.toolName,
-                            kind = event.kind,
-                            targetOrCommand = event.command,
-                            workspacePath = workspace
-                        ) == PermissionDecision.ALLOW
-                    )
+                policy == ApprovalPolicy.AUTO ||
+                    PermissionPolicyClassifier.decide(
+                        policy = policy,
+                        toolName = event.toolName,
+                        kind = event.kind,
+                        targetOrCommand = event.command,
+                        workspacePath = workspace
+                    ) == PermissionDecision.ALLOW
                 )
             if (autoAllow) {
                 val allowId = ApprovalDecisionResolver.allowOptionId(event.options)

@@ -184,7 +184,8 @@ class InterviewPipelineFixTest {
         assertTrue(appSrc.contains("private fun clearUnparsedInterviewErrorCards()"))
         val skipIdx = appSrc.indexOf("fun skipUnparsedInterviewAndBuildNow(")
         assertTrue(skipIdx >= 0)
-        val skipBody = appSrc.substring(skipIdx, (skipIdx + 600).coerceAtMost(appSrc.length))
+        val nextFunIdx = appSrc.indexOf("\n    fun ", skipIdx + 4).takeIf { it > skipIdx } ?: appSrc.length
+        val skipBody = appSrc.substring(skipIdx, nextFunIdx)
         val clearCall = skipBody.indexOf("clearUnparsedInterviewErrorCards()")
         val finalizeCall = skipBody.indexOf("finalizeInterviewAndStartBuildLocked(skippedState)")
         assertTrue(clearCall in 0 until finalizeCall)

@@ -529,14 +529,13 @@ class SessionExecutionManager(
                             // Full Access never surfaces cards; Auto Edit only auto-allows classifier-safe actions.
                             val autoAllow = when (handle.approvalPolicy) {
                                 ApprovalPolicy.AUTO -> true
-                                ApprovalPolicy.AUTO_EDIT -> PermissionPolicyClassifier.decide(
+                                ApprovalPolicy.AUTO_EDIT, ApprovalPolicy.ASK -> PermissionPolicyClassifier.decide(
                                     policy = handle.approvalPolicy,
                                     toolName = req.toolName,
                                     kind = req.kind,
                                     targetOrCommand = req.command,
                                     workspacePath = handle.workspacePath
                                 ) == PermissionDecision.ALLOW
-                                ApprovalPolicy.ASK -> false
                             }
                             if (autoAllow) {
                                 val allowId = ApprovalDecisionResolver.allowOptionId(req.options)
