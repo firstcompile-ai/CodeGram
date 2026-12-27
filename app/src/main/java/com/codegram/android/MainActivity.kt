@@ -577,8 +577,8 @@ class MainActivity : FragmentActivity() {
                 if (biometricState.isLocked) isMenuOpen = false
             }
             val doubleBackExit = remember { DoubleBackExitController() }
-            LaunchedEffect(state.currentScreen, isMenuOpen, state.showReviewChanges, state.fullFileViewerPath, state.activeCanvasArtifact) {
-                if (state.currentScreen != AppScreen.MAIN_CHAT || isMenuOpen || state.showReviewChanges || state.fullFileViewerPath != null || state.activeCanvasArtifact != null) {
+            LaunchedEffect(state.currentScreen, isMenuOpen, state.showReviewChanges, state.showBuildStatusSheet, state.fullFileViewerPath, state.activeCanvasArtifact) {
+                if (state.currentScreen != AppScreen.MAIN_CHAT || isMenuOpen || state.showReviewChanges || state.showBuildStatusSheet || state.fullFileViewerPath != null || state.activeCanvasArtifact != null) {
                     doubleBackExit.reset()
                 }
             }
@@ -1262,9 +1262,17 @@ class MainActivity : FragmentActivity() {
                             com.codegram.android.ui.workspace.LiveBuildStatusSheet(
                                 snapshot = snap,
                                 isPolling = state.isPollingBuildStatus,
+                                isRerunning = state.isRerunningBuild,
                                 apkMeta = apkMeta,
                                 apkDownloadPercent = if (artifactId.isNotBlank()) state.apkDownloadProgress[artifactId] else null,
+                                fullJobLogTitle = state.fullJobLogTitle,
+                                fullJobLogText = state.fullJobLogText,
+                                isLoadingFullJobLog = state.isLoadingFullJobLog,
+                                fullJobLogError = state.fullJobLogError,
                                 onRefresh = { viewModel.refreshBuildStatusOnce() },
+                                onRerunAll = { viewModel.rerunCurrentBuildRun() },
+                                onOpenFullJobLogs = { viewModel.openFullJobLogs(it) },
+                                onCloseFullJobLogs = { viewModel.closeFullJobLogs() },
                                 onFixWithAgy = { viewModel.fixFailedBuildWithAgy(it) },
                                 onDownloadApk = { viewModel.downloadApkArtifact(it) },
                                 onInstallApk = { installApkArtifact(it) },

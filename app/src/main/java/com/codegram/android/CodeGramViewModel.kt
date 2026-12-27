@@ -214,6 +214,11 @@ data class MainUiState(
     val showBuildStatusSheet: Boolean = false,
     val liveBuildSnapshot: com.codegram.android.data.LiveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
     val isPollingBuildStatus: Boolean = false,
+    val isRerunningBuild: Boolean = false,
+    val fullJobLogTitle: String = "",
+    val fullJobLogText: String? = null,
+    val isLoadingFullJobLog: Boolean = false,
+    val fullJobLogError: String? = null,
     val showReviewChanges: Boolean = false,
     val reviewChangesSummary: UnifiedDiffSummary = UnifiedDiffSummary(emptyList(), 0, 0),
     val fullFileViewerPath: String? = null,
@@ -323,6 +328,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private var deviceCountdownJob: Job? = null
     private var liveQuotaFetchJob: Job? = null
     private var liveBuildPollJob: Job? = null
+    private var postPushGraceUntilMs: Long = 0L
+    private var graceBaselineRunId: Long = 0L
     private var draftSaveJob: Job? = null
     private var isDraftDirty: Boolean = false
     private var pendingDeepLinkTarget: String? = null
@@ -641,7 +648,25 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     if (_uiState.value.githubRepoSlug != syncedSlug) {
                         _uiState.update { it.copy(githubRepoSlug = syncedSlug) }
                     }
-                    startLiveBuildPolling()
+                    startLiveBuildPolling(syncedSlug, extendGraceWindow = true)
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.detectedRepoSignal.collect { signal ->
+                if (signal == null) return@collect
+                val st = _uiState.value
+                if (st.sessionMode != com.codegram.android.data.SessionMode.TASK) return@collect
+                val activeId = st.activeConversationId
+                if (activeId != null && activeId != signal.chatId) return@collect
+                val slug = signal.repoSlug.trim()
+                if (slug.isBlank()) return@collect
+                if (!st.githubRepoSlug.equals(slug, ignoreCase = true)) {
+                    settings.githubRepoSlug = slug
+                    _uiState.update { it.copy(githubRepoSlug = slug) }
+                }
+                if (signal.isPushOrCi || liveBuildPollJob?.isActive != true) {
+                    startLiveBuildPolling(slug, extendGraceWindow = signal.isPushOrCi)
                 }
             }
         }
@@ -2468,6 +2493,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             )
         }
         isDraftDirty = false
+        if (conv.sessionMode == com.codegram.android.data.SessionMode.TASK && !conv.repoFullName.isNullOrBlank()) {
+            startLiveBuildPolling(conv.repoFullName, extendGraceWindow = false)
+        } else {
+            stopLiveBuildPolling()
+        }
     }
 
     fun attachUri(uri: Uri, displayName: String, isImage: Boolean) {
@@ -2543,6 +2573,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(draftChatIds = ids) }
             }
         )
+        if (_uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK &&
+            _uiState.value.githubRepoSlug.isNotBlank()
+        ) {
+            startLiveBuildPolling(_uiState.value.githubRepoSlug, extendGraceWindow = true)
+        }
     }
 
     fun stopActiveTurn() {
@@ -2607,12 +2642,30 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun openBuildStatusSheet() {
         _uiState.update { it.copy(showBuildStatusSheet = true) }
-        startLiveBuildPolling()
+        startLiveBuildPolling(_uiState.value.githubRepoSlug, extendGraceWindow = false)
     }
 
     fun closeBuildStatusSheet() {
-        _uiState.update { it.copy(showBuildStatusSheet = false) }
-        if (!_uiState.value.liveBuildSnapshot.isActiveRun && !_uiState.value.liveBuildSnapshot.isAutoFixing) {
+        _uiState.update {
+            it.copy(
+                showBuildStatusSheet = false,
+                fullJobLogText = null,
+                fullJobLogTitle = "",
+                isLoadingFullJobLog = false,
+                fullJobLogError = null
+            )
+        }
+        val st = _uiState.value
+        val keepAlive = com.codegram.android.data.LiveBuildRepoDetector.shouldContinuePolling(
+            repoSlug = st.githubRepoSlug,
+            latest = st.liveBuildSnapshot,
+            isSheetOpen = false,
+            isTaskTurnActive = st.isGenerating && st.sessionMode == com.codegram.android.data.SessionMode.TASK,
+            isAutoFixing = st.liveBuildSnapshot.isAutoFixing,
+            postPushGraceUntilMs = postPushGraceUntilMs,
+            graceBaselineRunId = graceBaselineRunId
+        )
+        if (!keepAlive) {
             stopLiveBuildPolling()
         }
     }
@@ -2636,8 +2689,82 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun rerunCurrentBuildRun() {
+        val snap = _uiState.value.liveBuildSnapshot
+        val slug = snap.repoSlug.ifBlank { _uiState.value.githubRepoSlug }.trim()
+        if (slug.isBlank() || snap.runId <= 0L || _uiState.value.isRerunningBuild) return
+        _uiState.update { it.copy(isRerunningBuild = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val client = com.codegram.android.data.GitHubLiveBuildMonitor.createRealClient { settings.githubToken }
+            val res = client.rerunWorkflowRun(slug, snap.runId)
+            res.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isRerunningBuild = false,
+                        statusToast = "Re-run triggered for #${snap.runNumber}"
+                    )
+                }
+                startLiveBuildPolling(slug, extendGraceWindow = true)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isRerunningBuild = false,
+                        statusToast = err.message ?: "Failed to re-run workflow"
+                    )
+                }
+            }
+        }
+    }
+
+    fun openFullJobLogs(job: com.codegram.android.data.LiveBuildJob) {
+        val slug = _uiState.value.liveBuildSnapshot.repoSlug.ifBlank { _uiState.value.githubRepoSlug }.trim()
+        if (slug.isBlank() || job.id <= 0L) return
+        _uiState.update {
+            it.copy(
+                fullJobLogTitle = "${job.name} · Job ${job.id}",
+                fullJobLogText = "",
+                isLoadingFullJobLog = true,
+                fullJobLogError = null
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val client = com.codegram.android.data.GitHubLiveBuildMonitor.createRealClient { settings.githubToken }
+            runCatching { client.fetchFullJobLog(slug, job.id) }
+                .onSuccess { logText ->
+                    _uiState.update {
+                        it.copy(
+                            fullJobLogText = logText.ifBlank { "No log output available for this job yet." },
+                            isLoadingFullJobLog = false,
+                            fullJobLogError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            fullJobLogText = "",
+                            isLoadingFullJobLog = false,
+                            fullJobLogError = err.message ?: "Failed to load job logs"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun closeFullJobLogs() {
+        _uiState.update {
+            it.copy(
+                fullJobLogText = null,
+                fullJobLogTitle = "",
+                isLoadingFullJobLog = false,
+                fullJobLogError = null
+            )
+        }
+    }
+
     fun fixFailedBuildWithAgy(snap: com.codegram.android.data.LiveBuildSnapshot) {
         val prompt = com.codegram.android.data.GitHubLiveBuildMonitor.buildAutoFixPromptFromSnapshot(snap)
+        val slug = snap.repoSlug.ifBlank { _uiState.value.githubRepoSlug }
         _uiState.update {
             it.copy(
                 showBuildStatusSheet = false,
@@ -2645,26 +2772,47 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             )
         }
         sendPrompt(prompt)
-        startLiveBuildPolling()
+        startLiveBuildPolling(slug, extendGraceWindow = true)
     }
 
-    private fun startLiveBuildPolling() {
-        val slug = _uiState.value.githubRepoSlug
+    private fun startLiveBuildPolling(
+        repoSlug: String = _uiState.value.githubRepoSlug,
+        extendGraceWindow: Boolean = false
+    ) {
+        val slug = repoSlug.trim()
         if (slug.isBlank()) return
+        if (!_uiState.value.githubRepoSlug.equals(slug, ignoreCase = true)) {
+            settings.githubRepoSlug = slug
+            _uiState.update { it.copy(githubRepoSlug = slug) }
+        }
+        val nowMs = System.currentTimeMillis()
+        if (extendGraceWindow) {
+            postPushGraceUntilMs = nowMs + com.codegram.android.data.LiveBuildRepoDetector.POST_PUSH_GRACE_WINDOW_MS
+            graceBaselineRunId = _uiState.value.liveBuildSnapshot
+                .takeIf { it.repoSlug.equals(slug, ignoreCase = true) }
+                ?.runId ?: 0L
+        }
         liveBuildPollJob?.cancel()
         _uiState.update { it.copy(isPollingBuildStatus = true) }
         val client = com.codegram.android.data.GitHubLiveBuildMonitor.createRealClient { settings.githubToken }
         liveBuildPollJob = com.codegram.android.data.GitHubLiveBuildMonitor.startPollingLoop(
             scope = viewModelScope,
             client = client,
-            repoSlugProvider = { _uiState.value.githubRepoSlug },
+            repoSlugProvider = { _uiState.value.githubRepoSlug.ifBlank { slug } },
             isAutoFixingProvider = {
                 _uiState.value.isGenerating && _uiState.value.liveBuildSnapshot.isAutoFixing
             },
             shouldContinue = { latest ->
-                val passed = latest?.phase == com.codegram.android.data.LiveBuildPhase.PASSED
-                _uiState.value.showBuildStatusSheet ||
-                    (!passed && (latest?.isActiveRun == true || _uiState.value.liveBuildSnapshot.isAutoFixing))
+                val st = _uiState.value
+                com.codegram.android.data.LiveBuildRepoDetector.shouldContinuePolling(
+                    repoSlug = st.githubRepoSlug.ifBlank { slug },
+                    latest = latest,
+                    isSheetOpen = st.showBuildStatusSheet,
+                    isTaskTurnActive = st.isGenerating && st.sessionMode == com.codegram.android.data.SessionMode.TASK,
+                    isAutoFixing = st.liveBuildSnapshot.isAutoFixing,
+                    postPushGraceUntilMs = postPushGraceUntilMs,
+                    graceBaselineRunId = graceBaselineRunId
+                )
             },
             pollIntervalMs = com.codegram.android.data.GitHubLiveBuildMonitor.POLL_INTERVAL_MS,
             onUpdate = { snap ->
@@ -3160,8 +3308,12 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun saveGithubRepoSlug(slug: String) {
-        settings.githubRepoSlug = slug.trim()
-        _uiState.update { it.copy(githubRepoSlug = slug.trim(), statusToast = "Repository saved.") }
+        val clean = slug.trim()
+        settings.githubRepoSlug = clean
+        _uiState.update { it.copy(githubRepoSlug = clean, statusToast = "Repository saved.") }
+        if (clean.isNotBlank() && _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK) {
+            startLiveBuildPolling(clean, extendGraceWindow = true)
+        }
     }
 
     // --- Phase 2: Project Folder Switcher, File Preview & Long-Press Menu ---
@@ -3266,6 +3418,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 showProjectSheet = false,
                 statusToast = "Project: ${project.repoSlug.ifBlank { project.name }}"
             )
+        }
+        if (project.repoSlug.isNotBlank()) {
+            startLiveBuildPolling(project.repoSlug, extendGraceWindow = true)
         }
     }
 
@@ -3407,6 +3562,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         statusToast = "Ready: ${repo.fullName}"
                     )
                 }
+                startLiveBuildPolling(repo.fullName, extendGraceWindow = true)
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -3744,6 +3900,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         statusToast = "Cloned ${repo.fullName}"
                     )
                 }
+                startLiveBuildPolling(repo.fullName, extendGraceWindow = true)
             } else {
                 _uiState.update {
                     it.copy(

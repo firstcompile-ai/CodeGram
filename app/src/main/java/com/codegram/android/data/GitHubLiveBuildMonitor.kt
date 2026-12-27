@@ -5,8 +5,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.time.Instant
 import java.util.Locale
@@ -45,7 +47,10 @@ data class LiveBuildJob(
     val name: String,
     val status: String,
     val conclusion: String,
-    val steps: List<LiveBuildStep> = emptyList()
+    val steps: List<LiveBuildStep> = emptyList(),
+    val startedAtMs: Long = 0L,
+    val completedAtMs: Long = 0L,
+    val durationSec: Long = 0L
 )
 
 data class LiveBuildSnapshot(
@@ -196,6 +201,92 @@ interface LiveBuildApiClient {
     suspend fun fetchLatestRun(repoSlug: String): LiveBuildSnapshot?
     suspend fun fetchJobs(repoSlug: String, runId: Long): List<LiveBuildJob>
     suspend fun fetchFailedJobLog(repoSlug: String, jobId: Long): String
+    suspend fun fetchFullJobLog(repoSlug: String, jobId: Long): String = fetchFailedJobLog(repoSlug, jobId)
+    suspend fun rerunWorkflowRun(repoSlug: String, runId: Long): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Re-run not supported"))
+}
+
+/**
+ * Pure JVM-testable helper for detecting GitHub repos & push/CI triggers from live Task output
+ * and keeping the 3-second poller alive during active turns and post-push grace windows.
+ */
+object LiveBuildRepoDetector {
+    const val POST_PUSH_GRACE_WINDOW_MS = 60_000L
+
+    private val ACTIONS_RUN_URL_RE = Regex(
+        """github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/runs/(\d+)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GITHUB_URL_RE = Regex(
+        """github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?(?:[\s/'")\]>,]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GH_REPO_CREATE_RE = Regex(
+        """\bgh\s+repo\s+create\s+(?:--?[A-Za-z0-9-]+(?:\s+[^\s-]+)?\s+)*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PUSH_OR_CI_RE = Regex(
+        """(\bgit\s+push\b|\bgh\s+repo\s+create\b|\bgh\s+workflow\s+run\b|github\.com/[^/\s]+/[^/\s]+/actions/runs/|To\s+https?://github\.com/|To\s+git@github\.com:)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val INVALID_REPO_SEGMENTS = setOf("settings", "marketplace", "explore", "features", "topics", "orgs", "users", "login", "apps", "new")
+
+    fun extractRepoSlug(text: String): String? {
+        if (text.isBlank()) return null
+        ACTIONS_RUN_URL_RE.find(text)?.groupValues?.getOrNull(1)?.let { slug ->
+            val clean = sanitizeSlug(slug)
+            if (clean != null) return clean
+        }
+        GH_REPO_CREATE_RE.find(text)?.groupValues?.getOrNull(1)?.let { slug ->
+            val clean = sanitizeSlug(slug)
+            if (clean != null) return clean
+        }
+        for (match in GITHUB_URL_RE.findAll(text)) {
+            val clean = sanitizeSlug(match.groupValues.getOrNull(1).orEmpty())
+            if (clean != null) return clean
+        }
+        return null
+    }
+
+    fun isPushOrCiEvent(text: String): Boolean {
+        if (text.isBlank()) return false
+        return PUSH_OR_CI_RE.containsMatchIn(text)
+    }
+
+    private fun sanitizeSlug(raw: String): String? {
+        val cleaned = raw.trim().trim('/').removeSuffix(".git")
+        val parts = cleaned.split('/')
+        if (parts.size != 2) return null
+        val owner = parts[0].trim()
+        val repo = parts[1].trim()
+        if (owner.isEmpty() || repo.isEmpty()) return null
+        if (owner.lowercase(Locale.US) in INVALID_REPO_SEGMENTS) return null
+        if (owner.startsWith("-") || repo.startsWith("-")) return null
+        return "$owner/$repo"
+    }
+
+    fun shouldContinuePolling(
+        repoSlug: String,
+        latest: LiveBuildSnapshot?,
+        isSheetOpen: Boolean,
+        isTaskTurnActive: Boolean,
+        isAutoFixing: Boolean,
+        postPushGraceUntilMs: Long,
+        graceBaselineRunId: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (repoSlug.isBlank()) return false
+        if (isSheetOpen || isTaskTurnActive || isAutoFixing) return true
+        if (latest?.isActiveRun == true) return true
+        val inGraceWindow = postPushGraceUntilMs > nowMs
+        if (inGraceWindow) {
+            if (latest == null || latest.runId <= 0L) return true
+            if (latest.phase != LiveBuildPhase.PASSED) return true
+            if (graceBaselineRunId > 0L && latest.runId == graceBaselineRunId) return true
+        }
+        return false
+    }
 }
 
 /**
@@ -204,6 +295,7 @@ interface LiveBuildApiClient {
  */
 object GitHubLiveBuildMonitor {
     const val POLL_INTERVAL_MS = 3_000L
+    const val MAX_FULL_LOG_CHARS = 1_500_000
 
     private val apiHttp: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -266,6 +358,11 @@ object GitHubLiveBuildMonitor {
                     val jName = jo.optString("name", "Job")
                     val jStatus = jo.optString("status", "queued")
                     val jConclusion = if (jo.isNull("conclusion")) "" else jo.optString("conclusion", "")
+                    val jStartStr = if (jo.isNull("started_at")) "" else jo.optString("started_at", "")
+                    val jEndStr = if (jo.isNull("completed_at")) "" else jo.optString("completed_at", "")
+                    val jStartMs = parseIsoMs(jStartStr)
+                    val jEndMs = parseIsoMs(jEndStr)
+                    val jDurSec = if (jStartMs > 0L && jEndMs >= jStartMs) ((jEndMs - jStartMs) / 1000L) else 0L
                     val stepsArr = jo.optJSONArray("steps")
                     val parsedSteps = if (stepsArr != null) {
                         buildList {
@@ -299,7 +396,10 @@ object GitHubLiveBuildMonitor {
                             name = jName,
                             status = jStatus,
                             conclusion = jConclusion,
-                            steps = parsedSteps
+                            steps = parsedSteps,
+                            startedAtMs = jStartMs,
+                            completedAtMs = jEndMs,
+                            durationSec = jDurSec
                         )
                     )
                 }
@@ -478,25 +578,62 @@ object GitHubLiveBuildMonitor {
             }
         }
 
-        override suspend fun fetchFailedJobLog(repoSlug: String, jobId: Long): String = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val req = Request.Builder()
-                .url("https://api.github.com/repos/$repoSlug/actions/jobs/$jobId/logs")
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "CodeGram-Android")
-                .apply { tokenProvider().trim().takeIf { it.isNotEmpty() }?.let { header("Authorization", "Bearer $it") } }
-                .build()
-            noRedirectHttp.newCall(req).execute().use { resp ->
-                val loc = resp.header("Location")
-                val body = if (resp.code in 300..399 && !loc.isNullOrBlank()) {
-                    cdnHttp.newCall(Request.Builder().url(loc).build()).execute().use { s3 ->
-                        if (s3.isSuccessful) s3.body?.string().orEmpty() else ""
-                    }
-                } else if (resp.isSuccessful) {
-                    resp.body?.string().orEmpty()
-                } else ""
-                // Keep concise tail where Gradle / Kotlin errors live
-                if (body.length > 10_000) body.takeLast(10_000) else body
-            }
+        override suspend fun fetchFailedJobLog(repoSlug: String, jobId: Long): String {
+            val body = fetchRawJobLog(repoSlug, jobId)
+            // Keep concise tail where Gradle / Kotlin errors live
+            return if (body.length > 10_000) body.takeLast(10_000) else body
         }
+
+        override suspend fun fetchFullJobLog(repoSlug: String, jobId: Long): String {
+            val body = fetchRawJobLog(repoSlug, jobId)
+            return if (body.length > MAX_FULL_LOG_CHARS) {
+                "[Showing last $MAX_FULL_LOG_CHARS characters of ${body.length}]\n" + body.takeLast(MAX_FULL_LOG_CHARS)
+            } else body
+        }
+
+        override suspend fun rerunWorkflowRun(repoSlug: String, runId: Long): Result<Unit> =
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val emptyBody = "".toRequestBody("application/json".toMediaType())
+                    val req = Request.Builder()
+                        .url("https://api.github.com/repos/$repoSlug/actions/runs/$runId/rerun")
+                        .post(emptyBody)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("X-GitHub-Api-Version", "2022-11-28")
+                        .header("User-Agent", "CodeGram-Android")
+                        .apply { tokenProvider().trim().takeIf { it.isNotEmpty() }?.let { header("Authorization", "Bearer $it") } }
+                        .build()
+                    apiHttp.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            error("Re-run failed (HTTP ${resp.code})")
+                        }
+                    }
+                }
+            }
+
+        private suspend fun fetchRawJobLog(repoSlug: String, jobId: Long): String =
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val req = Request.Builder()
+                    .url("https://api.github.com/repos/$repoSlug/actions/jobs/$jobId/logs")
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("User-Agent", "CodeGram-Android")
+                    .apply { tokenProvider().trim().takeIf { it.isNotEmpty() }?.let { header("Authorization", "Bearer $it") } }
+                    .build()
+                noRedirectHttp.newCall(req).execute().use { resp ->
+                    val loc = resp.header("Location")
+                    when {
+                        resp.code in 300..399 && !loc.isNullOrBlank() -> {
+                            // Never forward GitHub Authorization header to signed S3/CDN redirect URL
+                            cdnHttp.newCall(Request.Builder().url(loc).build()).execute().use { s3 ->
+                                if (s3.isSuccessful) s3.body?.string().orEmpty()
+                                else error("Log download failed (HTTP ${s3.code})")
+                            }
+                        }
+                        resp.isSuccessful -> resp.body?.string().orEmpty()
+                        else -> error("GitHub job logs API HTTP ${resp.code}")
+                    }
+                }
+            }
     }
 }

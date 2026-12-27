@@ -339,6 +339,92 @@ class CodeGramApp : Application() {
     private val _activeCiStatus = MutableStateFlow("")
     val activeCiStatus: StateFlow<String> = _activeCiStatus.asStateFlow()
 
+    data class DetectedRepoSignal(
+        val chatId: String,
+        val repoSlug: String,
+        val isPushOrCi: Boolean,
+        val timestampMs: Long = System.currentTimeMillis()
+    )
+
+    private val _detectedRepoSignal = MutableStateFlow<DetectedRepoSignal?>(null)
+    val detectedRepoSignal: StateFlow<DetectedRepoSignal?> = _detectedRepoSignal.asStateFlow()
+
+    private fun handleLiveRepoAndPushDetection(
+        handle: ActiveSessionHandle,
+        sessionMode: SessionMode,
+        rawText: String,
+        fallbackWorkspace: String
+    ) {
+        if (sessionMode != SessionMode.TASK || rawText.isBlank()) return
+        val extracted = com.codegram.android.data.LiveBuildRepoDetector.extractRepoSlug(rawText)
+        val isPushOrCi = com.codegram.android.data.LiveBuildRepoDetector.isPushOrCiEvent(rawText)
+        if (extracted == null && !isPushOrCi) return
+        val resolvedSlug = extracted?.takeIf { it.isNotBlank() }
+            ?: handle.repoSlug.takeIf { it.isNotBlank() }
+            ?: settings.githubRepoSlug.trim().takeIf { it.isNotBlank() }
+        if (resolvedSlug != null) {
+            if (!settings.githubRepoSlug.equals(resolvedSlug, ignoreCase = true)) {
+                settings.githubRepoSlug = resolvedSlug
+                appScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        database.updateConversationRepoLock(
+                            id = handle.chatId,
+                            repoFullName = resolvedSlug,
+                            branch = settings.activeBranch.ifBlank { "main" },
+                            workspacePath = fallbackWorkspace,
+                            locked = true
+                        )
+                    }
+                }
+            }
+            _detectedRepoSignal.value = DetectedRepoSignal(
+                chatId = handle.chatId,
+                repoSlug = resolvedSlug,
+                isPushOrCi = isPushOrCi
+            )
+        } else if (isPushOrCi && prootLauncher.isRootfsReady()) {
+            appScope.launch(Dispatchers.IO) {
+                discoverRemoteSlugAndEmit(handle, fallbackWorkspace, isPushOrCi = true)
+            }
+        }
+    }
+
+    private fun discoverRemoteSlugAndEmit(
+        handle: ActiveSessionHandle,
+        workspace: String,
+        isPushOrCi: Boolean
+    ) {
+        val currentSlug = handle.repoSlug.takeIf { it.isNotBlank() }
+            ?: settings.githubRepoSlug.trim().takeIf { it.isNotBlank() }
+        val discovered = currentSlug ?: runCatching {
+            val (code, out) = prootLauncher.runGuestCommand(
+                "git remote get-url origin 2>/dev/null || true",
+                guestCwd = workspace,
+                inactivityTimeoutMs = 8_000L
+            )
+            if (code == 0) com.codegram.android.data.LiveBuildRepoDetector.extractRepoSlug(out) else null
+        }.getOrNull()
+        if (!discovered.isNullOrBlank()) {
+            if (!settings.githubRepoSlug.equals(discovered, ignoreCase = true)) {
+                settings.githubRepoSlug = discovered
+                runCatching {
+                    database.updateConversationRepoLock(
+                        id = handle.chatId,
+                        repoFullName = discovered,
+                        branch = settings.activeBranch.ifBlank { "main" },
+                        workspacePath = workspace,
+                        locked = true
+                    )
+                }
+            }
+            _detectedRepoSignal.value = DetectedRepoSignal(
+                chatId = handle.chatId,
+                repoSlug = discovered,
+                isPushOrCi = isPushOrCi
+            )
+        }
+    }
+
     private val _activeInterview = MutableStateFlow<InterviewWizardState?>(null)
     val activeInterview: StateFlow<InterviewWizardState?> = _activeInterview.asStateFlow()
 
@@ -1310,6 +1396,7 @@ class CodeGramApp : Application() {
                             event.text
                         }
                         if (scrubbed.isNotEmpty()) {
+                            handleLiveRepoAndPushDetection(handle, sessionMode, scrubbed, workspace)
                             val ext = com.codegram.android.data.GeneratedImageExtractor.extract(scrubbed)
                             if (ext.refs.isNotEmpty()) {
                                 onEvent(AgentEvent.Token(ext.cleanedText))
@@ -1538,9 +1625,45 @@ class CodeGramApp : Application() {
                             }
                         } ?: onEvent(event)
                         if (!turnDone.isCompleted) turnDone.complete(triggerBypassRetry)
+                        if (sessionMode == SessionMode.TASK) {
+                            appScope.launch(Dispatchers.IO) {
+                                discoverRemoteSlugAndEmit(handle, workspace, isPushOrCi = true)
+                            }
+                        }
                     }
                     is AgentEvent.TurnDone -> {
                         // Immediately forward turn_done so Stop resets to Send arrow (<50ms).
+                        onEvent(event)
+                        if (sessionMode == SessionMode.TASK) {
+                            appScope.launch(Dispatchers.IO) {
+                                discoverRemoteSlugAndEmit(handle, workspace, isPushOrCi = true)
+                            }
+                        }
+                    }
+                    is AgentEvent.CommandOutput -> {
+                        handleLiveRepoAndPushDetection(
+                            handle,
+                            sessionMode,
+                            "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}",
+                            workspace
+                        )
+                        onEvent(event)
+                    }
+                    is AgentEvent.CommandDone -> {
+                        handleLiveRepoAndPushDetection(handle, sessionMode, event.command, workspace)
+                        onEvent(event)
+                    }
+                    is AgentEvent.ToolStart -> {
+                        handleLiveRepoAndPushDetection(handle, sessionMode, "${event.summary}\n${event.detail}", workspace)
+                        onEvent(event)
+                    }
+                    is AgentEvent.ToolEnd -> {
+                        handleLiveRepoAndPushDetection(
+                            handle,
+                            sessionMode,
+                            "${event.detail}\n${event.outputPreview}",
+                            workspace
+                        )
                         onEvent(event)
                     }
                     is AgentEvent.Stopped -> {
