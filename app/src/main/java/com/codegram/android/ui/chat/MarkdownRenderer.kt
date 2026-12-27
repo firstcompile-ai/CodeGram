@@ -70,6 +70,7 @@ import com.codegram.android.data.FileDiff
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.ToolStep
 import com.codegram.android.ui.components.CodeGramSvgIcon
+import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlin.math.PI
 import kotlin.math.sin

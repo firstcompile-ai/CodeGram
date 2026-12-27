@@ -2408,7 +2408,7 @@ private fun AssistantTurnBlock(
                 totalSteps = buildTotalSteps,
                 startedAtMs = liveStartedAtMs,
                 hasRealTools = realToolsCount > 0,
-                suppressForLiveThought = thoughtMode == ThoughtDisplayMode.LIVE_STREAMING && !showImagePlaceholder
+                suppressForLiveThought = thoughtMode == ThoughtDisplayMode.LIVE_PREVIEW && !showImagePlaceholder
             )
         }
         var lastActiveIndicator by remember { mutableStateOf<StreamingIndicatorState>(StreamingIndicatorState.Idle) }
