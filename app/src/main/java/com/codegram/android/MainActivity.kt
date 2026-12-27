@@ -1618,7 +1618,7 @@ class MainActivity : FragmentActivity() {
                             isPtySessionRunning = (application as CodeGramApp).ptyAuthManager.isLiveSessionRunning(),
                             onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
                             onStartOAuth = {
-                                viewModel.selectActiveAgent(AgentId.AGY)
+                                viewModel.selectActiveAgent(com.codegram.android.data.AgentId.AGY)
                                 viewModel.navigateTo(AppScreen.ONBOARDING_SIGN_IN)
                             },
                             onSignOut = { viewModel.signOutAgyAccountInPlace() },
