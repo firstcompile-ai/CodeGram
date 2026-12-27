@@ -28,7 +28,7 @@
 
   <!-- Kicker header -->
   <text x="34" y="34" fill="#60A5FA" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="12" font-weight="700" letter-spacing="1.6">KEY CAPABILITIES</text>
-  <text x="926" y="34" text-anchor="end" fill="#64748B" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5">v2.0.2  ARM64</text>
+  <text x="926" y="34" text-anchor="end" fill="#64748B" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5">v2.1.0  ARM64</text>
 
   <!-- Card 1: Dual Chat & Task Modes -->
   <g transform="translate(28, 52)">
