@@ -125,7 +125,7 @@ object LiveThoughtTwoLineFormatter {
             .replace("\r\n", "\n")
             .replace(Regex("(?m)^#{1,6}\\s*"), "")
             .replace(Regex("(?m)^\\s*[-*+]\\s+"), "")
-            .replace(Regex("[*_`~]+"), "")
+            .replace(Regex("[*`~]+|__+"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (cleaned.isEmpty()) return ""
