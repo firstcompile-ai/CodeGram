@@ -614,6 +614,7 @@ data class Conversation(
     val sessionMode: SessionMode = SessionMode.CHAT,
     val repoFullName: String? = null,
     val repoBranch: String? = null,
+    val repoLocked: Boolean = false,
     val lastStoppedByUser: Boolean = false,
     val cancelledAtMs: Long = 0L
 )

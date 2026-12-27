@@ -148,6 +148,11 @@ data class MainUiState(
     val isListeningVoice: Boolean = false,
     // Phase 2: Project/Branch Sheets, MANAGE_EXTERNAL_STORAGE, Git & CI, MCP & AGENTS.md
     val activeBranch: String = "Default",
+    val repoLocked: Boolean = false,
+    val pendingDeleteRepoSlug: String? = null,
+    val isDeletingRepo: Boolean = false,
+    val deleteRepoNeedsScopeUpgrade: Boolean = false,
+    val deleteRepoError: String = "",
     val hasAllFilesAccess: Boolean = false,
     val showProjectSheet: Boolean = false,
     val showBranchSheet: Boolean = false,
@@ -446,6 +451,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
+            app.pendingDeleteRepoSlug.collect { slug ->
+                if (slug != null) {
+                    _uiState.update {
+                        it.copy(
+                            pendingDeleteRepoSlug = slug,
+                            deleteRepoNeedsScopeUpgrade = false,
+                            deleteRepoError = ""
+                        )
+                    }
+                    app.consumePendingDeleteRepoSlug()
+                }
+            }
+        }
+        viewModelScope.launch {
             app.apkArtifacts.collect { map ->
                 _uiState.update { it.copy(apkArtifacts = map) }
             }
@@ -604,8 +623,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val policy = settings.approvalPolicy
                         val workspace = settings.activeWorkspacePath
                         app.syncActiveWorkspaceFromSettings()
-                        val repoSlug = settings.githubRepoSlug
-                        val activeBranch = settings.activeBranch
+                        // Fresh app launch ALWAYS defaults to No project (never carries over last-used repo).
+                        val repoSlug = ""
+                        settings.githubRepoSlug = ""
+                        val activeBranch = "Default"
                         val hasAllFiles = launcher.hasAllFilesAccess()
                         val hasGhToken = settings.githubToken.isNotBlank()
                         val oauthClientId = settings.githubOAuthClientId.ifBlank { BuildConfig.GITHUB_OAUTH_CLIENT_ID }
@@ -706,6 +727,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             activeTerminalTabId = app.activeTerminalTabId.value,
                             githubRepoSlug = repoSlug,
                             activeBranch = activeBranch,
+                            repoLocked = false,
                             hasAllFilesAccess = hasAllFiles,
                             brainEnabled = settings.brainEnabled,
                             isGitHubAuthorized = hasGhToken,
@@ -2013,6 +2035,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.setActiveSessionMode(mode)
             val nextKey = com.codegram.android.data.ComposerDraftKeys.resolve(null, mode)
             loadDraftIntoUi(nextKey, mode)
+            if (mode == com.codegram.android.data.SessionMode.TASK) {
+                settings.githubRepoSlug = ""
+                settings.activeBranch = "Default"
+                _uiState.update {
+                    it.copy(
+                        githubRepoSlug = "",
+                        activeBranch = "Default",
+                        repoLocked = false
+                    )
+                }
+            }
         } else {
             app.setActiveSessionMode(mode)
             _uiState.update { it.copy(sessionMode = mode) }
@@ -2023,6 +2056,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun startNewChat() {
         flushCurrentDraftNow()
         app.startNewChat()
+        settings.githubRepoSlug = ""
+        settings.activeBranch = "Default"
         val nextKey = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
         val loaded = runCatching { db.getComposerDraft(nextKey) }.getOrNull()
         val legacyDraft = if (loaded == null) settings.getDraft("new") else ""
@@ -2036,10 +2071,79 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 activeDraftKey = nextKey,
                 draftHydrationVersion = it.draftHydrationVersion + 1,
                 sessionMode = com.codegram.android.data.SessionMode.CHAT,
+                githubRepoSlug = "",
+                activeBranch = "Default",
+                repoLocked = false,
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }
         isDraftDirty = false
+    }
+
+    fun dismissDeleteRepoDialog() {
+        _uiState.update {
+            it.copy(
+                pendingDeleteRepoSlug = null,
+                isDeletingRepo = false,
+                deleteRepoNeedsScopeUpgrade = false,
+                deleteRepoError = ""
+            )
+        }
+    }
+
+    fun upgradeGitHubPermissionsForDelete() {
+        dismissDeleteRepoDialog()
+        startGitHubDeviceOAuth()
+    }
+
+    fun confirmDeletePendingRepo() {
+        val slug = _uiState.value.pendingDeleteRepoSlug ?: return
+        val token = settings.githubToken
+        if (token.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    deleteRepoNeedsScopeUpgrade = true,
+                    deleteRepoError = "GitHub is not connected."
+                )
+            }
+            return
+        }
+        _uiState.update { it.copy(isDeletingRepo = true, deleteRepoError = "") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = GitHubRestClient().deleteRepo(token, slug)
+            res.onSuccess {
+                val activeConvId = _uiState.value.activeConversationId
+                if (_uiState.value.githubRepoSlug.equals(slug, ignoreCase = true)) {
+                    settings.githubRepoSlug = ""
+                    settings.activeBranch = "Default"
+                    if (!activeConvId.isNullOrBlank()) {
+                        runCatching {
+                            db.updateConversationRepoLock(activeConvId, null, "Default", "/root/workspace", locked = false)
+                        }
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        pendingDeleteRepoSlug = null,
+                        isDeletingRepo = false,
+                        deleteRepoNeedsScopeUpgrade = false,
+                        deleteRepoError = "",
+                        githubRepoSlug = if (it.githubRepoSlug.equals(slug, ignoreCase = true)) "" else it.githubRepoSlug,
+                        repoLocked = if (it.githubRepoSlug.equals(slug, ignoreCase = true)) false else it.repoLocked,
+                        statusToast = "Deleted repository $slug"
+                    )
+                }
+            }.onFailure { err ->
+                val needsUpgrade = err is GitHubRestClient.MissingDeleteScopeException
+                _uiState.update {
+                    it.copy(
+                        isDeletingRepo = false,
+                        deleteRepoNeedsScopeUpgrade = needsUpgrade,
+                        deleteRepoError = err.message ?: "Failed to delete repository."
+                    )
+                }
+            }
+        }
     }
 
     fun openConversationById(chatId: String) {
@@ -2063,6 +2167,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             it.copy(
                 activeAgentId = conv.agentId,
                 activeConversationId = conv.id,
+                githubRepoSlug = conv.repoFullName.orEmpty(),
+                activeBranch = conv.repoBranch?.ifBlank { "Default" } ?: "Default",
+                workspacePath = conv.workspacePath,
+                repoLocked = com.codegram.android.data.TaskRepoLockPolicy.resolveLockedOnRestore(
+                    sessionMode = conv.sessionMode,
+                    storedLocked = conv.repoLocked,
+                    repoFullName = conv.repoFullName
+                ),
                 activeDraftKey = conv.id,
                 draftText = loaded?.inputText ?: legacyDraft,
                 pastedBlocks = loaded?.pastedBlocks.orEmpty(),
@@ -2123,11 +2235,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         draftSaveJob = null
         isDraftDirty = false
         settings.saveDraft(legacyKey, "")
+        val shouldLockRepo = com.codegram.android.data.TaskRepoLockPolicy.shouldLockOnPromptDispatch(
+            sessionMode = _uiState.value.sessionMode,
+            repoFullName = _uiState.value.githubRepoSlug,
+            localWorkspacePath = _uiState.value.workspacePath
+        )
         _uiState.update {
             it.copy(
                 attachments = emptyList(),
                 pastedBlocks = emptyList(),
                 draftText = "",
+                repoLocked = it.repoLocked || shouldLockRepo,
                 draftHydrationVersion = it.draftHydrationVersion + 1,
                 currentScreen = AppScreen.MAIN_CHAT
             )

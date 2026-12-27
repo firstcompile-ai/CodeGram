@@ -86,7 +86,7 @@ object GitHubRestClient {
         require(cleanId.isNotEmpty()) { "Enter a GitHub OAuth App Client ID first." }
         val form = FormBody.Builder()
             .add("client_id", cleanId)
-            .add("scope", "repo read:user workflow")
+            .add("scope", "repo delete_repo workflow read:user")
             .build()
         val req = Request.Builder()
             .url("https://github.com/login/device/code")
@@ -221,6 +221,44 @@ object GitHubRestClient {
                 cloneUrl = o.optString("clone_url", "https://github.com/$fullName.git"),
                 updatedAt = o.optString("updated_at", "")
             )
+        }
+    }
+
+    class MissingDeleteScopeException(message: String) : IllegalStateException(message)
+
+    /**
+     * Deletes a real GitHub repository via REST API (`DELETE /repos/{owner}/{repo}`).
+     * Throws [MissingDeleteScopeException] on HTTP 403 / missing `delete_repo` scope so
+     * the UI can offer a clean 1-tap Upgrade GitHub Permissions (Reconnect) card.
+     */
+    fun deleteRepo(token: String, ownerRepo: String): Result<Unit> = runCatching {
+        val cleanToken = GitHubTokenResolver.sanitizeToken(token)
+        require(cleanToken.isNotEmpty()) { "GitHub session expired (HTTP 401)" }
+        val cleanSlug = ownerRepo.trim().trim('/')
+        require(cleanSlug.contains("/")) { "Invalid repository slug: $ownerRepo" }
+
+        val req = Request.Builder()
+            .url("https://api.github.com/repos/$cleanSlug")
+            .header("Authorization", "Bearer $cleanToken")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "CodeGram-Android")
+            .delete()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.isSuccessful || resp.code == 204) return@use Unit
+            if (resp.code == 403) {
+                throw MissingDeleteScopeException(
+                    "GitHub token is missing the delete_repo permission. Reconnect GitHub to upgrade permissions."
+                )
+            }
+            val msg = when (resp.code) {
+                401 -> "GitHub session expired (HTTP 401)"
+                404 -> "Repository $cleanSlug not found or already deleted (HTTP 404)."
+                else -> runCatching { JSONObject(body).optString("message") }.getOrDefault("")
+            }
+            error(msg.ifBlank { "GitHub delete returned HTTP ${resp.code}" })
         }
     }
 

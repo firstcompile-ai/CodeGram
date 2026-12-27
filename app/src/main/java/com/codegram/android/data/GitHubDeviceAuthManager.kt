@@ -119,7 +119,7 @@ data class GitHubAuthUiState(
  */
 object GitHubDeviceAuthManager {
     const val DEFAULT_CLIENT_ID = "Ov23linfrrBmcK9iivW5"
-    const val DEFAULT_SCOPE = "repo workflow read:user user:email"
+    const val DEFAULT_SCOPE = "repo delete_repo workflow read:user"
     const val DEFAULT_VERIFICATION_URI = "https://github.com/login/device"
     const val MSG_EXPIRED = "Code expired \u2014 tap to generate a new code"
     const val MSG_DENIED = "Authorization cancelled"
@@ -375,18 +375,41 @@ object GitHubDeviceAuthManager {
                 userEmail = profile?.email.orEmpty()
             )
             gitConfigFile.writeText(updatedCfg, Charsets.UTF_8)
+
+            // Keep GitHub CLI (`gh`) synced with the exact same live token (chmod 600).
+            val ghDir = File(rootHome, ".config/gh").apply { mkdirs() }
+            val ghHostsFile = File(ghDir, "hosts.yml")
+            val login = profile?.login?.ifBlank { "x-access-token" } ?: "x-access-token"
+            val cleanTok = accessToken.trim()
+            val hostsYaml = buildString {
+                appendLine("github.com:")
+                appendLine("    oauth_token: $cleanTok")
+                appendLine("    user: $login")
+                appendLine("    git_protocol: https")
+            }
+            ghHostsFile.writeText(hostsYaml, Charsets.UTF_8)
+            runCatching { android.system.Os.chmod(ghHostsFile.absolutePath, 0b110_000_000) }
+                .onFailure {
+                    ghHostsFile.setReadable(false, false)
+                    ghHostsFile.setWritable(false, false)
+                    ghHostsFile.setReadable(true, true)
+                    ghHostsFile.setWritable(true, true)
+                }
             true
         }.getOrDefault(false)
     }
 
     /**
-     * Cleanly wipes PRoot `$HOME/.git-credentials` on Disconnect / Sign Out.
+     * Cleanly wipes PRoot `$HOME/.git-credentials` and `gh/hosts.yml` on Disconnect / Sign Out.
      * Never touches repositories, projects, or chat history.
      */
     fun wipeCredentialsFromPRoot(rootfsDir: File): Boolean {
         return runCatching {
             val credsFile = File(rootfsDir, "root/.git-credentials")
-            if (credsFile.exists()) credsFile.delete() else true
+            if (credsFile.exists()) credsFile.delete()
+            val ghHostsFile = File(rootfsDir, "root/.config/gh/hosts.yml")
+            if (ghHostsFile.exists()) ghHostsFile.delete()
+            true
         }.getOrDefault(false)
     }
 }

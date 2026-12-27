@@ -838,6 +838,7 @@ class MainActivity : FragmentActivity() {
                                 workspacePath = state.workspacePath,
                                 githubRepoSlug = state.githubRepoSlug,
                                 activeBranch = state.activeBranch,
+                                repoLocked = state.repoLocked,
                                 profileDisplayName = state.profileDisplayName,
                                 draftText = state.draftText,
                                 pastedBlocks = state.pastedBlocks,
@@ -1313,6 +1314,18 @@ class MainActivity : FragmentActivity() {
                                 onToggleArchive = { viewModel.toggleArchiveConversation(targetConv) },
                                 onDelete = { viewModel.deleteConversation(targetConv.id) },
                                 onDismiss = { viewModel.closeConversationActions() }
+                            )
+                        }
+
+                        state.pendingDeleteRepoSlug?.let { targetRepo ->
+                            com.codegram.android.ui.chat.DeleteRepoConfirmDialog(
+                                ownerRepo = targetRepo,
+                                isDeleting = state.isDeletingRepo,
+                                needsScopeUpgrade = state.deleteRepoNeedsScopeUpgrade,
+                                errorMessage = state.deleteRepoError,
+                                onConfirmDelete = { viewModel.confirmDeletePendingRepo() },
+                                onUpgradePermissions = { viewModel.upgradeGitHubPermissionsForDelete() },
+                                onDismiss = { viewModel.dismissDeleteRepoDialog() }
                             )
                         }
                     }

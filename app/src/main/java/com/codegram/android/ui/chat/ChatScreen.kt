@@ -196,6 +196,7 @@ fun ChatScreen(
     workspacePath: String,
     githubRepoSlug: String,
     activeBranch: String = "Default",
+    repoLocked: Boolean = false,
     profileDisplayName: String?,
     draftText: String,
     pastedBlocks: List<PastedPromptBlock> = emptyList(),
@@ -474,8 +475,89 @@ fun ChatScreen(
                         ) {
                             CodeGramSvgIcon(R.drawable.ic_new_chat, "New chat", size = 20.dp, tint = c.textPrimary)
                         }
-                        IconButton(onClick = { overflowExpanded = true }) {
-                            CodeGramSvgIcon(R.drawable.ic_more_vert, "Conversation menu", size = 22.dp, tint = c.textPrimary)
+                        Box {
+                            IconButton(onClick = { overflowExpanded = true }) {
+                                CodeGramSvgIcon(R.drawable.ic_more_vert, "Conversation menu", size = 22.dp, tint = c.textPrimary)
+                            }
+                            val menuActions = remember(sessionMode) {
+                                com.codegram.android.data.OverflowMenuPolicy.actionsFor(sessionMode)
+                            }
+                            androidx.compose.material3.DropdownMenu(
+                                expanded = overflowExpanded,
+                                onDismissRequest = { overflowExpanded = false },
+                                offset = androidx.compose.ui.unit.DpOffset(0.dp, 6.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                containerColor = if (c.isDark) Color(0xFF0D1322) else Color.White,
+                                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF23304F) else c.border)
+                            ) {
+                                menuActions.forEach { actionId ->
+                                    when (actionId) {
+                                        com.codegram.android.data.OverflowMenuActionId.REVIEW_CHANGES -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text("Review Changes", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_code, null, size = 17.dp, tint = c.textPrimary) },
+                                                onClick = { overflowExpanded = false; onOpenReviewChanges() }
+                                            )
+                                        }
+                                        com.codegram.android.data.OverflowMenuActionId.FILES -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text("Files ($totalChangedFilesCount)", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 17.dp, tint = c.textPrimary) },
+                                                onClick = { overflowExpanded = false; onOpenFilesSheet() }
+                                            )
+                                        }
+                                        com.codegram.android.data.OverflowMenuActionId.SUBAGENTS -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text("Subagents", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_layers, null, size = 17.dp, tint = c.textPrimary) },
+                                                onClick = { overflowExpanded = false; onOpenSubagentsSheet() }
+                                            )
+                                        }
+                                        com.codegram.android.data.OverflowMenuActionId.RECONNECT_STREAM -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text("Reconnect Stream", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_refresh, null, size = 17.dp, tint = c.textPrimary) },
+                                                onClick = { overflowExpanded = false; onReconnectStream() }
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                                    .height(1.dp)
+                                                    .background(c.border.copy(alpha = 0.7f))
+                                            )
+                                        }
+                                        com.codegram.android.data.OverflowMenuActionId.RENAME -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text("Rename", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_new_chat, null, size = 17.dp, tint = c.textPrimary) },
+                                                onClick = { overflowExpanded = false; onConversationMenuAction("rename") }
+                                            )
+                                        }
+                                        com.codegram.android.data.OverflowMenuActionId.PIN -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text(if (activeConversationPinned) "Unpin" else "Pin", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_pin, null, size = 17.dp, tint = c.textPrimary) },
+                                                onClick = { overflowExpanded = false; onConversationMenuAction("pin") }
+                                            )
+                                        }
+                                        com.codegram.android.data.OverflowMenuActionId.ARCHIVE -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text(if (activeConversationArchived) "Unarchive" else "Archive", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_archive, null, size = 17.dp, tint = c.textPrimary) },
+                                                onClick = { overflowExpanded = false; onConversationMenuAction("archive") }
+                                            )
+                                        }
+                                        com.codegram.android.data.OverflowMenuActionId.DELETE -> {
+                                            androidx.compose.material3.DropdownMenuItem(
+                                                text = { Text("Delete", color = c.danger, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                leadingIcon = { CodeGramSvgIcon(R.drawable.ic_trash, null, size = 17.dp, tint = c.danger) },
+                                                onClick = { overflowExpanded = false; onConversationMenuAction("delete") }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -857,7 +939,15 @@ fun ChatScreen(
                                 .weight(1f, fill = false)
                                 .pressScaleAnimation(pressedScale = 0.96f)
                                 .clickable {
-                                    if (hasProject) showProjectPillPopup = true else onOpenFolderPicker()
+                                    if (repoLocked) {
+                                        scrollScope.launch {
+                                            snackbarHostState.showSnackbar(com.codegram.android.data.TaskRepoLockPolicy.LOCKED_CHIP_MESSAGE)
+                                        }
+                                    } else if (hasProject) {
+                                        showProjectPillPopup = true
+                                    } else {
+                                        onOpenFolderPicker()
+                                    }
                                 }
                         ) {
                             Row(
@@ -883,12 +973,12 @@ fun ChatScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 CodeGramSvgIcon(
-                                    resId = R.drawable.ic_chevron_down,
-                                    contentDescription = null,
-                                    size = 14.dp,
-                                    tint = c.textMuted
+                                    resId = if (repoLocked) R.drawable.ic_lock else R.drawable.ic_chevron_down,
+                                    contentDescription = if (repoLocked) "Locked" else null,
+                                    size = if (repoLocked) 13.dp else 14.dp,
+                                    tint = if (repoLocked) c.accent.copy(alpha = 0.85f) else c.textMuted
                                 )
                             }
                         }
@@ -1425,23 +1515,6 @@ fun ChatScreen(
                 onSelectEffort = onSelectEffort,
                 onRefreshModels = onRefreshModels,
                 onDismiss = { showModelSheet = false }
-            )
-        }
-
-        if (overflowExpanded) {
-            ConversationOverflowPopup(
-                changedFilesCount = totalChangedFilesCount,
-                isPinned = activeConversationPinned,
-                isArchived = activeConversationArchived,
-                onReviewChanges = onOpenReviewChanges,
-                onOpenFiles = onOpenFilesSheet,
-                onOpenSubagents = onOpenSubagentsSheet,
-                onReconnectStream = onReconnectStream,
-                onRename = { onConversationMenuAction("rename") },
-                onTogglePin = { onConversationMenuAction("pin") },
-                onToggleArchive = { onConversationMenuAction("archive") },
-                onDelete = { onConversationMenuAction("delete") },
-                onDismiss = { overflowExpanded = false }
             )
         }
 
@@ -2827,7 +2900,11 @@ private fun AssistantTurnBlock(
                             .pressScaleAnimation(pressedScale = 0.94f)
                             .clip(RoundedCornerShape(999.dp))
                             .clickable {
-                                clipboard.setText(AnnotatedString(cleanDisplayContent.ifBlank { message.content }))
+                                val singleMsg = ChatCopyButtonPolicy.extractSingleMessageCopyPayload(
+                                    cleanDisplayContent = cleanDisplayContent,
+                                    fallbackMessageContent = message.content
+                                )
+                                clipboard.setText(AnnotatedString(singleMsg))
                                 onNotify("Copied")
                             }
                     ) {

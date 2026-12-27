@@ -437,6 +437,104 @@ class CodeGramApp : Application() {
 
     private fun dispatchInterviewKickoff(state: InterviewWizardState) {
         val payload = interviewDispatchGuard.buildPayload(state, _activeSessionMode.value)
+        val combinedMeta = "${state.originalPrompt} ${state.spec.projectType} ${state.answers.values.joinToString(" ")}".lowercase()
+        val isNewAppIntent = listOf("android", "app", "apk", "mobile app", "web app", "react", "flutter", "kotlin", "next.js", "new app", "banana hai")
+            .any { combinedMeta.contains(it) } &&
+            !combinedMeta.contains("pdf") &&
+            !combinedMeta.contains("resume") &&
+            !combinedMeta.contains("single html")
+        val noProjectAttached = settings.githubRepoSlug.isBlank()
+
+        if (isNewAppIntent && noProjectAttached) {
+            val rawName = state.answers.entries.firstOrNull { (k, _) ->
+                val kl = k.lowercase()
+                kl.contains("name") || kl.contains("repo") || kl.contains("slug") || kl.contains("title")
+            }?.value?.firstOrNull().orEmpty().ifBlank { state.originalPrompt.take(36) }
+            val slug = com.codegram.android.data.TaskRepoLockPolicy.sanitizeAppSlug(rawName)
+            val wantsPrivate = state.answers.values.flatten().any { it.contains("private", ignoreCase = true) }
+            val token = settings.githubToken
+
+            appScope.launch {
+                val convId = _activeConversationId.value ?: UUID.randomUUID().toString()
+                _activeConversationId.value = convId
+                _activeSessionMode.value = SessionMode.TASK
+                settings.lastActiveMode = SessionMode.TASK
+
+                if (token.isNotBlank()) {
+                    val created = GitHubRestClient().createRepo(
+                        token = token,
+                        name = slug,
+                        description = "Built with CodeGram",
+                        isPrivate = wantsPrivate,
+                        autoInit = true
+                    )
+                    created.onSuccess { repo ->
+                        val guestDir = ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath("/root", convId, repo.fullName)
+                        if (prootLauncher.isRootfsReady()) {
+                            runCatching {
+                                val cloneCmd = ChatWorkspaceAutomation.buildCloneOrPullCommand(guestDir, repo.fullName)
+                                prootLauncher.runGuestCommand(cloneCmd, guestCwd = "/root", inactivityTimeoutMs = 120_000L)
+                            }
+                        }
+                        settings.githubRepoSlug = repo.fullName
+                        settings.activeBranch = repo.defaultBranch
+                        settings.activeWorkspacePath = guestDir
+                        _activeWorkspacePath.value = guestDir
+                        runCatching {
+                            database.updateConversationRepoLock(convId, repo.fullName, repo.defaultBranch, guestDir, locked = true)
+                        }
+                        _runtimeToast.value = "Created & locked ${repo.fullName}"
+                    }.onFailure {
+                        val localDir = "/root/projects/$slug"
+                        if (prootLauncher.isRootfsReady()) {
+                            runCatching {
+                                prootLauncher.runGuestCommand(
+                                    "mkdir -p '$localDir' && cd '$localDir' && git init -b main",
+                                    guestCwd = "/root",
+                                    inactivityTimeoutMs = 30_000L
+                                )
+                            }
+                        }
+                        settings.githubRepoSlug = ""
+                        settings.activeWorkspacePath = localDir
+                        _activeWorkspacePath.value = localDir
+                        runCatching {
+                            database.updateConversationRepoLock(convId, null, "main", localDir, locked = true)
+                        }
+                        _runtimeToast.value = "GitHub repo creation failed — initialized local git at projects/$slug"
+                    }
+                } else {
+                    val localDir = "/root/projects/$slug"
+                    if (prootLauncher.isRootfsReady()) {
+                        runCatching {
+                            prootLauncher.runGuestCommand(
+                                "mkdir -p '$localDir' && cd '$localDir' && git init -b main",
+                                guestCwd = "/root",
+                                inactivityTimeoutMs = 30_000L
+                            )
+                        }
+                    }
+                    settings.githubRepoSlug = ""
+                    settings.activeWorkspacePath = localDir
+                    _activeWorkspacePath.value = localDir
+                    runCatching {
+                        database.updateConversationRepoLock(convId, null, "main", localDir, locked = true)
+                    }
+                    _runtimeToast.value = "Initialized local git workspace: projects/$slug"
+                }
+
+                sendCodingPrompt(
+                    rawPrompt = "",
+                    attachments = emptyList(),
+                    agentId = settings.activeAgentId,
+                    hiddenBackendPrompt = payload.hiddenBackendPrompt,
+                    bypassInterviewGate = payload.bypassInterviewGate,
+                    skipUserMessageInsert = true
+                )
+            }
+            return
+        }
+
         sendCodingPrompt(
             rawPrompt = "",
             attachments = emptyList(),
@@ -527,6 +625,20 @@ class CodeGramApp : Application() {
 
     private val _activeTaskExecutionTrees = MutableStateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>>(emptyMap())
     val activeTaskExecutionTrees: StateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>> = _activeTaskExecutionTrees.asStateFlow()
+
+    private val _pendingDeleteRepoSlug = MutableStateFlow<String?>(null)
+    val pendingDeleteRepoSlug: StateFlow<String?> = _pendingDeleteRepoSlug.asStateFlow()
+
+    fun consumePendingDeleteRepoSlug() {
+        _pendingDeleteRepoSlug.value = null
+    }
+
+    fun requestDeleteRepo(ownerRepo: String) {
+        val clean = ownerRepo.trim().trim('/')
+        if (clean.contains("/")) {
+            _pendingDeleteRepoSlug.value = clean
+        }
+    }
 
     private val _detectedBuiltApks = MutableStateFlow<List<BuiltApkInfo>>(emptyList())
     val detectedBuiltApks: StateFlow<List<BuiltApkInfo>> = _detectedBuiltApks.asStateFlow()
@@ -1123,14 +1235,25 @@ class CodeGramApp : Application() {
                         appendGeneratedImageToHandle(handle, event.localPath, event.alt)
                     }
                     is AgentEvent.Token -> {
-                        val ext = com.codegram.android.data.GeneratedImageExtractor.extract(event.text)
-                        if (ext.refs.isNotEmpty()) {
-                            onEvent(AgentEvent.Token(ext.cleanedText))
-                            ext.refs.forEach { ref ->
-                                appendGeneratedImageToHandle(handle, ref.guestPath, ref.alt)
-                            }
+                        val delSlug = com.codegram.android.data.DeleteRepoConfirmationValidator.extractDeleteRequestSlug(event.text)
+                        if (delSlug != null) {
+                            _pendingDeleteRepoSlug.value = delSlug
+                        }
+                        val scrubbed = if (delSlug != null) {
+                            com.codegram.android.data.DeleteRepoConfirmationValidator.stripDeleteRequestTags(event.text)
                         } else {
-                            onEvent(event)
+                            event.text
+                        }
+                        if (scrubbed.isNotEmpty()) {
+                            val ext = com.codegram.android.data.GeneratedImageExtractor.extract(scrubbed)
+                            if (ext.refs.isNotEmpty()) {
+                                onEvent(AgentEvent.Token(ext.cleanedText))
+                                ext.refs.forEach { ref ->
+                                    appendGeneratedImageToHandle(handle, ref.guestPath, ref.alt)
+                                }
+                            } else {
+                                onEvent(AgentEvent.Token(scrubbed))
+                            }
                         }
                     }
                     is AgentEvent.Done -> {
@@ -1585,6 +1708,20 @@ class CodeGramApp : Application() {
             chatId = convId,
             repoSlug = repoSlug.ifBlank { null }
         )
+        // Lock the selected repo / local app workspace on the Task thread once real work starts.
+        if (com.codegram.android.data.TaskRepoLockPolicy.shouldLockOnPromptDispatch(effectiveMode, repoSlug, workspace)) {
+            appScope.launch {
+                runCatching {
+                    database.updateConversationRepoLock(
+                        id = convId,
+                        repoFullName = repoSlug.ifBlank { null },
+                        branch = activeBranch.ifBlank { "main" },
+                        workspacePath = workspace,
+                        locked = true
+                    )
+                }
+            }
+        }
         val existingMessagesSnap = _activeMessages.value.filter { it.conversationId == convId }
         _activeConversationId.value = convId
         settings.lastActiveChatId = convId

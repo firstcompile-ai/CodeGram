@@ -399,11 +399,15 @@ object NativePdfExportDetector {
 object ChatCopyButtonPolicy {
     private val STOP_CONFIRM_RE = Regex("(?i)^(stopped|cancelled|canceled|rok diya|band kar diya|task stopped)\\b")
     private val INTERVIEW_INTRO_RE = Regex("(?i)(quick questions|kuch sawal|bas yeh details|yeh details bata|answer a few|tailor this for you|pehle kuch)")
+    private val MULTI_SECTION_SPEC_RE = Regex("(?m)^(#{1,3}\\s+|\\d+\\.\\s+|[-*]\\s+)")
+
+    const val MIN_LONG_COPY_CHARS = 280
+    const val MIN_LONG_COPY_LINES = 5
 
     fun shouldShowCopyButton(
         displayText: String,
-        hasDeliverableCard: Boolean,
-        isStreaming: Boolean,
+        hasDeliverableCard: Boolean = false,
+        isStreaming: Boolean = false,
         isStopConfirmation: Boolean = false
     ): Boolean {
         if (isStreaming) return false
@@ -417,11 +421,24 @@ object ChatCopyButtonPolicy {
         if (lines.size <= 1 && trimmed.length <= 140 && INTERVIEW_INTRO_RE.containsMatchIn(trimmed)) {
             return false
         }
-        // Hide Copy on short 1-2 line handoff captions paired with a Canvas Deliverable CardView
+        // Hide Copy on short handoff captions paired with a Canvas Deliverable CardView
         if (hasDeliverableCard && lines.size <= 2 && trimmed.length <= 220 && !trimmed.contains("```")) {
             return false
         }
-        return true
+        // Strict rule: message-level Copy ONLY appears for substantive/long replies or structured specs/prompts.
+        if (trimmed.length >= MIN_LONG_COPY_CHARS) return true
+        if (lines.size >= MIN_LONG_COPY_LINES) return true
+        val sectionHits = MULTI_SECTION_SPEC_RE.findAll(trimmed).count()
+        if (sectionHits >= 3 && trimmed.length >= 120) return true
+        return false
+    }
+
+    /**
+     * Strictly returns ONLY the single message's own clean text (never concatenates conversation history).
+     */
+    fun extractSingleMessageCopyPayload(cleanDisplayContent: String, fallbackMessageContent: String): String {
+        val candidate = cleanDisplayContent.trim().ifBlank { fallbackMessageContent.trim() }
+        return candidate
     }
 }
 
