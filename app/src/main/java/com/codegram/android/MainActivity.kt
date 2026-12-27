@@ -1443,130 +1443,26 @@ class MainActivity : FragmentActivity() {
                         )
                     }
 
-                    AppScreen.SETTINGS -> {
-                        SettingsScreen(
-                            isDarkTheme = effectiveDark,
-                            keepScreenAwake = state.keepScreenAwake,
-                            isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
-                            hasCrashLog = state.hasCrashLog,
-                            installedAgents = state.installedAgents,
-                            activeAgentId = state.activeAgentId,
-                            agentInstalls = state.agentInstalls,
-                            baseRuntimeReady = state.baseRuntimeReady,
-                            baseRuntimeSizeBytes = state.baseRuntimeSizeBytes,
-                            isRepairRunning = state.isRepairRunning,
-                            approvalPolicy = state.approvalPolicy,
-                            profileDisplayName = state.profileDisplayName,
-                            isGitHubAuthorized = state.isGitHubAuthorized,
-                            githubAuthState = state.githubAuthState,
-                            onStartGitHubDeviceFlow = { viewModel.startGitHubDeviceOAuth() },
-                            onCancelGitHubDeviceFlow = { viewModel.cancelGitHubDeviceOAuth() },
-                            onOpenGitHubUrl = { openExternalUrl(it) },
-                            onSaveGitHubPat = { viewModel.saveGitHubPat(it) },
-                            onDisconnectGitHub = { viewModel.signOutGitHub() },
-                            onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
-                            onToggleTheme = { viewModel.toggleTheme(it) },
-                            onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
-                            onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
-                            onCopyCrashLog = { copyCrashLogToClipboard() },
-                            onExportBackup = { runCatching { exportBackupLauncher.launch("codegram-backup.json") } },
-                            onImportBackup = { runCatching { importBackupLauncher.launch(arrayOf("application/json", "*/*")) } },
-                            onManageAgents = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) },
-                            onDownloadAgent = { viewModel.installAgent(it) },
-                            onSoftRepair = { viewModel.runSoftRepair() },
-                            onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
-                            onOpenBrain = { viewModel.navigateTo(AppScreen.SETTINGS_BRAIN) },
-                            onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
-                            onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
-                            onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
-                            onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
-                            onCopyAgentDiagnostics = {
-                                viewModel.copyAgentDiagnostics { text ->
-                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Agent Diagnostics", text))
-                                    viewModel.showToast("Agent diagnostics copied")
-                                }
-                            },
-                            includePrereleaseUpdates = state.includePrereleaseUpdates,
-                            onToggleIncludePrereleaseUpdates = { viewModel.setIncludePrereleaseUpdates(it) },
-                            updateStatusLabel = when (val u = appUpdateState) {
-                                is AppUpdateUiState.Checking -> "Checking GitHub Releases..."
-                                is AppUpdateUiState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
-                                is AppUpdateUiState.Downloading -> "Downloading ${u.percent}% — tap to view"
-                                is AppUpdateUiState.ReadyToInstall -> "Ready to install — tap to open"
-                                is AppUpdateUiState.PermissionNeeded -> "Install permission needed"
-                                is AppUpdateUiState.Error -> "Could not check — tap to retry"
-                                else -> "GitHub Releases auto-updater"
-                            },
-                            onCheckForUpdates = {
-                                appUpdateMgr.checkForUpdates(manual = true)
-                                agyUpdateMgr.checkForUpdates(manual = true)
-                            },
-                            onOpenAbout = { viewModel.navigateTo(AppScreen.SETTINGS_ABOUT) },
-                            onOpenTerms = { viewModel.navigateTo(AppScreen.SETTINGS_TERMS) },
-                            onOpenPrivacy = { viewModel.navigateTo(AppScreen.SETTINGS_PRIVACY) },
-                            onOpenLicenses = { viewModel.navigateTo(AppScreen.SETTINGS_LICENSES) },
-                            onSignOut = { viewModel.cleanLogoutAndSwitchAccount() }
-                        )
-                    }
-
-                    AppScreen.SETTINGS_BRAIN -> {
-                        com.codegram.android.ui.settings.BrainMemoryScreen(
-                            brainEnabled = state.brainEnabled,
-                            memories = state.brainMemories,
-                            stats = state.brainStats,
-                            searchQuery = state.brainSearchQuery,
-                            activeRepoSlug = state.githubRepoSlug,
-                            onToggleEnabled = { viewModel.toggleBrainEnabled(it) },
-                            onSearchChange = { viewModel.searchBrain(it) },
-                            onAddMemory = { scope, repo, cat, title, content, pinned ->
-                                viewModel.addBrainMemory(scope, repo, cat, title, content, pinned)
-                            },
-                            onUpdateMemory = { viewModel.updateBrainMemory(it) },
-                            onTogglePin = { viewModel.togglePinBrainMemory(it) },
-                            onRestoreMemory = { viewModel.restoreBrainMemory(it) },
-                            onDeleteMemory = { viewModel.deleteBrainMemory(it) },
-                            onExportJson = { viewModel.exportBrainBackup() },
-                            onImportJson = { runCatching { importBrainLauncher.launch(arrayOf("application/json", "*/*")) } },
-                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
-                        )
-                    }
-
-                    AppScreen.SETTINGS_ABOUT -> {
-                        val checkingAny = appUpdateState is AppUpdateUiState.Checking ||
-                            agyUpdateState is AgyCliUpdateState.Checking
-                        val appLabel = when (val u = appUpdateState) {
-                            is AppUpdateUiState.Checking -> "Checking..."
-                            is AppUpdateUiState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
-                            is AppUpdateUiState.UpdateAvailable -> "Update ${u.release.tagName} available"
-                            is AppUpdateUiState.Downloading -> "Downloading ${u.percent}%"
-                            is AppUpdateUiState.Verifying -> "Verifying APK..."
-                            is AppUpdateUiState.ReadyToInstall -> "Ready to install"
-                            is AppUpdateUiState.PermissionNeeded -> "Permission needed"
-                            is AppUpdateUiState.Error -> u.message
-                            else -> "Not checked yet"
+                    AppScreen.SETTINGS -> RenderSettingsScreen(
+                        state = state,
+                        effectiveDark = effectiveDark,
+                        appUpdateState = appUpdateState,
+                        onCheckForUpdates = {
+                            appUpdateMgr.checkForUpdates(manual = true)
+                            agyUpdateMgr.checkForUpdates(manual = true)
                         }
-                        val agyLabel = when (val a = agyUpdateState) {
-                            is AgyCliUpdateState.Checking -> "Checking..."
-                            is AgyCliUpdateState.UpToDate -> "Up to date (v${a.currentVersion})"
-                            is AgyCliUpdateState.UpdateAvailable -> "Update v${a.info.latestVersion} available"
-                            is AgyCliUpdateState.Upgrading -> "Updating ${a.percent}%"
-                            is AgyCliUpdateState.Completed -> "Updated to v${a.newVersion}"
-                            is AgyCliUpdateState.Error -> a.message
-                            else -> "Not checked yet"
+                    )
+
+                    AppScreen.SETTINGS_BRAIN -> RenderBrainScreen(state)
+
+                    AppScreen.SETTINGS_ABOUT -> RenderAboutScreen(
+                        appUpdateState = appUpdateState,
+                        agyUpdateState = agyUpdateState,
+                        onCheckForUpdates = {
+                            appUpdateMgr.checkForUpdates(manual = true)
+                            agyUpdateMgr.checkForUpdates(manual = true)
                         }
-                        AboutCodeGramScreen(
-                            isCheckingUpdates = checkingAny,
-                            appUpdateStatusText = appLabel,
-                            agyUpdateStatusText = agyLabel,
-                            onOpenGitHubRepo = { openExternalUrl(AboutAndLegalContent.GITHUB_REPO_URL) },
-                            onCheckForUpdates = {
-                                appUpdateMgr.checkForUpdates(manual = true)
-                                agyUpdateMgr.checkForUpdates(manual = true)
-                            },
-                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
-                        )
-                    }
+                    )
 
                     AppScreen.SETTINGS_TERMS -> {
                         TermsConditionsScreen(onBack = { viewModel.navigateTo(AppScreen.SETTINGS) })
@@ -1682,5 +1578,136 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderSettingsScreen(
+        state: MainUiState,
+        effectiveDark: Boolean,
+        appUpdateState: AppUpdateUiState,
+        onCheckForUpdates: () -> Unit
+    ) {
+        SettingsScreen(
+            isDarkTheme = effectiveDark,
+            keepScreenAwake = state.keepScreenAwake,
+            isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
+            hasCrashLog = state.hasCrashLog,
+            installedAgents = state.installedAgents,
+            activeAgentId = state.activeAgentId,
+            agentInstalls = state.agentInstalls,
+            baseRuntimeReady = state.baseRuntimeReady,
+            baseRuntimeSizeBytes = state.baseRuntimeSizeBytes,
+            isRepairRunning = state.isRepairRunning,
+            approvalPolicy = state.approvalPolicy,
+            profileDisplayName = state.profileDisplayName,
+            isGitHubAuthorized = state.isGitHubAuthorized,
+            githubAuthState = state.githubAuthState,
+            onStartGitHubDeviceFlow = { viewModel.startGitHubDeviceOAuth() },
+            onCancelGitHubDeviceFlow = { viewModel.cancelGitHubDeviceOAuth() },
+            onOpenGitHubUrl = { openExternalUrl(it) },
+            onSaveGitHubPat = { viewModel.saveGitHubPat(it) },
+            onDisconnectGitHub = { viewModel.signOutGitHub() },
+            onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
+            onToggleTheme = { viewModel.toggleTheme(it) },
+            onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
+            onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
+            onCopyCrashLog = { copyCrashLogToClipboard() },
+            onExportBackup = { runCatching { exportBackupLauncher.launch("codegram-backup.json") } },
+            onImportBackup = { runCatching { importBackupLauncher.launch(arrayOf("application/json", "*/*")) } },
+            onManageAgents = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) },
+            onDownloadAgent = { viewModel.installAgent(it) },
+            onSoftRepair = { viewModel.runSoftRepair() },
+            onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
+            onOpenBrain = { viewModel.navigateTo(AppScreen.SETTINGS_BRAIN) },
+            onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
+            onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
+            onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
+            onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
+            onCopyAgentDiagnostics = {
+                viewModel.copyAgentDiagnostics { text ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Agent Diagnostics", text))
+                    viewModel.showToast("Agent diagnostics copied")
+                }
+            },
+            includePrereleaseUpdates = state.includePrereleaseUpdates,
+            onToggleIncludePrereleaseUpdates = { viewModel.setIncludePrereleaseUpdates(it) },
+            updateStatusLabel = when (val u = appUpdateState) {
+                is AppUpdateUiState.Checking -> "Checking GitHub Releases..."
+                is AppUpdateUiState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
+                is AppUpdateUiState.Downloading -> "Downloading ${u.percent}% — tap to view"
+                is AppUpdateUiState.ReadyToInstall -> "Ready to install — tap to open"
+                is AppUpdateUiState.PermissionNeeded -> "Install permission needed"
+                is AppUpdateUiState.Error -> "Could not check — tap to retry"
+                else -> "GitHub Releases auto-updater"
+            },
+            onCheckForUpdates = onCheckForUpdates,
+            onOpenAbout = { viewModel.navigateTo(AppScreen.SETTINGS_ABOUT) },
+            onOpenTerms = { viewModel.navigateTo(AppScreen.SETTINGS_TERMS) },
+            onOpenPrivacy = { viewModel.navigateTo(AppScreen.SETTINGS_PRIVACY) },
+            onOpenLicenses = { viewModel.navigateTo(AppScreen.SETTINGS_LICENSES) },
+            onSignOut = { viewModel.cleanLogoutAndSwitchAccount() }
+        )
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderBrainScreen(state: MainUiState) {
+        com.codegram.android.ui.settings.BrainMemoryScreen(
+            brainEnabled = state.brainEnabled,
+            memories = state.brainMemories,
+            stats = state.brainStats,
+            searchQuery = state.brainSearchQuery,
+            activeRepoSlug = state.githubRepoSlug,
+            onToggleEnabled = { viewModel.toggleBrainEnabled(it) },
+            onSearchChange = { viewModel.searchBrain(it) },
+            onAddMemory = { scope, repo, cat, title, content, pinned ->
+                viewModel.addBrainMemory(scope, repo, cat, title, content, pinned)
+            },
+            onUpdateMemory = { viewModel.updateBrainMemory(it) },
+            onTogglePin = { viewModel.togglePinBrainMemory(it) },
+            onRestoreMemory = { viewModel.restoreBrainMemory(it) },
+            onDeleteMemory = { viewModel.deleteBrainMemory(it) },
+            onExportJson = { viewModel.exportBrainBackup() },
+            onImportJson = { runCatching { importBrainLauncher.launch(arrayOf("application/json", "*/*")) } },
+            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+        )
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderAboutScreen(
+        appUpdateState: AppUpdateUiState,
+        agyUpdateState: AgyCliUpdateState,
+        onCheckForUpdates: () -> Unit
+    ) {
+        val checkingAny = appUpdateState is AppUpdateUiState.Checking ||
+            agyUpdateState is AgyCliUpdateState.Checking
+        val appLabel = when (val u = appUpdateState) {
+            is AppUpdateUiState.Checking -> "Checking..."
+            is AppUpdateUiState.UpToDate -> "Up to date (v${BuildConfig.VERSION_NAME})"
+            is AppUpdateUiState.UpdateAvailable -> "Update ${u.release.tagName} available"
+            is AppUpdateUiState.Downloading -> "Downloading ${u.percent}%"
+            is AppUpdateUiState.Verifying -> "Verifying APK..."
+            is AppUpdateUiState.ReadyToInstall -> "Ready to install"
+            is AppUpdateUiState.PermissionNeeded -> "Permission needed"
+            is AppUpdateUiState.Error -> u.message
+            else -> "Not checked yet"
+        }
+        val agyLabel = when (val a = agyUpdateState) {
+            is AgyCliUpdateState.Checking -> "Checking..."
+            is AgyCliUpdateState.UpToDate -> "Up to date (v${a.currentVersion})"
+            is AgyCliUpdateState.UpdateAvailable -> "Update v${a.info.latestVersion} available"
+            is AgyCliUpdateState.Upgrading -> "Updating ${a.percent}%"
+            is AgyCliUpdateState.Completed -> "Updated to v${a.newVersion}"
+            is AgyCliUpdateState.Error -> a.message
+            else -> "Not checked yet"
+        }
+        AboutCodeGramScreen(
+            isCheckingUpdates = checkingAny,
+            appUpdateStatusText = appLabel,
+            agyUpdateStatusText = agyLabel,
+            onOpenGitHubRepo = { openExternalUrl(AboutAndLegalContent.GITHUB_REPO_URL) },
+            onCheckForUpdates = onCheckForUpdates,
+            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+        )
     }
 }
