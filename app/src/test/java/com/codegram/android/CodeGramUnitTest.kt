@@ -4816,6 +4816,72 @@ class CodeGramUnitTest {
         assertTrue(termSrc.contains("NEW SESSION"))
     }
 
+    @Test
+    fun liveThoughtTwoLineFormatter_tailWindowNormalizationEllipsisAndEmpty() {
+        val fmt = com.codegram.android.ui.chat.LiveThoughtTwoLineFormatter
+
+        // Empty / blank emits nothing (zero fake thoughts)
+        assertEquals("", fmt.format(""))
+        assertEquals("", fmt.format("   \n\n  "))
+        assertFalse(fmt.shouldShowLiveThoughts(isStreaming = true, activeThoughtText = "", finalAnswerText = ""))
+
+        // Strips markdown headers, bold, bullets, backticks, and appends trailing ...
+        val raw = "## Checking Gradle\n\n- Inspecting **build.gradle.kts** and `settings.gradle.kts`\n\nNow verifying dependencies"
+        val out = fmt.format(raw)
+        assertFalse(out.contains("##"))
+        assertFalse(out.contains("**"))
+        assertFalse(out.contains("`"))
+        assertFalse(out.contains("\n"))
+        assertTrue(out.endsWith("..."))
+        assertTrue(out.contains("Checking Gradle"))
+        assertTrue(out.contains("verifying dependencies"))
+
+        // Rolling tail window tracks latest reasoning instead of freezing on first sentence
+        val longThought = "FIRST_SENTENCE_OLD_STUFF " + "analyzing modules and dependencies ".repeat(10) + "FINAL_ACTIVE_STEP"
+        val tail = fmt.format(longThought, maxTailChars = 90)
+        assertFalse("Must drop stale opening sentence", tail.contains("FIRST_SENTENCE_OLD_STUFF"))
+        assertTrue("Must keep newest active thought", tail.contains("FINAL_ACTIVE_STEP"))
+        assertTrue(tail.endsWith("..."))
+        assertTrue(tail.length <= 95)
+
+        // Visibility hides immediately once final answer starts or turn stops
+        assertTrue(fmt.shouldShowLiveThoughts(isStreaming = true, activeThoughtText = "Checking files", finalAnswerText = ""))
+        assertFalse(fmt.shouldShowLiveThoughts(isStreaming = true, activeThoughtText = "Checking files", finalAnswerText = "Here is the fix:"))
+        assertFalse(fmt.shouldShowLiveThoughts(isStreaming = false, activeThoughtText = "Checking files", finalAnswerText = ""))
+    }
+
+    @Test
+    fun thoughtStreamLifecycle_immediateBufferClearOnTextAndParallelIsolation() {
+        val h1 = com.codegram.android.pty.ActiveSessionHandle("chat-1", "One", AgentId.AGY, "/root/workspace")
+        val h2 = com.codegram.android.pty.ActiveSessionHandle("chat-2", "Two", AgentId.AGY, "/root/workspace")
+
+        h1.activeThoughtBuffer.value += "Thinking about chat one"
+        h2.activeThoughtBuffer.value += "Thinking about chat two"
+        assertEquals("Thinking about chat one", h1.activeThoughtBuffer.value)
+        assertEquals("Thinking about chat two", h2.activeThoughtBuffer.value)
+
+        // Clearing h1 buffer (e.g. on first TextDelta) never affects h2
+        h1.activeThoughtBuffer.value = ""
+        assertEquals("", h1.activeThoughtBuffer.value)
+        assertEquals("Thinking about chat two", h2.activeThoughtBuffer.value)
+
+        // Runner & bridge parse thought_delta / thinking_delta / reasoning_delta without stdbuf
+        val pySrc = File(resolveSource("com/codegram/android/CodeGramApp.kt").parentFile!!.parentFile!!.parentFile!!.parentFile!!.parentFile!!, "assets/runtime/agent_stdio_runner.py").readText()
+        assertTrue(pySrc.contains("thought_delta"))
+        assertTrue(pySrc.contains("thinking_delta"))
+        assertTrue(pySrc.contains("reasoning_delta"))
+        assertFalse(pySrc.contains("stdbuf"))
+
+        val bridgeSrc = resolveSource("com/codegram/android/pty/StdioAgentBridge.kt").readText()
+        assertTrue(bridgeSrc.contains("\"thought_delta\", \"thinking_delta\", \"reasoning_delta\""))
+
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("LiveThoughtTwoLineFormatter.format("))
+        assertTrue(chatSrc.contains("Color(0xFF8E9AB8)"))
+        assertTrue(chatSrc.contains("Color(0xFF5A657D)"))
+        assertTrue(chatSrc.contains("fadeOut(tween(180)) + shrinkVertically(tween(180))"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

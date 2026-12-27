@@ -106,6 +106,47 @@ object ChatDisplayGuards {
     }
 }
 
+/**
+ * Formats 100% real streaming `agy` thoughts into a clean borderless 2-line tail preview
+ * ending with trailing `...`. Never fabricates or injects placeholder text.
+ */
+object LiveThoughtTwoLineFormatter {
+    const val MAX_TAIL_CHARS = 150
+
+    fun shouldShowLiveThoughts(
+        isStreaming: Boolean,
+        activeThoughtText: String,
+        finalAnswerText: String
+    ): Boolean = isStreaming && finalAnswerText.isBlank() && activeThoughtText.isNotBlank()
+
+    fun format(rawThought: String, maxTailChars: Int = MAX_TAIL_CHARS): String {
+        if (rawThought.isBlank()) return ""
+        val cleaned = rawThought
+            .replace("\r\n", "\n")
+            .replace(Regex("(?m)^#{1,6}\\s*"), "")
+            .replace(Regex("(?m)^\\s*[-*+]\\s+"), "")
+            .replace(Regex("[*_`~]+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return ""
+
+        val tail = if (cleaned.length > maxTailChars) {
+            val rawSlice = cleaned.takeLast(maxTailChars)
+            val spaceIdx = rawSlice.indexOf(' ')
+            val snapped = if (spaceIdx in 1..(rawSlice.length / 3)) {
+                rawSlice.substring(spaceIdx + 1)
+            } else {
+                rawSlice
+            }
+            snapped.trim()
+        } else {
+            cleaned
+        }
+        val noTrailingDots = tail.trimEnd('.', '\u2026', ' ')
+        return if (noTrailingDots.isEmpty()) "" else "$noTrailingDots..."
+    }
+}
+
 sealed interface StreamingIndicatorState {
     data object Idle : StreamingIndicatorState
 

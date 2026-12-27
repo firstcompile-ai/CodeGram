@@ -2343,15 +2343,8 @@ private fun AssistantTurnBlock(
             .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Sleek 2-line live thought preview card (ONLY when CLI emits real thoughts)
-        if (thoughtMode != ThoughtDisplayMode.HIDDEN && !showImagePlaceholder) {
-            LiveThoughtPreviewCard(
-                message = message,
-                mode = thoughtMode,
-                onOpenTurnActivity = onOpenTurnActivity
-            )
-        } else if (!isStreaming && !isBackgroundBuildActive && showUnifiedCard && !showImagePlaceholder) {
-            // Post-turn compact summary link ONLY (never stacked with the live status row while streaming)
+        // Post-turn compact summary ONLY when real tool steps ran (never leave a collapsed "Thought for Xs >" row above final answer)
+        if (!isStreaming && !isBackgroundBuildActive && ChatDisplayGuards.shouldShowActivityCard(message.toolSteps) && !showImagePlaceholder) {
             UnifiedReasoningActivityCard(
                 message = message,
                 isStreaming = false,
@@ -2470,7 +2463,7 @@ private fun AssistantTurnBlock(
                 totalSteps = buildTotalSteps,
                 startedAtMs = liveStartedAtMs,
                 hasRealTools = realToolsCount > 0,
-                suppressForLiveThought = thoughtMode == ThoughtDisplayMode.LIVE_PREVIEW && !showImagePlaceholder
+                suppressForLiveThought = false
             )
         }
         var lastActiveIndicator by remember { mutableStateOf<StreamingIndicatorState>(StreamingIndicatorState.Idle) }
@@ -2507,6 +2500,35 @@ private fun AssistantTurnBlock(
                 }
                 StreamingIndicatorState.Idle -> Unit
             }
+        }
+
+        // Borderless, card-free 2-line live thoughts tail preview with trailing `...`
+        // Disappears cleanly the instant final answer text starts or the turn ends/stops.
+        val liveThoughtLine = remember(message.thoughtsText, cleanDisplayContent, isStreaming) {
+            if (LiveThoughtTwoLineFormatter.shouldShowLiveThoughts(isStreaming, message.thoughtsText, cleanDisplayContent)) {
+                LiveThoughtTwoLineFormatter.format(message.thoughtsText)
+            } else ""
+        }
+        var lastLiveThoughtText by remember(message.id) { mutableStateOf("") }
+        if (liveThoughtLine.isNotBlank()) {
+            lastLiveThoughtText = liveThoughtLine
+        }
+        AnimatedVisibility(
+            visible = liveThoughtLine.isNotBlank(),
+            enter = fadeIn(tween(150)) + expandVertically(tween(150)),
+            exit = fadeOut(tween(180)) + shrinkVertically(tween(180))
+        ) {
+            Text(
+                text = if (liveThoughtLine.isNotBlank()) liveThoughtLine else lastLiveThoughtText,
+                color = if (c.isDark) Color(0xFF8E9AB8) else Color(0xFF5A657D),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+            )
         }
 
         // In-chat APK Artifact Card (Download -> Downloading % -> Install -> Open App / Update)

@@ -210,8 +210,8 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                         alt = obj.optString("alt", "Generated image")
                     )
                 }
-                "thought_delta" -> {
-                    val raw = obj.optString("text", "")
+                "thought_delta", "thinking_delta", "reasoning_delta" -> {
+                    val raw = obj.optString("text", obj.optString("delta", ""))
                     if (raw.isEmpty()) null else AgentEvent.ThoughtDelta(
                         text = raw,
                         heading = obj.optString("heading", ""),

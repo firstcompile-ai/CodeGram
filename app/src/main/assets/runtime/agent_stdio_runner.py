@@ -788,7 +788,7 @@ def _emit_token(txt: str, usage_state: dict) -> None:
 def _extract_thoughts_from_obj(obj: dict) -> str:
     if not isinstance(obj, dict):
         return ""
-    for key in ("thinking_delta", "thought", "thinking", "reasoning"):
+    for key in ("thought_delta", "thinking_delta", "reasoning_delta", "thought", "thinking", "reasoning"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
             return val

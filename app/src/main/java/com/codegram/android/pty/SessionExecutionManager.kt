@@ -85,6 +85,7 @@ class ActiveSessionHandle(
     val activePlanItems: MutableStateFlow<List<TaskChecklistItem>> = MutableStateFlow(emptyList())
     val liveContextPercent: MutableStateFlow<Int> = MutableStateFlow(0)
     val ciStatusText: MutableStateFlow<String> = MutableStateFlow("")
+    val activeThoughtBuffer: MutableStateFlow<String> = MutableStateFlow("")
 
     @Volatile
     var currentAssistantMsgId: String? = null
@@ -213,10 +214,14 @@ class SessionExecutionManager(
                 turnRunner.runTurn(handle, request) { event ->
                     when (event) {
                         is AgentEvent.Token -> {
+                            if (event.text.isNotBlank() && handle.activeThoughtBuffer.value.isNotEmpty()) {
+                                handle.activeThoughtBuffer.value = ""
+                            }
                             updateAssistant(handle) { msg -> msg.copy(content = msg.content + event.text) }
                             scheduleDebouncedPersist(handle)
                         }
                         is AgentEvent.ThoughtDelta -> {
+                            handle.activeThoughtBuffer.update { it + event.text }
                             updateAssistant(handle) { msg ->
                                 val nextThoughts = msg.thoughtsText + event.text
                                 val nextHeading = event.heading.ifBlank {
@@ -231,6 +236,7 @@ class SessionExecutionManager(
                             scheduleDebouncedPersist(handle)
                         }
                         is AgentEvent.ThoughtDone -> {
+                            handle.activeThoughtBuffer.value = ""
                             updateAssistant(handle) { msg ->
                                 msg.copy(thinkingDurationMs = maxOf(msg.thinkingDurationMs, event.durationMs))
                             }
@@ -323,6 +329,7 @@ class SessionExecutionManager(
                 handle.isStopping.value = false
                 handle.isGenerating.value = false
                 handle.ciStatusText.value = ""
+                handle.activeThoughtBuffer.value = ""
                 handle.pendingApproval.value = null
                 activeSessions.remove(request.chatId)
                 refreshRunningIds("")
