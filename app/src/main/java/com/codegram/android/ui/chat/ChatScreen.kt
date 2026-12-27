@@ -37,6 +37,9 @@ import com.codegram.android.data.ApkArtifactMeta
 import com.codegram.android.data.ApkArtifactStateMachine
 import com.codegram.android.data.CanvasArtifact
 import com.codegram.android.data.CanvasArtifactLogic
+import com.codegram.android.data.ChatModeClutterFilter
+import com.codegram.android.data.DeliverableCardState
+import com.codegram.android.data.DeliverableCardTransitionLogic
 import com.codegram.android.data.DeliverableFile
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
@@ -2324,13 +2327,17 @@ private fun AssistantTurnBlock(
     val hasInProgressInterview = remember(message.content, isStreaming) {
         isStreaming && com.codegram.android.data.InterviewBlockSanitizer.containsInProgressInterviewBlock(message.content)
     }
-    val cleanDisplayContent = remember(message.content) {
+    val sanitizedContentForExtraction = remember(message.content) {
         com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(
             GeneratedImageExtractor.stripImageLinks(message.content)
         )
     }
-    val showUndo = remember(message.diffs, message.shadowGitRef) {
-        ChatDisplayGuards.shouldShowUndoButton(message)
+    val cleanDisplayContent = remember(sanitizedContentForExtraction, sessionMode) {
+        ChatModeClutterFilter.stripChatModePathsAndNoise(sanitizedContentForExtraction, sessionMode)
+    }
+    val showUndo = remember(sessionMode, message.diffs, message.shadowGitRef) {
+        ChatModeClutterFilter.shouldShowUndoButton(sessionMode, message.hasFileChanges, message.shadowGitRef) &&
+            ChatDisplayGuards.shouldShowUndoButton(message)
     }
     // Single render source of truth: strictly deduplicated generated images
     val generatedImages = remember(message.attachments) {
@@ -2342,11 +2349,58 @@ private fun AssistantTurnBlock(
             GeneratedImageExtractor.isDuplicateOfImageAttachments(diff.file, generatedImages)
         }
     }
-    val referencedFiles = remember(cleanDisplayContent, nonImageDiffs, generatedImages) {
-        MarkdownParser.extractFilePaths(cleanDisplayContent, nonImageDiffs)
-            .filterNot { path ->
-                GeneratedImageExtractor.isDuplicateOfImageAttachments(path, generatedImages)
+    val referencedFiles = remember(sessionMode, cleanDisplayContent, nonImageDiffs, generatedImages) {
+        if (!ChatModeClutterFilter.shouldShowRawFileChips(sessionMode)) {
+            emptyList()
+        } else {
+            MarkdownParser.extractFilePaths(cleanDisplayContent, nonImageDiffs)
+                .filterNot { path ->
+                    GeneratedImageExtractor.isDuplicateOfImageAttachments(path, generatedImages)
+                }
+        }
+    }
+    val deliverableCandidates = remember(message.id, sanitizedContentForExtraction, message.toolSteps, sessionMode, isStreaming) {
+        if (isStreaming && sessionMode != SessionMode.CHAT) {
+            emptyList()
+        } else {
+            val toolPathsText = message.toolSteps.joinToString("\n") { "${it.label} ${it.command}" }
+            val rawPaths = (DeliverableManager.extractDeliverablePaths(sanitizedContentForExtraction) +
+                DeliverableManager.extractDeliverablePaths(toolPathsText)).distinct()
+            val filtered = ChatModeClutterFilter.filterDeliverableCandidates(rawPaths, sessionMode)
+            val built = filtered.mapNotNull { guestPath ->
+                val hostFile = resolveHostFile(guestPath) ?: return@mapNotNull null
+                if (!hostFile.isFile || hostFile.length() <= 0L) return@mapNotNull null
+                DeliverableManager.buildDeliverable(
+                    id = "${message.id}-${guestPath.hashCode()}",
+                    guestPath = guestPath,
+                    hostFile = hostFile,
+                    hintText = sanitizedContentForExtraction
+                )
             }
+            DeliverableManager.deduplicateDeliverables(built)
+        }
+    }
+    val canvasArtifacts = remember(deliverableCandidates, sanitizedContentForExtraction) {
+        CanvasArtifactLogic.deduplicateArtifacts(
+            deliverableCandidates.mapNotNull { item ->
+                CanvasArtifactLogic.fromDeliverable(message.id, item, sanitizedContentForExtraction)
+            }
+        )
+    }
+    val primaryDeliverableCardState = remember(
+        sessionMode,
+        isStreaming,
+        userPrompt,
+        message.toolSteps,
+        canvasArtifacts
+    ) {
+        DeliverableCardTransitionLogic.resolveCardState(
+            sessionMode = sessionMode,
+            isStreaming = isStreaming,
+            userPrompt = userPrompt,
+            toolSteps = message.toolSteps,
+            readyArtifact = canvasArtifacts.firstOrNull()
+        )
     }
     val diffTotals = remember(nonImageDiffs) {
         if (nonImageDiffs.isNotEmpty()) UnifiedDiffParser.parseFromFileDiffs(nonImageDiffs) else null
@@ -2359,8 +2413,13 @@ private fun AssistantTurnBlock(
             .combinedClickable(onClick = {}, onLongClick = onLongPress),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Post-turn compact summary ONLY when real tool steps ran (never leave a collapsed "Thought for Xs >" row above final answer)
-        if (!isStreaming && !isBackgroundBuildActive && ChatDisplayGuards.shouldShowActivityCard(message.toolSteps) && !showImagePlaceholder) {
+        // Post-turn compact summary strictly in Task mode (hidden in Chat mode for Gemini-clean replies)
+        if (ChatModeClutterFilter.shouldShowCollapsedActivityHeader(
+                sessionMode = sessionMode,
+                hasActivitySteps = ChatDisplayGuards.shouldShowActivityCard(message.toolSteps),
+                isStreaming = isStreaming || isBackgroundBuildActive
+            ) && !showImagePlaceholder
+        ) {
             UnifiedReasoningActivityCard(
                 message = message,
                 isStreaming = false,
@@ -2401,8 +2460,8 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Compact inline Multi-File Edit Summary Card (excludes generated images rendered below)
-        if (nonImageDiffs.isNotEmpty() && diffTotals != null) {
+        // Compact inline Multi-File Edit Summary Card strictly in Task mode (never shown in Chat mode)
+        if (ChatModeClutterFilter.shouldShowDiffCard(sessionMode, nonImageDiffs.size) && diffTotals != null) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = if (c.isDark) Color(0xFF131824) else c.card,
@@ -2439,6 +2498,29 @@ private fun AssistantTurnBlock(
                 milestones = message.buildMilestones,
                 isActive = isStreaming || isBackgroundBuildActive
             )
+        }
+
+        // Live In-Progress Deliverable CardView -> Instant Open Transition (above closing summary in Chat mode)
+        AnimatedContent(
+            targetState = primaryDeliverableCardState,
+            transitionSpec = {
+                fadeIn(tween(220)) togetherWith fadeOut(tween(180))
+            },
+            label = "deliverableCardTransition"
+        ) { cardState ->
+            when (cardState) {
+                is DeliverableCardState.CreatingDocument -> {
+                    CanvasCreatingCardView(state = cardState)
+                }
+                is DeliverableCardState.Ready -> {
+                    CanvasArtifactCardView(
+                        artifact = cardState.artifact,
+                        subtitleOverride = cardState.subtitle,
+                        onOpen = { onOpenCanvasArtifact(cardState.artifact) }
+                    )
+                }
+                DeliverableCardState.Hidden -> Unit
+            }
         }
 
         if (cleanDisplayContent.isNotBlank()) {
@@ -2589,41 +2671,25 @@ private fun AssistantTurnBlock(
             )
         }
 
-        // Deduplicated In-Chat Canvas Artifact CardViews (.html, .pdf, .md, .txt) + other deliverables
-        if (!isStreaming && cleanDisplayContent.isNotBlank()) {
-            val deliverables = remember(message.id, cleanDisplayContent) {
-                val paths = DeliverableManager.extractDeliverablePaths(cleanDisplayContent)
-                val built = paths.mapNotNull { guestPath ->
-                    val hostFile = resolveHostFile(guestPath) ?: return@mapNotNull null
-                    if (!hostFile.isFile || hostFile.length() <= 0L) return@mapNotNull null
-                    DeliverableManager.buildDeliverable(
-                        id = "${message.id}-${guestPath.hashCode()}",
-                        guestPath = guestPath,
-                        hostFile = hostFile,
-                        hintText = cleanDisplayContent
-                    )
-                }
-                DeliverableManager.deduplicateDeliverables(built)
-            }
-            val canvasArtifacts = remember(deliverables) {
-                CanvasArtifactLogic.deduplicateArtifacts(
-                    deliverables.mapNotNull { item ->
-                        CanvasArtifactLogic.fromDeliverable(message.id, item, cleanDisplayContent)
-                    }
-                )
+        // Additional deduplicated In-Chat Canvas Artifact CardViews + non-canvas deliverables
+        if (!isStreaming && deliverableCandidates.isNotEmpty()) {
+            val extraCanvasArtifacts = if (primaryDeliverableCardState is DeliverableCardState.Ready) {
+                canvasArtifacts.drop(1)
+            } else {
+                canvasArtifacts
             }
             val canvasHostKeys = remember(canvasArtifacts) {
                 canvasArtifacts.map { it.hostPath.lowercase() }.toSet()
             }
-            val otherDeliverables = remember(deliverables, canvasHostKeys) {
-                deliverables.filterNot { item ->
+            val otherDeliverables = remember(deliverableCandidates, canvasHostKeys) {
+                deliverableCandidates.filterNot { item ->
                     CanvasArtifactLogic.isCanvasFile(item.fileName) &&
                         item.hostPath.lowercase() in canvasHostKeys
                 }
             }
-            if (canvasArtifacts.isNotEmpty()) {
+            if (extraCanvasArtifacts.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    canvasArtifacts.forEach { artifact ->
+                    extraCanvasArtifacts.forEach { artifact ->
                         CanvasArtifactCardView(
                             artifact = artifact,
                             onOpen = { onOpenCanvasArtifact(artifact) }

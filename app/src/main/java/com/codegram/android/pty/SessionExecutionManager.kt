@@ -2,12 +2,14 @@ package com.codegram.android.pty
 
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.ApprovalRequest
+import com.codegram.android.data.AssistantStreamAccumulator
 import com.codegram.android.data.BuildMilestoneTracker
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.PastedPromptBlock
+import com.codegram.android.data.SessionMode
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TaskChecklistItem
 import com.codegram.android.data.ThoughtHeadingParser
@@ -32,6 +34,7 @@ data class SessionTurnRequest(
     val workspacePath: String,
     val repoSlug: String = "",
     val branch: String = "main",
+    val sessionMode: SessionMode = SessionMode.CHAT,
     val promptText: String,
     val visibleUserText: String,
     val hiddenBackendPrompt: String? = null,
@@ -232,7 +235,9 @@ class SessionExecutionManager(
                             if (event.text.isNotBlank() && handle.activeThoughtBuffer.value.isNotEmpty()) {
                                 handle.activeThoughtBuffer.value = ""
                             }
-                            updateAssistant(handle) { msg -> msg.copy(content = msg.content + event.text) }
+                            updateAssistant(handle) { msg ->
+                                msg.copy(content = AssistantStreamAccumulator.mergeToken(msg.content, event.text))
+                            }
                             scheduleDebouncedPersist(handle)
                         }
                         is AgentEvent.ThoughtDelta -> {
@@ -322,7 +327,12 @@ class SessionExecutionManager(
                             markStoppedAndFlush(handle)
                         }
                         is AgentEvent.Done -> {
-                            updateAssistant(handle) { msg -> msg.copy(shadowGitRef = event.shadowGitRef) }
+                            updateAssistant(handle) { msg ->
+                                msg.copy(
+                                    content = AssistantStreamAccumulator.deduplicateRepeatedBlocks(msg.content),
+                                    shadowGitRef = event.shadowGitRef
+                                )
+                            }
                             flushAssistantNow(handle)
                         }
                         else -> Unit

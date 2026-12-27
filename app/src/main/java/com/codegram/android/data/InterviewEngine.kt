@@ -93,11 +93,11 @@ object InterviewTriggerDetector {
     )
 
     private val VERB_FIRST_COMPLEX_RE = Regex(
-        "(?i)\\b(build|create|make|develop|design|generate|write|banao|bana\\s*do|bana\\s*de|likho)\\b.{0,45}\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|master\\s*prompt|system\\s*prompt|prompt|pdf|report|document|proposal|resume|ebook|html|script|tool|bot|extension|game|saas|clone)\\b"
+        "(?i)\\b(build|create|make|develop|design|generate|write|bana|banao|bana\\s*do|bana\\s*de|likho)\\b.{0,45}\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|master\\s*prompt|system\\s*prompt|prompt|pdf|report|document|proposal|resume|ebook|html|script|tool|bot|extension|game|saas|clone)\\b"
     )
 
     private val NOUN_FIRST_COMPLEX_RE = Regex(
-        "(?i)\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|pdf|report|document|proposal|resume|ebook|game|saas|tool)\\b.{0,30}\\b(banana|banani|banwana|banao|bana\\s*do|bana\\s*de|chahiye|ka\\s*plan|ka\\s*spec|specification|blueprint)\\b|ऐप\\s*(बनाना|बनाओ|बना\\s*दो)|वेबसाइट\\s*(बनाना|बनाओ|बना\\s*दो)|पीडीएफ\\s*(बनाना|बनाओ|बना\\s*दो)"
+        "(?i)\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|pdf|report|document|proposal|resume|ebook|game|saas|tool)\\b.{0,30}\\b(bana|banana|banani|banwana|banao|bana\\s*do|bana\\s*de|chahiye|ka\\s*plan|ka\\s*spec|specification|blueprint)\\b|ऐप\\s*(बनाना|बनाओ|बना\\s*दो|बना)|वेबसाइट\\s*(बनाना|बनाओ|बना\\s*दो|बना)|पीडीएफ\\s*(बनाना|बनाओ|बना\\s*दो|बना)"
     )
 
     private val EXPLICIT_INTERVIEW_RE = Regex(
@@ -221,7 +221,10 @@ object InterviewParser {
         return InterviewTriggerDetector.shouldTriggerPopupInterview(prompt)
     }
 
-    fun buildInterviewGuidanceBlock(userPrompt: String): String {
+    fun buildInterviewGuidanceBlock(
+        userPrompt: String,
+        sessionMode: SessionMode = SessionMode.CHAT
+    ): String {
         val isMasterPrompt = InterviewTriggerDetector.isMasterPromptRequest(userPrompt)
         return buildString {
             appendLine("[CodeGram Mandatory Adaptive Interview & Deliverable Rules]")
@@ -237,10 +240,14 @@ object InterviewParser {
             }
             appendLine("  - Schema: {\"project_type\":\"android_app|website|master_prompt|pdf|document\",\"title\":\"...\",\"language\":\"en|hi|hinglish\",\"questions\":[{\"id\":\"q1\",\"text\":\"...\",\"options\":[\"...\"],\"multi_select\":false,\"allow_custom\":true}]}")
             appendLine("- Do NOT output `- [ ]` markdown checklists in your Turn 1 reply.")
-            appendLine("- When later generating real deliverable files (Master Prompt `.md`, PDF `.pdf`, text `.txt`, HTML `.html`, JSON `.json`, CSV `.csv`, ZIP `.zip`), write REAL non-empty files to disk and print each exact absolute file path so CodeGram renders its Canvas CardView (`Open` button) and saves it into `Downloads/CodeGram/{apks,prompts,docs}/`.")
+            appendLine("- When later generating real deliverable files (Master Prompt `.md`, PDF `.pdf`, text `.txt`, HTML `.html`, JSON `.json`, CSV `.csv`, ZIP `.zip`), write REAL non-empty files to disk so CodeGram renders its Canvas CardView (`Open` button) and saves it into `Downloads/CodeGram/{apks,prompts,docs}/`.")
             appendLine("- For PDF (`.pdf`) deliverables, generate publication-grade PDFs using ReportLab or WeasyPrint with clean typography, styled headers, structured tables, accent bars, and balanced margins (never ugly raw text dumps).")
             appendLine("- For HTML website (`.html`) deliverables, build self-contained responsive HTML/CSS/JS so CodeGram renders it cleanly inside the in-app Canvas Viewer (zero localhost server required).")
-            appendLine("- After completing any build, output a thorough truthful Final Summary with: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) a Markdown Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
+            if (ChatModeClutterFilter.shouldIncludeEngineeringReport(sessionMode)) {
+                appendLine("- After completing any build, output a thorough truthful Final Summary with: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) a Markdown Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
+            } else {
+                appendLine("- CHAT MODE STYLE: When the deliverable file is ready, reply with ONLY a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero helper script names, zero raw `/root/chats/...` path dumps, zero Test Checklist tables).")
+            }
         }.trim()
     }
 
@@ -277,11 +284,13 @@ object InterviewParser {
         originalRequest: String,
         spec: InterviewSpec,
         answers: List<InterviewAnswer>,
-        skipped: Boolean
+        skipped: Boolean,
+        sessionMode: SessionMode = SessionMode.TASK
     ): String {
         val isMasterPrompt = InterviewTriggerDetector.isMasterPromptProject(spec.projectType, originalRequest)
         val fileSlug = InterviewTriggerDetector.slugifyTitle(spec.title, "master-prompt")
             .let { if (it.endsWith("-prompt")) it else "$it-master-prompt" }
+        val isChatDeliverable = sessionMode == SessionMode.CHAT || isMasterPrompt
         return buildString {
             if (isMasterPrompt) {
                 appendLine("Generate the final, deeply tailored Master Prompt for: ${spec.title}.")
@@ -307,8 +316,11 @@ object InterviewParser {
             appendLine("- ZERO `[placeholder]` brackets allowed (NEVER write `[Web / Mobile / Desktop]`, `[e.g., Next.js]`, `[Insert X]`, or generic fill-in-the-blank templates). Lock every technical choice to the exact confirmed answers above.")
             if (isMasterPrompt) {
                 appendLine("- Write the complete tailored Master Prompt to a REAL non-empty Markdown file named `$fileSlug.md` in your current working directory (so CodeGram saves it to `Downloads/CodeGram/prompts/$fileSlug.md`).")
-                appendLine("- Print the exact absolute file path of `$fileSlug.md` clearly in your response so CodeGram displays the Canvas CardView with an `Open` button.")
-                appendLine("- Keep your chat reply concise: short confirmation summary + exact saved file path (do not dump a redundant giant `- [ ]` checklist).")
+                appendLine("- Keep your chat reply concise: warm 1 to 2 line confirmation asking if they want edits (do NOT dump raw directory paths, helper scripts, or a giant `- [ ]` checklist).")
+            } else if (isChatDeliverable) {
+                appendLine("- Save the REAL non-empty deliverable file (`.pdf`, `.html`, `.md`, `.txt`, `.json`, `.csv`) cleanly in your current working directory.")
+                appendLine("- For PDFs, use publication-grade ReportLab/WeasyPrint layout with clean typography, headers, structured tables, and balanced margins.")
+                appendLine("- Keep your chat reply to a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero `generate_*.py` mentions, zero raw `/root/chats/...` paths, zero `%PDF-1.4` xref audit logs, zero Test Checklist tables).")
             } else {
                 appendLine("- Save real non-empty deliverable files (`.md`, `.pdf`, `.txt`, `.html`, `.json`, `.csv`, `.zip`) and print exact absolute file paths.")
                 appendLine("- For Android apps, build on GitHub Actions cloud CI (zero heavy local Gradle) and push so CodeGram downloads the APK to `Downloads/CodeGram/apks/`.")

@@ -269,7 +269,10 @@ class InterviewDispatchGuard {
 
     fun isLocked(): Boolean = inFlight.get()
 
-    fun buildPayload(state: InterviewWizardState): InterviewDispatchPayload {
+    fun buildPayload(
+        state: InterviewWizardState,
+        sessionMode: SessionMode = SessionMode.TASK
+    ): InterviewDispatchPayload {
         val visible = InterviewParser.buildLockedRequirementsMarkdown(
             spec = state.spec,
             answers = state.answers,
@@ -280,7 +283,8 @@ class InterviewDispatchGuard {
             originalRequest = state.originalPrompt,
             spec = state.spec,
             answers = state.answers,
-            skipped = state.skipped
+            skipped = state.skipped,
+            sessionMode = sessionMode
         )
         return InterviewDispatchPayload(
             visibleSummaryCard = visible,

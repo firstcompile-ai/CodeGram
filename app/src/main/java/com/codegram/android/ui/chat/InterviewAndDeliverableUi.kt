@@ -1,6 +1,7 @@
 package com.codegram.android.ui.chat
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -286,7 +287,8 @@ fun AdaptiveInterviewBottomSheet(
 }
 
 /**
- * Clean inline chat card rendered for Locked Requirements Summary messages persisted in SQLite.
+ * Compact 1-line expandable Locked/Skipped Requirements chip persisted in SQLite.
+ * Starts collapsed so it never eats half the screen; auto-expands only while awaiting confirmation.
  */
 @Composable
 fun LockedRequirementsCard(
@@ -296,17 +298,25 @@ fun LockedRequirementsCard(
 ) {
     val c = CodeGramThemeTokens.colors
     val lines = rawContent.removePrefix(InterviewParser.LOCKED_CARD_MARKER).trim().lines()
-    val header = lines.firstOrNull().orEmpty().replace("**", "").trim()
+    val rawHeader = lines.firstOrNull().orEmpty().replace("**", "").trim()
+    val compactTitle = rawHeader
+        .replace(" (Locked)", " \u00b7 Locked")
+        .replace(" (Awaiting confirmation)", " \u00b7 Confirm")
+        .ifBlank { "Requirements \u00b7 Locked" }
     val bodyLines = lines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
+    var expanded by remember(rawContent, actionLabel != null) { mutableStateOf(actionLabel != null) }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = if (c.isDark) Color(0xFF0E1525) else Color(0xFFF0F5FF),
-        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
-        modifier = Modifier.fillMaxWidth()
+        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.42f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = bodyLines.isNotEmpty()) { expanded = !expanded }
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
@@ -315,31 +325,45 @@ fun LockedRequirementsCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(22.dp)
                         .clip(CircleShape)
                         .background(c.accent.copy(alpha = 0.16f)),
                     contentAlignment = Alignment.Center
                 ) {
-                    CodeGramSvgIcon(R.drawable.ic_lock, null, size = 13.dp, tint = c.accent)
+                    CodeGramSvgIcon(R.drawable.ic_lock, null, size = 12.dp, tint = c.accent)
                 }
                 Text(
-                    text = header.ifBlank { "Locked Requirements" },
+                    text = compactTitle,
                     color = c.textPrimary,
-                    fontSize = 13.5.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (bodyLines.isNotEmpty()) {
+                    CodeGramSvgIcon(
+                        resId = if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+                        contentDescription = if (expanded) "Collapse" else "Expand",
+                        size = 15.dp,
+                        tint = c.textMuted
+                    )
+                }
             }
-            bodyLines.forEach { ln ->
-                Text(
-                    text = ln.replace("**", ""),
-                    color = c.textMuted,
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp
-                )
+            AnimatedVisibility(visible = expanded && bodyLines.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    bodyLines.forEach { ln ->
+                        Text(
+                            text = ln.replace("**", ""),
+                            color = c.textMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
             }
             if (!actionLabel.isNullOrBlank() && onAction != null) {
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(2.dp))
                 SapphirePillButton(
                     text = actionLabel,
                     height = 40.dp,

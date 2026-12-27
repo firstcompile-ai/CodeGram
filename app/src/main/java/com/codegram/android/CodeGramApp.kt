@@ -22,6 +22,8 @@ import com.codegram.android.data.BrainExtractor
 import com.codegram.android.data.BrainMaintenanceWorker
 import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.ChatCompactor
+import com.codegram.android.data.ChatModeClutterFilter
+import com.codegram.android.data.DeliverableCardTransitionLogic
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.SmartBrainContextBuilder
 import com.codegram.android.data.FileDiff
@@ -187,7 +189,12 @@ class CodeGramApp : Application() {
                         // Hard bypass: never re-run InterviewTriggerDetector or re-inject interview rules
                         promptForCli = "${InterviewParser.BYPASS_EXECUTION_DIRECTIVE}\n\n$promptForCli"
                     } else if (InterviewParser.shouldInjectInterviewGuidance(promptForCli)) {
-                        promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(promptForCli)}\n\n$promptForCli"
+                        promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(promptForCli, request.sessionMode)}\n\n$promptForCli"
+                    }
+                    if (request.sessionMode == SessionMode.CHAT &&
+                        (request.bypassInterviewGate || DeliverableCardTransitionLogic.detectCreatingIntent(promptForCli, emptyList()) != null)
+                    ) {
+                        promptForCli = "${ChatModeClutterFilter.buildChatModeDeliverableDirective()}\n\n$promptForCli"
                     }
                     if (settings.brainEnabled) {
                         val brainCtx = runCatching {
@@ -217,6 +224,7 @@ class CodeGramApp : Application() {
                         attachments = request.attachments,
                         cliSessionId = request.cliSessionId,
                         rawUserPrompt = request.visibleUserText,
+                        sessionMode = request.sessionMode,
                         bypassInterviewGate = request.bypassInterviewGate,
                         allowInterviewAutoRetry = request.bypassInterviewGate,
                         onEvent = onEvent
@@ -418,7 +426,7 @@ class CodeGramApp : Application() {
     }
 
     private fun dispatchInterviewKickoff(state: InterviewWizardState) {
-        val payload = interviewDispatchGuard.buildPayload(state)
+        val payload = interviewDispatchGuard.buildPayload(state, _activeSessionMode.value)
         sendCodingPrompt(
             rawPrompt = "",
             attachments = emptyList(),
@@ -1063,6 +1071,7 @@ class CodeGramApp : Application() {
         attachments: List<ChatAttachment>,
         cliSessionId: String,
         rawUserPrompt: String = "",
+        sessionMode: SessionMode = SessionMode.CHAT,
         bypassInterviewGate: Boolean = false,
         allowInterviewAutoRetry: Boolean = false,
         onEvent: suspend (AgentEvent) -> Unit
@@ -1138,7 +1147,10 @@ class CodeGramApp : Application() {
                                 onEvent(event)
 
                                 // 2. Persist Canvas artifacts (1:1) & auto-save real deliverables into Downloads/CodeGram/{apks,prompts,docs}/
-                                val delivPaths = DeliverableManager.extractDeliverablePaths(updatedRaw.content)
+                                val toolPathsText = updatedRaw.toolSteps.joinToString("\n") { "${it.label} ${it.command}" }
+                                val rawDelivPaths = (DeliverableManager.extractDeliverablePaths(updatedRaw.content) +
+                                    DeliverableManager.extractDeliverablePaths(toolPathsText)).distinct()
+                                val delivPaths = ChatModeClutterFilter.filterDeliverableCandidates(rawDelivPaths, sessionMode)
                                 if (delivPaths.isNotEmpty()) {
                                     appScope.launch {
                                         delivPaths.forEach { guestPath ->
@@ -1245,6 +1257,10 @@ class CodeGramApp : Application() {
             perChatBridges.remove(handle.chatId)?.shutdown()
         }
         if (shouldRetryAfterBypass) {
+            // Clear stale leaked content before auto-retry so output never concatenates 2x/3x
+            handle.currentAssistantMsgId?.let { id ->
+                handle.messages.update { list -> list.map { if (it.id == id) it.copy(content = "") else it } }
+            }
             val retryPrompt = "CRITICAL: The interview is already finalized/skipped. Do NOT emit any codegram-interview JSON block and do NOT ask more questions. Execute the task right now and create the real requested deliverable file on disk.\n\n$promptText"
             runSingleBridgeTurn(
                 handle = handle,
@@ -1253,6 +1269,7 @@ class CodeGramApp : Application() {
                 attachments = attachments,
                 cliSessionId = cliSessionId,
                 rawUserPrompt = rawUserPrompt,
+                sessionMode = sessionMode,
                 bypassInterviewGate = true,
                 allowInterviewAutoRetry = false,
                 onEvent = onEvent
@@ -1523,6 +1540,7 @@ class CodeGramApp : Application() {
                 workspacePath = workspace,
                 repoSlug = repoSlug,
                 branch = activeBranch,
+                sessionMode = effectiveMode,
                 promptText = finalPromptForTurn,
                 visibleUserText = if (skipUserMessageInsert) "" else trimmed,
                 hiddenBackendPrompt = hiddenBackendPrompt?.let { hidden ->

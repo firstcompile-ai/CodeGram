@@ -29,6 +29,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -97,6 +98,8 @@ import com.codegram.android.data.CanvasArtifact
 import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.CanvasArtifactType
 import com.codegram.android.data.CanvasTab
+import com.codegram.android.data.DeliverableCardState
+import com.codegram.android.data.DeliverableCardTransitionLogic
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
@@ -105,13 +108,95 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
+ * In-Progress Gemini-style Deliverable CardView shown immediately while agy creates a document.
+ * Transitions in-place into [CanvasArtifactCardView] once the real file finishes on disk.
+ */
+@Composable
+fun CanvasCreatingCardView(
+    state: DeliverableCardState.CreatingDocument,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    val infinite = rememberInfiniteTransition(label = "docCreatingShimmer")
+    val shift by infinite.animateFloat(
+        initialValue = -220f,
+        targetValue = 760f,
+        animationSpec = infiniteRepeatable(tween(1550, easing = LinearEasing), RepeatMode.Restart),
+        label = "docCreatingShift"
+    )
+    val cardBg = if (c.isDark) Color(0xFF101521) else c.card
+    val cardBorder = if (c.isDark) c.accent.copy(alpha = 0.42f) else c.accent.copy(alpha = 0.35f)
+    val shimmerBrush = Brush.linearGradient(
+        colors = listOf(
+            Color.Transparent,
+            c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f),
+            Color.Transparent
+        ),
+        start = Offset(shift, 0f),
+        end = Offset(shift + 220f, 110f)
+    )
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, cardBorder),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().background(shimmerBrush)) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = state.badgeText,
+                        color = c.accent,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = state.title,
+                        color = c.textPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = state.statusText,
+                        color = c.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * Gemini-style In-Chat Canvas Artifact CardView for `.html`, `.pdf`, `.md`, and `.txt` files.
  */
 @Composable
 fun CanvasArtifactCardView(
     artifact: CanvasArtifact,
     onOpen: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    subtitleOverride: String? = null
 ) {
     val c = CodeGramThemeTokens.colors
     val iconRes = when (artifact.type) {
@@ -163,7 +248,11 @@ fun CanvasArtifactCardView(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = CanvasArtifactLogic.subtitleFor(artifact),
+                        text = subtitleOverride ?: if (artifact.updatedAt > 0L) {
+                            DeliverableCardTransitionLogic.formatTimestampAndSize(artifact.updatedAt, artifact.sizeBytes)
+                        } else {
+                            CanvasArtifactLogic.subtitleFor(artifact)
+                        },
                         color = c.textMuted,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -333,7 +422,13 @@ fun CanvasViewerFullScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Copy code", color = c.textPrimary, fontSize = 13.5.sp) },
+                                text = {
+                                    Text(
+                                        text = if (showsCodeTab) "Copy code" else "Copy",
+                                        color = c.textPrimary,
+                                        fontSize = 13.5.sp
+                                    )
+                                },
                                 leadingIcon = {
                                     CodeGramSvgIcon(R.drawable.ic_copy, null, size = 16.dp, tint = c.textPrimary)
                                 },
@@ -722,9 +817,9 @@ private fun CanvasPdfRendererView(
                         val out = ArrayList<Bitmap>(count)
                         for (i in 0 until count) {
                             renderer.openPage(i).use { page ->
-                                val scale = (1080f / page.width.coerceAtLeast(1)).coerceIn(1f, 2.2f)
-                                val w = (page.width * scale).toInt().coerceIn(320, 1440)
-                                val h = (page.height * scale).toInt().coerceIn(320, 2200)
+                                val scale = (1280f / page.width.coerceAtLeast(1)).coerceIn(1f, 2.5f)
+                                val w = (page.width * scale).toInt().coerceIn(320, 1600)
+                                val h = (page.height * scale).toInt().coerceIn(320, 2400)
                                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                                 AndroidCanvas(bmp).drawColor(AndroidColor.WHITE)
                                 page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -772,13 +867,25 @@ private fun CanvasPdfRendererView(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(Unit) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (zoomScale > 1.15f) {
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                } else {
+                                    zoomScale = 2.2f
+                                }
+                            }
+                        )
+                    }
+                    .pointerInput(Unit) {
                         detectTransformGestures { _, pan, zoom, _ ->
                             val nextZoom = (zoomScale * zoom).coerceIn(1f, 3.2f)
                             zoomScale = nextZoom
                             panOffset = if (nextZoom > 1.02f) {
                                 Offset(
-                                    (panOffset.x + pan.x).coerceIn(-600f, 600f),
-                                    (panOffset.y + pan.y).coerceIn(-400f, 400f)
+                                    (panOffset.x + pan.x).coerceIn(-700f, 700f),
+                                    (panOffset.y + pan.y).coerceIn(-500f, 500f)
                                 )
                             } else Offset.Zero
                         }

@@ -5327,6 +5327,152 @@ class CodeGramUnitTest {
         assertTrue(appSrc.contains("hiddenBackendPrompt = payload.hiddenBackendPrompt"))
     }
 
+    @Test
+    fun assistantStreamDeduplication_neverDuplicatesDeltasOrFinalResult() {
+        val acc = com.codegram.android.data.AssistantStreamAccumulator
+
+        // 1. Incremental deltas + final full TurnResult replace instead of appending 2x/3x
+        var buf = ""
+        buf = acc.mergeToken(buf, "Your coding guide PDF ")
+        buf = acc.mergeToken(buf, "is ready to open right now.")
+        assertEquals("Your coding guide PDF is ready to open right now.", buf)
+
+        val afterFinalReplay = acc.mergeFinalText(buf, "Your coding guide PDF is ready to open right now.")
+        assertEquals("Your coding guide PDF is ready to open right now.", afterFinalReplay)
+
+        // 2. Cumulative snapshot arriving as a Token replaces instead of doubling
+        val afterSnapshot = acc.mergeToken(
+            "Your coding guide PDF ",
+            "Your coding guide PDF is ready to open right now."
+        )
+        assertEquals("Your coding guide PDF is ready to open right now.", afterSnapshot)
+
+        // 3. Repeated full response 3x back-to-back collapses to 1x
+        val sentence = "Your detailed coding handbook PDF is ready! Tap Open to read it."
+        val triple = "$sentence\n\n$sentence\n\n$sentence"
+        assertEquals(sentence, acc.deduplicateRepeatedBlocks(triple))
+
+        // 4. Duplicate paragraph block inside final text collapses cleanly
+        val dupPara = "Intro line.\n\nThis is a detailed paragraph that should only ever appear once.\n\nThis is a detailed paragraph that should only ever appear once."
+        assertEquals(
+            "Intro line.\n\nThis is a detailed paragraph that should only ever appear once.",
+            acc.deduplicateRepeatedBlocks(dupPara)
+        )
+
+        // 5. SessionExecutionManager wires AssistantStreamAccumulator instead of raw concatenation
+        val semSrc = resolveSource("com/codegram/android/pty/SessionExecutionManager.kt").readText()
+        assertTrue(semSrc.contains("AssistantStreamAccumulator.mergeToken"))
+        assertTrue(semSrc.contains("AssistantStreamAccumulator.deduplicateRepeatedBlocks"))
+    }
+
+    @Test
+    fun chatModeClutterFilter_hidesCodingClutterAndEngineeringEssayInChatMode() {
+        val filter = com.codegram.android.data.ChatModeClutterFilter
+        val chat = com.codegram.android.data.SessionMode.CHAT
+        val task = com.codegram.android.data.SessionMode.TASK
+
+        // Collapsed activity header, diffs, Undo, raw file chips & engineering report strictly hidden in Chat
+        assertFalse(filter.shouldShowCollapsedActivityHeader(chat, hasActivitySteps = true, isStreaming = false))
+        assertTrue(filter.shouldShowCollapsedActivityHeader(task, hasActivitySteps = true, isStreaming = false))
+        assertFalse(filter.shouldShowDiffCard(chat, 3))
+        assertTrue(filter.shouldShowDiffCard(task, 3))
+        assertFalse(filter.shouldShowUndoButton(chat, true, "abc123"))
+        assertTrue(filter.shouldShowUndoButton(task, true, "abc123"))
+        assertFalse(filter.shouldShowRawFileChips(chat))
+        assertTrue(filter.shouldShowRawFileChips(task))
+        assertFalse(filter.shouldIncludeEngineeringReport(chat))
+        assertTrue(filter.shouldIncludeEngineeringReport(task))
+
+        // Helper .py/.sh scripts filtered from Chat deliverables while real PDF/HTML stay
+        val mixed = listOf(
+            "/root/chats/c1/generate_resume_pdf.py",
+            "/root/chats/c1/coding-guide.pdf",
+            "/root/chats/c1/build.sh"
+        )
+        assertEquals(listOf("/root/chats/c1/coding-guide.pdf"), filter.filterDeliverableCandidates(mixed, chat))
+        assertEquals(mixed, filter.filterDeliverableCandidates(mixed, task))
+
+        // Noisy paths & 4-section engineering report stripped in Chat mode
+        val noisy = """
+            Your coding guide is ready! Let me know if you want extra examples.
+            Generated via generate_resume_pdf.py
+            Saved to /root/chats/c1/coding-guide.pdf
+
+            ### 1. What Was Built
+            Huge engineering essay here.
+        """.trimIndent()
+        val clean = filter.stripChatModePathsAndNoise(noisy, chat)
+        assertTrue(clean.contains("Your coding guide is ready!"))
+        assertFalse(clean.contains("generate_resume_pdf.py"))
+        assertFalse(clean.contains("/root/chats/c1/"))
+        assertFalse(clean.contains("What Was Built"))
+
+        // Chat-mode kickoff prompt omits 4-section engineering essay
+        val spec = com.codegram.android.data.InterviewSpec(projectType = "pdf", title = "Coding Guide")
+        val chatKickoff = com.codegram.android.data.InterviewParser.buildKickoffPrompt(
+            "ek pdf file bana",
+            spec,
+            emptyList(),
+            skipped = true,
+            sessionMode = chat
+        )
+        assertFalse(chatKickoff.contains("What Was Built"))
+        assertTrue(chatKickoff.contains("1 to 2 line summary"))
+
+        // Hinglish Turn-1 "ek pdf file bana" auto-triggers interview gate
+        assertTrue(com.codegram.android.data.InterviewTriggerDetector.shouldTriggerPopupInterview("ek pdf file bana"))
+        assertTrue(com.codegram.android.data.InterviewTriggerDetector.shouldTriggerPopupInterview("ek html website bana"))
+    }
+
+    @Test
+    fun deliverableCardTransition_creatingToReadyUpdatesInPlace() {
+        val logic = com.codegram.android.data.DeliverableCardTransitionLogic
+        val chat = com.codegram.android.data.SessionMode.CHAT
+
+        // While streaming PDF intent in Chat mode -> CreatingDocument card
+        val creating = logic.resolveCardState(
+            sessionMode = chat,
+            isStreaming = true,
+            userPrompt = "ek pdf file bana coding guide par",
+            toolSteps = emptyList(),
+            readyArtifact = null
+        )
+        assertTrue(creating is com.codegram.android.data.DeliverableCardState.CreatingDocument)
+        val cDoc = creating as com.codegram.android.data.DeliverableCardState.CreatingDocument
+        assertEquals("PDF", cDoc.badgeText)
+        assertEquals("Generating PDF...", cDoc.statusText)
+
+        // Real file written on disk -> transitions in-place to Ready with timestamp · size
+        val artifact = com.codegram.android.data.CanvasArtifact(
+            id = "a1",
+            messageId = "m1",
+            title = "Coding Guide",
+            fileName = "coding-guide.pdf",
+            guestPath = "/root/chats/c1/coding-guide.pdf",
+            hostPath = "/host/coding-guide.pdf",
+            type = com.codegram.android.data.CanvasArtifactType.PDF,
+            sizeBytes = 26 * 1024L,
+            category = com.codegram.android.data.DeliverableCategory.DOCS,
+            savedDisplayPath = "Downloads/CodeGram/docs/coding-guide.pdf",
+            updatedAt = 1798358400000L
+        )
+        val ready = logic.resolveCardState(
+            sessionMode = chat,
+            isStreaming = false,
+            userPrompt = "ek pdf file bana coding guide par",
+            toolSteps = emptyList(),
+            readyArtifact = artifact
+        )
+        assertTrue(ready is com.codegram.android.data.DeliverableCardState.Ready)
+        val rDoc = ready as com.codegram.android.data.DeliverableCardState.Ready
+        assertEquals("Coding Guide", rDoc.artifact.title)
+        assertTrue(rDoc.subtitle.contains("26 KB"))
+
+        // Idle with no artifact -> Hidden
+        val hidden = logic.resolveCardState(chat, isStreaming = false, userPrompt = "hi", toolSteps = emptyList(), readyArtifact = null)
+        assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, hidden)
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

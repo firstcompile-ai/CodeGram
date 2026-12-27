@@ -780,8 +780,20 @@ def _emit_token(txt: str, usage_state: dict) -> None:
     if tail:
         cleaned = sanitize_output(tail)
         if cleaned:
+            # Guard against duplicate full-response replays or exact cumulative re-emissions
+            prev = usage_state.get("emitted_text", "")
+            if prev and cleaned.strip() and cleaned.strip() == prev.strip():
+                return
+            if prev and len(cleaned.strip()) >= 24 and cleaned.strip() in prev:
+                return
+            if prev and cleaned.startswith(prev):
+                delta = cleaned[len(prev):]
+                if not delta:
+                    return
+                cleaned = delta
             _finalize_thought(usage_state)
             usage_state["output_chars"] += len(cleaned)
+            usage_state["emitted_text"] = (prev + cleaned)[-32000:]
             emit({"type": "token", "text": cleaned})
 
 
@@ -999,12 +1011,13 @@ class AgyAdapter(BaseAdapter):
         if top_thought:
             _emit_thought_delta(top_thought, usage_state)
 
-        # Generic JSON fallback (e.g., older agy builds)
-        for key in ("text", "response", "content", "result"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                _emit_token(val, usage_state)
-                return
+        # Generic JSON fallback (e.g., older agy builds) — only emit if no deltas already streamed
+        if usage_state.get("output_chars", 0) == 0:
+            for key in ("text", "response", "content", "result"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    _emit_token(val, usage_state)
+                    return
 
 
 ADAPTERS: dict[str, BaseAdapter] = {
@@ -1260,6 +1273,7 @@ def execute_chat(msg: dict) -> None:
         "output_tokens": 0,
         "total_tokens": 0,
         "output_chars": 0,
+        "emitted_text": "",
         "context_window": 128000,
         "context_percent": -1,
         "quota_label": "",
