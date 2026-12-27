@@ -81,6 +81,7 @@ import com.codegram.android.ui.chat.SyntaxFileViewerFullScreen
 import com.codegram.android.ui.chat.TurnActivityBottomSheet
 import com.codegram.android.ui.drawer.InteractivePushDrawerContainer
 import com.codegram.android.ui.drawer.NavigationDrawerContent
+import com.codegram.android.ui.auth.AntigravitySignInScreen
 import com.codegram.android.ui.onboarding.AgentPickerScreen
 import com.codegram.android.ui.onboarding.AgentSignInScreen
 import com.codegram.android.ui.onboarding.BaseSetupScreen
@@ -732,7 +733,11 @@ class MainActivity : FragmentActivity() {
                                 state.currentScreen == AppScreen.ONBOARDING_AGENT_PICKER))
                 ) {
                     doubleBackExit.reset()
-                    parentScreen?.let { viewModel.navigateTo(it) }
+                    if (state.currentScreen == AppScreen.AGY_SIGN_IN) {
+                        viewModel.cancelAgentSignIn()
+                    } else {
+                        parentScreen?.let { viewModel.navigateTo(it) }
+                    }
                 }
 
                 // System Back from About & Legal screens returns cleanly to Settings.
@@ -854,8 +859,24 @@ class MainActivity : FragmentActivity() {
                             onStartOAuth = { ctx -> viewModel.launchAgentOAuth(ctx) },
                             onVerifyCode = { input -> viewModel.submitAuthCodeOrKey(input) },
                             onClearVerifyError = { viewModel.clearVerifyError() },
-                            onSwitchAgent = { viewModel.navigateTo(AppScreen.ONBOARDING_AGENT_PICKER) },
-                            onBack = { viewModel.navigateTo(AppScreen.ONBOARDING_AGENT_PICKER) }
+                            onSwitchAgent = { viewModel.cancelAgentSignIn(AppScreen.ONBOARDING_AGENT_PICKER) },
+                            onBack = { viewModel.cancelAgentSignIn(AppScreen.ONBOARDING_AGENT_PICKER) }
+                        )
+                    }
+
+                    AppScreen.AGY_SIGN_IN -> {
+                        AntigravitySignInScreen(
+                            activeAgentId = state.activeAgentId,
+                            authStatusMessage = state.authStatusMessage,
+                            verifyButtonState = state.verifyButtonState,
+                            verifyError = state.verifyError,
+                            authShakeTrigger = state.authShakeTrigger,
+                            oauthLaunching = state.oauthLaunching,
+                            oauthUrlDetected = state.oauthUrlDetected,
+                            onStartOAuth = { ctx -> viewModel.launchAgentOAuth(ctx) },
+                            onVerifyCode = { input -> viewModel.submitAuthCodeOrKey(input) },
+                            onClearVerifyError = { viewModel.clearVerifyError() },
+                            onCancel = { viewModel.cancelAgentSignIn() }
                         )
                     }
 
@@ -1599,7 +1620,7 @@ class MainActivity : FragmentActivity() {
                             isLoading = state.isLoadingUsage,
                             onRefresh = { viewModel.refreshUsageMetrics(fetchLiveQuota = true) },
                             onLogout = { viewModel.cleanLogoutAndSwitchAccount() },
-                            onSignIn = { viewModel.navigateTo(AppScreen.ONBOARDING_SIGN_IN) },
+                            onSignIn = { viewModel.openAgentSignIn() },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
                     }
@@ -1673,7 +1694,7 @@ class MainActivity : FragmentActivity() {
                             onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
                             onStartOAuth = {
                                 viewModel.selectActiveAgent(com.codegram.android.data.AgentId.AGY)
-                                viewModel.navigateTo(AppScreen.ONBOARDING_SIGN_IN)
+                                viewModel.openAgentSignIn(AppScreen.AGENT_ACCOUNT_AUTH)
                             },
                             onSignOut = { viewModel.signOutAgyAccountInPlace() },
                             onBack = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) }

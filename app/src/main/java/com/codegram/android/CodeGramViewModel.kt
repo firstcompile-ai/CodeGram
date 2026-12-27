@@ -99,6 +99,7 @@ data class MainUiState(
     val isBootstrapping: Boolean = true,
     val needsSetupRecovery: Boolean = false,
     val currentScreen: AppScreen = AppScreen.ONBOARDING_WELCOME,
+    val signInReturnScreen: AppScreen = AppScreen.MAIN_CHAT,
     val isDarkTheme: Boolean = true,
     val keepScreenAwake: Boolean = false,
     val terminalFontSizeSp: Float = 13f,
@@ -295,7 +296,8 @@ object NotificationDeepLinkRouter {
         isAgentInstallRunning: Boolean,
         baseRuntimeReady: Boolean,
         hasInstalledAgent: Boolean,
-        isAgentAuthenticated: Boolean
+        isAgentAuthenticated: Boolean,
+        isOnboardingComplete: Boolean = false
     ): AppScreen {
         // While download is actively running, route straight to its live progress screen.
         if (target == ForegroundRuntimeService.TARGET_BASE_SETUP && isBaseSetupRunning) {
@@ -308,7 +310,7 @@ object NotificationDeepLinkRouter {
         return when {
             !baseRuntimeReady -> AppScreen.ONBOARDING_BASE_SETUP
             !hasInstalledAgent -> AppScreen.ONBOARDING_AGENT_PICKER
-            !isAgentAuthenticated -> AppScreen.ONBOARDING_SIGN_IN
+            !isAgentAuthenticated && !isOnboardingComplete -> AppScreen.ONBOARDING_SIGN_IN
             else -> AppScreen.MAIN_CHAT
         }
     }
@@ -869,7 +871,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             isAgentInstallRunning = isAgentRunning,
             baseRuntimeReady = s.baseRuntimeReady,
             hasInstalledAgent = s.installedAgents.isNotEmpty(),
-            isAgentAuthenticated = isAuthed
+            isAgentAuthenticated = isAuthed,
+            isOnboardingComplete = settings.onboardingComplete
         )
         val isLiveDownloadDest = (destination == AppScreen.ONBOARDING_BASE_SETUP && s.isBaseSetupRunning) ||
             (destination == AppScreen.ONBOARDING_AGENT_PICKER && isAgentRunning)
@@ -1731,14 +1734,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         devicePollJob?.cancel()
         deviceCountdownJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
+            app.ptyAuthManager.closeSession()
             AgentId.entries.forEach { id ->
                 launcher.authVault.clearAgentCredentials(id)
                 db.updateAgentAuthStatus(id, AuthStatus.SIGNED_OUT)
             }
             GitHubDeviceAuthManager.wipeCredentialsFromPRoot(launcher.rootfsDir)
             settings.clearAllAuthTokensOnly()
-            _uiState.update {
-                it.copy(
+            verifyMachine.resetToIdle()
+            _uiState.update { state ->
+                state.copy(
                     isGitHubAuthorized = false,
                     githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.DISCONNECTED),
                     deviceAuthChallenge = null,
@@ -1747,12 +1752,27 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     profileDisplayName = null,
                     agyQuota = null,
                     agyAccount = AgyAccountInfo(isSignedIn = false),
+                    agyVaultHasCredentials = false,
                     installedAgents = db.listInstalledAgents(),
-                    currentScreen = AppScreen.ONBOARDING_SIGN_IN,
+                    currentScreen = safePostSignOutScreen(state.currentScreen),
+                    authInProgress = false,
+                    oauthLaunching = false,
+                    oauthUrlDetected = null,
+                    verifyButtonState = AsyncButtonState.IDLE,
+                    verifyError = null,
                     authStatusMessage = "Signed out safely. All projects and chats were preserved."
                 )
             }
         }
+    }
+
+    private fun safePostSignOutScreen(current: AppScreen): AppScreen = when (current) {
+        AppScreen.ONBOARDING_WELCOME,
+        AppScreen.ONBOARDING_BASE_SETUP,
+        AppScreen.ONBOARDING_AGENT_PICKER,
+        AppScreen.ONBOARDING_SIGN_IN,
+        AppScreen.AGY_SIGN_IN -> AppScreen.MAIN_CHAT
+        else -> current
     }
 
     fun toggleTheme(isDark: Boolean) {
@@ -2082,10 +2102,69 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (_uiState.value.installedAgents.isEmpty()) return
         val active = _uiState.value.installedAgents.firstOrNull { it.isActive } ?: _uiState.value.installedAgents.first()
         settings.activeAgentId = active.agentId
+        val hasVaultCredentials = _uiState.value.agyVaultHasCredentials ||
+            runCatching { launcher.authVault.hasExistingCredentials(active.agentId) }.getOrDefault(false)
+        val alreadyAuthenticated = active.authStatus != AuthStatus.SIGNED_OUT || hasVaultCredentials
+        if (alreadyAuthenticated) {
+            settings.onboardingComplete = true
+            viewModelScope.launch(Dispatchers.IO) {
+                db.updateAgentAuthStatus(active.agentId, AuthStatus.SIGNED_IN)
+                _uiState.update { state ->
+                    state.copy(installedAgents = db.listInstalledAgents())
+                }
+            }
+        }
         _uiState.update {
             it.copy(
                 activeAgentId = active.agentId,
-                currentScreen = AppScreen.ONBOARDING_SIGN_IN,
+                currentScreen = if (alreadyAuthenticated) AppScreen.MAIN_CHAT else AppScreen.ONBOARDING_SIGN_IN,
+                authStatusMessage = null
+            )
+        }
+    }
+
+    /** Opens the dedicated, post-onboarding Antigravity CLI sign-in screen. */
+    fun openAgentSignIn(returnScreen: AppScreen? = null) {
+        app.ptyAuthManager.closeSession()
+        verifyMachine.resetToIdle()
+        _uiState.update { state ->
+            val targetReturn = when {
+                returnScreen != null && returnScreen != AppScreen.AGY_SIGN_IN -> returnScreen
+                state.currentScreen != AppScreen.AGY_SIGN_IN -> state.currentScreen
+                else -> AppScreen.MAIN_CHAT
+            }
+            state.copy(
+                signInReturnScreen = targetReturn,
+                currentScreen = AppScreen.AGY_SIGN_IN,
+                authStatusMessage = null,
+                authInProgress = false,
+                oauthLaunching = false,
+                verifyButtonState = AsyncButtonState.IDLE,
+                verifyError = null,
+                oauthUrlDetected = null,
+                authLog = ""
+            )
+        }
+    }
+
+    /** Cancels the live sign-in PTY session and returns to the originating screen. */
+    fun cancelAgentSignIn(returnTo: AppScreen? = null) {
+        app.ptyAuthManager.closeSession()
+        verifyMachine.resetToIdle()
+        _uiState.update { state ->
+            val isAuthScreen = state.currentScreen == AppScreen.AGY_SIGN_IN ||
+                state.currentScreen == AppScreen.ONBOARDING_SIGN_IN
+            val targetReturn = returnTo ?: when (state.currentScreen) {
+                AppScreen.ONBOARDING_SIGN_IN -> AppScreen.ONBOARDING_AGENT_PICKER
+                else -> state.signInReturnScreen.takeIf { it != AppScreen.AGY_SIGN_IN } ?: AppScreen.MAIN_CHAT
+            }
+            state.copy(
+                currentScreen = if (isAuthScreen) targetReturn else state.currentScreen,
+                authInProgress = false,
+                oauthLaunching = false,
+                verifyButtonState = AsyncButtonState.IDLE,
+                verifyError = null,
+                oauthUrlDetected = null,
                 authStatusMessage = null
             )
         }
@@ -2096,12 +2175,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun launchAgentOAuth(context: Context) {
         val agentId = _uiState.value.activeAgentId
         ForegroundRuntimeService.start(app, acquireWakeLock = true)
+        verifyMachine.resetToIdle()
 
         _uiState.update {
             it.copy(
                 authInProgress = true,
                 oauthLaunching = true,
                 authStatusMessage = "Opening browser for ${agentId.displayName}...",
+                verifyButtonState = AsyncButtonState.IDLE,
                 verifyError = null,
                 oauthUrlDetected = null,
                 authLog = ""
@@ -2234,19 +2315,27 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.ptyAuthManager.closeSession()
             app.restartAgentBridgeWithFreshEnv()
             verifyMachine.resetToIdle()
-            _uiState.update {
-                it.copy(
+            _uiState.update { state ->
+                val targetReturn = when {
+                    state.currentScreen == AppScreen.ONBOARDING_SIGN_IN -> AppScreen.MAIN_CHAT
+                    state.currentScreen == AppScreen.AGY_SIGN_IN ->
+                        state.signInReturnScreen.takeIf { it != AppScreen.AGY_SIGN_IN } ?: AppScreen.MAIN_CHAT
+                    else -> state.currentScreen
+                }
+                state.copy(
                     authInProgress = false,
                     oauthLaunching = false,
+                    oauthUrlDetected = null,
                     verifyButtonState = AsyncButtonState.IDLE,
                     verifyError = null,
                     authStatusMessage = null,
                     installedAgents = db.listInstalledAgents(),
-                    currentScreen = AppScreen.MAIN_CHAT
+                    currentScreen = targetReturn
                 )
             }
             // Auto-discover real supported models immediately after successful auth.
             refreshModelsFromCli()
+            refreshAgyManagerStatus()
         }
     }
 
@@ -2258,10 +2347,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             settings.clearApiKey(agentId)
             app.restartAgentBridgeWithFreshEnv()
             db.updateAgentAuthStatus(agentId, AuthStatus.SIGNED_OUT)
-            _uiState.update {
-                it.copy(
+            verifyMachine.resetToIdle()
+            _uiState.update { state ->
+                state.copy(
                     installedAgents = db.listInstalledAgents(),
-                    currentScreen = AppScreen.ONBOARDING_SIGN_IN,
+                    agyAccount = if (agentId == AgentId.AGY) AgyAccountInfo() else state.agyAccount,
+                    agyVaultHasCredentials = if (agentId == AgentId.AGY) false else state.agyVaultHasCredentials,
+                    currentScreen = safePostSignOutScreen(state.currentScreen),
+                    authInProgress = false,
+                    oauthLaunching = false,
+                    oauthUrlDetected = null,
+                    verifyButtonState = AsyncButtonState.IDLE,
+                    verifyError = null,
                     authLog = "",
                     authStatusMessage = "Signed out of ${agentId.displayName}."
                 )
@@ -2528,6 +2625,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         flushCurrentDraftNow()
     }
 
+    private fun hasAuthenticatedActiveAgent(state: MainUiState = _uiState.value): Boolean {
+        val active = state.installedAgents.firstOrNull { it.agentId == state.activeAgentId }
+            ?: state.installedAgents.firstOrNull { it.isActive }
+            ?: state.installedAgents.firstOrNull()
+        if (active != null && active.authStatus != AuthStatus.SIGNED_OUT) return true
+        if (state.agyAccount.isSignedIn || state.agyVaultHasCredentials) return true
+        val agentId = active?.agentId ?: state.activeAgentId
+        return runCatching { launcher.authVault.hasExistingCredentials(agentId) }.getOrDefault(false)
+    }
+
     fun sendPrompt(rawPrompt: String) {
         if (!_uiState.value.baseRuntimeReady && _uiState.value.isBaseSetupRunning) {
             val pct = _uiState.value.setupProgress.percent
@@ -2536,11 +2643,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
-        val outgoingKey = _uiState.value.activeDraftKey
-        val legacyKey = _uiState.value.activeConversationId ?: "new"
         val attached = _uiState.value.attachments
         val pasted = _uiState.value.pastedBlocks
         if (rawPrompt.isBlank() && attached.isEmpty() && pasted.isEmpty()) return
+        if (!hasAuthenticatedActiveAgent()) {
+            _uiState.update { it.copy(statusToast = "Sign in to Antigravity CLI to send prompts.") }
+            openAgentSignIn(AppScreen.MAIN_CHAT)
+            return
+        }
+        val outgoingKey = _uiState.value.activeDraftKey
+        val legacyKey = _uiState.value.activeConversationId ?: "new"
 
         draftSaveJob?.cancel()
         draftSaveJob = null

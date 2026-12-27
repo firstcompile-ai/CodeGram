@@ -1194,6 +1194,7 @@ enum class AppScreen {
     ONBOARDING_AGENT_PICKER,
     ONBOARDING_SIGN_IN,
     MAIN_CHAT,
+    AGY_SIGN_IN,
     FILES,
     TERMINAL,
     GIT,
