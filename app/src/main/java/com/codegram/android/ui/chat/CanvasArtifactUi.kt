@@ -368,21 +368,32 @@ fun CanvasViewerFullScreen(
     var showSourceOverlay by remember(artifact.id, initialTab) {
         mutableStateOf(initialTab == CanvasTab.CODE && showsCodeOptions)
     }
-    var webPageLoading by remember(artifact.id, reloadTick) {
-        mutableStateOf(artifact.type == CanvasArtifactType.HTML)
+    val htmlSafeFallback = remember(sourceText) {
+        sourceText.ifBlank { "<html><body style='background:#080d18;color:#cbd5e1;font-family:sans-serif;padding:24px;'>Loading\u2026</body></html>" }
+    }
+    val htmlLoadKey = remember(artifact.id, artifact.hostPath, sourceText, reloadTick) {
+        computeStableHtmlLoadKey(artifact.hostPath, htmlSafeFallback, reloadTick)
+    }
+    var finishedHtmlKeys by remember(artifact.id) { mutableStateOf(emptySet<String>()) }
+    val htmlAlreadyFinished = htmlLoadKey in finishedHtmlKeys
+    var webPageLoading by remember(artifact.id, htmlLoadKey) {
+        mutableStateOf(artifact.type == CanvasArtifactType.HTML && !htmlAlreadyFinished)
     }
     var pdfFirstPageReady by remember(artifact.id, reloadTick) {
         mutableStateOf(false)
     }
-    var loadingTimedOut by remember(artifact.id, reloadTick) {
+    var loadingTimedOut by remember(artifact.id, htmlLoadKey, reloadTick) {
         mutableStateOf(false)
     }
     // Safe fallback timeout so the loading skeleton overlay can NEVER remain stuck forever
-    LaunchedEffect(artifact.id, reloadTick, webPageLoading, isLoading) {
-        if (webPageLoading || isLoading) {
+    LaunchedEffect(artifact.id, htmlLoadKey, reloadTick, webPageLoading, isLoading) {
+        if (!htmlAlreadyFinished && (webPageLoading || isLoading)) {
             delay(2_800L)
             webPageLoading = false
             loadingTimedOut = true
+            if (artifact.type == CanvasArtifactType.HTML) {
+                finishedHtmlKeys = finishedHtmlKeys + htmlLoadKey
+            }
         }
     }
     var pdfPageCount by remember(artifact.id, reloadTick) { mutableIntStateOf(0) }
@@ -436,11 +447,19 @@ fun CanvasViewerFullScreen(
             when (artifact.type) {
                 CanvasArtifactType.HTML -> {
                     CanvasHtmlWebView(
-                        html = sourceText,
+                        html = htmlSafeFallback,
                         artifactHostPath = artifact.hostPath,
+                        loadKey = htmlLoadKey,
                         reloadTick = reloadTick,
-                        onPageStarted = { webPageLoading = true },
-                        onPageFinished = { webPageLoading = false },
+                        onPageStarted = { key ->
+                            if (key !in finishedHtmlKeys) {
+                                webPageLoading = true
+                            }
+                        },
+                        onPageFinished = { key ->
+                            finishedHtmlKeys = finishedHtmlKeys + key
+                            webPageLoading = false
+                        },
                         onScrollChanged = { scrollY, oldScrollY ->
                             if (!aiEditExpanded) {
                                 if (scrollY - oldScrollY > 18) chromeVisible = false
@@ -539,10 +558,10 @@ fun CanvasViewerFullScreen(
                 }
             }
 
-            // Smooth Loading / AI-Edit Shimmer Overlay (clears immediately on real render completion or timeout)
+            // Smooth Loading / AI-Edit Shimmer Overlay (never re-shows once HTML hash finishes loading)
             val showShimmer = isAiEditing || (
                 !loadingTimedOut && when (artifact.type) {
-                    CanvasArtifactType.HTML -> isLoading || webPageLoading
+                    CanvasArtifactType.HTML -> !htmlAlreadyFinished && (isLoading || webPageLoading)
                     CanvasArtifactType.PDF -> isLoading && !pdfFirstPageReady
                     else -> isLoading
                 }
@@ -1148,29 +1167,41 @@ private fun CanvasZoomableViewport(
     }
 }
 
+private fun computeStableHtmlLoadKey(
+    artifactHostPath: String,
+    fallbackHtml: String,
+    reloadTick: Int
+): String {
+    val hostFile = File(artifactHostPath)
+    val contentSig = if (hostFile.isFile && hostFile.length() > 0L) {
+        "file:${hostFile.absolutePath}:${hostFile.length()}:${hostFile.lastModified()}"
+    } else {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val digest = md.digest(fallbackHtml.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        "inline:$digest"
+    }
+    return "$contentSig|$reloadTick"
+}
+
 @SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun CanvasHtmlWebView(
     html: String,
     artifactHostPath: String,
+    loadKey: String,
     reloadTick: Int,
-    onPageStarted: () -> Unit,
-    onPageFinished: () -> Unit,
+    onPageStarted: (String) -> Unit,
+    onPageFinished: (String) -> Unit,
     onScrollChanged: (scrollY: Int, oldScrollY: Int) -> Unit = { _, _ -> }
 ) {
-    val safeHtml = html.ifBlank { "<html><body style='background:#080d18;color:#cbd5e1;font-family:sans-serif;padding:24px;'>Loading\u2026</body></html>" }
     val hostFile = remember(artifactHostPath) { File(artifactHostPath) }
     val rootDir = remember(artifactHostPath) {
         hostFile.parentFile?.takeIf { it.isDirectory } ?: File("/nonexistent-codegram-preview-root")
     }
-    val loadKey = remember(artifactHostPath, reloadTick, safeHtml, hostFile.lastModified(), hostFile.length()) {
-        val fileStamp = if (hostFile.isFile && hostFile.length() > 0L) {
-            "${hostFile.lastModified()}:${hostFile.length()}"
-        } else {
-            "inline:${safeHtml.hashCode()}"
-        }
-        "$fileStamp|$reloadTick"
-    }
+    val currentLoadKeyRef = remember { mutableStateOf(loadKey) }
+    currentLoadKeyRef.value = loadKey
     AndroidView(
         factory = { context ->
             WebView(context).apply {
@@ -1194,19 +1225,19 @@ private fun CanvasHtmlWebView(
                 }
                 webViewClient = HtmlPreviewSandbox.buildWebViewClient(
                     rootDir = rootDir,
-                    onPageStarted = onPageStarted,
-                    onPageCommitVisible = onPageFinished,
-                    onPageFinished = onPageFinished
+                    onPageStarted = { onPageStarted(currentLoadKeyRef.value) },
+                    onPageCommitVisible = { onPageFinished(currentLoadKeyRef.value) },
+                    onPageFinished = { onPageFinished(currentLoadKeyRef.value) }
                 )
                 tag = loadKey
-                loadSandboxedHtmlPreview(this, hostFile, safeHtml, reloadTick)
+                loadSandboxedHtmlPreview(this, hostFile, html, reloadTick)
             }
         },
         update = { webView ->
             if (webView.tag != loadKey) {
                 webView.tag = loadKey
-                onPageStarted()
-                loadSandboxedHtmlPreview(webView, hostFile, safeHtml, reloadTick)
+                onPageStarted(loadKey)
+                loadSandboxedHtmlPreview(webView, hostFile, html, reloadTick)
             }
         },
         onRelease = { webView ->
