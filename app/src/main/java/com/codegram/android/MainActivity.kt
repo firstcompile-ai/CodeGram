@@ -1606,8 +1606,23 @@ class MainActivity : FragmentActivity() {
                             onRemove = { viewModel.removeAgent(it) },
                             onSignInAgent = { agentId ->
                                 viewModel.selectActiveAgent(agentId)
-                                viewModel.navigateTo(AppScreen.ONBOARDING_SIGN_IN)
+                                viewModel.navigateTo(AppScreen.AGENT_ACCOUNT_AUTH)
                             }
+                        )
+                    }
+
+                    AppScreen.AGENT_ACCOUNT_AUTH -> {
+                        com.codegram.android.ui.settings.AgentAccountAuthScreen(
+                            agyAccount = state.agyAccount,
+                            vaultHasCredentials = state.agyVaultHasCredentials,
+                            isPtySessionRunning = (application as CodeGramApp).ptyAuthManager.isLiveSessionRunning(),
+                            onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
+                            onStartOAuth = {
+                                viewModel.selectActiveAgent(AgentId.AGY)
+                                viewModel.navigateTo(AppScreen.ONBOARDING_SIGN_IN)
+                            },
+                            onSignOut = { viewModel.signOutAgyAccountInPlace() },
+                            onBack = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) }
                         )
                     }
 

@@ -64,6 +64,7 @@ import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import com.codegram.android.update.AgyCliUpdateState
+import com.codegram.android.update.AgyCliVersionParser
 
 @Composable
 internal fun SubScreenHeader(title: String, onBack: () -> Unit) {
@@ -133,11 +134,24 @@ fun AgentsManagerScreen(
         else -> amber
     }
 
+    val verifiedCliVersion = runtimeCheckState.items
+        .firstOrNull { it.label == "CLI version" && it.passed }
+        ?.detail
+        ?.let { AgyCliVersionParser.parseInstalledVersion(it) ?: it.trim() }
+        ?.takeIf { it.isNotBlank() && !it.contains("claude", ignoreCase = true) }
+
+    val parsedInstalledVersion = agyInstalled?.version
+        ?.takeIf { it.isNotBlank() && !it.contains("claude", ignoreCase = true) }
+        ?.let { AgyCliVersionParser.parseInstalledVersion(it) ?: it.trim() }
+        ?.takeIf { it.isNotBlank() && !it.contains("claude", ignoreCase = true) }
+
     val versionSubtitle = when {
         isInstalling -> progress?.statusLine?.takeIf { it.isNotBlank() }
             ?: (agyUpdateState as? AgyCliUpdateState.Upgrading)?.statusLine
             ?: "Installing Antigravity CLI..."
-        isInstalled -> agyInstalled!!.version.ifBlank { "Installed" }
+        !verifiedCliVersion.isNullOrBlank() -> verifiedCliVersion
+        !parsedInstalledVersion.isNullOrBlank() -> parsedInstalledVersion
+        isInstalled -> "Checking version..."
         else -> "Not installed in Linux runtime"
     }
 
@@ -152,8 +166,8 @@ fun AgentsManagerScreen(
     }
 
     val authSubtitle = when {
-        agyAccount.isSignedIn && agyAccount.email.isNotBlank() -> "${agyAccount.email} · Tap to switch"
-        agyAccount.isSignedIn -> "Signed in · Tap to manage or switch"
+        agyAccount.isSignedIn && agyAccount.email.isNotBlank() -> "${agyAccount.email} · Tap to manage"
+        agyAccount.isSignedIn -> "Signed in · Tap to manage"
         else -> "Not signed in · Tap to authenticate"
     }
 
@@ -495,6 +509,305 @@ fun AgentsManagerScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRemoveConfirm = false }) {
+                    Text("Cancel", color = c.textMuted)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun AgentAccountAuthScreen(
+    agyAccount: AgyAccountInfo,
+    vaultHasCredentials: Boolean,
+    isPtySessionRunning: Boolean = false,
+    onRefreshStatus: () -> Unit,
+    onStartOAuth: () -> Unit,
+    onSignOut: () -> Unit,
+    onBack: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    var showSwitchConfirm by remember { mutableStateOf(false) }
+    var showSignOutConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        onRefreshStatus()
+    }
+
+    val heroBrush = if (c.isDark) {
+        Brush.verticalGradient(listOf(Color(0xFF0D1938), Color(0xFF091024), Color(0xFF070B16)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xFFEFF5FF), Color(0xFFFFFFFF)))
+    }
+    val heroBorder = if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.28f) else Color(0xFF2563EB).copy(alpha = 0.22f)
+    val topSheenColor = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.28f) else Color(0xFF2563EB).copy(alpha = 0.14f)
+    val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
+    val amber = if (c.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
+
+    val isSignedIn = agyAccount.isSignedIn
+    val statusColor = if (isSignedIn) emerald else amber
+    val statusText = if (isSignedIn) "Signed In" else "Signed Out"
+    val credentialStateText = when {
+        isPtySessionRunning -> "OAuth session active"
+        vaultHasCredentials && isSignedIn -> "Stored in Auth Vault"
+        vaultHasCredentials -> "Credentials detected in Auth Vault"
+        else -> "No stored credentials"
+    }
+
+    AmbientGlowBackground {
+        Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            SubScreenHeader(title = "Account & Authentication", onBack = onBack)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                // Real Account Status Card
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color.Transparent,
+                    border = BorderStroke(1.dp, heroBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(heroBrush)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(Color.Transparent, topSheenColor, Color.Transparent)
+                                    )
+                                )
+                        )
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(46.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            Brush.linearGradient(
+                                                if (c.isDark) listOf(Color(0xFF1D4ED8).copy(alpha = 0.35f), Color(0xFF0D1D52))
+                                                else listOf(Color(0xFFDBEAFE), Color(0xFFEFF6FF))
+                                            )
+                                        )
+                                        .border(1.dp, heroBorder, RoundedCornerShape(14.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_shield_lock,
+                                        contentDescription = "Account",
+                                        size = 24.dp,
+                                        tint = if (c.isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
+                                    )
+                                }
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = agyAccount.displayTitle,
+                                        color = c.textPrimary,
+                                        fontSize = 15.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (agyAccount.authMethod.isNotBlank()) {
+                                            "Antigravity CLI · ${agyAccount.authMethod}"
+                                        } else {
+                                            "Antigravity CLI (agy)"
+                                        },
+                                        color = c.textMuted,
+                                        fontSize = 12.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = statusColor.copy(alpha = if (c.isDark) 0.14f else 0.12f),
+                                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.38f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(statusColor)
+                                        )
+                                        Text(
+                                            text = statusText,
+                                            color = statusColor,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.55f)))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CodeGramSvgIcon(
+                                    resId = if (vaultHasCredentials && isSignedIn) R.drawable.ic_check_circle else R.drawable.ic_warning,
+                                    contentDescription = null,
+                                    size = 15.dp,
+                                    tint = if (vaultHasCredentials && isSignedIn) emerald else c.textMuted
+                                )
+                                Text(
+                                    text = credentialStateText,
+                                    color = c.textMuted,
+                                    fontSize = 12.5.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Actions Card
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "ACTIONS",
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.7.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    if (isSignedIn) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = c.card,
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                AgentManagerActionRow(
+                                    iconRes = R.drawable.ic_refresh,
+                                    iconTint = c.accent,
+                                    title = "Switch Account",
+                                    subtitle = "Start a new Google OAuth login via PtyAuthManager",
+                                    onClick = { showSwitchConfirm = true }
+                                )
+                                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.7f)))
+                                AgentManagerActionRow(
+                                    iconRes = R.drawable.ic_logout,
+                                    iconTint = c.danger,
+                                    title = "Sign Out",
+                                    subtitle = "Clear stored Auth Vault credentials for agy",
+                                    titleColor = c.danger,
+                                    onClick = { showSignOutConfirm = true }
+                                )
+                            }
+                        }
+                    } else {
+                        SapphirePillButton(
+                            text = "Sign In",
+                            onClick = onStartOAuth,
+                            enabled = true,
+                            height = 46.dp
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSwitchConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSwitchConfirm = false },
+            containerColor = c.card,
+            title = {
+                Text(
+                    text = "Switch Account?",
+                    color = c.textPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "This will launch a new Antigravity CLI OAuth sign-in flow so you can switch to a different Google account.",
+                    color = c.textMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSwitchConfirm = false
+                        onStartOAuth()
+                    }
+                ) {
+                    Text("Switch Account", color = c.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSwitchConfirm = false }) {
+                    Text("Cancel", color = c.textMuted)
+                }
+            }
+        )
+    }
+
+    if (showSignOutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSignOutConfirm = false },
+            containerColor = c.card,
+            title = {
+                Text(
+                    text = "Sign Out?",
+                    color = c.textPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "This will sign out of Antigravity CLI and remove your stored credentials from the Auth Vault. You can sign in again anytime.",
+                    color = c.textMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSignOutConfirm = false
+                        onSignOut()
+                    }
+                ) {
+                    Text("Sign Out", color = c.danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSignOutConfirm = false }) {
                     Text("Cancel", color = c.textMuted)
                 }
             }

@@ -240,6 +240,7 @@ data class MainUiState(
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
     val agyQuota: AgyQuotaSnapshot? = null,
     val agyAccount: AgyAccountInfo = AgyAccountInfo(),
+    val agyVaultHasCredentials: Boolean = false,
     val agyRuntimeCheck: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     val isLoadingUsage: Boolean = false,
     val brainEnabled: Boolean = true,
@@ -891,7 +892,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (screen == AppScreen.PREVIEW) {
             refreshHtmlPreviewCandidates()
         }
-        if (screen == AppScreen.SETTINGS || screen == AppScreen.AGENTS_MANAGER) {
+        if (screen == AppScreen.SETTINGS || screen == AppScreen.AGENTS_MANAGER || screen == AppScreen.AGENT_ACCOUNT_AUTH) {
             refreshRuntimeSize()
             refreshBatteryOptAndCrashState()
         }
@@ -1784,16 +1785,22 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val vaultAccount = runCatching {
                 launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
             }.getOrNull() ?: AgyAccountInfo()
-            val liveVersion = runCatching {
+            val hasVaultCreds = runCatching {
+                launcher.authVault.hasExistingCredentials(AgentId.AGY)
+            }.getOrDefault(false)
+            val rawVersion = runCatching {
                 app.agentInstaller.verifyVersion(AgentId.AGY)
             }.getOrNull()
-            if (!liveVersion.isNullOrBlank()) {
+            val cleanVersion = rawVersion?.let {
+                com.codegram.android.update.AgyCliVersionParser.parseInstalledVersion(it) ?: it.trim()
+            }?.takeIf { it.isNotBlank() && !it.contains("claude", ignoreCase = true) }
+            if (!cleanVersion.isNullOrBlank()) {
                 val existing = db.listInstalledAgents().firstOrNull { it.agentId == AgentId.AGY }
-                if (existing == null || existing.version != liveVersion) {
+                if (existing == null || existing.version != cleanVersion || (vaultAccount.isSignedIn && existing.authStatus != AuthStatus.SIGNED_IN)) {
                     db.upsertInstalledAgent(
                         InstalledAgent(
                             agentId = AgentId.AGY,
-                            version = liveVersion,
+                            version = cleanVersion,
                             installedAt = existing?.installedAt ?: System.currentTimeMillis(),
                             isActive = true,
                             authStatus = if (vaultAccount.isSignedIn) AuthStatus.SIGNED_IN else (existing?.authStatus ?: AuthStatus.SIGNED_OUT)
@@ -1804,7 +1811,28 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     installedAgents = db.listInstalledAgents(),
-                    agyAccount = vaultAccount
+                    agyAccount = vaultAccount,
+                    agyVaultHasCredentials = hasVaultCreds
+                )
+            }
+        }
+    }
+
+    fun signOutAgyAccountInPlace() {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.ptyAuthManager.closeSession()
+            launcher.authVault.clearAgentCredentials(AgentId.AGY)
+            settings.clearApiKey(AgentId.AGY)
+            app.restartAgentBridgeWithFreshEnv()
+            db.updateAgentAuthStatus(AgentId.AGY, AuthStatus.SIGNED_OUT)
+            _uiState.update {
+                it.copy(
+                    installedAgents = db.listInstalledAgents(),
+                    agyAccount = AgyAccountInfo(),
+                    agyVaultHasCredentials = false,
+                    authLog = "",
+                    authStatusMessage = "Signed out of Antigravity CLI.",
+                    statusToast = "Signed out of Antigravity CLI"
                 )
             }
         }
@@ -1822,13 +1850,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val ver = runCatching { app.agentInstaller.verifyVersion(AgentId.AGY) }.getOrNull()
-            if (!ver.isNullOrBlank()) {
+            val rawVer = runCatching { app.agentInstaller.verifyVersion(AgentId.AGY) }.getOrNull()
+            val cleanVer = rawVer?.let {
+                com.codegram.android.update.AgyCliVersionParser.parseInstalledVersion(it) ?: it.trim()
+            }?.takeIf { it.isNotBlank() && !it.contains("claude", ignoreCase = true) }
+            if (!cleanVer.isNullOrBlank()) {
                 val existing = db.listInstalledAgents().firstOrNull { it.agentId == AgentId.AGY }
                 db.upsertInstalledAgent(
                     InstalledAgent(
                         agentId = AgentId.AGY,
-                        version = ver,
+                        version = cleanVer,
                         installedAt = existing?.installedAt ?: System.currentTimeMillis(),
                         isActive = true,
                         authStatus = existing?.authStatus ?: AuthStatus.SIGNED_OUT
@@ -1863,8 +1894,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     detail = if (binOk) binPath else "Not found in /root/.local/bin or PATH"
                 )
 
-                // 2. Check agy --version
-                val version = if (binOk) app.agentInstaller.verifyVersion(AgentId.AGY) else null
+                // 2. Check agy --version (normalized to real semver, e.g. 1.6.4)
+                val rawVersion = if (binOk) app.agentInstaller.verifyVersion(AgentId.AGY) else null
+                val version = rawVersion?.let {
+                    com.codegram.android.update.AgyCliVersionParser.parseInstalledVersion(it) ?: it.trim()
+                }?.takeIf { it.isNotBlank() && !it.contains("claude", ignoreCase = true) }
                 val verOk = !version.isNullOrBlank()
                 checks += AgyRuntimeCheckItem(
                     label = "CLI version",
@@ -1900,16 +1934,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 val account = runCatching {
                     launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
                 }.getOrNull() ?: AgyAccountInfo()
+                val hasVaultCreds = runCatching {
+                    launcher.authVault.hasExistingCredentials(AgentId.AGY)
+                }.getOrDefault(false)
                 checks += AgyRuntimeCheckItem(
                     label = "Authentication",
                     passed = account.isSignedIn,
-                    detail = if (account.isSignedIn) account.displayTitle else "Not signed in — tap Account & Authentication"
+                    detail = if (account.isSignedIn) account.displayTitle else "Not signed in — open Account & Authentication"
                 )
 
                 _uiState.update {
                     it.copy(
                         installedAgents = db.listInstalledAgents(),
                         agyAccount = account,
+                        agyVaultHasCredentials = hasVaultCreds,
                         agyRuntimeCheck = AgyRuntimeCheckState(
                             isRunning = false,
                             checkedAtMs = System.currentTimeMillis(),
@@ -1950,6 +1988,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     activeAgentId = nextActive,
                     agentInstalls = it.agentInstalls - agentId,
                     agyAccount = if (agentId == AgentId.AGY) AgyAccountInfo() else it.agyAccount,
+                    agyVaultHasCredentials = if (agentId == AgentId.AGY) false else it.agyVaultHasCredentials,
                     agyRuntimeCheck = if (agentId == AgentId.AGY) AgyRuntimeCheckState() else it.agyRuntimeCheck,
                     statusToast = "${agentId.displayName} removed"
                 )
