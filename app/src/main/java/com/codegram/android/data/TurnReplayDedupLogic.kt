@@ -34,6 +34,7 @@ object TurnReplayDedupLogic {
         (diffPaths + editedTreePaths).forEach { raw ->
             val path = raw.trim()
             if (path.isEmpty() || path.startsWith("http") || path.contains("..")) return@forEach
+            if (com.codegram.android.runtime.AndroidBuildHelper.isJunkApkArtifact(path)) return@forEach
             val mtime = resolveLastModifiedMs(path)
             if (mtime != null && !isFileFromCurrentTurn(mtime, turnStartedAtMillis)) {
                 return@forEach

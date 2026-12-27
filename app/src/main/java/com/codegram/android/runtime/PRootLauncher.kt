@@ -372,8 +372,21 @@ class PRootLauncher(private val context: Context) {
         val clean = guestPath.trim().removePrefix("file://").substringBefore('?').substringBefore('#')
         if (clean.contains("..")) return null
         return when {
-            clean == "/sdcard" -> File("/storage/emulated/0")
-            clean.startsWith("/sdcard/") -> File("/storage/emulated/0", clean.removePrefix("/sdcard/"))
+            clean == "/sdcard" -> {
+                val real = File("/storage/emulated/0")
+                if (hasAllFilesAccess() && real.exists()) real else File(rootfsDir, "sdcard")
+            }
+            clean.startsWith("/sdcard/") -> {
+                val rel = clean.removePrefix("/sdcard/")
+                val real = File("/storage/emulated/0", rel)
+                val guestStub = File(rootfsDir, "sdcard/$rel")
+                when {
+                    guestStub.exists() && (!hasAllFilesAccess() || !real.exists()) -> guestStub
+                    real.exists() -> real
+                    guestStub.exists() -> guestStub
+                    else -> real
+                }
+            }
             clean == "/root/workspace" -> workspaceDir
             clean.startsWith("/root/workspace/") -> File(workspaceDir, clean.removePrefix("/root/workspace/"))
             clean.startsWith("/root/.codegram_generated_images/") -> {
@@ -410,10 +423,10 @@ class PRootLauncher(private val context: Context) {
             clean.startsWith("/") -> {
                 // Direct host file inside app private storage (already copied)
                 val direct = File(clean)
-                if (clean.startsWith(appContext.filesDir.absolutePath) && direct.isFile) {
+                if (clean.startsWith(appContext.filesDir.absolutePath) && direct.exists()) {
                     direct
                 } else {
-                    File(rootfsDir, clean.removePrefix("/")).takeIf { it.isFile }
+                    File(rootfsDir, clean.removePrefix("/")).takeIf { it.exists() }
                 }
             }
             else -> null

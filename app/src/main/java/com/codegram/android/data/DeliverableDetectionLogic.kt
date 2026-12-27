@@ -114,6 +114,7 @@ object DeliverableDetectionLogic {
         }
         val name = parts.last().lowercase(Locale.US)
         if (name in IGNORED_FILE_NAMES || name.startsWith(".")) return true
+        if (com.codegram.android.runtime.AndroidBuildHelper.isJunkApkArtifact(name)) return true
         if (TEMP_FILE_NAME_RE.matches(name)) return true
         return IGNORED_FILE_SUFFIXES.any { name.endsWith(it) }
     }

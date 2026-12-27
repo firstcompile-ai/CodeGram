@@ -72,10 +72,15 @@ fun BuiltApkInstallCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${apk.formattedSize()} · Built locally on ARM64",
+                    text = if (apk.displaySavedPath.isNotBlank()) {
+                        "${apk.formattedSize()} \u00b7 ${apk.displaySavedPath}"
+                    } else {
+                        "${apk.formattedSize()} \u00b7 Built locally on ARM64"
+                    },
                     color = c.textMuted,
                     fontSize = 11.sp,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Surface(

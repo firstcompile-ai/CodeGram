@@ -345,12 +345,26 @@ class CodeGramApp : Application() {
                         body = "$title — $summary",
                         isError = isError
                     )
-                    val taskGuestWorkspace = sessionManager.getHandle(chatId)?.workspacePath
+                    val activeHandle = sessionManager.getHandle(chatId)
+                    val taskGuestWorkspace = activeHandle?.workspacePath
                         ?.trim()
                         ?.takeIf { it.isNotBlank() }
                         ?: _activeWorkspacePath.value.trim().takeIf { it.isNotBlank() }
                         ?: "/root/workspace"
-                    refreshDetectedApks(taskGuestWorkspace)
+                    val extraApkGuestPaths = buildList {
+                        val msgs = activeHandle?.messages?.value.orEmpty()
+                        msgs.forEach { msg ->
+                            msg.deliverables.filter { it.fileName.endsWith(".apk", ignoreCase = true) }
+                                .forEach { add(it.guestPath) }
+                            msg.toolSteps.forEach { step ->
+                                DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                    "${step.command}\n${step.detail}\n${step.output}",
+                                    taskGuestWorkspace
+                                ).filter { it.endsWith(".apk", ignoreCase = true) }.forEach { add(it) }
+                            }
+                        }
+                    }.distinct()
+                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths)
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
@@ -913,13 +927,37 @@ class CodeGramApp : Application() {
         CodeGramWorkspaceService.stop(this)
     }
 
-    fun refreshDetectedApks(guestWorkspace: String = _activeWorkspacePath.value) {
-        appScope.launch {
+    fun refreshDetectedApks(
+        guestWorkspace: String = _activeWorkspacePath.value,
+        extraGuestApkPaths: List<String> = emptyList()
+    ) {
+        appScope.launch(Dispatchers.IO) {
             val hostDir = prootLauncher.resolveHostFile(guestWorkspace)
-            val apks = if (hostDir != null) {
-                AndroidBuildHelper.detectBuiltApks(hostDir, guestWorkspace)
+            val fromWorkspace = if (hostDir != null && hostDir.isDirectory) {
+                AndroidBuildHelper.detectVerifiedSignedApks(hostDir, guestWorkspace)
             } else emptyList()
-            _detectedBuiltApks.value = apks
+
+            val fromExtras = extraGuestApkPaths.mapNotNull { guestPath ->
+                if (!guestPath.endsWith(".apk", ignoreCase = true)) return@mapNotNull null
+                if (AndroidBuildHelper.isJunkApkArtifact(guestPath)) return@mapNotNull null
+                val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@mapNotNull null
+                if (!AndroidBuildHelper.isValidSignedApkFile(hostFile)) return@mapNotNull null
+                BuiltApkInfo(
+                    fileName = hostFile.name,
+                    hostPath = hostFile.absolutePath,
+                    guestPath = guestPath,
+                    sizeBytes = hostFile.length(),
+                    lastModified = hostFile.lastModified(),
+                    sha256 = AndroidBuildHelper.computeSha256(hostFile)
+                )
+            }
+
+            val deduped = AndroidBuildHelper.deduplicateApks(fromWorkspace + fromExtras).take(8)
+            val copied = deduped.map { apk ->
+                AndroidBuildHelper.copyVerifiedApkToPhoneDownloads(this@CodeGramApp, apk)
+                    .getOrDefault(apk)
+            }
+            _detectedBuiltApks.value = copied
         }
     }
 
