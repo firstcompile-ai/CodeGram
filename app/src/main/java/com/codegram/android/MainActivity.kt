@@ -947,6 +947,12 @@ class MainActivity : FragmentActivity() {
                                 },
                                 hasPendingInterviewConfirmation = state.pendingInterviewConfirmation != null,
                                 onConfirmPendingInterview = { viewModel.confirmPendingInterviewAndGenerate() },
+                                onOpenInterviewFallback = { rawContent, userPrompt ->
+                                    viewModel.openInterviewFallback(rawContent, userPrompt)
+                                },
+                                onSkipInterviewFallback = { userPrompt ->
+                                    viewModel.skipUnparsedInterviewAndBuildNow(userPrompt)
+                                },
                                 onOpenFilesSheet = { viewModel.openConversationFilesSheet() },
                                 onOpenSubagentsSheet = { viewModel.openSubagentsSheet() },
                                 onReconnectStream = { viewModel.reconnectStream() },

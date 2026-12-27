@@ -258,6 +258,8 @@ fun ChatScreen(
     onOpenTaskFileInEditor: (String) -> Unit = onOpenFilePreview,
     hasPendingInterviewConfirmation: Boolean = false,
     onConfirmPendingInterview: () -> Unit = {},
+    onOpenInterviewFallback: (String, String) -> Unit = { _, _ -> },
+    onSkipInterviewFallback: (String) -> Unit = {},
     onOpenFilesSheet: () -> Unit = {},
     onOpenSubagentsSheet: () -> Unit = {},
     onReconnectStream: () -> Unit = {},
@@ -720,6 +722,8 @@ fun ChatScreen(
                                             taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
                                             onStopTask = onStop,
                                             onOpenTaskFile = onOpenTaskFileInEditor,
+                                            onOpenInterviewFallback = { rawContent -> onOpenInterviewFallback(rawContent, userPrompt) },
+                                            onSkipInterviewFallback = { onSkipInterviewFallback(userPrompt) },
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
                                     }
@@ -2416,6 +2420,8 @@ private fun AssistantTurnBlock(
     taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
     onStopTask: () -> Unit = {},
     onOpenTaskFile: (String) -> Unit = onOpenFile,
+    onOpenInterviewFallback: (String) -> Unit = {},
+    onSkipInterviewFallback: () -> Unit = {},
     onLongPress: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -2433,10 +2439,16 @@ private fun AssistantTurnBlock(
     val hasInProgressInterview = remember(message.content, isStreaming) {
         isStreaming && com.codegram.android.data.InterviewBlockSanitizer.containsInProgressInterviewBlock(message.content)
     }
-    val sanitizedContentForExtraction = remember(message.content) {
-        com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(
-            GeneratedImageExtractor.stripImageLinks(message.content)
-        )
+    val hasUnparsedInterview = remember(message.content, isStreaming) {
+        !isStreaming && com.codegram.android.data.InterviewBlockSanitizer.containsUnparsedInterviewBlock(message.content)
+    }
+    val sanitizedContentForExtraction = remember(message.content, hasUnparsedInterview) {
+        val strippedImages = GeneratedImageExtractor.stripImageLinks(message.content)
+        if (hasUnparsedInterview) {
+            strippedImages
+        } else {
+            com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
+        }
     }
     val cleanDisplayContent = remember(sanitizedContentForExtraction, sessionMode) {
         LinkSanitizer.stripBrokenFileLinks(
@@ -2670,6 +2682,13 @@ private fun AssistantTurnBlock(
                     lineHeight = 19.sp
                 )
             }
+        }
+
+        if (hasUnparsedInterview) {
+            InterviewFallbackActionCard(
+                onOpenQuestions = { onOpenInterviewFallback(message.content) },
+                onSkipAndBuild = onSkipInterviewFallback
+            )
         }
 
         // Single unified borderless live status indicator (zero stacked duplicates, zero boxy card):

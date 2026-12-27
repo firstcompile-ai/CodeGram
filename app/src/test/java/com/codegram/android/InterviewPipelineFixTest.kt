@@ -1,0 +1,111 @@
+package com.codegram.android
+
+import com.codegram.android.agents.CodingAgentSystemPromptEngine
+import com.codegram.android.data.AgentId
+import com.codegram.android.data.InterviewBlockSanitizer
+import com.codegram.android.data.InterviewParser
+import com.codegram.android.data.InterviewTriggerDetector
+import com.codegram.android.data.SessionMode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class InterviewPipelineFixTest {
+
+    @Test
+    fun parsesUnderscoreAndHyphenAndJsonInterviewBlocksTolerantly() {
+        val underscoreRaw = """
+            Quick questions before we build:
+            ```codegram_interview
+            {
+              "project_type": "android_app",
+              "title": "Habit Tracker",
+              "language": "en",
+              "questions": [
+                {
+                  "id": "q1",
+                  "question": "Which theme?",
+                  "options": [{"label": "OLED Dark"}, {"label": "Light Mode"},],
+                },
+                {
+                  "id": "q2",
+                  "text": "Storage mode?",
+                  "options": ["Offline SQLite", "Cloud Sync",],
+                  "type": "multi",
+                },
+              ],
+            }
+            ```
+        """.trimIndent()
+
+        val (spec1, cleaned1) = InterviewBlockSanitizer.extractInterviewSpecFallback(underscoreRaw)
+        assertNotNull(spec1)
+        assertEquals(2, spec1!!.questions.size)
+        assertEquals(listOf("OLED Dark", "Light Mode"), spec1.questions[0].options)
+        assertTrue(spec1.questions[1].multiSelect)
+        assertFalse(cleaned1.contains("codegram_interview"))
+        assertFalse(InterviewBlockSanitizer.containsUnparsedInterviewBlock(underscoreRaw))
+
+        val plainJsonRaw = """
+            ```json
+            {
+              "questions": [
+                { "text": "Preferred stack?", "options": ["Kotlin + Compose", "React"] }
+              ]
+            }
+            ```
+        """.trimIndent()
+        val (spec2, _) = InterviewBlockSanitizer.extractInterviewSpecFallback(plainJsonRaw)
+        assertNotNull(spec2)
+        assertEquals(1, spec2!!.questions.size)
+        assertEquals("Preferred stack?", spec2.questions[0].text)
+    }
+
+    @Test
+    fun unparseableOrZeroQuestionInterviewBlockIsNeverSilentlySwallowed() {
+        val broken = """
+            Let's lock in specs:
+            ```codegram_interview
+            { "questions": [ ] }
+            ```
+        """.trimIndent()
+        val (spec, _) = InterviewBlockSanitizer.extractInterviewSpecFallback(broken)
+        assertNull(spec)
+        assertTrue(InterviewBlockSanitizer.containsUnparsedInterviewBlock(broken))
+
+        val fallback = InterviewParser.buildFallbackSpec("build an app", SessionMode.TASK)
+        assertTrue(fallback.questions.isNotEmpty())
+    }
+
+    @Test
+    fun concreteDetailedSpecSkipsInterviewAndPromptEngineEnforcesImmediateCoding() {
+        val concretePrompt = """
+            Build an Android app named PulseNotes using Kotlin, Jetpack Compose, Material 3, and Room SQLite.
+            Features: offline notes CRUD, live search and filter, dark mode, and backup export.
+            Workflow: create a new GitHub repository, push to main, and run GitHub Actions assembleDebug APK build immediately.
+        """.trimIndent()
+        assertTrue(InterviewTriggerDetector.hasConcreteBuildSpec(concretePrompt))
+        assertFalse(InterviewTriggerDetector.shouldTriggerPopupInterview(concretePrompt))
+
+        // Underspecified prompts still trigger the adaptive interview popup
+        assertTrue(InterviewTriggerDetector.shouldTriggerPopupInterview("build me an app"))
+        assertTrue(InterviewTriggerDetector.shouldTriggerPopupInterview("ek notes app ka master prompt banana hai"))
+
+        // System prompt explicitly instructs immediate coding for concrete specs
+        val sysPrompt = CodingAgentSystemPromptEngine.buildSystemPrompt(AgentId.AGY, "/root/workspace")
+        assertTrue(sysPrompt.contains("Concrete Spec Immediate Execution"))
+        assertTrue(sysPrompt.contains("start creating the repository/project files and writing real code immediately"))
+
+        // CodeGramApp guards newly opened interview from same-turn deliverable auto-cancel
+        val appSrc = listOf(
+            File("src/main/java/com/codegram/android/CodeGramApp.kt"),
+            File("app/src/main/java/com/codegram/android/CodeGramApp.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(appSrc.contains("openedInterviewThisTurn"))
+        assertTrue(appSrc.contains("!openedInterviewThisTurn && realDeliverableExistsOnDisk"))
+    }
+}

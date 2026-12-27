@@ -392,6 +392,36 @@ class CodeGramApp : Application() {
         interviewDispatchGuard.reset()
     }
 
+    /**
+     * Strict anti-swallow fallback: re-attempts tolerant parsing on an assistant message
+     * containing an interview block, or opens a real fallback quick-spec Bottom Sheet.
+     */
+    fun openInterviewFallback(rawAssistantContent: String, userPrompt: String) {
+        val (parsed, _) = InterviewBlockSanitizer.extractInterviewSpecFallback(rawAssistantContent)
+        val spec = parsed ?: InterviewParser.buildFallbackSpec(userPrompt, _activeSessionMode.value)
+        interviewDispatchGuard.reset()
+        _pendingInterviewConfirmation.value = null
+        _activeInterview.value = InterviewWizardState(
+            spec = spec,
+            originalPrompt = userPrompt
+        )
+    }
+
+    /** Immediately bypasses an unparseable/stuck interview and kicks off coding/building. */
+    fun skipUnparsedInterviewAndBuildNow(userPrompt: String) {
+        if (!interviewDispatchGuard.tryAcquire()) return
+        _activeInterview.value = null
+        _pendingInterviewConfirmation.value = null
+        val fallbackSpec = InterviewParser.buildFallbackSpec(userPrompt, _activeSessionMode.value)
+        val skippedState = InterviewWizardState(
+            spec = fallbackSpec,
+            originalPrompt = userPrompt,
+            completed = true,
+            skipped = true
+        )
+        finalizeInterviewAndStartBuildLocked(skippedState)
+    }
+
     fun submitInterviewAnswer(selectedOptions: List<String>, customText: String) {
         val current = _activeInterview.value ?: return
         val next = current.submitCurrentAnswer(selectedOptions, customText)
@@ -1312,6 +1342,7 @@ class CodeGramApp : Application() {
                                     return@let
                                 }
 
+                                var openedInterviewThisTurn = false
                                 val updatedRaw = if (interviewSpec != null) {
                                     val orig = rawUserPrompt.ifBlank { promptText.substringAfterLast("\n\n") }
                                     interviewDispatchGuard.reset()
@@ -1319,7 +1350,12 @@ class CodeGramApp : Application() {
                                         spec = interviewSpec,
                                         originalPrompt = orig
                                     )
+                                    openedInterviewThisTurn = true
                                     raw.copy(content = sanitizedText)
+                                } else if (hasLeakedSchema && !bypassInterviewGate) {
+                                    // Strict anti-swallow guardrail: keep unparseable interview payload intact
+                                    // so ChatScreen displays Open Questions + Skip & Start Building fallback actions.
+                                    raw
                                 } else if (sanitizedText != raw.content) {
                                     raw.copy(content = sanitizedText)
                                 } else {
@@ -1348,8 +1384,14 @@ class CodeGramApp : Application() {
                                 val userIntentPrompt = handle.messages.value
                                     .lastOrNull { it.role == "user" }?.content.orEmpty().ifBlank { rawUserPrompt }
                                 if (delivPaths.isNotEmpty()) {
-                                    // Auto-cancel any pending interview popup once a deliverable file is already built
-                                    if (interviewDispatchGuard.shouldAutoCancelPendingInterview(
+                                    val realDeliverableExistsOnDisk = delivPaths.any { gp ->
+                                        val hf = prootLauncher.resolveHostFile(gp)
+                                        hf != null && hf.isFile && hf.length() > 0L
+                                    }
+                                    // NEVER auto-cancel an interview opened on this very turn, and only cancel
+                                    // older pending interviews when a REAL non-empty deliverable exists on disk.
+                                    if (!openedInterviewThisTurn && realDeliverableExistsOnDisk &&
+                                        interviewDispatchGuard.shouldAutoCancelPendingInterview(
                                             hasPendingInterview = _activeInterview.value != null || _pendingInterviewConfirmation.value != null,
                                             hasDirectUserReply = false,
                                             hasDeliverableCreated = true

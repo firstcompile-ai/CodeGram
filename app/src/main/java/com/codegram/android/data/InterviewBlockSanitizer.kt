@@ -13,12 +13,12 @@ object InterviewBlockSanitizer {
     const val PREPARING_QUESTIONS_LABEL = "Preparing questions..."
 
     private val COMPLETE_INTERVIEW_FENCE_RE = Regex(
-        "```\\s*codegram-interview[^\\n]*\\r?\\n[\\s\\S]*?```",
+        "```\\s*codegram[-_]interview[^\\n]*\\r?\\n[\\s\\S]*?```",
         RegexOption.IGNORE_CASE
     )
 
     private val PARTIAL_INTERVIEW_FENCE_RE = Regex(
-        "```\\s*codegram-interview[\\s\\S]*$",
+        "```\\s*codegram[-_]interview[\\s\\S]*$",
         RegexOption.IGNORE_CASE
     )
 
@@ -38,7 +38,7 @@ object InterviewBlockSanitizer {
 
     private val QUESTIONS_KEY_RE = Regex("\"questions\"\\s*:", RegexOption.IGNORE_CASE)
     private val SCHEMA_KEY_RE = Regex(
-        "\"(?:project_type|projectType|allow_custom|allowCustom|multi_select|multiSelect)\"\\s*:",
+        "\"(?:project_type|projectType|allow_custom|allowCustom|multi_select|multiSelect|options|choices)\"\\s*:",
         RegexOption.IGNORE_CASE
     )
     private val EXTRA_BLANK_LINES_RE = Regex("\\n{3,}")
@@ -75,8 +75,19 @@ object InterviewBlockSanitizer {
      */
     fun containsAnyInterviewSchema(rawText: String): Boolean {
         if (rawText.isBlank()) return false
-        if (Regex("```\\s*codegram-interview", RegexOption.IGNORE_CASE).containsMatchIn(rawText)) return true
+        if (Regex("```\\s*codegram[-_]interview", RegexOption.IGNORE_CASE).containsMatchIn(rawText)) return true
         return hasInterviewSchemaKeys(rawText)
+    }
+
+    /**
+     * Returns true when a completed message contains an interview block/JSON payload that
+     * failed to parse or yielded 0 valid questions — so the UI NEVER silently swallows it
+     * and instead renders an inline fallback card with Open Questions / Skip & Start Building.
+     */
+    fun containsUnparsedInterviewBlock(rawText: String): Boolean {
+        if (!containsAnyInterviewSchema(rawText)) return false
+        val (spec, _) = extractInterviewSpecFallback(rawText)
+        return spec == null || spec.questions.isEmpty()
     }
 
     /**
@@ -114,7 +125,7 @@ object InterviewBlockSanitizer {
         }
 
         // Clean up orphan trailing partial fence like "```codeg" while streaming
-        text = text.replace(Regex("```\\s*c(?:o(?:d(?:e(?:g(?:r(?:a(?:m(?:-i(?:n(?:t(?:e(?:r(?:v(?:i(?:e(?:w)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?\\s*$", RegexOption.IGNORE_CASE), "")
+        text = text.replace(Regex("```\\s*c(?:o(?:d(?:e(?:g(?:r(?:a(?:m(?:[-_]i(?:n(?:t(?:e(?:r(?:v(?:i(?:e(?:w)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?\\s*$", RegexOption.IGNORE_CASE), "")
 
         return EXTRA_BLANK_LINES_RE.replace(text, "\n\n").trim()
     }

@@ -2554,6 +2554,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         app.dismissInterview()
     }
 
+    fun openInterviewFallback(rawAssistantContent: String, userPrompt: String) {
+        app.openInterviewFallback(rawAssistantContent, userPrompt)
+    }
+
+    fun skipUnparsedInterviewAndBuildNow(userPrompt: String) {
+        app.skipUnparsedInterviewAndBuildNow(userPrompt)
+    }
+
     fun downloadApkArtifact(meta: com.codegram.android.data.ApkArtifactMeta) {
         app.downloadApkArtifact(meta)
     }

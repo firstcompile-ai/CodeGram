@@ -129,16 +129,53 @@ object InterviewTriggerDetector {
         return CONFIRM_REPLY_RE.matches(trimmed)
     }
 
+    private val EXPLICIT_TECH_STACK_RE = Regex(
+        "(?i)\\b(kotlin|jetpack\\s*compose|compose|material\\s*3|room|sqlite|android|gradle|react|next\\.?js|vue|svelte|typescript|javascript|tailwind|vite|flutter|dart|node\\.?js|express|python|fastapi|django|flask|postgres|postgresql|rest\\s*api|graphql|mvvm|clean\\s*architecture)\\b"
+    )
+
+    private val EXPLICIT_FEATURES_RE = Regex(
+        "(?i)\\b(features?|screens?|login|auth|authentication|dashboard|crud|dark\\s*mode|light\\s*mode|offline|sync|notifications?|export|import|search|filter|settings|charts?|analytics|cart|checkout|payments?|notes?|todo|tasks?|habits?|reminders?|timer|calendar|editor|gallery|profile)\\b"
+    )
+
+    private val EXPLICIT_WORKFLOW_RE = Regex(
+        "(?i)\\b(github\\s*actions?|workflow|ci/cd|\\bci\\b|repo|repository|branch|apk|debug\\s*build|release\\s*build|assembleDebug|push\\s+to|deploy|package\\s+name|com\\.[a-z0-9_]+\\.[a-z0-9_]+|end-to-end|immediately|start\\s+coding)\\b"
+    )
+
+    private val EXPLICIT_NAME_RE = Regex(
+        "(?i)(\\b(named|called|app\\s*name|project\\s*name|repo\\s*name|naam)\\s+[\"']?[a-zA-Z0-9][a-zA-Z0-9 _-]{1,36}|\\b[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+\\b|\"[A-Z][a-zA-Z0-9 ]{2,28}\")"
+    )
+
+    /**
+     * Returns true when the user ALREADY supplied concrete app details (name, tech stack,
+     * features, and/or workflow) so `agy` should create the repo and start coding immediately
+     * instead of blocking behind an unnecessary interview.
+     */
+    fun hasConcreteBuildSpec(prompt: String): Boolean {
+        val trimmed = prompt.trim()
+        if (trimmed.length < 40) return false
+        var signals = 0
+        if (EXPLICIT_TECH_STACK_RE.findAll(trimmed).count() >= 1) signals++
+        if (EXPLICIT_FEATURES_RE.findAll(trimmed).count() >= 2) signals++
+        if (EXPLICIT_WORKFLOW_RE.containsMatchIn(trimmed)) signals++
+        if (EXPLICIT_NAME_RE.containsMatchIn(trimmed)) signals++
+        val hasStructuredBullets = Regex("(?m)^\\s*(?:[-*]|\\d+\\.)\\s+\\S+").findAll(trimmed).count() >= 2
+        if (hasStructuredBullets && signals >= 2) return true
+        return signals >= 3
+    }
+
     fun shouldTriggerPopupInterview(prompt: String): Boolean {
         val trimmed = prompt.trim()
         if (trimmed.length < 8) return false
         if (SIMPLE_CHAT_RE.matches(trimmed)) return false
         if (trimmed.contains(InterviewParser.LOCKED_CARD_MARKER)) return false
         if (trimmed.contains("Do NOT emit another `codegram-interview` block")) return false
+        if (trimmed.contains("Do NOT emit another `codegram_interview` block")) return false
         if (trimmed.contains("Confirmed user requirements (LOCKED):")) return false
         if (shouldSkipInterview(trimmed)) return false
-        return EXPLICIT_INTERVIEW_RE.containsMatchIn(trimmed) ||
-            MASTER_PROMPT_RE.containsMatchIn(trimmed) ||
+        if (EXPLICIT_INTERVIEW_RE.containsMatchIn(trimmed)) return true
+        // Concrete detailed specs start coding immediately without blocking behind an interview
+        if (hasConcreteBuildSpec(trimmed)) return false
+        return MASTER_PROMPT_RE.containsMatchIn(trimmed) ||
             VERB_FIRST_COMPLEX_RE.containsMatchIn(trimmed) ||
             NOUN_FIRST_COMPLEX_RE.containsMatchIn(trimmed)
     }
@@ -164,9 +201,21 @@ object InterviewParser {
         "[CodeGram Execution Directive] Interview is already finalized/skipped. Produce the real requested deliverable file now. Do NOT output any codegram-interview JSON or ask more questions."
 
     private val INTERVIEW_FENCE_RE = Regex(
-        "```\\s*codegram-interview\\s*\\n([\\s\\S]*?)```",
+        "```\\s*codegram[-_]interview[^\\n]*\\r?\\n([\\s\\S]*?)```",
         RegexOption.IGNORE_CASE
     )
+
+    private val TRAILING_COMMA_RE = Regex(",\\s*([}\\]])")
+
+    fun normalizeJsonForParsing(rawJson: String): String {
+        var cleaned = rawJson.trim()
+            .removePrefix("\uFEFF")
+        // Strip safe standalone // comments (never touching http:// or https://)
+        cleaned = cleaned.replace(Regex("(?m)^\\s*//.*$"), "")
+        // Strip trailing commas before closing object/array braces
+        cleaned = TRAILING_COMMA_RE.replace(cleaned, "$1")
+        return cleaned.trim()
+    }
 
     fun extractInterviewBlock(rawText: String): Pair<InterviewSpec?, String> {
         val match = INTERVIEW_FENCE_RE.find(rawText) ?: return null to rawText
@@ -178,33 +227,56 @@ object InterviewParser {
 
     fun parseSpecJson(rawJson: String): InterviewSpec? {
         if (rawJson.isBlank()) return null
+        val normalized = normalizeJsonForParsing(rawJson)
         return runCatching {
-            val root = JSONObject(rawJson)
+            val top = JSONObject(normalized)
+            val root = if (top.optJSONArray("questions") == null && top.optJSONObject("interview") != null) {
+                top.optJSONObject("interview")!!
+            } else {
+                top
+            }
             val arr = root.optJSONArray("questions") ?: return@runCatching null
             val seen = mutableSetOf<String>()
             val questions = mutableListOf<InterviewQuestion>()
             for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val text = o.optString("text", o.optString("question", "")).trim()
+                val rawItem = arr.opt(i) ?: continue
+                val o = rawItem as? JSONObject
+                val text = if (o != null) {
+                    o.optString("text", o.optString("question", o.optString("prompt", ""))).trim()
+                } else {
+                    (rawItem as? String)?.trim().orEmpty()
+                }
                 if (text.isEmpty()) continue
                 val norm = text.lowercase(Locale.US).replace(Regex("[^a-z0-9\\u0900-\\u097f]+"), " ").trim()
                 if (!seen.add(norm)) continue
-                val optsArr = o.optJSONArray("options")
+                val optsArr = o?.optJSONArray("options") ?: o?.optJSONArray("choices")
                 val opts = if (optsArr != null) {
                     buildList {
                         for (j in 0 until optsArr.length()) {
-                            val s = optsArr.optString(j, "").trim()
+                            val optItem = optsArr.opt(j)
+                            val s = when (optItem) {
+                                is JSONObject -> optItem.optString(
+                                    "label",
+                                    optItem.optString("title", optItem.optString("text", optItem.optString("value", optItem.optString("name", ""))))
+                                ).trim()
+                                else -> optItem?.toString()?.trim().orEmpty()
+                            }
                             if (s.isNotEmpty() && s !in this) add(s)
                         }
                     }
                 } else emptyList()
+                val typeStr = o?.optString("type", "").orEmpty().lowercase(Locale.US)
+                val isMulti = o?.optBoolean(
+                    "multi_select",
+                    o.optBoolean("multiSelect", typeStr == "multi" || typeStr == "multiple" || typeStr == "checkbox")
+                ) ?: false
                 questions += InterviewQuestion(
-                    id = o.optString("id", "q${i + 1}").ifBlank { "q${i + 1}" },
+                    id = o?.optString("id", "q${i + 1}")?.ifBlank { "q${i + 1}" } ?: "q${i + 1}",
                     text = text,
                     options = opts,
-                    multiSelect = o.optBoolean("multi_select", o.optBoolean("multiSelect", false)),
-                    allowCustom = o.optBoolean("allow_custom", true),
-                    placeholder = o.optString("placeholder", "Type custom answer...").ifBlank { "Type custom answer..." }
+                    multiSelect = isMulti,
+                    allowCustom = o?.optBoolean("allow_custom", o.optBoolean("allowCustom", true)) ?: true,
+                    placeholder = o?.optString("placeholder", "Type custom answer...")?.ifBlank { "Type custom answer..." } ?: "Type custom answer..."
                 )
             }
             if (questions.isEmpty()) return@runCatching null
@@ -215,6 +287,40 @@ object InterviewParser {
                 questions = questions.take(15)
             )
         }.getOrNull()
+    }
+
+    /** Safe fallback wizard when agy emitted an unparseable interview block so the user is never stuck. */
+    fun buildFallbackSpec(originalPrompt: String, sessionMode: SessionMode): InterviewSpec {
+        val isTask = sessionMode == SessionMode.TASK
+        val isMaster = InterviewTriggerDetector.isMasterPromptRequest(originalPrompt)
+        val projectType = when {
+            isMaster -> "master_prompt"
+            isTask -> "android_app"
+            else -> "project"
+        }
+        return InterviewSpec(
+            projectType = projectType,
+            title = if (isMaster) "Master Prompt Requirements" else "Project Requirements",
+            language = "en",
+            questions = listOf(
+                InterviewQuestion(
+                    id = "q1",
+                    text = "Which platform / tech stack should we use?",
+                    options = listOf("Android (Kotlin + Compose)", "Web (HTML / CSS / JS)", "React / Next.js", "Python Script / CLI")
+                ),
+                InterviewQuestion(
+                    id = "q2",
+                    text = "Which theme & visual style do you prefer?",
+                    options = listOf("OLED Dark + Sapphire", "Minimal Light Mode", "Modern Glass Dark")
+                ),
+                InterviewQuestion(
+                    id = "q3",
+                    text = "Any extra core features or storage requirements?",
+                    options = listOf("Offline-first SQLite", "Cloud sync / Auth", "Keep it simple & fast"),
+                    multiSelect = true
+                )
+            )
+        )
     }
 
     fun shouldInjectInterviewGuidance(prompt: String): Boolean {

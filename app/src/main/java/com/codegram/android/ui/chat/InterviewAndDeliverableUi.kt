@@ -288,6 +288,104 @@ fun AdaptiveInterviewBottomSheet(
 }
 
 /**
+ * Strict anti-swallow fallback card rendered inline whenever a completed assistant message
+ * contains an interview payload that failed to parse or had 0 valid questions.
+ */
+@Composable
+fun InterviewFallbackActionCard(
+    onOpenQuestions: () -> Unit,
+    onSkipAndBuild: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (c.isDark) Color(0xFF0E1528) else c.card,
+        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.38f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CodeGramSvgIcon(
+                    resId = R.drawable.ic_sparkle,
+                    contentDescription = null,
+                    size = 16.dp,
+                    tint = c.accent
+                )
+                Text(
+                    text = "Quick requirements ready",
+                    color = c.textPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Text(
+                text = "Could not open the question sheet automatically. Open quick questions or skip and start building right away.",
+                color = c.textMuted,
+                fontSize = 12.sp,
+                lineHeight = 16.5.sp
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.accent,
+                    modifier = Modifier
+                        .weight(1f)
+                        .pressScaleAnimation(pressedScale = 0.96f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenQuestions)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Open Questions",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.chip,
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier
+                        .weight(1f)
+                        .pressScaleAnimation(pressedScale = 0.96f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onSkipAndBuild)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Skip & Start Building",
+                            color = c.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Gemini-style right-aligned expandable `Responded to N questions` card persisted in SQLite.
  * Collapsed by default (shows header + subtle Q1 preview + down chevron); tapping expands
  * cleanly to show every bold Question + exact selected Answer with up chevron.
