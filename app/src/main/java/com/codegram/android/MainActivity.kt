@@ -118,10 +118,7 @@ class MainActivity : FragmentActivity() {
     private var notificationPermissionRequestedOnce = false
     private var pendingCameraUri: Uri? = null
     private val liveVoiceTranscriber by lazy {
-        com.codegram.android.runtime.LiveVoiceTranscriber(
-            context = this,
-            prootLauncher = (application as CodeGramApp).prootLauncher
-        ) { msg ->
+        com.codegram.android.runtime.LiveVoiceTranscriber(context = this) { msg ->
             viewModel.setVoiceListening(false)
             viewModel.showToast(msg)
         }
@@ -821,6 +818,9 @@ class MainActivity : FragmentActivity() {
                                         viewModel.updateDraft("")
                                         viewModel.sendPrompt(combined)
                                     }
+                                },
+                                onSwitchVoiceLang = { lang ->
+                                    liveVoiceTranscriber.switchLanguage(lang)
                                 },
                                 activeConversationPinned = activeConv?.pinned == true,
                                 activeConversationArchived = activeConv?.archived == true,

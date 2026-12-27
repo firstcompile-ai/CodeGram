@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.runtime.LiveVoiceState
 import com.codegram.android.runtime.LiveVoiceTranscriptMerger
+import com.codegram.android.runtime.VoiceLang
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlinx.coroutines.delay
 import kotlin.math.sin
@@ -78,6 +79,7 @@ fun PrismHaloVoiceComposer(
     onCancel: () -> Unit,
     onStop: () -> Unit,
     onSend: () -> Unit,
+    onSwitchLanguage: (VoiceLang) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
@@ -189,10 +191,10 @@ fun PrismHaloVoiceComposer(
                         voiceState.committedText,
                         ""
                     )
-                    if (voiceState.isPreparingEngine) {
+                    if (voiceState.isDownloadingModel) {
                         Text(
-                            text = voiceState.setupStatusLabel.ifBlank {
-                                "Preparing voice engine \u00b7 ${voiceState.setupProgressPercent}%"
+                            text = voiceState.statusLabel.ifBlank {
+                                "Downloading voice model \u00b7 ${voiceState.downloadProgressPercent}%"
                             },
                             color = CyanCore,
                             fontSize = 14.sp,
@@ -235,27 +237,53 @@ fun PrismHaloVoiceComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Compact frosted pill with 3 Liquid Voice Dots + monospace timer
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (c.isDark) Color(0xFF0F172A).copy(alpha = 0.62f) else Color(0xFFEFF6FF),
-                        border = BorderStroke(
-                            1.dp,
-                            CyanCore.copy(alpha = if (c.isDark) 0.28f else 0.35f)
-                        )
+                    // Left cluster: Frosted pill (3 Liquid Voice Dots + timer) + compact EN/HI toggle chip
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (c.isDark) Color(0xFF0F172A).copy(alpha = 0.62f) else Color(0xFFEFF6FF),
+                            border = BorderStroke(
+                                1.dp,
+                                CyanCore.copy(alpha = if (c.isDark) 0.28f else 0.35f)
+                            )
                         ) {
-                            LiquidVoiceDots(rms = rms)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                LiquidVoiceDots(rms = rms)
+                                Text(
+                                    text = LiveVoiceTranscriptMerger.formatElapsed(voiceState.elapsedSeconds),
+                                    color = if (c.isDark) Color(0xFFE2E8F0) else Color(0xFF1E3A8A),
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (c.isDark) Color(0xFF141B2D) else Color(0xFFEFF6FF),
+                            border = BorderStroke(
+                                1.dp,
+                                if (c.isDark) Color(0xFF2D3F66) else Color(0xFF93C5FD)
+                            ),
+                            modifier = Modifier
+                                .pressScaleAnimation(pressedScale = 0.92f)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onSwitchLanguage(voiceState.language.toggled()) }
+                        ) {
                             Text(
-                                text = LiveVoiceTranscriptMerger.formatElapsed(voiceState.elapsedSeconds),
-                                color = if (c.isDark) Color(0xFFE2E8F0) else Color(0xFF1E3A8A),
-                                fontSize = 12.sp,
+                                text = voiceState.language.shortLabel,
+                                color = if (c.isDark) CyanCore else Color(0xFF1D4ED8),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Medium
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                             )
                         }
                     }
