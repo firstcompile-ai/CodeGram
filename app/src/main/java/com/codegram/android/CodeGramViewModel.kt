@@ -2466,13 +2466,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 targetFileName = artifact.fileName
             )
             val isCode = artifact.type == com.codegram.android.data.CanvasArtifactType.HTML
-            _uiState.update {
+            _uiState.update { st ->
                 res.fold(
                     onSuccess = {
-                        it.copy(canvasExportBannerMessage = if (isCode) "Code exported" else "File exported")
+                        st.copy(canvasExportBannerMessage = if (isCode) "Code exported" else "File exported")
                     },
                     onFailure = { err ->
-                        it.copy(statusToast = err.message ?: "Download failed")
+                        st.copy(statusToast = err.message ?: "Download failed")
                     }
                 )
             }
