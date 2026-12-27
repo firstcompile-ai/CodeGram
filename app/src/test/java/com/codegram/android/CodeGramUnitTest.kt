@@ -5035,6 +5035,94 @@ class CodeGramUnitTest {
         assertTrue(sheetSrc.contains("GitHub session expired"))
     }
 
+    @Test
+    fun stopIntentDetector_enHiHinglishTruePositivesAndFeatureFalsePositiveGuards() {
+        val det = com.codegram.android.data.StopIntentDetector
+
+        // True positives (EN, Hinglish, Hindi Devanagari)
+        assertEquals(com.codegram.android.data.StopLanguage.ENGLISH, det.detect("stop")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.ENGLISH, det.detect("Cancel this please")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.ENGLISH, det.detect("never mind")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.HINGLISH, det.detect("ruk ja")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.HINGLISH, det.detect("chal chhod de bhai ye kaam mat kar")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.HINGLISH, det.detect("band karo")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.HINDI, det.detect("\u0938\u094d\u091f\u0949\u092a")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.HINDI, det.detect("\u091b\u094b\u0921\u093c \u0926\u0947")?.language)
+        assertEquals(com.codegram.android.data.StopLanguage.HINDI, det.detect("\u092c\u0902\u0926 \u0915\u0930\u094b")?.language)
+
+        // Confirm polite localized messages
+        assertEquals(det.CONFIRM_HI, det.detect("ruk ja")?.confirmationText)
+        assertEquals(det.CONFIRM_EN, det.detect("stop now")?.confirmationText)
+
+        // False-positive guards for normal feature/build prompts
+        assertNull(det.detect("build a stopwatch app"))
+        assertNull(det.detect("add a stop button"))
+        assertNull(det.detect("handle cancel dialog"))
+        assertNull(det.detect("create a quit confirmation screen"))
+    }
+
+    @Test
+    fun sessionHardCancel_killsOnlyTargetPurgesQueueAndSuppressesAutoFix() {
+        val mgr = com.codegram.android.pty.SessionExecutionManager(
+            persistence = object : com.codegram.android.pty.SessionPersistence {
+                override suspend fun ensureConversation(conv: com.codegram.android.data.Conversation, isExisting: Boolean) {}
+                override suspend fun upsertMessage(message: com.codegram.android.data.ChatMessage) {}
+                override suspend fun listMessages(chatId: String) = emptyList<com.codegram.android.data.ChatMessage>()
+                override suspend fun updateCliSessionId(chatId: String, cliSessionId: String) {}
+                override suspend fun recordUsage(chatId: String, usage: com.codegram.android.pty.AgentEvent.Usage) {}
+            },
+            turnRunner = object : com.codegram.android.pty.SessionTurnRunner {
+                override suspend fun runTurn(handle: com.codegram.android.pty.ActiveSessionHandle, request: com.codegram.android.pty.SessionTurnRequest, onEvent: suspend (com.codegram.android.pty.AgentEvent) -> Unit) {}
+                override fun stop(chatId: String) {}
+                override fun sendApproval(chatId: String, requestId: String, decision: String) {}
+            },
+            callbacks = object : com.codegram.android.pty.SessionLifecycleCallbacks {
+                override fun onActiveCountChanged(activeCount: Int, latestTitle: String) {}
+                override fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, isStopped: Boolean) {}
+                override fun onApprovalNeeded(chatId: String, request: com.codegram.android.data.ApprovalRequest) {}
+                override fun onToast(message: String) {}
+            }
+        )
+        assertFalse(mgr.isAutoFixSuppressed("chat-a"))
+        mgr.hardCancelSession("chat-a", nowMs = 12_345L)
+        assertTrue(mgr.isAutoFixSuppressed("chat-a"))
+        assertEquals(12_345L, mgr.cancelledAtMs("chat-a"))
+        assertFalse("Other parallel chats must never be suppressed", mgr.isAutoFixSuppressed("chat-b"))
+        mgr.clearAutoFixSuppression("chat-a")
+        assertFalse(mgr.isAutoFixSuppressed("chat-a"))
+    }
+
+    @Test
+    fun chatTaskRepoIsolation_chatHasNullRepoAndScratchDirWhileTaskPreservesRepo() {
+        val iso = com.codegram.android.data.ChatTaskIsolation
+        val selectedRepo = "firstcompile-ai/CodeGram"
+        val selectedBranch = "main"
+
+        // Chat mode NEVER inherits repo or branch and runs in $HOME/chats/<chatId>
+        assertNull(iso.resolveRepoForMode(com.codegram.android.data.SessionMode.CHAT, selectedRepo))
+        assertNull(iso.resolveBranchForMode(com.codegram.android.data.SessionMode.CHAT, selectedBranch))
+        assertEquals(
+            "/root/chats/chat-99",
+            iso.resolveWorkingDirectory("/root", com.codegram.android.data.SessionMode.CHAT, "chat-99", selectedRepo)
+        )
+
+        // Task mode preserves selected repo & uses isolated repo workspace
+        assertEquals(selectedRepo, iso.resolveRepoForMode(com.codegram.android.data.SessionMode.TASK, selectedRepo))
+        assertEquals(selectedBranch, iso.resolveBranchForMode(com.codegram.android.data.SessionMode.TASK, selectedBranch))
+        assertEquals(
+            "/root/workspaces/task-1/CodeGram",
+            iso.resolveWorkingDirectory("/root", com.codegram.android.data.SessionMode.TASK, "task-1", selectedRepo)
+        )
+
+        // Chat top bar hides repo subtitle strictly in Chat mode
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("if (sessionMode == SessionMode.TASK)"))
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("repo_full_name TEXT"))
+        assertTrue(dbSrc.contains("last_stopped_by_user INTEGER NOT NULL DEFAULT 0"))
+        assertTrue(dbSrc.contains("fun markConversationStopped("))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

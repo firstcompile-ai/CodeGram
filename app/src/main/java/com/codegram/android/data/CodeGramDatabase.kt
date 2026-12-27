@@ -87,6 +87,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 archived INTEGER NOT NULL DEFAULT 0,
                 cli_session_id TEXT NOT NULL DEFAULT '',
                 session_mode TEXT NOT NULL DEFAULT 'chat',
+                repo_full_name TEXT,
+                repo_branch TEXT,
+                last_stopped_by_user INTEGER NOT NULL DEFAULT 0,
+                cancelled_at_ms INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -181,6 +185,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'chat'")
             db.execSQL("UPDATE $TABLE_CONVERSATIONS SET session_mode = 'task' WHERE workspace_path LIKE '%/workspaces/%' OR workspace_path != '/root/workspace'")
         }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN repo_full_name TEXT") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN repo_branch TEXT") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN last_stopped_by_user INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cancelled_at_ms INTEGER NOT NULL DEFAULT 0") }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
@@ -211,6 +219,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'chat'")
             db.execSQL("UPDATE $TABLE_CONVERSATIONS SET session_mode = 'task' WHERE workspace_path LIKE '%/workspaces/%' OR workspace_path != '/root/workspace'")
         }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN repo_full_name TEXT") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN repo_branch TEXT") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN last_stopped_by_user INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cancelled_at_ms INTEGER NOT NULL DEFAULT 0") }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
@@ -779,7 +791,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 
     fun getConversation(id: String): Conversation? {
         readableDatabase.rawQuery(
-            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode " +
+            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms " +
                 "FROM $TABLE_CONVERSATIONS WHERE id = ? LIMIT 1",
             arrayOf(id)
         ).use { c ->
@@ -794,7 +806,11 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 createdAt = c.getLong(6),
                 updatedAt = c.getLong(7),
                 cliSessionId = c.getString(8) ?: "",
-                sessionMode = SessionMode.fromValue(c.getString(9))
+                sessionMode = SessionMode.fromValue(c.getString(9)),
+                repoFullName = c.getString(10),
+                repoBranch = c.getString(11),
+                lastStoppedByUser = c.getInt(12) == 1,
+                cancelledAtMs = c.getLong(13)
             )
         }
     }
@@ -814,6 +830,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("archived", if (conv.archived) 1 else 0)
             if (conv.cliSessionId.isNotBlank()) put("cli_session_id", conv.cliSessionId)
             put("session_mode", conv.sessionMode.value)
+            if (conv.repoFullName.isNullOrBlank()) putNull("repo_full_name") else put("repo_full_name", conv.repoFullName)
+            if (conv.repoBranch.isNullOrBlank()) putNull("repo_branch") else put("repo_branch", conv.repoBranch)
+            put("last_stopped_by_user", if (conv.lastStoppedByUser) 1 else 0)
+            put("cancelled_at_ms", conv.cancelledAtMs)
             put("created_at", conv.createdAt)
             put("updated_at", conv.updatedAt)
         }
@@ -829,6 +849,19 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.update(
             TABLE_CONVERSATIONS,
             ContentValues().apply { put("session_mode", mode.value) },
+            "id = ?",
+            arrayOf(id)
+        )
+    }
+
+    fun markConversationStopped(id: String, stopped: Boolean, cancelledAtMs: Long) {
+        if (id.isBlank()) return
+        writableDatabase.update(
+            TABLE_CONVERSATIONS,
+            ContentValues().apply {
+                put("last_stopped_by_user", if (stopped) 1 else 0)
+                put("cancelled_at_ms", cancelledAtMs)
+            },
             "id = ?",
             arrayOf(id)
         )
@@ -884,14 +917,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val trimmed = searchQuery.trim()
         val cursor = if (trimmed.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms " +
                     "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 null
             )
         } else {
             val like = "%$trimmed%"
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms " +
                     "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
                     "ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 arrayOf(like, like)
@@ -909,7 +942,11 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     createdAt = c.getLong(6),
                     updatedAt = c.getLong(7),
                     cliSessionId = c.getString(8) ?: "",
-                    sessionMode = SessionMode.fromValue(c.getString(9))
+                    sessionMode = SessionMode.fromValue(c.getString(9)),
+                    repoFullName = c.getString(10),
+                    repoBranch = c.getString(11),
+                    lastStoppedByUser = c.getInt(12) == 1,
+                    cancelledAtMs = c.getLong(13)
                 )
             }
         }

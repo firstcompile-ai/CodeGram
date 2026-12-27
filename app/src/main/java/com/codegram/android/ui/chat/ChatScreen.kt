@@ -453,14 +453,17 @@ fun ChatScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            val subtitle = if (githubRepoSlug.isNotBlank()) githubRepoSlug else activeAgentId.displayName
-                            Text(
-                                text = subtitle,
-                                color = c.textMuted,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            // Strict Chat vs Task isolation: ZERO repo subtitle under normal Chat titles!
+                            if (sessionMode == SessionMode.TASK) {
+                                val subtitle = if (githubRepoSlug.isNotBlank()) githubRepoSlug else activeAgentId.displayName
+                                Text(
+                                    text = subtitle,
+                                    color = c.textMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                         IconButton(onClick = { overflowExpanded = true }) {
                             CodeGramSvgIcon(R.drawable.ic_more_vert, "Conversation menu", size = 22.dp, tint = c.textPrimary)

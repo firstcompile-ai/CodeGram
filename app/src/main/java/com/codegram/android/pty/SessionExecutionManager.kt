@@ -87,6 +87,11 @@ class ActiveSessionHandle(
     val liveContextPercent: MutableStateFlow<Int> = MutableStateFlow(0)
     val ciStatusText: MutableStateFlow<String> = MutableStateFlow("")
     val activeThoughtBuffer: MutableStateFlow<String> = MutableStateFlow("")
+    val autoFixSuppressedForTurn: MutableStateFlow<Boolean> = MutableStateFlow(false)
+    val queuedSteerPrompts: MutableList<String> = mutableListOf()
+
+    @Volatile
+    var ciWatchJob: Job? = null
 
     @Volatile
     var currentAssistantMsgId: String? = null
@@ -118,6 +123,8 @@ class SessionExecutionManager(
     private val persistDebounceMs: Long = 500L
 ) {
     private val activeSessions = ConcurrentHashMap<String, ActiveSessionHandle>()
+    private val cancelledAtByChat = ConcurrentHashMap<String, Long>()
+    private val suppressedAutoFixChats = ConcurrentHashMap.newKeySet<String>()
 
     private val _runningChatIds = MutableStateFlow<Set<String>>(emptySet())
     val runningChatIds: StateFlow<Set<String>> = _runningChatIds.asStateFlow()
@@ -315,7 +322,7 @@ class SessionExecutionManager(
                     }
                 }
 
-                if (!wasStopped && !handle.isStopping.value && finishError == null && postTurnCiHook != null) {
+                if (!wasStopped && !handle.isStopping.value && !isAutoFixSuppressed(handle.chatId) && finishError == null && postTurnCiHook != null) {
                     postTurnCiHook(handle, request.promptText)
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
@@ -369,15 +376,48 @@ class SessionExecutionManager(
     /**
      * Stops ONLY the specified `chatId` without touching any other running chat.
      */
-    fun stopSession(chatId: String) {
+    fun isAutoFixSuppressed(chatId: String): Boolean =
+        chatId in suppressedAutoFixChats || activeSessions[chatId]?.autoFixSuppressedForTurn?.value == true
+
+    fun clearAutoFixSuppression(chatId: String) {
+        suppressedAutoFixChats.remove(chatId)
+    }
+
+    fun cancelledAtMs(chatId: String): Long = cancelledAtByChat[chatId] ?: 0L
+
+    /**
+     * Hard multi-layer cancellation isolated strictly to [chatId]:
+     * 1. Marks auto-fix suppressed & records cancelled timestamp so late CI results never restart `agy`.
+     * 2. Cancels `ciWatchJob` immediately.
+     * 3. Purges queued follow-up steer messages for this `chatId`.
+     * 4. Sends process-group stop (`SIGINT -> SIGTERM -> SIGKILL` to `-pgid`) & cancels turn job.
+     * 5. Resets live UI indicators immediately (zero impact on other parallel chats).
+     */
+    fun hardCancelSession(chatId: String, nowMs: Long = System.currentTimeMillis()) {
+        suppressedAutoFixChats.add(chatId)
+        cancelledAtByChat[chatId] = nowMs
         val handle = activeSessions[chatId] ?: return
+        handle.autoFixSuppressedForTurn.value = true
         handle.isStopping.value = true
+        handle.ciWatchJob?.cancel()
+        handle.ciWatchJob = null
+        synchronized(handle.queuedSteerPrompts) {
+            handle.queuedSteerPrompts.clear()
+        }
         handle.pendingApproval.value?.let { req ->
             turnRunner.sendApproval(chatId, req.requestId, "__cancelled__")
             handle.pendingApproval.value = null
         }
         turnRunner.stop(chatId)
         handle.job?.cancel()
+        handle.activeThoughtBuffer.value = ""
+        handle.ciStatusText.value = ""
+        handle.isGenerating.value = false
+        handle.isStopping.value = false
+    }
+
+    fun stopSession(chatId: String) {
+        hardCancelSession(chatId)
     }
 
     fun stopAllSessions() {

@@ -2114,7 +2114,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    fun stopActiveTurn() = app.stopActiveTurn()
+    fun stopActiveTurn() {
+        stopLiveBuildPolling()
+        _uiState.update {
+            it.copy(
+                isGenerating = false,
+                isStopping = false,
+                activeCiStatus = "",
+                liveBuildSnapshot = it.liveBuildSnapshot.copy(isAutoFixing = false)
+            )
+        }
+        app.stopActiveTurn()
+    }
     fun reconnectStream() = app.reconnectAgentStream()
     fun deleteMessage(messageId: String) {
         app.deleteMessage(messageId)

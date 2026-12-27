@@ -612,7 +612,11 @@ data class Conversation(
     val createdAt: Long,
     val updatedAt: Long,
     val cliSessionId: String = "",
-    val sessionMode: SessionMode = SessionMode.CHAT
+    val sessionMode: SessionMode = SessionMode.CHAT,
+    val repoFullName: String? = null,
+    val repoBranch: String? = null,
+    val lastStoppedByUser: Boolean = false,
+    val cancelledAtMs: Long = 0L
 )
 
 enum class ConversationFilter(val label: String) {

@@ -30,10 +30,12 @@ import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.InterviewParser
 import com.codegram.android.data.InterviewWizardState
 import com.codegram.android.data.ModelOption
+import com.codegram.android.data.ChatTaskIsolation
 import com.codegram.android.data.PastedPromptBlock
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.SessionModeLogic
 import com.codegram.android.data.SentPromptAssembly
+import com.codegram.android.data.StopIntentDetector
 import com.codegram.android.data.SettingsStore
 import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.StepStatus
@@ -171,8 +173,14 @@ class CodeGramApp : Application() {
                             wantsSignedRelease = wantsRelease
                         )
                         promptForCli = "$ctxBlock\n\n$promptForCli"
+                    } else {
+                        if (prootLauncher.isRootfsReady() && effectiveWorkspace.startsWith("/root/chats/")) {
+                            runCatching {
+                                java.io.File(prootLauncher.rootfsDir, effectiveWorkspace.trimStart('/')).mkdirs()
+                            }
+                        }
                     }
-                    if (InterviewParser.shouldInjectInterviewGuidance(request.promptText)) {
+                    if (InterviewParser.shouldInjectInterviewGuidance(request.promptText) && request.repoSlug.isNotBlank()) {
                         promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(request.promptText)}\n\n$promptForCli"
                     }
                     if (settings.brainEnabled) {
@@ -1220,6 +1228,43 @@ class CodeGramApp : Application() {
         val trimmed = rawPrompt.trim()
         if (trimmed.isEmpty() && attachments.isEmpty() && pastedBlocks.isEmpty()) return
         val currentId = _activeConversationId.value
+        val activeRunning = currentId != null && (sessionManager.isRunning(currentId) || _isGenerating.value || _activeCiStatus.value.isNotBlank())
+
+        // Pre-queue synchronous natural-language Stop/Cancel interception (EN + Hinglish + Hindi)
+        if (activeRunning && currentId != null && attachments.isEmpty() && pastedBlocks.isEmpty()) {
+            val stopMatch = StopIntentDetector.detect(trimmed)
+            if (stopMatch != null) {
+                val now = System.currentTimeMillis()
+                sessionManager.hardCancelSession(currentId, now)
+                _isGenerating.value = false
+                _isStopping.value = false
+                _activeCiStatus.value = ""
+                _pendingApproval.value = null
+                val userStopMsg = ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = currentId,
+                    role = "user",
+                    content = trimmed,
+                    createdAt = now
+                )
+                val confirmMsg = ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = currentId,
+                    role = "assistant",
+                    content = stopMatch.confirmationText,
+                    createdAt = now + 1L
+                )
+                _activeMessages.update { it + userStopMsg + confirmMsg }
+                appScope.launch {
+                    database.markConversationStopped(currentId, true, now)
+                    database.upsertMessage(userStopMsg)
+                    database.upsertMessage(confirmMsg)
+                    onUserMessagePersisted?.invoke()
+                }
+                return
+            }
+        }
+
         if (currentId != null && sessionManager.isRunning(currentId)) return
         ensureAgentBridgeObserver()
         currentCodingAgentId = agentId
@@ -1235,14 +1280,21 @@ class CodeGramApp : Application() {
         }
 
         val now = System.currentTimeMillis()
-        val workspace = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
         val effectiveMode = SessionModeLogic.resolveModeForPrompt(_activeSessionMode.value, combinedPrompt)
         val promotedToTask = effectiveMode == SessionMode.TASK && _activeSessionMode.value == SessionMode.CHAT
         _activeSessionMode.value = effectiveMode
-        val repoSlug = if (effectiveMode == SessionMode.TASK) settings.githubRepoSlug.trim() else ""
-        val activeBranch = settings.activeBranch.ifBlank { "main" }
+        // Strict Chat vs Task isolation: Chat mode NEVER inherits repo/branch from Task mode!
+        val repoSlug = ChatTaskIsolation.resolveRepoForMode(effectiveMode, settings.githubRepoSlug).orEmpty()
+        val activeBranch = ChatTaskIsolation.resolveBranchForMode(effectiveMode, settings.activeBranch).orEmpty()
         // Reuse the exact activeConversationId across Turn 1, Turn 2, ... Turn N.
         val convId = currentId ?: UUID.randomUUID().toString()
+        sessionManager.clearAutoFixSuppression(convId)
+        val workspace = ChatTaskIsolation.resolveWorkingDirectory(
+            homeDir = "/root",
+            mode = effectiveMode,
+            chatId = convId,
+            repoSlug = repoSlug.ifBlank { null }
+        )
         val existingMessagesSnap = _activeMessages.value.filter { it.conversationId == convId }
         val userMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
@@ -1280,7 +1332,9 @@ class CodeGramApp : Application() {
                         pinned = false,
                         createdAt = now,
                         updatedAt = now,
-                        sessionMode = effectiveMode
+                        sessionMode = effectiveMode,
+                        repoFullName = repoSlug.ifBlank { null },
+                        repoBranch = activeBranch.ifBlank { null }
                     )
                 )
             } else {
@@ -1291,12 +1345,21 @@ class CodeGramApp : Application() {
                 }
             }
             val resumeCliSessionId = if (existing?.agentId == agentId) existing.cliSessionId else ""
-            val isolatedWorkspace = if (repoSlug.isNotBlank()) {
-                ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath("/root", convId, repoSlug)
-            } else {
-                workspace
+            val wasPreviouslyStopped = existing?.lastStoppedByUser == true
+            if (wasPreviouslyStopped) {
+                database.markConversationStopped(convId, false, 0L)
             }
-            val beforeSha = if (repoSlug.isNotBlank() && prootLauncher.isRootfsReady()) {
+            val finalPromptForTurn = buildString {
+                if (effectiveMode == SessionMode.CHAT) {
+                    appendLine(StopIntentDetector.CHAT_ISOLATION_ENVELOPE)
+                }
+                if (wasPreviouslyStopped) {
+                    appendLine(StopIntentDetector.CANCELLED_TASK_HINT)
+                }
+                append(cliPromptText)
+            }.trim()
+            val isolatedWorkspace = workspace
+            val beforeSha = if (effectiveMode == SessionMode.TASK && repoSlug.isNotBlank() && prootLauncher.isRootfsReady()) {
                 readGitHeadSha(isolatedWorkspace)
             } else ""
 
@@ -1307,7 +1370,7 @@ class CodeGramApp : Application() {
                 workspacePath = workspace,
                 repoSlug = repoSlug,
                 branch = activeBranch,
-                promptText = cliPromptText,
+                promptText = finalPromptForTurn,
                 visibleUserText = trimmed,
                 attachments = attachments,
                 pastedBlocks = pastedBlocks,
@@ -1443,16 +1506,16 @@ class CodeGramApp : Application() {
 
     fun stopActiveTurn() {
         val convId = _activeConversationId.value ?: return
-        if (sessionManager.isRunning(convId)) {
-            sessionManager.stopSession(convId)
-            return
-        }
-        _isStopping.value = true
-        _pendingApproval.value?.let { req ->
-            stdioAgentBridge.sendApprovalDecision(req.requestId, "__cancelled__")
-            _pendingApproval.value = null
-        }
+        val now = System.currentTimeMillis()
+        sessionManager.hardCancelSession(convId, now)
+        _isGenerating.value = false
+        _isStopping.value = false
+        _activeCiStatus.value = ""
+        _pendingApproval.value = null
         stdioAgentBridge.stop(convId)
+        appScope.launch {
+            database.markConversationStopped(convId, true, now)
+        }
     }
 
     fun requestAgentDiagnostics(agentId: AgentId = AgentId.AGY): String {
