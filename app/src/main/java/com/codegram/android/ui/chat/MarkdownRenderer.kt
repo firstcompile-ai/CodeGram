@@ -1271,7 +1271,7 @@ private fun FencedCodeBlockCard(language: String, code: String) {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = language.uppercase(),
+                    text = com.codegram.android.data.ChatCopyButtonPolicy.formatBlockHeaderLabel(language),
                     color = if (c.isDark) Color(0xFF9BA3B4) else Color(0xFF5F6368),
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,

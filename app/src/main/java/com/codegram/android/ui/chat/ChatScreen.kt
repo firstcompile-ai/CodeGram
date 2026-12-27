@@ -2519,7 +2519,21 @@ private fun AssistantTurnBlock(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = {}, onLongClick = onLongPress),
+            .combinedClickable(
+                onClick = {},
+                onLongClick = {
+                    val singleMsg = ChatCopyButtonPolicy.extractSingleMessageCopyPayload(
+                        cleanDisplayContent = cleanDisplayContent,
+                        fallbackMessageContent = message.content
+                    )
+                    if (singleMsg.isNotBlank()) {
+                        clipboard.setText(AnnotatedString(singleMsg))
+                        onNotify("Copied")
+                    } else {
+                        onLongPress()
+                    }
+                }
+            ),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Style 5: Split-Header Pro IDE HUD strictly in Task mode (single source of truth)
@@ -2913,46 +2927,14 @@ private fun AssistantTurnBlock(
             }
         }
 
-        val showCopyButton = remember(cleanDisplayContent, primaryDeliverableCardState, isStreaming) {
-            ChatCopyButtonPolicy.shouldShowCopyButton(
-                displayText = cleanDisplayContent,
-                hasDeliverableCard = primaryDeliverableCardState is DeliverableCardState.Ready,
-                isStreaming = isStreaming
-            )
-        }
+        // Message-level [Copy] pill button permanently removed from normal assistant replies.
+        // Users copy single messages via clean long-press; fenced code/master-prompt blocks have header Copy.
         val showCiButton = ciRef != null && ciRef.htmlUrl.isNotBlank()
-        if (!isStreaming && (showCopyButton || showCiButton || showUndo)) {
+        if (!isStreaming && (showCiButton || showUndo)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (showCopyButton) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = c.chip,
-                        border = BorderStroke(1.dp, c.border),
-                        modifier = Modifier
-                            .pressScaleAnimation(pressedScale = 0.94f)
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable {
-                                val singleMsg = ChatCopyButtonPolicy.extractSingleMessageCopyPayload(
-                                    cleanDisplayContent = cleanDisplayContent,
-                                    fallbackMessageContent = message.content
-                                )
-                                clipboard.setText(AnnotatedString(singleMsg))
-                                onNotify("Copied")
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            CodeGramSvgIcon(R.drawable.ic_copy, "Copy response", size = 13.5.dp, tint = c.textMuted)
-                            Text("Copy", color = c.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
                 if (ciRef != null && ciRef.htmlUrl.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),

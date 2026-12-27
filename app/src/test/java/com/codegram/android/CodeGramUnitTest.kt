@@ -5605,13 +5605,13 @@ class CodeGramUnitTest {
         assertEquals(chatMode, com.codegram.android.data.SessionModeLogic.resolveModeForPrompt(chatMode, "create an HTML page"))
         assertEquals(chatMode, com.codegram.android.data.SessionModeLogic.resolveModeForPrompt(chatMode, "build a notes app"))
 
-        // Smart Copy button policy
+        // Smart Copy button policy: message-level Copy removed from ALL regular replies (long-press copies single msg)
         val copy = com.codegram.android.data.ChatCopyButtonPolicy
         assertFalse(copy.shouldShowCopyButton("Bas yeh details bata dijiye.", hasDeliverableCard = false, isStreaming = false))
         assertFalse(copy.shouldShowCopyButton("Stopped.", hasDeliverableCard = false, isStreaming = false))
         assertFalse(copy.shouldShowCopyButton("Aapka PDF ready hai! Batayein agar koi edit chahiye.", hasDeliverableCard = true, isStreaming = false))
         assertFalse(copy.shouldShowCopyButton("Hello! How can I help you today?", hasDeliverableCard = false, isStreaming = false))
-        assertTrue(copy.shouldShowCopyButton("Kotlin coroutines use structured concurrency so every launched child job cancels cleanly with its parent scope.\n\nUse viewModelScope for UI work and Dispatchers.IO for disk or network operations.\nAlways handle CancellationException cleanly and avoid blocking main threads during file I/O or network calls.\nKeep repositories stateless and testable with injected coroutine dispatchers.", hasDeliverableCard = false, isStreaming = false))
+        assertFalse(copy.shouldShowCopyButton("Kotlin coroutines use structured concurrency so every launched child job cancels cleanly with its parent scope.\n\nUse viewModelScope for UI work and Dispatchers.IO for disk or network operations.\nAlways handle CancellationException cleanly and avoid blocking main threads during file I/O or network calls.\nKeep repositories stateless and testable with injected coroutine dispatchers.", hasDeliverableCard = false, isStreaming = false))
 
         // Clean broken (file:///) link sanitizer
         assertEquals(
@@ -5624,7 +5624,7 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("HIDDEN on Home (activeChatId == null)"))
         assertTrue(chatSrc.contains("Borderless open right-aligned user text"))
         assertTrue(chatSrc.contains("LinkSanitizer.stripBrokenFileLinks("))
-        assertTrue(chatSrc.contains("ChatCopyButtonPolicy.shouldShowCopyButton("))
+        assertTrue(chatSrc.contains("extractSingleMessageCopyPayload("))
 
         // Cold launch lands cleanly on Chat Home while History menu shows Draft badge & restores per-chat SQLite draft
         val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
