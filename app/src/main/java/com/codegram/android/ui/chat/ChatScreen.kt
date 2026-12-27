@@ -1195,7 +1195,7 @@ fun ChatScreen(
                                 }
                             }
 
-                            // Mic button (real Android SpeechRecognizer Voice-to-Text)
+                            // Mic button (silent continuous AudioRecord + on-device neural STT)
                             val pulseAlpha = if (isListeningVoice) {
                                 val inf = rememberInfiniteTransition(label = "micPulse")
                                 val a by inf.animateFloat(0.45f, 1f, infiniteRepeatable(tween(450), RepeatMode.Reverse), label = "micA")

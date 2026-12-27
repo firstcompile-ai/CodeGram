@@ -6,40 +6,36 @@ import org.json.JSONObject
 const val NETWORK_DROP_WARNING_TEXT = "There was a network issue connecting to the server, please try again."
 
 /**
- * Real network/transport error detector matching real `agy` CLI, ACP, Node, Go, Python,
- * and Android socket/DNS/TLS failure signals. Never matches generic compiler or syntax errors.
+ * Strict fatal-only network/transport error classifier.
+ * Matches confirmed transport/socket/DNS termination signatures ONLY — never misclassifies
+ * auth errors, missing CLI binaries, syntax/compiler errors, or transient stderr debug logs.
  */
 object NetworkErrorClassifier {
     private val NETWORK_PATTERNS = listOf(
+        Regex("""\bENOTFOUND\b""", RegexOption.IGNORE_CASE),
         Regex("""\bECONNRESET\b""", RegexOption.IGNORE_CASE),
         Regex("""\bETIMEDOUT\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bENOTFOUND\b""", RegexOption.IGNORE_CASE),
         Regex("""\bEAI_AGAIN\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bECONNREFUSED\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bEHOSTUNREACH\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bENETUNREACH\b""", RegexOption.IGNORE_CASE),
-        Regex("""socket hang up""", RegexOption.IGNORE_CASE),
-        Regex("""fetch failed""", RegexOption.IGNORE_CASE),
-        Regex("""\bUNAVAILABLE\b"""),
-        Regex("""connection reset""", RegexOption.IGNORE_CASE),
-        Regex("""network (?:is )?unreachable""", RegexOption.IGNORE_CASE),
-        Regex("""no route to host""", RegexOption.IGNORE_CASE),
-        Regex("""network timeout""", RegexOption.IGNORE_CASE),
-        Regex("""deadline exceeded""", RegexOption.IGNORE_CASE),
-        Regex("""dial tcp""", RegexOption.IGNORE_CASE),
-        Regex("""(?:dns|tls|ssl) (?:error|handshake|timeout|lookup|failure)""", RegexOption.IGNORE_CASE),
-        Regex("""unable to resolve host""", RegexOption.IGNORE_CASE),
-        Regex("""failed to connect""", RegexOption.IGNORE_CASE),
-        Regex("""broken pipe""", RegexOption.IGNORE_CASE),
-        Regex("""no internet""", RegexOption.IGNORE_CASE),
-        Regex("""transport is closing""", RegexOption.IGNORE_CASE),
-        Regex("""stream error.*(?:network|connect|timeout)""", RegexOption.IGNORE_CASE)
+        Regex("""\bsocket hang up\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bfetch failed\b""", RegexOption.IGNORE_CASE),
+        Regex("""\b(?:connection refused|ECONNREFUSED)\b""", RegexOption.IGNORE_CASE),
+        Regex("""\b(?:network is unreachable|ENETUNREACH|EHOSTUNREACH)\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bUNAVAILABLE\b""")
     )
 
     fun isNetworkFailure(rawMessage: String): Boolean {
         val text = rawMessage.trim()
         if (text.isEmpty()) return false
         if (text.contains(NETWORK_DROP_WARNING_TEXT)) return true
+        // Never mislabel auth, missing binary, or syntax/runtime errors as network drops
+        val lower = text.lowercase()
+        if (lower.contains("unauthorized") || lower.contains("not authenticated") ||
+            lower.contains("sign in") || lower.contains("binary") && lower.contains("not installed") ||
+            lower.contains("command not found") || lower.contains("syntaxerror") ||
+            lower.contains("unresolved reference")
+        ) {
+            return false
+        }
         return NETWORK_PATTERNS.any { it.containsMatchIn(text) }
     }
 }

@@ -44,18 +44,52 @@ class NetworkDropCheckpointResumeTest {
             "socket hang up",
             "TypeError: fetch failed",
             "gRPC UNAVAILABLE: transport is closing",
-            "read: connection reset by peer",
-            "dial tcp: network is unreachable",
-            "TLS handshake timeout"
+            "connection refused",
+            "dial tcp: network is unreachable"
         )
         realErrors.forEach { msg ->
             assertTrue("Expected network failure match for: $msg", NetworkErrorClassifier.isNetworkFailure(msg))
         }
 
-        // Non-network compiler/syntax errors must NOT be misclassified as network drops
+        // Non-network compiler, auth, missing binary, and syntax errors must NOT be misclassified as network drops
         assertFalse(NetworkErrorClassifier.isNetworkFailure("SyntaxError: unexpected token"))
         assertFalse(NetworkErrorClassifier.isNetworkFailure("e: MainActivity.kt:42 Unresolved reference"))
         assertFalse(NetworkErrorClassifier.isNetworkFailure("AssertionError: expected 2 but was 3"))
+        assertFalse(NetworkErrorClassifier.isNetworkFailure("Agent binary 'agy' is not installed"))
+        assertFalse(NetworkErrorClassifier.isNetworkFailure("Unauthorized: please sign in again"))
+        assertFalse(NetworkErrorClassifier.isNetworkFailure("write: broken pipe in stderr log"))
+    }
+
+    @Test
+    fun transientDropsUnderDebounceWindowDoNotKillRunAndValidatedFlagIsNeverRequired() {
+        var now = 1_000L
+        val debouncer = com.codegram.android.runtime.NetworkLossDebouncer(
+            debounceMs = 2_500L,
+            clockMs = { now }
+        )
+
+        // Normal online state never triggers loss
+        assertFalse(debouncer.onCheck(true))
+
+        // Transient Wi-Fi/5G handoff (< 2500ms) must NOT trigger loss
+        assertFalse(debouncer.onCheck(false))
+        now += 1_200L
+        assertFalse(debouncer.onCheck(false))
+        assertTrue(debouncer.isPendingLoss())
+
+        // Network returns before 2500ms -> resets cleanly
+        now += 400L
+        assertFalse(debouncer.onCheck(true))
+        assertFalse(debouncer.isPendingLoss())
+
+        // Sustained offline >= 2500ms fires strictly ONCE
+        assertFalse(debouncer.onCheck(false))
+        now += 2_499L
+        assertFalse(debouncer.onCheck(false))
+        now += 1L
+        assertTrue(debouncer.onCheck(false))
+        now += 500L
+        assertFalse(debouncer.onCheck(false))
     }
 
     @Test

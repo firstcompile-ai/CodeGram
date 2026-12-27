@@ -189,7 +189,16 @@ fun PrismHaloVoiceComposer(
                         voiceState.committedText,
                         ""
                     )
-                    if (baseDraftAndCommitted.isEmpty() && voiceState.livePartialText.isEmpty()) {
+                    if (voiceState.isPreparingEngine) {
+                        Text(
+                            text = voiceState.setupStatusLabel.ifBlank {
+                                "Preparing voice engine \u00b7 ${voiceState.setupProgressPercent}%"
+                            },
+                            color = CyanCore,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    } else if (baseDraftAndCommitted.isEmpty() && voiceState.livePartialText.isEmpty()) {
                         Text(
                             text = "Listening\u2026",
                             color = c.textMuted,
