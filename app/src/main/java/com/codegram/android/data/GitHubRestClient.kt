@@ -133,13 +133,20 @@ object GitHubRestClient {
     }
 
     fun fetchAuthenticatedLogin(token: String): Result<String> = runCatching {
+        val clean = GitHubTokenResolver.sanitizeToken(token)
+        require(clean.isNotEmpty()) { "GitHub token missing (HTTP 401)" }
+        val fastClient = http.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
         val req = Request.Builder()
             .url("https://api.github.com/user")
-            .header("Authorization", "Bearer ${token.trim()}")
+            .header("Authorization", "Bearer $clean")
             .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "CodeGram-Android")
             .build()
-        http.newCall(req).execute().use { resp ->
+        fastClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("GitHub auth check failed (HTTP ${resp.code})")
             val json = JSONObject(body)
@@ -148,10 +155,13 @@ object GitHubRestClient {
     }
 
     fun fetchUserRepos(token: String): Result<List<GitHubRepo>> = runCatching {
+        val clean = GitHubTokenResolver.sanitizeToken(token)
+        require(clean.isNotEmpty()) { "GitHub session expired (HTTP 401)" }
         val req = Request.Builder()
             .url("https://api.github.com/user/repos?sort=updated&per_page=100")
-            .header("Authorization", "Bearer ${token.trim()}")
+            .header("Authorization", "Bearer $clean")
             .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "CodeGram-Android")
             .build()
         http.newCall(req).execute().use { resp ->
@@ -161,15 +171,16 @@ object GitHubRestClient {
         }
     }
 
-    /** Creates a real GitHub repository via REST API (POST /user/repos). */
+    /** Creates a real GitHub repository via REST API (POST /user/repos) with `auto_init = true`. */
     fun createRepo(
         token: String,
         name: String,
         description: String = "",
-        isPrivate: Boolean = true
+        isPrivate: Boolean = true,
+        autoInit: Boolean = true
     ): Result<GitHubRepo> = runCatching {
-        val cleanToken = token.trim()
-        require(cleanToken.isNotEmpty()) { "Authorize GitHub before creating a repository." }
+        val cleanToken = GitHubTokenResolver.sanitizeToken(token)
+        require(cleanToken.isNotEmpty()) { "GitHub session expired (HTTP 401)" }
         val cleanName = name.trim().replace(Regex("[^A-Za-z0-9._-]"), "-")
         require(cleanName.isNotEmpty()) { "Enter a valid repository name." }
 
@@ -177,7 +188,7 @@ object GitHubRestClient {
             .put("name", cleanName)
             .put("description", description.trim())
             .put("private", isPrivate)
-            .put("auto_init", false)
+            .put("auto_init", autoInit)
             .toString()
 
         val reqBody = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -185,13 +196,18 @@ object GitHubRestClient {
             .url("https://api.github.com/user/repos")
             .header("Authorization", "Bearer $cleanToken")
             .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "CodeGram-Android")
             .post(reqBody)
             .build()
         http.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                val msg = runCatching { JSONObject(body).optString("message") }.getOrDefault("")
+                val msg = when (resp.code) {
+                    401 -> "GitHub session expired (HTTP 401)"
+                    422 -> "Repository name already exists or is invalid (HTTP 422)."
+                    else -> runCatching { JSONObject(body).optString("message") }.getOrDefault("")
+                }
                 error(msg.ifBlank { "GitHub returned HTTP ${resp.code}" })
             }
             val o = JSONObject(body)

@@ -164,6 +164,8 @@ data class MainUiState(
     val cloningRepoFullName: String? = null,
     val deviceAuthChallenge: DeviceAuthChallenge? = null,
     val deviceAuthBusy: Boolean = false,
+    val githubNeedsReconnect: Boolean = false,
+    val createRepoStep: com.codegram.android.data.CreateRepoStep = com.codegram.android.data.CreateRepoStep.IDLE,
     val githubError: String? = null,
     val gitStatusEntries: List<GitStatusEntry> = emptyList(),
     val ciWorkflowRuns: List<WorkflowRun> = emptyList(),
@@ -2720,34 +2722,117 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /** Creates a real GitHub repo (POST /user/repos) gated strictly behind GitHub auth, then clones it. */
+    /**
+     * Runs a GitHub REST API call with automatic `HTTP 401` recovery via PRoot CLI credentials
+     * (`gh/hosts.yml` -> `.git-credentials`), validating against `GET /user` and retrying once.
+     */
+    private fun <T> executeGitHubWithRecovery(call: (String) -> Result<T>): Result<T> {
+        val stored = settings.githubToken
+        val candidates = if (launcher.isRootfsReady()) {
+            com.codegram.android.data.GitHubTokenResolver.readCandidateTokensFromPRoot(launcher.rootfsDir)
+        } else emptyList()
+        return com.codegram.android.data.GitHubTokenResolver.executeWith401Retry(
+            storedToken = stored,
+            cliCandidates = candidates,
+            validator = { cand -> GitHubRestClient.fetchAuthenticatedLogin(cand).getOrNull() },
+            onRecoveredToken = { recovered, login ->
+                settings.githubToken = recovered
+                if (launcher.isRootfsReady()) {
+                    GitHubDeviceAuthManager.syncCredentialsToPRoot(launcher.rootfsDir, recovered, null)
+                }
+                _uiState.update {
+                    it.copy(
+                        isGitHubAuthorized = true,
+                        githubNeedsReconnect = false,
+                        githubError = null,
+                        profileDisplayName = it.profileDisplayName ?: login.takeIf { n -> n.isNotBlank() }
+                    )
+                }
+            },
+            onNeedsReconnect = {
+                _uiState.update {
+                    it.copy(
+                        githubNeedsReconnect = true,
+                        githubError = "GitHub session expired"
+                    )
+                }
+            },
+            call = call
+        )
+    }
+
+    /** Creates a real GitHub repo (`auto_init = true`, Private default) with fast 3-step progress + auto-select. */
     fun createGitHubRepoProject(rawName: String, description: String, isPrivate: Boolean) {
-        val token = settings.githubToken
-        if (token.isBlank()) {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) return
+        if (_uiState.value.createRepoStep != com.codegram.android.data.CreateRepoStep.IDLE) return
+
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
                 it.copy(
-                    isGitHubAuthorized = false,
-                    githubError = "Authorize GitHub before creating a repository.",
-                    statusToast = "Sign in to GitHub first"
+                    cloningRepoFullName = cleanName,
+                    createRepoStep = com.codegram.android.data.CreateRepoStep.CREATING,
+                    githubError = null
                 )
             }
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(cloningRepoFullName = rawName, githubError = null) }
-            GitHubRestClient.createRepo(token, rawName, description, isPrivate)
-                .onSuccess { repo ->
-                    cloneGitHubRepo(repo)
+            val createRes = executeGitHubWithRecovery { tok ->
+                GitHubRestClient.createRepo(tok, cleanName, description, isPrivate = isPrivate, autoInit = true)
+            }
+            createRes.onSuccess { repo ->
+                _uiState.update {
+                    it.copy(createRepoStep = com.codegram.android.data.CreateRepoStep.SYNCING)
                 }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            cloningRepoFullName = null,
-                            githubError = err.message ?: "Failed to create GitHub repo",
-                            statusToast = err.message ?: "Repo creation failed"
-                        )
+                val chatId = _uiState.value.activeConversationId ?: "default"
+                val guestWorkspace = com.codegram.android.runtime.ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath(
+                    homeDir = "/root",
+                    chatId = chatId,
+                    repoSlug = repo.fullName
+                )
+                val tok = settings.githubToken
+                val authUrl = if (tok.isNotBlank() && repo.cloneUrl.startsWith("https://")) {
+                    repo.cloneUrl.replace("https://", "https://x-access-token:${tok}@")
+                } else repo.cloneUrl
+                val initCmd = com.codegram.android.data.CreateGitHubRepoFlow.buildFastLocalInitCommand(
+                    workspaceDir = guestWorkspace,
+                    cloneUrl = repo.cloneUrl,
+                    defaultBranch = repo.defaultBranch,
+                    authCloneUrl = authUrl
+                )
+                if (launcher.isRootfsReady()) {
+                    runCatching {
+                        launcher.runGuestCommand(initCmd, guestCwd = "/root", inactivityTimeoutMs = 8_000L)
                     }
                 }
+                _uiState.update { st ->
+                    st.copy(
+                        createRepoStep = com.codegram.android.data.CreateRepoStep.READY,
+                        githubRepos = com.codegram.android.data.CreateGitHubRepoFlow.prependRepo(st.githubRepos, repo)
+                    )
+                }
+                delay(300L)
+                app.setActiveWorkspacePath(guestWorkspace, repoSlug = repo.fullName, branch = repo.defaultBranch)
+                _uiState.update { st ->
+                    st.copy(
+                        workspacePath = guestWorkspace,
+                        githubRepoSlug = repo.fullName,
+                        activeBranch = repo.defaultBranch,
+                        cloningRepoFullName = null,
+                        createRepoStep = com.codegram.android.data.CreateRepoStep.IDLE,
+                        showProjectSheet = false,
+                        githubError = null,
+                        statusToast = "Ready: ${repo.fullName}"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        cloningRepoFullName = null,
+                        createRepoStep = com.codegram.android.data.CreateRepoStep.IDLE,
+                        githubError = err.message ?: "Failed to create GitHub repo",
+                        statusToast = err.message ?: "Repo creation failed"
+                    )
+                }
+            }
         }
     }
 
@@ -2860,6 +2945,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 githubRepos = emptyList(),
                 deviceAuthChallenge = null,
                 deviceAuthBusy = false,
+                githubNeedsReconnect = false,
                 githubError = null,
                 statusToast = "Disconnected from GitHub"
             )
@@ -3021,20 +3107,29 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun loadGitHubRepos() {
-        val token = settings.githubToken
-        if (token.isBlank()) {
-            _uiState.update { it.copy(isGitHubAuthorized = false, githubError = "Authorize GitHub first.") }
-            return
-        }
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isLoadingRepos = true, githubError = null) }
-            GitHubRestClient.fetchUserRepos(token)
+            executeGitHubWithRecovery { tok -> GitHubRestClient.fetchUserRepos(tok) }
                 .onSuccess { repos ->
-                    _uiState.update { it.copy(isLoadingRepos = false, githubRepos = repos) }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingRepos = false,
+                            isGitHubAuthorized = true,
+                            githubNeedsReconnect = false,
+                            githubError = null,
+                            githubRepos = repos
+                        )
+                    }
                 }
                 .onFailure { err ->
+                    val expired = com.codegram.android.data.GitHubTokenResolver.isHttp401(err) ||
+                        err.message.orEmpty().contains("session expired", ignoreCase = true)
                     _uiState.update {
-                        it.copy(isLoadingRepos = false, githubError = err.message ?: "Failed to load repositories")
+                        it.copy(
+                            isLoadingRepos = false,
+                            githubNeedsReconnect = expired || it.githubNeedsReconnect,
+                            githubError = if (expired) "GitHub session expired" else (err.message ?: "Failed to load repositories")
+                        )
                     }
                 }
         }

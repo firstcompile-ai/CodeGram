@@ -994,6 +994,8 @@ class MainActivity : FragmentActivity() {
                                 githubOAuthClientId = state.githubOAuthClientId,
                                 deviceAuthChallenge = state.deviceAuthChallenge,
                                 deviceAuthBusy = state.deviceAuthBusy,
+                                githubNeedsReconnect = state.githubNeedsReconnect,
+                                createRepoStep = state.createRepoStep,
                                 githubError = state.githubError,
                                 onRequestAllFilesAccess = { requestAllFilesAccess() },
                                 onSelectProject = { viewModel.selectProject(it) },

@@ -92,10 +92,17 @@ class SettingsStore(context: Context) {
     var githubToken: String
         get() {
             val enc = prefs.getString(KEY_GITHUB_TOKEN_ENC, "") ?: ""
-            return TokenCipher.decrypt(enc)
+            if (enc.isEmpty()) return ""
+            val decrypted = runCatching { TokenCipher.decrypt(enc) }.getOrNull().orEmpty()
+            val clean = GitHubTokenResolver.sanitizeToken(decrypted)
+            if (clean.isEmpty()) {
+                // Heal corrupt or unreadable keystore entry so UI never gets trapped in fake signed-in state
+                prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).apply()
+            }
+            return clean
         }
         set(value) {
-            val clean = value.trim()
+            val clean = GitHubTokenResolver.sanitizeToken(value)
             if (clean.isEmpty()) {
                 prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).apply()
             } else {

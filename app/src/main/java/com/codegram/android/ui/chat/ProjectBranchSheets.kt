@@ -288,6 +288,8 @@ fun ProjectBottomSheet(
     githubOAuthClientId: String,
     deviceAuthChallenge: DeviceAuthChallenge?,
     deviceAuthBusy: Boolean,
+    githubNeedsReconnect: Boolean = false,
+    createRepoStep: com.codegram.android.data.CreateRepoStep = com.codegram.android.data.CreateRepoStep.IDLE,
     githubError: String?,
     onRequestAllFilesAccess: () -> Unit,
     onSelectProject: (LocalProjectInfo) -> Unit,
@@ -561,7 +563,7 @@ fun ProjectBottomSheet(
                 ProjectSheetPage.NEW_GITHUB_REPO -> {
                     SheetBackHeader(title = "New GitHub Repo", onBack = { page = ProjectSheetPage.MAIN }, onClose = onDismiss)
                     Text(
-                        text = "Creates a real repository on GitHub (POST /user/repos) and clones it locally.",
+                        text = "Creates a real repository on GitHub (with README on main) and selects it immediately.",
                         color = c.textMuted,
                         fontSize = 12.5.sp
                     )
@@ -595,9 +597,14 @@ fun ProjectBottomSheet(
                             }
                         }
                     }
+                    if (!githubError.isNullOrBlank()) {
+                        Text(githubError, color = c.danger, fontSize = 12.5.sp)
+                    }
+                    val isBusy = createRepoStep != com.codegram.android.data.CreateRepoStep.IDLE
+                    val btnLabel = if (isBusy) createRepoStep.label else "Create & Open Repo"
                     SapphirePillButton(
-                        text = if (cloningRepoFullName != null) "Creating & Cloning..." else "Create & Open Repo",
-                        enabled = newRepoName.isNotBlank() && cloningRepoFullName == null,
+                        text = btnLabel,
+                        enabled = newRepoName.isNotBlank() && !isBusy,
                         onClick = {
                             onCreateGitHubRepoProject(newRepoName.trim(), newRepoDesc.trim(), newRepoPrivate)
                         },
@@ -769,7 +776,40 @@ fun ProjectBottomSheet(
                     }
                     SheetSearchBar(query = search, placeholder = "Search repositories", onQueryChange = { search = it })
 
-                    if (!githubError.isNullOrBlank()) {
+                    if (githubNeedsReconnect) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (c.isDark) Color(0xFF10172A) else c.card,
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "GitHub session expired",
+                                    color = c.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Reconnect your GitHub account with Device OAuth to reload repositories immediately.",
+                                    color = c.textMuted,
+                                    fontSize = 12.sp
+                                )
+                                SapphirePillButton(
+                                    text = "Reconnect GitHub",
+                                    enabled = !deviceAuthBusy,
+                                    onClick = {
+                                        onStartDeviceOAuth(githubOAuthClientId)
+                                        page = ProjectSheetPage.GITHUB_AUTH
+                                    },
+                                    height = 44.dp
+                                )
+                            }
+                        }
+                    } else if (!githubError.isNullOrBlank()) {
                         Text(githubError, color = c.danger, fontSize = 12.5.sp)
                     }
 

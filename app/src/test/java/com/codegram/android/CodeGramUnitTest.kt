@@ -4959,6 +4959,82 @@ class CodeGramUnitTest {
         assertTrue(stripSrc.contains("shrinkHorizontally("))
     }
 
+    @Test
+    fun githubTokenResolver_sanitizesRecoversOn401AndSignalsReconnect() {
+        val r = com.codegram.android.data.GitHubTokenResolver
+
+        // Sanitization strips whitespace, CR/LF, and accidental Bearer/token prefixes
+        assertEquals("gho_abc123", r.sanitizeToken("  Bearer token gho_abc123\r\n"))
+        assertEquals("ghp_xyz", r.sanitizeToken("token ghp_xyz"))
+
+        // PRoot credential extractors
+        assertEquals(
+            "gho_from_git_creds",
+            r.extractTokenFromGitCredentials("https://x-access-token:gho_from_git_creds@github.com\n")
+        )
+        assertEquals(
+            "gho_from_gh_cli",
+            r.extractTokenFromGhHostsYml("github.com:\n    oauth_token: gho_from_gh_cli\n    user: dev\n")
+        )
+
+        // HTTP 401 auto-recovers silently from CLI credentials and retries successfully
+        var recoveredToken = ""
+        val retryOk = r.executeWith401Retry(
+            storedToken = "Bearer stale_tok\n",
+            cliCandidates = listOf("gho_valid_cli"),
+            validator = { tok -> if (tok == "gho_valid_cli") "octocat" else null },
+            onRecoveredToken = { tok, _ -> recoveredToken = tok },
+            onNeedsReconnect = { fail("Should not need reconnect when CLI token is valid") },
+            call = { tok ->
+                if (tok == "stale_tok") Result.failure(IllegalStateException("Failed to list repos (HTTP 401)"))
+                else Result.success(listOf("firstcompile-ai/CodeGram"))
+            }
+        )
+        assertTrue(retryOk.isSuccess)
+        assertEquals("gho_valid_cli", recoveredToken)
+        assertEquals(listOf("firstcompile-ai/CodeGram"), retryOk.getOrThrow())
+
+        // Clean NeedsReconnect when all tokens fail
+        var reconnectTriggered = false
+        val failedAll = r.executeWith401Retry<List<String>>(
+            storedToken = "bad_1",
+            cliCandidates = listOf("bad_2"),
+            validator = { null },
+            onRecoveredToken = { _, _ -> fail("Should not recover invalid token") },
+            onNeedsReconnect = { reconnectTriggered = true },
+            call = { Result.failure(IllegalStateException("Failed to list repos (HTTP 401)")) }
+        )
+        assertTrue(failedAll.isFailure)
+        assertTrue(reconnectTriggered)
+    }
+
+    @Test
+    fun createGitHubRepoFlow_fast3StepBoundedTimeoutAndPrepend() {
+        val flow = com.codegram.android.data.CreateGitHubRepoFlow
+        assertEquals("Creating on GitHub...", com.codegram.android.data.CreateRepoStep.CREATING.label)
+        assertEquals("Syncing workspace...", com.codegram.android.data.CreateRepoStep.SYNCING.label)
+        assertEquals("Ready", com.codegram.android.data.CreateRepoStep.READY.label)
+        assertEquals(4, flow.FETCH_TIMEOUT_SEC)
+
+        val cmd = flow.buildFastLocalInitCommand("/root/workspaces/c1/demo", "https://github.com/u/demo.git", "main")
+        assertTrue(cmd.contains("git -C \"/root/workspaces/c1/demo\" init -b \"main\""))
+        assertTrue(cmd.contains("timeout 4"))
+        assertTrue(cmd.contains("--depth 1"))
+
+        val oldRepo = com.codegram.android.data.GitHubRepo(1L, "old", "u/old", "main", true, "https://github.com/u/old.git", "")
+        val newRepo = com.codegram.android.data.GitHubRepo(2L, "demo", "u/demo", "main", true, "https://github.com/u/demo.git", "")
+        val prepended = flow.prependRepo(listOf(oldRepo, newRepo), newRepo)
+        assertEquals(listOf("u/demo", "u/old"), prepended.map { it.fullName })
+
+        // Verify auto_init = true and Reconnect GitHub card wired
+        val restSrc = resolveSource("com/codegram/android/data/GitHubRestClient.kt").readText()
+        assertTrue(restSrc.contains("auto_init"))
+        assertTrue(restSrc.contains("X-GitHub-Api-Version"))
+        val sheetSrc = resolveSource("com/codegram/android/ui/chat/ProjectBranchSheets.kt").readText()
+        assertTrue(sheetSrc.contains("Reconnect GitHub"))
+        assertTrue(sheetSrc.contains("GitHub session expired"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp
