@@ -104,6 +104,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 shadow_git_ref TEXT NOT NULL DEFAULT '',
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 pasted_blocks_json TEXT NOT NULL DEFAULT '[]',
+                build_milestones_json TEXT NOT NULL DEFAULT '[]',
                 thoughts_text TEXT NOT NULL DEFAULT '',
                 thought_heading TEXT NOT NULL DEFAULT '',
                 thinking_duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -524,6 +525,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     private fun ensureComposerDraftsTable(db: SQLiteDatabase) {
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN pasted_blocks_json TEXT NOT NULL DEFAULT '[]'")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN build_milestones_json TEXT NOT NULL DEFAULT '[]'")
         }
         runCatching {
             db.execSQL(
@@ -965,7 +969,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessagesPage(conversationId: String, limit: Int = 60, offset: Int = 0): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, thoughts_text, thought_heading, thinking_duration_ms, pasted_blocks_json " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, thoughts_text, thought_heading, thinking_duration_ms, pasted_blocks_json, build_milestones_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             arrayOf(conversationId, limit.toString(), offset.toString())
         ).use { c ->
@@ -983,7 +987,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     thoughtsText = c.getString(9) ?: "",
                     currentThoughtHeading = c.getString(10) ?: "",
                     thinkingDurationMs = c.getLong(11),
-                    pastedBlocks = PastedBlocksJson.decode(c.getString(12))
+                    pastedBlocks = PastedBlocksJson.decode(c.getString(12)),
+                    buildMilestones = BuildMilestoneJson.decode(c.getString(13))
                 )
             }
         }
@@ -1100,6 +1105,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("shadow_git_ref", msg.shadowGitRef)
             put("attachments_json", encodeAttachments(msg.attachments))
             put("pasted_blocks_json", PastedBlocksJson.encode(msg.pastedBlocks))
+            put("build_milestones_json", BuildMilestoneJson.encode(msg.buildMilestones))
             put("thoughts_text", msg.thoughtsText)
             put("thought_heading", msg.currentThoughtHeading)
             put("thinking_duration_ms", msg.thinkingDurationMs)
@@ -1115,7 +1121,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessages(conversationId: String): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, pasted_blocks_json " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, pasted_blocks_json, build_milestones_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
             arrayOf(conversationId)
         ).use { c ->
@@ -1130,7 +1136,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     shadowGitRef = c.getString(6),
                     createdAt = c.getLong(7),
                     attachments = decodeAttachments(c.getString(8)),
-                    pastedBlocks = PastedBlocksJson.decode(c.getString(9))
+                    pastedBlocks = PastedBlocksJson.decode(c.getString(9)),
+                    buildMilestones = BuildMilestoneJson.decode(c.getString(10))
                 )
             }
         }

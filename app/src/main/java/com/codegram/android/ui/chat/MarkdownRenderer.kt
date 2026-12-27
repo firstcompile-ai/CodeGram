@@ -147,6 +147,87 @@ object LiveThoughtTwoLineFormatter {
     }
 }
 
+/**
+ * Single live updating plain-text Engineering Milestone Progress Block (zero chat spam).
+ * - While running: crossfades the latest plain-text engineering update in-place.
+ * - On CI pass / turn complete: auto-collapses to `Build updates · N steps >` (expandable timeline).
+ */
+@Composable
+fun BuildMilestonesBlock(
+    milestones: List<com.codegram.android.data.BuildMilestone>,
+    isActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (milestones.isEmpty()) return
+    val c = CodeGramThemeTokens.colors
+    var expanded by remember(isActive) { mutableStateOf(false) }
+
+    if (isActive) {
+        val latest = milestones.last()
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (c.isDark) Color(0xFF0E1422) else Color(0xFFF3F6FC),
+            border = BorderStroke(1.dp, c.border.copy(alpha = 0.75f)),
+            modifier = modifier.fillMaxWidth()
+        ) {
+            AnimatedContent(
+                targetState = latest.text,
+                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
+                label = "buildMilestoneCrossfade"
+            ) { text ->
+                Text(
+                    text = text,
+                    color = if (c.isDark) Color(0xFFB8C4DC) else Color(0xFF334155),
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                )
+            }
+        }
+    } else {
+        Column(modifier = modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 4.dp, horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = com.codegram.android.data.BuildMilestoneTracker.collapsedHeaderLabel(milestones.size),
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                CodeGramSvgIcon(
+                    resId = if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+                    contentDescription = "Toggle build updates",
+                    size = 13.dp,
+                    tint = c.textMuted
+                )
+            }
+            androidx.compose.animation.AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, start = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    milestones.forEach { m ->
+                        Text(
+                            text = m.text,
+                            color = c.textMuted.copy(alpha = 0.92f),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 sealed interface StreamingIndicatorState {
     data object Idle : StreamingIndicatorState
 

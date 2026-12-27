@@ -1335,6 +1335,7 @@ class CodeGramApp : Application() {
                                 autoDownloadApk = false,
                                 onStatus = { status ->
                                     activeHandle.ciStatusText.value = status
+                                    sessionManager.appendBuildMilestone(activeHandle, status)
                                     CodeGramWorkspaceService.startOrUpdate(
                                         context = this@CodeGramApp,
                                         title = convTitle,

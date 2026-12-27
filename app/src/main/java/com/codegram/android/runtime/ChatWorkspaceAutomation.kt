@@ -122,6 +122,7 @@ object ChatWorkspaceAutomation {
             appendLine("- Cloud CI Rule: ALWAYS build Android apps on GitHub Actions cloud servers (ZERO heavy local Gradle builds on the phone). Read all user requirements carefully before coding, create/update `.github/workflows/*.yml` so builds run on push and upload APK artifacts, then commit & push your changes.")
             appendLine("- $buildMode")
             appendLine("- After you push, CodeGram automatically polls GitHub Actions, feeds any failed job logs back into this chat to auto-fix until GREEN, and renders an in-chat APK Artifact Card (`Download` -> `Install` -> `Open App` / `Update`).")
+            appendLine("- Engineering Milestones: emit crisp, plain-text checkpoint updates whenever tests/builds run, a fix is applied, a commit SHA is pushed, or GitHub Actions CI is running (real values only, zero fabricated stats).")
             appendLine()
             appendLine(buildAndroidProductionStandardsBlock())
         }.trim()

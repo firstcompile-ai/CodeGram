@@ -888,6 +888,8 @@ class MainActivity : FragmentActivity() {
                                             activeBranch = state.activeBranch,
                                             changedFilesCount = state.changedFilesCount,
                                             hasGitHubRepo = state.githubRepoSlug.isNotBlank(),
+                                            sessionMode = state.sessionMode,
+                                            activeRepoFullName = state.githubRepoSlug,
                                             liveBuildSnapshot = state.liveBuildSnapshot,
                                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                                             onOpenPreview = { viewModel.navigateTo(AppScreen.PREVIEW) },

@@ -4882,6 +4882,83 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("fadeOut(tween(180)) + shrinkVertically(tween(180))"))
     }
 
+    @Test
+    fun buildStatusChipStateMachine_visibilityRepoScopingFixingAndAutoHideOnPass() {
+        val sm = com.codegram.android.data.BuildStatusChipStateMachine
+        val taskMode = com.codegram.android.data.SessionMode.TASK
+        val chatMode = com.codegram.android.data.SessionMode.CHAT
+        val startIso = "2026-12-27T07:00:00Z"
+        val nowMs = java.time.Instant.parse("2026-12-27T07:01:14Z").toEpochMilli()
+
+        val runningSnap = com.codegram.android.data.LiveBuildSnapshot(
+            repoSlug = "firstcompile-ai/CodeGram",
+            runId = 123L,
+            status = "in_progress",
+            createdAt = startIso,
+            jobs = listOf(
+                com.codegram.android.data.LiveBuildJob(
+                    id = 1L, name = "build", status = "in_progress", conclusion = "",
+                    steps = listOf(
+                        com.codegram.android.data.LiveBuildStep(1, "Set up Gradle", com.codegram.android.data.LiveStepStatus.SUCCESS, "completed", "success"),
+                        com.codegram.android.data.LiveBuildStep(2, "Building APK", com.codegram.android.data.LiveStepStatus.IN_PROGRESS, "in_progress", "")
+                    )
+                )
+            )
+        )
+
+        // Hidden in Chat mode, idle empty repo, and unrelated repo
+        assertEquals(com.codegram.android.data.BuildStatusChipState.Hidden, sm.resolve(chatMode, "firstcompile-ai/CodeGram", runningSnap, nowMs))
+        assertEquals(com.codegram.android.data.BuildStatusChipState.Hidden, sm.resolve(taskMode, "", runningSnap, nowMs))
+        assertEquals(com.codegram.android.data.BuildStatusChipState.Hidden, sm.resolve(taskMode, "other/repo", runningSnap, nowMs))
+
+        // Running strictly for matching active repo with live step + elapsed timer
+        val runningState = sm.resolve(taskMode, "firstcompile-ai/codegram", runningSnap, nowMs) as com.codegram.android.data.BuildStatusChipState.Running
+        assertEquals("Building APK", runningState.stepLabel)
+        assertEquals("1m 14s", runningState.elapsedText)
+
+        // Failure transitions cleanly to Fixing Build...
+        val failedSnap = runningSnap.copy(status = "completed", conclusion = "failure")
+        val fixingState = sm.resolve(taskMode, "firstcompile-ai/CodeGram", failedSnap, nowMs) as com.codegram.android.data.BuildStatusChipState.FailedAutoFixing
+        assertEquals("Fixing Build...", fixingState.label)
+
+        // Success immediately hides the chip
+        val passedSnap = runningSnap.copy(status = "completed", conclusion = "success")
+        assertEquals(com.codegram.android.data.BuildStatusChipState.Hidden, sm.resolve(taskMode, "firstcompile-ai/CodeGram", passedSnap, nowMs))
+    }
+
+    @Test
+    fun buildMilestoneTracker_singleBlockUpdatesPersistenceAndAutoCollapse() {
+        val tracker = com.codegram.android.data.BuildMilestoneTracker
+        var list = emptyList<com.codegram.android.data.BuildMilestone>()
+        list = tracker.appendUnique(list, "93/94 unit tests and `assembleDebug` passed on [29a6142](file:///x).", nowMs = 1L)
+        // Identical duplicate suppressed
+        list = tracker.appendUnique(list, "93/94 unit tests and `assembleDebug` passed on [29a6142](file:///x).", nowMs = 2L)
+        list = tracker.appendUnique(list, "Pushed e3a0c63 and waiting for GitHub Actions Debug CI to complete.", nowMs = 3L)
+
+        assertEquals(2, list.size)
+        assertFalse(list.first().text.contains("file://"))
+        assertFalse(list.first().text.contains("`"))
+        assertEquals("Build updates \u00b7 2 steps", tracker.collapsedHeaderLabel(list.size))
+
+        // JSON persistence round-trip
+        val encoded = com.codegram.android.data.BuildMilestoneJson.encode(list)
+        val decoded = com.codegram.android.data.BuildMilestoneJson.decode(encoded)
+        assertEquals(2, decoded.size)
+        assertEquals(list.last().text, decoded.last().text)
+
+        // Auto-collapse on CI pass / turn completion
+        assertFalse(tracker.shouldAutoCollapse(isStreaming = true, isBackgroundBuildActive = false))
+        assertFalse(tracker.shouldAutoCollapse(isStreaming = false, isBackgroundBuildActive = true))
+        assertTrue(tracker.shouldAutoCollapse(isStreaming = false, isBackgroundBuildActive = false))
+
+        // DB & UI source contracts
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("build_milestones_json TEXT NOT NULL DEFAULT '[]'"))
+        val stripSrc = resolveSource("com/codegram/android/ui/workspace/ContextualWorkspaceStrip.kt").readText()
+        assertTrue(stripSrc.contains("BuildStatusChipStateMachine.resolve("))
+        assertTrue(stripSrc.contains("shrinkHorizontally("))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

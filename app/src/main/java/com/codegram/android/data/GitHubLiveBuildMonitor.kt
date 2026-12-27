@@ -96,13 +96,100 @@ data class LiveBuildSnapshot(
 
     val chipLabel: String
         get() = when (phase) {
-            LiveBuildPhase.FIXING -> "Fixing Build"
+            LiveBuildPhase.FIXING -> "Fixing Build..."
             LiveBuildPhase.QUEUED, LiveBuildPhase.IN_PROGRESS ->
-                if (totalSteps > 0) "Building · $completedSteps/$totalSteps" else "Building"
+                if (totalSteps > 0) "Building \u00b7 $completedSteps/$totalSteps" else "Building"
             LiveBuildPhase.PASSED -> "Build Passed"
             LiveBuildPhase.FAILED -> "Build Failed"
             LiveBuildPhase.IDLE -> "Build Status"
         }
+}
+
+sealed interface BuildStatusChipState {
+    data object Hidden : BuildStatusChipState
+    data class Running(
+        val stepLabel: String,
+        val elapsedText: String,
+        val startedAtMs: Long,
+        val isQueued: Boolean
+    ) : BuildStatusChipState
+    data class FailedAutoFixing(
+        val label: String = "Fixing Build...",
+        val elapsedText: String,
+        val startedAtMs: Long
+    ) : BuildStatusChipState
+}
+
+/**
+ * Pure JVM-testable visibility & label state machine for the Smart Context-Aware `Build Status` chip.
+ * - Hidden on idle Task Home, in Chat mode, for non-matching repos, or once the build PASSES.
+ * - Shown strictly while the active working repo has a queued/running build or failure being auto-fixed.
+ */
+object BuildStatusChipStateMachine {
+    fun formatElapsed(seconds: Long): String {
+        val s = seconds.coerceAtLeast(0L)
+        return if (s < 60L) "${s}s" else "${s / 60L}m ${s % 60L}s"
+    }
+
+    fun parseRunStartMs(snapshot: LiveBuildSnapshot, fallbackMs: Long): Long {
+        if (snapshot.createdAt.isNotBlank()) {
+            runCatching { return Instant.parse(snapshot.createdAt).toEpochMilli() }
+        }
+        return if (snapshot.lastUpdatedMs > 0L) snapshot.lastUpdatedMs else fallbackMs
+    }
+
+    fun resolveActiveStepLabel(snapshot: LiveBuildSnapshot): String {
+        val active = snapshot.allSteps.firstOrNull { it.status == LiveStepStatus.IN_PROGRESS }?.name
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        val base = when {
+            active != null -> active
+            snapshot.phase == LiveBuildPhase.QUEUED -> "Queued"
+            else -> "Building"
+        }
+        return if (base.length > 22) base.take(21).trimEnd() + "\u2026" else base
+    }
+
+    fun resolve(
+        sessionMode: SessionMode,
+        activeRepoFullName: String,
+        snapshot: LiveBuildSnapshot,
+        nowMs: Long = System.currentTimeMillis()
+    ): BuildStatusChipState {
+        if (sessionMode != SessionMode.TASK) return BuildStatusChipState.Hidden
+        val cleanRepo = activeRepoFullName.trim()
+        if (cleanRepo.isEmpty()) return BuildStatusChipState.Hidden
+        if (snapshot.repoSlug.isBlank() || !snapshot.repoSlug.trim().equals(cleanRepo, ignoreCase = true)) {
+            return BuildStatusChipState.Hidden
+        }
+        if (snapshot.runId <= 0L) return BuildStatusChipState.Hidden
+
+        val startedMs = parseRunStartMs(snapshot, nowMs)
+        val elapsedText = formatElapsed(((nowMs - startedMs) / 1000L).coerceAtLeast(0L))
+        val conclusionLower = snapshot.conclusion.lowercase(Locale.US)
+
+        return when {
+            snapshot.phase == LiveBuildPhase.PASSED -> BuildStatusChipState.Hidden
+            snapshot.phase == LiveBuildPhase.FIXING ||
+                snapshot.phase == LiveBuildPhase.FAILED ||
+                conclusionLower in setOf("failure", "timed_out", "cancelled", "startup_failure", "action_required") -> {
+                BuildStatusChipState.FailedAutoFixing(
+                    label = "Fixing Build...",
+                    elapsedText = elapsedText,
+                    startedAtMs = startedMs
+                )
+            }
+            snapshot.phase == LiveBuildPhase.QUEUED || snapshot.phase == LiveBuildPhase.IN_PROGRESS -> {
+                BuildStatusChipState.Running(
+                    stepLabel = resolveActiveStepLabel(snapshot),
+                    elapsedText = elapsedText,
+                    startedAtMs = startedMs,
+                    isQueued = snapshot.phase == LiveBuildPhase.QUEUED
+                )
+            }
+            else -> BuildStatusChipState.Hidden
+        }
+    }
 }
 
 interface LiveBuildApiClient {

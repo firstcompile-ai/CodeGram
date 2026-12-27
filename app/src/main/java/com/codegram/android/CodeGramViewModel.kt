@@ -2206,9 +2206,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.value.isGenerating && _uiState.value.liveBuildSnapshot.isAutoFixing
             },
             shouldContinue = { latest ->
+                val passed = latest?.phase == com.codegram.android.data.LiveBuildPhase.PASSED
                 _uiState.value.showBuildStatusSheet ||
-                    latest?.isActiveRun == true ||
-                    _uiState.value.liveBuildSnapshot.isAutoFixing
+                    (!passed && (latest?.isActiveRun == true || _uiState.value.liveBuildSnapshot.isAutoFixing))
             },
             pollIntervalMs = com.codegram.android.data.GitHubLiveBuildMonitor.POLL_INTERVAL_MS,
             onUpdate = { snap ->
@@ -2216,9 +2216,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     val autoFixDone = st.liveBuildSnapshot.isAutoFixing &&
                         snap.runId != st.liveBuildSnapshot.runId &&
                         snap.runId > 0L
-                    st.copy(
-                        liveBuildSnapshot = if (autoFixDone) snap.copy(isAutoFixing = false) else snap
-                    )
+                    val matchesActiveRepo = snap.repoSlug.isBlank() ||
+                        snap.repoSlug.equals(st.githubRepoSlug, ignoreCase = true)
+                    if (!matchesActiveRepo) {
+                        st
+                    } else {
+                        st.copy(
+                            liveBuildSnapshot = if (autoFixDone) snap.copy(isAutoFixing = false) else snap
+                        )
+                    }
                 }
             }
         ).also { job ->

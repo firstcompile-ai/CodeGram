@@ -2418,6 +2418,13 @@ private fun AssistantTurnBlock(
             }
         }
 
+        if (message.buildMilestones.isNotEmpty()) {
+            BuildMilestonesBlock(
+                milestones = message.buildMilestones,
+                isActive = isStreaming || isBackgroundBuildActive
+            )
+        }
+
         if (cleanDisplayContent.isNotBlank()) {
             RichMarkdownView(
                 text = cleanDisplayContent,

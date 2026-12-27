@@ -2,6 +2,7 @@ package com.codegram.android.pty
 
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.ApprovalRequest
+import com.codegram.android.data.BuildMilestoneTracker
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
@@ -393,6 +394,17 @@ class SessionExecutionManager(
         _runningChatIds.value = keys
         val title = latestTitle.ifBlank { activeSessions.values.firstOrNull()?.title.orEmpty() }
         callbacks.onActiveCountChanged(keys.size, title)
+    }
+
+    fun appendBuildMilestone(handle: ActiveSessionHandle, rawText: String) {
+        val prevCount = handle.messages.value.firstOrNull { it.id == handle.currentAssistantMsgId }?.buildMilestones?.size ?: 0
+        updateAssistant(handle) { msg ->
+            msg.copy(buildMilestones = BuildMilestoneTracker.appendUnique(msg.buildMilestones, rawText))
+        }
+        val nextCount = handle.messages.value.firstOrNull { it.id == handle.currentAssistantMsgId }?.buildMilestones?.size ?: 0
+        if (nextCount > prevCount) {
+            scheduleDebouncedPersist(handle)
+        }
     }
 
     private fun updateAssistant(handle: ActiveSessionHandle, transform: (ChatMessage) -> ChatMessage) {
