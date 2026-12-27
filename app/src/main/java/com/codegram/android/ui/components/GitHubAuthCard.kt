@@ -199,8 +199,8 @@ fun GitHubAuthCard(
                         )
                     }
 
-                    // Middle: real display name (zero duplication) + Octocat SVG + Connected status
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    // Middle: real display name (zero duplication) + Octocat SVG / @username + Connected status on its own line
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = display.title,
                             color = c.textPrimary,
@@ -220,18 +220,21 @@ fun GitHubAuthCard(
                                 tint = c.textMuted
                             )
                             Text(
-                                text = buildAnnotatedString {
-                                    append("${display.subtitlePrefix} \u00b7 ")
-                                    pushStyle(SpanStyle(color = connectedTextEmerald, fontWeight = FontWeight.Medium))
-                                    append(display.statusWord)
-                                    pop()
-                                },
+                                text = display.subtitlePrefix,
                                 color = c.textMuted,
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Text(
+                            text = display.statusWord,
+                            color = connectedTextEmerald,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
 
                     // Right: clean quiet ghost Disconnect action button
