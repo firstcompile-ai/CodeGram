@@ -332,7 +332,12 @@ class CodeGramApp : Application() {
                         body = "$title — $summary",
                         isError = isError
                     )
-                    refreshDetectedApks(prootLauncher.rootfsDir.absolutePath)
+                    val taskGuestWorkspace = sessionManager.getHandle(chatId)?.workspacePath
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: _activeWorkspacePath.value.trim().takeIf { it.isNotBlank() }
+                        ?: "/root/workspace"
+                    refreshDetectedApks(taskGuestWorkspace)
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {

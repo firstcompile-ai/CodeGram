@@ -123,5 +123,9 @@ class ExistingRepoLockFollowUpTest {
         val discoverBlock = appSrc.substring(discoverStart, discoverStart + 1400)
         assertFalse("discoverRemoteSlugAndEmit must never fall back to global settings.githubRepoSlug", discoverBlock.contains("settings.githubRepoSlug"))
         assertTrue(discoverBlock.contains("git remote get-url origin"))
+        assertFalse(
+            "onBuildFinished must pass guest workspace path to refreshDetectedApks, not host rootfsDir",
+            appSrc.contains("refreshDetectedApks(prootLauncher.rootfsDir.absolutePath)")
+        )
     }
 }
