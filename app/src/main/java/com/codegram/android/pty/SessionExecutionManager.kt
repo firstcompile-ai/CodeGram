@@ -193,6 +193,10 @@ class SessionExecutionManager(
 
     fun activeCount(): Int = activeSessions.size
 
+    fun mostRecentActiveChatId(): String? =
+        activeSessions.values.firstOrNull { it.isGenerating.value }?.chatId
+            ?: activeSessions.keys.firstOrNull()
+
     /**
      * Loads full message history for `chatId`: returns live in-flight `StateFlow` messages
      * when running, otherwise reads directly from SQLite. Never returns empty for a running chat.

@@ -88,8 +88,12 @@ class CodeGramWorkspaceService : Service() {
             ?: if (isWakeLockHeld) "Wake lock held" else "Keeping active coding, terminal, and build tasks running"
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
 
-        if (intent?.getBooleanExtra(EXTRA_HOLD_WAKELOCK, false) == true) {
+        val appForLock = application as? CodeGramApp
+        val wantsWakeLock = intent?.getBooleanExtra(EXTRA_HOLD_WAKELOCK, false) == true
+        if (wantsWakeLock && (appForLock == null || appForLock.hasActiveWorkspaceWork())) {
             acquireWakeLock()
+        } else if (appForLock != null && !appForLock.hasActiveWorkspaceWork()) {
+            releaseWakeLock()
         }
         isWakeLockHeld = wakeLock?.isHeld == true
 
@@ -151,6 +155,26 @@ class CodeGramWorkspaceService : Service() {
         val app = application as? CodeGramApp
         if (app == null || !app.hasActiveWorkspaceWork()) {
             stopAndCleanup()
+        } else {
+            // Keep active builds/sessions alive even when the task is swiped from Recents.
+            runCatching {
+                acquireWakeLock()
+                isWakeLockHeld = wakeLock?.isHeld == true
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val title = lastStatusTitle.ifBlank { "CodeGram workspace active" }
+                val detail = lastStatusDetail.ifBlank { "Keeping active coding, terminal, and build tasks running" }
+                manager.notify(
+                    NOTIFICATION_ID,
+                    buildWorkspaceNotification(
+                        context = this,
+                        title = title,
+                        detail = detail,
+                        progressPercent = -1,
+                        wakeLockHeld = isWakeLockHeld,
+                        terminalMode = lastTerminalSessionCount > 0
+                    )
+                )
+            }
         }
         super.onTaskRemoved(rootIntent)
     }

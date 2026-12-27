@@ -301,6 +301,13 @@ fun WebPreviewScreen(
                                     webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
                                 }
                             }
+                        },
+                        onRelease = { webView ->
+                            runCatching {
+                                webView.stopLoading()
+                                (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+                                webView.destroy()
+                            }
                         }
                     )
                 }

@@ -197,6 +197,30 @@ class SettingsStore(context: Context) {
             prefs.edit().putString("last_active_mode", value.value).commit()
         }
 
+    var lastActiveRoute: String
+        get() = prefs.getString("last_active_route", AppScreen.MAIN_CHAT.name) ?: AppScreen.MAIN_CHAT.name
+        set(value) {
+            prefs.edit().putString("last_active_route", value.ifBlank { AppScreen.MAIN_CHAT.name }).commit()
+        }
+
+    var lastScrollIndex: Int
+        get() = prefs.getInt("last_scroll_index", 0).coerceAtLeast(0)
+        set(value) {
+            prefs.edit().putInt("last_scroll_index", value.coerceAtLeast(0)).apply()
+        }
+
+    var lastScrollOffset: Int
+        get() = prefs.getInt("last_scroll_offset", 0)
+        set(value) {
+            prefs.edit().putInt("last_scroll_offset", value).apply()
+        }
+
+    var explicitExitToHome: Boolean
+        get() = prefs.getBoolean("explicit_exit_to_home", false)
+        set(value) {
+            prefs.edit().putBoolean("explicit_exit_to_home", value).commit()
+        }
+
     var brainEnabled: Boolean
         get() = prefs.getBoolean("brain_enabled", true)
         set(value) {

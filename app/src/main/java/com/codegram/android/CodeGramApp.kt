@@ -908,6 +908,16 @@ class CodeGramApp : Application() {
     @Volatile
     private var isWorkspaceBuildRunning: Boolean = false
 
+    fun hasActiveTerminalSessions(): Boolean = terminalSessions.values.any { it.isRunning }
+
+    fun mostRecentRunningChatId(): String? = sessionManager.mostRecentActiveChatId()
+
+    fun updateSavedScrollPosition(chatId: String?, index: Int, offset: Int) {
+        if (chatId.isNullOrBlank()) return
+        settings.lastScrollIndex = index
+        settings.lastScrollOffset = offset
+    }
+
     fun hasActiveWorkspaceWork(): Boolean {
         return sessionManager.activeCount() > 0 ||
             _isGenerating.value ||
@@ -1380,6 +1390,12 @@ class CodeGramApp : Application() {
         _activeSessionMode.value = SessionMode.CHAT
         settings.lastActiveChatId = null
         settings.lastActiveMode = SessionMode.CHAT
+        settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
+        settings.lastScrollIndex = 0
+        settings.lastScrollOffset = 0
+        if (!hasActiveWorkspaceWork()) {
+            settings.explicitExitToHome = true
+        }
         _activeMessages.value = emptyList()
         _isGenerating.value = false
         _isStopping.value = false
@@ -1397,7 +1413,20 @@ class CodeGramApp : Application() {
         _pendingInterviewConfirmation.value = null
         settings.lastActiveChatId = targetId
         settings.lastActiveMode = conv.sessionMode
+        settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
+        settings.explicitExitToHome = false
         attachUiObserverToChat(targetId)
+    }
+
+    /** Public null-safe re-attachment hook after Activity recreation / Recents reopen. */
+    fun reattachToActiveChatIfPresent(chatId: String) {
+        if (chatId.isBlank()) return
+        val existingHandle = sessionManager.getHandle(chatId)
+        _activeConversationId.value = chatId
+        if (existingHandle != null) {
+            _activeSessionMode.value = existingHandle.sessionMode
+        }
+        attachUiObserverToChat(chatId)
     }
 
     private fun attachUiObserverToChat(chatId: String) {
@@ -2207,6 +2236,8 @@ class CodeGramApp : Application() {
         _activeConversationId.value = convId
         settings.lastActiveChatId = convId
         settings.lastActiveMode = effectiveMode
+        settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
+        settings.explicitExitToHome = false
         _activePlanItems.value = emptyList()
         _isGenerating.value = true
         // Append-only state update: skip inserting a second user bubble when the compact Locked/Skipped

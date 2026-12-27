@@ -1212,6 +1212,7 @@ private fun CanvasHtmlWebView(
         onRelease = { webView ->
             runCatching {
                 webView.stopLoading()
+                (webView.parent as? android.view.ViewGroup)?.removeView(webView)
                 webView.destroy()
             }
         },
