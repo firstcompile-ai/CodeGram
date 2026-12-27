@@ -633,6 +633,8 @@ class AgyAcpClient:
         self._active_turn_lock = threading.Lock()
         self._active_conv_id: str | None = None
         self._active_acp_sid: str | None = None
+        self._active_turn_id: str | None = None
+        self._turn_text_buffer: str = ""
         self._active_policy: str = "ask"
         self._active_workspace: str = "/root/workspace"
         self._active_usage: dict = {}
@@ -1014,10 +1016,17 @@ class AgyAcpClient:
                 return
             text = content.get("text") if isinstance(content, dict) else ""
             if isinstance(text, str) and text:
+                if not self._active_turn_id:
+                    return
                 cleaned = self.mask(text)
+                self._turn_text_buffer += cleaned
                 self._active_usage["output_chars"] = self._active_usage.get("output_chars", 0) + len(cleaned)
                 self._scan_text_for_generated_images(cleaned, allow_older=True)
-                self.emit({"type": "token", "text": cleaned})
+                self.emit({
+                    "type": "token",
+                    "text": cleaned,
+                    "turn_id": self._active_turn_id,
+                })
             return
 
         if kind == "plan":
@@ -1422,10 +1431,13 @@ class AgyAcpClient:
         model_id: str,
         effort: str,
         resume_cli_sid: str,
+        turn_id: str = "",
     ) -> dict:
         with self._active_turn_lock:
             self._active_policy = approval_policy
             self._active_workspace = workspace
+            self._active_turn_id = None
+            self._turn_text_buffer = ""
             ok, err = self.ensure_started(workspace)
             if not ok:
                 return {"ok": False, "error": err, "usage": {}}
@@ -1438,6 +1450,8 @@ class AgyAcpClient:
 
             self._active_conv_id = conv_id
             self._active_acp_sid = acp_sid
+            self._active_turn_id = turn_id or f"turn-{int(time.time() * 1000)}"
+            self._turn_text_buffer = ""
             self._active_denied_count = 0
             self._active_thinking_id = None
             self._active_thinking_text = ""
@@ -1497,6 +1511,8 @@ class AgyAcpClient:
                 self._scan_workspace_new_images(workspace)
                 self._active_conv_id = None
                 self._active_acp_sid = None
+                self._active_turn_id = None
+                self._turn_text_buffer = ""
 
             if perr or not isinstance(resp, dict):
                 stderr = self.get_stderr_tail()

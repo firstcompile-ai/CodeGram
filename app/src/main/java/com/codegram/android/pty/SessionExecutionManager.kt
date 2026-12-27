@@ -282,6 +282,10 @@ class SessionExecutionManager(
                 turnRunner.runTurn(handle, request) { event ->
                     when (event) {
                         is AgentEvent.Token -> {
+                            // Strictly drop late or replayed chunks belonging to a prior turn_id
+                            if (event.turnId.isNotBlank() && event.turnId != handle.activeTurnId) {
+                                return@runTurn
+                            }
                             if (event.text.isNotBlank() && handle.activeThoughtBuffer.value.isNotEmpty()) {
                                 handle.activeThoughtBuffer.value = ""
                             }

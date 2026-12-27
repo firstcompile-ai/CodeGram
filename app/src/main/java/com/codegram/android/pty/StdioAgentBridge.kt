@@ -24,7 +24,7 @@ import java.io.OutputStreamWriter
 
 sealed interface AgentEvent {
     data object Ready : AgentEvent
-    data class Token(val text: String) : AgentEvent
+    data class Token(val text: String, val turnId: String = "") : AgentEvent
     data class GeneratedImage(val localPath: String, val alt: String = "") : AgentEvent
     data class ThoughtDelta(
         val text: String,
@@ -236,7 +236,8 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 "ready" -> AgentEvent.Ready
                 "token" -> {
                     val clean = CodingAgentSystemPromptEngine.sanitizeAssistantOutput(obj.optString("text", ""))
-                    if (clean.isNotEmpty()) AgentEvent.Token(clean) else null
+                    val tid = obj.optString("turn_id", "")
+                    if (clean.isNotEmpty()) AgentEvent.Token(clean, turnId = tid) else null
                 }
                 "generated_image" -> {
                     val path = obj.optString("local_path", obj.optString("path", "")).trim()

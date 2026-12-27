@@ -60,6 +60,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1338,8 +1339,8 @@ fun buildInlineStyled(
 ): AnnotatedString {
     val inlineCodeBg = if (isDark) Color(0xFF171E2E) else Color(0xFFE9EFF8)
     val inlineCodeFg = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
-    // Matches Markdown file links [Label](file:///...), bare file:/// URLs, `code`, and **bold**
-    val regex = Regex("""(\[[^\]]+\]\(file://[^)\s]+\)|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*)""")
+    // Matches Markdown file links [Label](file:///...), bare file:/// URLs, `code`, **bold**, *italic*, and _italic_
+    val regex = Regex("""(\[[^\]]+\]\(file://[^)\s]+\)|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)|(?<![A-Za-z0-9_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![A-Za-z0-9_]))""")
 
     return buildAnnotatedString {
         var cursor = 0
@@ -1408,6 +1409,18 @@ fun buildInlineStyled(
                     val s = length
                     append(inner)
                     addStyle(SpanStyle(color = defaultColor, fontWeight = FontWeight.SemiBold), s, length)
+                }
+                token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
+                    val inner = token.removeSurrounding("*")
+                    val s = length
+                    append(inner)
+                    addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
+                }
+                token.startsWith("_") && token.endsWith("_") && token.length > 2 -> {
+                    val inner = token.removeSurrounding("_")
+                    val s = length
+                    append(inner)
+                    addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
                 }
             }
             cursor = match.range.last + 1

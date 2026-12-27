@@ -1503,7 +1503,7 @@ class CodeGramApp : Application() {
                 agentId = handle.agentId,
                 workspace = workspace,
                 prompt = promptText,
-                turnId = UUID.randomUUID().toString(),
+                turnId = handle.activeTurnId,
                 policy = settings.approvalPolicy,
                 modelId = selectedModel,
                 effort = selectedEffort.id,

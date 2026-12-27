@@ -385,7 +385,8 @@ fun ChatScreen(
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
         if (messages.isNotEmpty() && !userScrolledUp) {
-            listState.animateScrollToItem(messages.lastIndex)
+            val lastIdx = (messages.distinctBy { it.id }.size + 1).coerceAtLeast(0)
+            listState.animateScrollToItem(index = lastIdx)
         }
     }
 
@@ -627,6 +628,7 @@ fun ChatScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(horizontal = 16.dp),
+                            contentPadding = PaddingValues(bottom = 20.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             item { Spacer(modifier = Modifier.height(4.dp)) }
@@ -721,7 +723,7 @@ fun ChatScreen(
                                     }
                                 }
                             }
-                            item { Spacer(modifier = Modifier.height(8.dp)) }
+                            item { Spacer(modifier = Modifier.height(16.dp)) }
                         }
 
                         // Floating "Jump to bottom" circular down-arrow button when scrolled up

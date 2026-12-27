@@ -1428,6 +1428,7 @@ def _execute_agy_acp_turn(
         model_id=model_id,
         effort=effort,
         resume_cli_sid=cli_session_id,
+        turn_id=turn_id,
     )
 
     if shadow and base_ref:
