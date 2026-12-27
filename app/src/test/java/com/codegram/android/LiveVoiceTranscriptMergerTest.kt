@@ -1,5 +1,6 @@
 package com.codegram.android
 
+import com.codegram.android.runtime.LiveVoiceSessionController
 import com.codegram.android.runtime.LiveVoiceState
 import com.codegram.android.runtime.LiveVoiceTranscriptMerger
 import com.codegram.android.runtime.VoiceLang
@@ -79,5 +80,79 @@ class LiveVoiceTranscriptMergerTest {
         assertEquals("0:07", LiveVoiceTranscriptMerger.formatElapsed(7))
         assertEquals("1:05", LiveVoiceTranscriptMerger.formatElapsed(65))
         assertFalse(LiveVoiceState().isDownloadingModel)
+    }
+
+    @Test
+    fun freshStartResetsAllTransientFieldsAfterCancelAndStopAndDropsStaleChunks() {
+        val controller = LiveVoiceSessionController(VoiceLang.EN_IN)
+
+        // Session 1: speak text, advance timer, then cancel
+        val g1 = controller.beginSession(initialDraft = "Existing draft", lang = VoiceLang.EN_IN, needsDownload = false)
+        controller.updateElapsed(g1, 1)
+        controller.applyPartialChunk(g1, "hello", 0.4f)
+        controller.updateElapsed(g1, 4)
+        controller.applyFinalChunk(g1, "hello world", 0.5f)
+        controller.applyPartialChunk(g1, "stale tail", 0.3f)
+
+        // Independent timer and Vosk audio updates must never overwrite each other
+        assertEquals(4, controller.state.value.elapsedSeconds)
+        assertEquals("hello world", controller.state.value.committedText)
+        assertEquals("stale tail", controller.state.value.livePartialText)
+        assertTrue(controller.state.value.normalizedRms > 0f)
+
+        val restoredDraft = controller.cancel(VoiceLang.EN_IN)
+        assertEquals("Existing draft", restoredDraft)
+        assertFalse(controller.state.value.isListening)
+        assertEquals("", controller.state.value.committedText)
+        assertEquals("", controller.state.value.livePartialText)
+        assertEquals(0, controller.state.value.elapsedSeconds)
+        assertEquals(0f, controller.state.value.normalizedRms, 0.0001f)
+
+        // Late chunks from cancelled session 1 must be ignored
+        controller.applyFinalChunk(g1, "ghost words", 0.9f)
+        controller.applyPartialChunk(g1, "ghost partial", 0.9f)
+        controller.updateElapsed(g1, 99)
+        assertEquals("", controller.state.value.committedText)
+        assertEquals("", controller.state.value.livePartialText)
+        assertEquals(0, controller.state.value.elapsedSeconds)
+        assertEquals(0f, controller.state.value.normalizedRms, 0.0001f)
+
+        // Session 2: fresh start, speak, stop keeping transcript
+        val g2 = controller.beginSession(initialDraft = "", lang = VoiceLang.EN_IN, needsDownload = false)
+        controller.updateElapsed(g2, 2)
+        controller.applyPartialChunk(g2, "build app", 0.6f)
+        val snap = controller.state.value
+        controller.invalidateForStop()
+        val combined = controller.completeStop(VoiceLang.EN_IN, "build app now", snap)
+        assertEquals("build app now", combined)
+
+        // State must be completely reset after stop
+        assertFalse(controller.state.value.isListening)
+        assertEquals("", controller.state.value.committedText)
+        assertEquals("", controller.state.value.livePartialText)
+        assertEquals(0, controller.state.value.elapsedSeconds)
+        assertEquals(0f, controller.state.value.normalizedRms, 0.0001f)
+
+        // Session 3: new Mic tap starts completely clean with zero carryover from session 2
+        val g3 = controller.beginSession(initialDraft = "", lang = VoiceLang.EN_IN, needsDownload = false)
+        assertTrue(controller.state.value.isListening)
+        assertEquals("", controller.state.value.committedText)
+        assertEquals("", controller.state.value.livePartialText)
+        assertEquals(0, controller.state.value.elapsedSeconds)
+        assertEquals(0f, controller.state.value.normalizedRms, 0.0001f)
+
+        // Late chunk from session 2 must be dropped in session 3
+        controller.applyFinalChunk(g2, "build app now", 0.8f)
+        assertEquals("", controller.state.value.committedText)
+
+        // Real error surfacing must stop listening, reset transient fields, and ignore duplicate failure
+        assertTrue(controller.failSession(g3, "Microphone audio unavailable"))
+        assertFalse(controller.failSession(g3, "Duplicate error"))
+        assertFalse(controller.state.value.isListening)
+        assertEquals("", controller.state.value.committedText)
+        assertEquals("", controller.state.value.livePartialText)
+        assertEquals(0, controller.state.value.elapsedSeconds)
+        assertEquals(0f, controller.state.value.normalizedRms, 0.0001f)
+        assertEquals("Microphone audio unavailable", controller.state.value.errorMessage)
     }
 }

@@ -13,11 +13,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 data class LiveVoiceState(
@@ -153,6 +155,191 @@ object LiveVoiceTranscriptMerger {
 }
 
 /**
+ * Pure JVM-testable session state controller guarding against:
+ * - Stale transcript leakage across `startListening()` / `cancel()` / `stop()`
+ * - Concurrent overwrites between the independent elapsed timer and Vosk audio I/O loop
+ * - Late chunk resurrection from a previously cancelled/stopped session generation
+ */
+class LiveVoiceSessionController(initialLang: VoiceLang = VoiceLang.EN_IN) {
+    private val generationCounter = AtomicLong(0L)
+    private val _state = MutableStateFlow(LiveVoiceState(language = initialLang))
+    val state: StateFlow<LiveVoiceState> = _state.asStateFlow()
+
+    val currentGeneration: Long
+        get() = generationCounter.get()
+
+    fun beginSession(
+        initialDraft: String,
+        lang: VoiceLang,
+        needsDownload: Boolean
+    ): Long {
+        val gen = generationCounter.incrementAndGet()
+        _state.value = LiveVoiceState(
+            isListening = true,
+            isDownloadingModel = needsDownload,
+            downloadProgressPercent = if (needsDownload) 0 else 100,
+            statusLabel = if (needsDownload) "Downloading voice model \u00b7 0%" else "",
+            language = lang,
+            preVoiceDraft = initialDraft,
+            committedText = "",
+            livePartialText = "",
+            normalizedRms = 0f,
+            elapsedSeconds = 0,
+            errorMessage = null
+        )
+        return gen
+    }
+
+    fun beginLanguageSwitch(
+        targetLang: VoiceLang,
+        needsDownload: Boolean
+    ): Long {
+        val snapshot = _state.value
+        val preservedDraft = snapshot.preVoiceDraft
+        val preservedCommitted = snapshot.combinedSpokenText
+        val preservedElapsed = snapshot.elapsedSeconds
+        val gen = generationCounter.incrementAndGet()
+        _state.value = LiveVoiceState(
+            isListening = true,
+            isDownloadingModel = needsDownload,
+            downloadProgressPercent = if (needsDownload) 0 else 100,
+            statusLabel = if (needsDownload) "Downloading voice model \u00b7 0%" else "",
+            language = targetLang,
+            preVoiceDraft = preservedDraft,
+            committedText = preservedCommitted,
+            livePartialText = "",
+            normalizedRms = 0f,
+            elapsedSeconds = preservedElapsed,
+            errorMessage = null
+        )
+        return gen
+    }
+
+    fun setIdleLanguage(lang: VoiceLang) {
+        _state.update { it.copy(language = lang) }
+    }
+
+    fun updateDownloadProgress(gen: Long, pct: Int, label: String) {
+        _state.update { cur ->
+            if (gen != generationCounter.get() || !cur.isListening) return@update cur
+            cur.copy(
+                isDownloadingModel = pct < 100,
+                downloadProgressPercent = pct,
+                statusLabel = label
+            )
+        }
+    }
+
+    fun markModelReady(gen: Long) {
+        _state.update { cur ->
+            if (gen != generationCounter.get() || !cur.isListening) return@update cur
+            cur.copy(
+                isDownloadingModel = false,
+                downloadProgressPercent = 100,
+                statusLabel = ""
+            )
+        }
+    }
+
+    fun updateElapsed(gen: Long, elapsedSeconds: Int) {
+        val safeSecs = elapsedSeconds.coerceAtLeast(0)
+        _state.update { cur ->
+            if (gen != generationCounter.get() || !cur.isListening) return@update cur
+            if (cur.elapsedSeconds == safeSecs) return@update cur
+            cur.copy(elapsedSeconds = safeSecs)
+        }
+    }
+
+    fun applyPartialChunk(gen: Long, partialText: String, targetRms: Float) {
+        _state.update { cur ->
+            if (gen != generationCounter.get() || !cur.isListening) return@update cur
+            val dampedRms = LiveVoiceTranscriptMerger.smoothRms(cur.normalizedRms, targetRms)
+            cur.copy(
+                livePartialText = partialText,
+                normalizedRms = dampedRms
+            )
+        }
+    }
+
+    fun applyFinalChunk(gen: Long, finalText: String, targetRms: Float) {
+        _state.update { cur ->
+            if (gen != generationCounter.get() || !cur.isListening) return@update cur
+            val dampedRms = LiveVoiceTranscriptMerger.smoothRms(cur.normalizedRms, targetRms)
+            val merged = if (finalText.isNotEmpty()) {
+                LiveVoiceTranscriptMerger.stitchSegment(cur.committedText, finalText)
+            } else {
+                cur.committedText
+            }
+            cur.copy(
+                committedText = merged,
+                livePartialText = "",
+                normalizedRms = dampedRms
+            )
+        }
+    }
+
+    fun failSession(gen: Long, message: String): Boolean {
+        if (!generationCounter.compareAndSet(gen, gen + 1L)) return false
+        _state.update { cur ->
+            LiveVoiceState(
+                isListening = false,
+                isDownloadingModel = false,
+                downloadProgressPercent = 0,
+                statusLabel = "",
+                language = cur.language,
+                preVoiceDraft = cur.preVoiceDraft,
+                committedText = "",
+                livePartialText = "",
+                normalizedRms = 0f,
+                elapsedSeconds = 0,
+                errorMessage = message
+            )
+        }
+        return true
+    }
+
+    fun cancel(lang: VoiceLang): String {
+        val restored = _state.value.preVoiceDraft
+        generationCounter.incrementAndGet()
+        _state.value = freshIdleState(lang)
+        return restored
+    }
+
+    fun invalidateForStop(): Long = generationCounter.incrementAndGet()
+
+    fun completeStop(lang: VoiceLang, flushedFinalText: String, snapshot: LiveVoiceState): String {
+        val merged = when {
+            flushedFinalText.isNotEmpty() -> LiveVoiceTranscriptMerger.stitchSegment(snapshot.committedText, flushedFinalText)
+            snapshot.livePartialText.isNotBlank() -> LiveVoiceTranscriptMerger.stitchSegment(snapshot.committedText, snapshot.livePartialText)
+            else -> snapshot.committedText
+        }
+        val combined = LiveVoiceTranscriptMerger.combineFullTranscript(snapshot.preVoiceDraft, merged, "")
+        generationCounter.incrementAndGet()
+        _state.value = freshIdleState(lang)
+        return combined
+    }
+
+    fun reset(lang: VoiceLang) {
+        generationCounter.incrementAndGet()
+        _state.value = freshIdleState(lang)
+    }
+
+    private fun freshIdleState(lang: VoiceLang): LiveVoiceState = LiveVoiceState(
+        isListening = false,
+        isDownloadingModel = false,
+        downloadProgressPercent = 0,
+        statusLabel = "",
+        language = lang,
+        preVoiceDraft = "",
+        committedText = "",
+        livePartialText = "",
+        normalizedRms = 0f,
+        elapsedSeconds = 0,
+        errorMessage = null
+    )
+}
+
+/**
  * 100% real, silent, continuous on-device streaming speech-to-text engine powered by
  * Vosk Android (`com.alphacephei:vosk-android:0.3.75`) + raw `AudioRecord` (16kHz, 16-bit mono PCM).
  *
@@ -160,17 +347,18 @@ object LiveVoiceTranscriptMerger {
  * - ZERO system start/stop beep sounds
  * - ZERO 2-second silence cutoff (runs continuously until user taps Cancel, Stop, or Send)
  * - ZERO fake/mock/simulated words
- * - Sub-200ms live word-by-word streaming (`en-IN` default & `hi-IN` switchable)
+ * - ~100ms live word-by-word streaming (`en-IN` default & `hi-IN` switchable)
  */
 class LiveVoiceTranscriber(
     private val context: Context,
     private val onFatalError: (String) -> Unit = {}
 ) {
     private val modelManager = VoskModelManager(context.applicationContext)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private val _state = MutableStateFlow(LiveVoiceState())
-    val state: StateFlow<LiveVoiceState> = _state.asStateFlow()
+    private val controller = LiveVoiceSessionController()
+    val state: StateFlow<LiveVoiceState> = controller.state
 
     @Volatile
     private var keepListening = false
@@ -190,131 +378,129 @@ class LiveVoiceTranscriber(
     private var timerJob: Job? = null
 
     fun start(initialDraft: String, lang: VoiceLang = activeLang) {
+        startListening(initialDraft, lang)
+    }
+
+    /**
+     * Strictly resets all transient voice fields (`committedText`, `livePartialText`,
+     * `elapsedSeconds`, `normalizedRms`) before starting a fresh Vosk session.
+     */
+    fun startListening(initialDraft: String = "", lang: VoiceLang = activeLang) {
         activeLang = lang
-        if (keepListening || setupJob?.isActive == true) return
+        stopStreamsOnly(cancelSetup = true)
         val needsDownload = !modelManager.isModelReady(lang)
         startedAtMs = System.currentTimeMillis()
-        _state.value = LiveVoiceState(
-            isListening = true,
-            isDownloadingModel = needsDownload,
-            downloadProgressPercent = if (needsDownload) 0 else 100,
-            statusLabel = if (needsDownload) "Downloading voice model \u00b7 0%" else "",
-            language = lang,
-            preVoiceDraft = initialDraft,
-            committedText = "",
-            livePartialText = "",
-            normalizedRms = 0f,
-            elapsedSeconds = 0,
-            errorMessage = null
+        val generation = controller.beginSession(
+            initialDraft = initialDraft,
+            lang = lang,
+            needsDownload = needsDownload
         )
-        launchModelAndCapture(lang)
+        keepListening = true
+        launchElapsedTimer(generation)
+        launchModelAndCapture(lang, generation)
     }
 
     /** Switches live between Indian English (`en-IN`) and Hindi (`hi-IN`) seamlessly. */
     fun switchLanguage(targetLang: VoiceLang) {
-        if (targetLang == activeLang && (keepListening || setupJob?.isActive == true)) return
-        val snapshot = _state.value
-        val preservedDraft = snapshot.preVoiceDraft
-        val preservedCommitted = snapshot.combinedSpokenText
+        val snapshot = state.value
         val wasActive = snapshot.isListening || keepListening || setupJob?.isActive == true
+        if (targetLang == activeLang && wasActive) return
         activeLang = targetLang
         if (!wasActive) {
-            _state.value = snapshot.copy(language = targetLang)
+            controller.setIdleLanguage(targetLang)
             return
         }
-        stopStreamsOnly()
+        stopStreamsOnly(cancelSetup = true)
         val needsDownload = !modelManager.isModelReady(targetLang)
-        _state.value = snapshot.copy(
-            isListening = true,
-            isDownloadingModel = needsDownload,
-            downloadProgressPercent = if (needsDownload) 0 else 100,
-            statusLabel = if (needsDownload) "Downloading voice model \u00b7 0%" else "",
-            language = targetLang,
-            preVoiceDraft = preservedDraft,
-            committedText = preservedCommitted,
-            livePartialText = "",
-            normalizedRms = 0f,
-            errorMessage = null
-        )
-        launchModelAndCapture(targetLang)
+        val generation = controller.beginLanguageSwitch(targetLang, needsDownload)
+        keepListening = true
+        launchElapsedTimer(generation)
+        launchModelAndCapture(targetLang, generation)
     }
 
-    private fun launchModelAndCapture(lang: VoiceLang) {
-        setupJob = scope.launch {
-            val result = modelManager.ensureModelReady(lang) { pct, label ->
-                _state.value = _state.value.copy(
-                    isListening = true,
-                    isDownloadingModel = pct < 100,
-                    downloadProgressPercent = pct,
-                    statusLabel = label
-                )
+    private fun launchElapsedTimer(generation: Long) {
+        timerJob?.cancel()
+        timerJob = timerScope.launch {
+            while (isActive && keepListening && generation == controller.currentGeneration) {
+                val secs = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+                controller.updateElapsed(generation, secs)
+                delay(250L)
             }
-            val modelDir = result.getOrElse { err ->
-                val msg = err.message ?: "Failed to load voice model"
-                stopStreamsOnly()
-                _state.value = _state.value.copy(
-                    isListening = false,
-                    isDownloadingModel = false,
-                    statusLabel = "",
-                    normalizedRms = 0f,
-                    errorMessage = msg
-                )
-                onFatalError(msg)
-                return@launch
-            }
+        }
+    }
 
-            val model = runCatching {
-                synchronized(engineLock) {
-                    if (loadedModelLang == lang && loadedModel != null) {
-                        loadedModel!!
-                    } else {
-                        runCatching { loadedModel?.close() }
-                        loadedModel = null
-                        loadedModelLang = null
-                        Model(modelDir.absolutePath).also {
-                            loadedModel = it
-                            loadedModelLang = lang
+    private fun launchModelAndCapture(lang: VoiceLang, generation: Long) {
+        setupJob = ioScope.launch {
+            try {
+                val result = modelManager.ensureModelReady(lang) { pct, label ->
+                    controller.updateDownloadProgress(generation, pct, label)
+                }
+                if (!isActive || !keepListening || generation != controller.currentGeneration) return@launch
+
+                val modelDir = result.getOrElse { err ->
+                    surfaceFatalError(generation, err.message ?: "Failed to load voice model", cancelSetup = false)
+                    return@launch
+                }
+
+                val model = runCatching {
+                    synchronized(engineLock) {
+                        if (loadedModelLang == lang && loadedModel != null) {
+                            loadedModel!!
+                        } else {
+                            runCatching { loadedModel?.close() }
+                            loadedModel = null
+                            loadedModelLang = null
+                            Model(modelDir.absolutePath).also {
+                                loadedModel = it
+                                loadedModelLang = lang
+                            }
                         }
                     }
+                }.getOrElse { err ->
+                    surfaceFatalError(
+                        generation,
+                        "Voice model failed to initialize: ${err.message ?: "error"}",
+                        cancelSetup = false
+                    )
+                    return@launch
                 }
-            }.getOrElse { err ->
-                val msg = "Voice model failed to initialize: ${err.message ?: "error"}"
-                stopStreamsOnly()
-                _state.value = _state.value.copy(
-                    isListening = false,
-                    isDownloadingModel = false,
-                    statusLabel = "",
-                    normalizedRms = 0f,
-                    errorMessage = msg
-                )
-                onFatalError(msg)
-                return@launch
-            }
 
-            _state.value = _state.value.copy(
-                isDownloadingModel = false,
-                downloadProgressPercent = 100,
-                statusLabel = ""
-            )
-            beginSilentVoskCapture(model)
+                if (!isActive || !keepListening || generation != controller.currentGeneration) return@launch
+
+                controller.markModelReady(generation)
+                beginSilentVoskCapture(model, generation)
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                surfaceFatalError(
+                    generation,
+                    "Voice initialization error: ${t.message ?: t.javaClass.simpleName}",
+                    cancelSetup = false
+                )
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun beginSilentVoskCapture(model: Model) {
+    private fun beginSilentVoskCapture(model: Model, generation: Long) {
         val sampleRate = LiveVoiceTranscriptMerger.SAMPLE_RATE_HZ
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(sampleRate / 4)
+        )
+        if (minBuf <= 0) {
+            surfaceFatalError(generation, "Microphone buffer unavailable ($minBuf)", cancelSetup = false)
+            return
+        }
 
         val recognizer = runCatching {
             Recognizer(model, sampleRate.toFloat())
         }.getOrElse { err ->
-            val msg = "Voice recognizer unavailable: ${err.message ?: "error"}"
-            _state.value = _state.value.copy(isListening = false, errorMessage = msg)
-            onFatalError(msg)
+            surfaceFatalError(
+                generation,
+                "Voice recognizer unavailable: ${err.message ?: "error"}",
+                cancelSetup = false
+            )
             return
         }
 
@@ -324,16 +510,20 @@ class LiveVoiceTranscriber(
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
+                (minBuf * 2).coerceAtLeast(sampleRate / 2)
             )
         }.getOrNull()
 
         if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
             runCatching { recorder?.release() }
             runCatching { recognizer.close() }
-            val msg = "Microphone audio unavailable"
-            _state.value = _state.value.copy(isListening = false, errorMessage = msg)
-            onFatalError(msg)
+            surfaceFatalError(generation, "Microphone audio unavailable", cancelSetup = false)
+            return
+        }
+
+        if (!keepListening || generation != controller.currentGeneration) {
+            runCatching { recorder.release() }
+            runCatching { recognizer.close() }
             return
         }
 
@@ -341,126 +531,173 @@ class LiveVoiceTranscriber(
             activeRecognizer = recognizer
             activeAudioRecord = recorder
         }
-        keepListening = true
-        runCatching { recorder.startRecording() }.onFailure {
-            stopStreamsOnly()
-            val msg = "Failed to start microphone"
-            _state.value = _state.value.copy(isListening = false, errorMessage = msg)
-            onFatalError(msg)
+
+        val startedOk = runCatching {
+            recorder.startRecording()
+            recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        }.getOrElse { false }
+
+        if (!startedOk) {
+            surfaceFatalError(generation, "Failed to start microphone", cancelSetup = false)
             return
         }
 
-        timerJob?.cancel()
-        timerJob = scope.launch {
-            while (isActive && keepListening) {
-                val secs = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0)
-                _state.value = _state.value.copy(elapsedSeconds = secs)
-                delay(500L)
-            }
-        }
-
-        // Continuous silent PCM -> Vosk streaming loop (NEVER auto-stops on silence!)
+        // Continuous silent ~100ms PCM (3200 bytes @ 16kHz 16-bit mono) -> Vosk loop on Dispatchers.IO.
+        // NEVER auto-stops on silence and NEVER blocks the elapsed timer or UI thread.
         captureJob?.cancel()
-        captureJob = scope.launch {
-            val pcmBuffer = ByteArray(4096)
-            while (isActive && keepListening) {
-                val bytesRead = recorder.read(pcmBuffer, 0, pcmBuffer.size)
-                if (bytesRead <= 0) {
-                    delay(10L)
-                    continue
-                }
-
-                // Real 60fps amplitude energy for 2C Prism Halo + Liquid Voice Dots
-                val targetRms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(pcmBuffer, bytesRead)
-                val cur = _state.value
-                val dampedRms = LiveVoiceTranscriptMerger.smoothRms(cur.normalizedRms, targetRms)
-
-                // Feed raw 16kHz PCM directly to Vosk streaming recognizer
-                val isFinalSegment = synchronized(engineLock) {
-                    val rec = activeRecognizer ?: return@synchronized false
-                    rec.acceptWaveForm(pcmBuffer, bytesRead)
-                }
-
-                if (isFinalSegment) {
-                    val finalJson = synchronized(engineLock) { activeRecognizer?.result.orEmpty() }
-                    val finalText = VoskJsonParser.parseResultText(finalJson)
-                    val merged = if (finalText.isNotEmpty()) {
-                        LiveVoiceTranscriptMerger.stitchSegment(cur.committedText, finalText)
-                    } else {
-                        cur.committedText
+        captureJob = ioScope.launch {
+            val pcmBuffer = ByteArray(PCM_CHUNK_BYTES_100MS)
+            try {
+                while (isActive && keepListening && generation == controller.currentGeneration) {
+                    val bytesRead = try {
+                        recorder.read(pcmBuffer, 0, pcmBuffer.size)
+                    } catch (t: Throwable) {
+                        if (keepListening && generation == controller.currentGeneration) {
+                            surfaceFatalError(
+                                generation,
+                                "Microphone read failed: ${t.message ?: t.javaClass.simpleName}",
+                                cancelSetup = false
+                            )
+                        }
+                        break
                     }
-                    _state.value = cur.copy(
-                        committedText = merged,
-                        livePartialText = "",
-                        normalizedRms = dampedRms
-                    )
-                } else {
-                    val partialJson = synchronized(engineLock) { activeRecognizer?.partialResult.orEmpty() }
-                    val partialText = VoskJsonParser.parsePartialText(partialJson)
-                    _state.value = cur.copy(
-                        livePartialText = partialText,
-                        normalizedRms = dampedRms
-                    )
+
+                    if (bytesRead < 0) {
+                        if (keepListening && generation == controller.currentGeneration) {
+                            surfaceFatalError(generation, "Microphone error ($bytesRead)", cancelSetup = false)
+                        }
+                        break
+                    }
+                    if (bytesRead == 0) {
+                        delay(10L)
+                        continue
+                    }
+
+                    // Real amplitude energy for 2C Prism Halo + Liquid Voice Dots
+                    val targetRms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(pcmBuffer, bytesRead)
+
+                    // Feed raw 16kHz PCM directly to Vosk streaming recognizer on Dispatchers.IO
+                    val outcome = synchronized(engineLock) {
+                        if (!keepListening || generation != controller.currentGeneration) return@synchronized null
+                        val rec = activeRecognizer ?: return@synchronized null
+                        val isFinal = rec.acceptWaveForm(pcmBuffer, bytesRead)
+                        if (isFinal) {
+                            Pair(true, rec.result.orEmpty())
+                        } else {
+                            Pair(false, rec.partialResult.orEmpty())
+                        }
+                    } ?: break
+
+                    if (outcome.first) {
+                        val finalText = VoskJsonParser.parseResultText(outcome.second)
+                        controller.applyFinalChunk(generation, finalText, targetRms)
+                    } else {
+                        val partialText = VoskJsonParser.parsePartialText(outcome.second)
+                        controller.applyPartialChunk(generation, partialText, targetRms)
+                    }
                 }
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                surfaceFatalError(
+                    generation,
+                    "Voice recognition failed: ${t.message ?: t.javaClass.simpleName}",
+                    cancelSetup = false
+                )
             }
         }
     }
 
-    /** Cancels listening immediately, discards spoken text, and restores exact [preVoiceDraft]. */
+    private fun surfaceFatalError(generation: Long, message: String, cancelSetup: Boolean) {
+        if (generation != controller.currentGeneration) return
+        stopStreamsOnly(cancelSetup = cancelSetup)
+        if (controller.failSession(generation, message)) {
+            onFatalError(message)
+        }
+    }
+
+    /** Cancels listening immediately, discards spoken text, resets state, and restores exact [preVoiceDraft]. */
     fun cancel(): String {
-        val restored = _state.value.preVoiceDraft
-        stopStreamsOnly()
-        _state.value = LiveVoiceState(isListening = false, language = activeLang)
+        val restored = controller.cancel(activeLang)
+        stopStreamsOnly(cancelSetup = true)
         return restored
     }
 
+    fun stop(): String = stopAndKeepTranscript()
+
     /**
      * Stops `AudioRecord`, flushes trailing spoken words via `recognizer.finalResult`,
-     * releases resources cleanly, and returns full combined text (`preVoiceDraft + spoken`).
+     * resets all transient state cleanly, and returns full combined text (`preVoiceDraft + spoken`).
      */
     fun stopAndKeepTranscript(): String {
-        val cur = _state.value
-        val flushedFinal = synchronized(engineLock) {
-            runCatching { activeRecognizer?.finalResult.orEmpty() }.getOrDefault("")
-        }
-        stopStreamsOnly()
-        val finalText = VoskJsonParser.parseResultText(flushedFinal)
-        val merged = when {
-            finalText.isNotEmpty() -> LiveVoiceTranscriptMerger.stitchSegment(cur.committedText, finalText)
-            cur.livePartialText.isNotBlank() -> LiveVoiceTranscriptMerger.stitchSegment(cur.committedText, cur.livePartialText)
-            else -> cur.committedText
-        }
-        val combined = LiveVoiceTranscriptMerger.combineFullTranscript(cur.preVoiceDraft, merged, "")
-        _state.value = LiveVoiceState(isListening = false, language = activeLang)
-        return combined
+        val snapshot = state.value
+        keepListening = false
+        controller.invalidateForStop()
+        val flushedFinalJson = stopAudioAndFlushFinalJson()
+        val finalText = VoskJsonParser.parseResultText(flushedFinalJson)
+        return controller.completeStop(activeLang, finalText, snapshot)
     }
 
-    private fun stopStreamsOnly() {
-        keepListening = false
+    private fun stopAudioAndFlushFinalJson(): String {
         setupJob?.cancel()
         setupJob = null
         timerJob?.cancel()
         timerJob = null
         captureJob?.cancel()
         captureJob = null
+
+        val recToRelease: AudioRecord?
         synchronized(engineLock) {
-            val rec = activeAudioRecord
+            recToRelease = activeAudioRecord
             activeAudioRecord = null
-            runCatching { rec?.stop() }
-            runCatching { rec?.release() }
+        }
+        runCatching { recToRelease?.stop() }
+        runCatching { recToRelease?.release() }
+
+        return synchronized(engineLock) {
             val vRec = activeRecognizer
             activeRecognizer = null
+            val flushed = runCatching { vRec?.finalResult.orEmpty() }.getOrDefault("")
             runCatching { vRec?.close() }
+            flushed
         }
     }
 
+    private fun stopStreamsOnly(cancelSetup: Boolean) {
+        keepListening = false
+        if (cancelSetup) {
+            setupJob?.cancel()
+            setupJob = null
+        }
+        timerJob?.cancel()
+        timerJob = null
+        captureJob?.cancel()
+        captureJob = null
+
+        val recToRelease: AudioRecord?
+        val vRecToClose: Recognizer?
+        synchronized(engineLock) {
+            recToRelease = activeAudioRecord
+            activeAudioRecord = null
+            vRecToClose = activeRecognizer
+            activeRecognizer = null
+        }
+        runCatching { recToRelease?.stop() }
+        runCatching { recToRelease?.release() }
+        runCatching { vRecToClose?.close() }
+    }
+
     fun destroy() {
-        stopStreamsOnly()
+        controller.reset(activeLang)
+        stopStreamsOnly(cancelSetup = true)
         synchronized(engineLock) {
             runCatching { loadedModel?.close() }
             loadedModel = null
             loadedModelLang = null
         }
-        _state.value = LiveVoiceState(isListening = false, language = activeLang)
+    }
+
+    companion object {
+        // 16,000 samples/s * 2 bytes/sample * 0.1s = 3,200 bytes (~100ms chunk cadence)
+        const val PCM_CHUNK_BYTES_100MS = 3_200
     }
 }
