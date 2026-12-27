@@ -573,20 +573,18 @@ class CodeGramApp : Application() {
         )
     }
 
-    /**
-     * Retry button for invalid `codegram-interview` JSON: hides/removes the broken interview
-     * payload and asks agy to regenerate ONLY a valid fenced interview block.
-     */
-    fun retryInvalidInterview(userPrompt: String) {
-        val orig = userPrompt.trim().ifBlank { "the user's request" }
-        // Clear the previous invalid interview message (its raw JSON is never shown in chat).
-        val invalidMsg = _activeMessages.value.lastOrNull { msg ->
+    private fun clearUnparsedInterviewErrorCards() {
+        val invalidMsgs = _activeMessages.value.filter { msg ->
             msg.role == "assistant" && InterviewBlockSanitizer.containsUnparsedInterviewBlock(msg.content)
         }
-        if (invalidMsg != null) {
+        invalidMsgs.forEach { invalidMsg ->
             val cleaned = InterviewBlockSanitizer.sanitizeForDisplay(invalidMsg.content)
             val handle = sessionManager.getHandle(invalidMsg.conversationId)
-            if (cleaned.isBlank()) {
+            val hasOtherContent = invalidMsg.attachments.isNotEmpty() ||
+                invalidMsg.diffs.isNotEmpty() ||
+                invalidMsg.deliverables.isNotEmpty() ||
+                invalidMsg.buildMilestones.isNotEmpty()
+            if (cleaned.isBlank() && !hasOtherContent) {
                 _activeMessages.update { list -> list.filterNot { it.id == invalidMsg.id } }
                 handle?.messages?.update { list -> list.filterNot { it.id == invalidMsg.id } }
                 appScope.launch { runCatching { database.deleteMessage(invalidMsg.id) } }
@@ -597,6 +595,16 @@ class CodeGramApp : Application() {
                 appScope.launch { runCatching { database.upsertMessage(updated) } }
             }
         }
+    }
+
+    /**
+     * Retry button for invalid `codegram-interview` JSON: hides/removes the broken interview
+     * payload and asks agy to regenerate ONLY a valid fenced interview block.
+     */
+    fun retryInvalidInterview(userPrompt: String) {
+        val orig = userPrompt.trim().ifBlank { "the user's request" }
+        // Clear any previous invalid interview error card (raw JSON is never shown in chat).
+        clearUnparsedInterviewErrorCards()
         val retryInstruction = buildString {
             appendLine("[Interview JSON Retry]")
             appendLine("Your previous reply contained an invalid codegram-interview JSON block.")
@@ -616,11 +624,13 @@ class CodeGramApp : Application() {
         )
     }
 
-    /** Immediately bypasses an unparseable/stuck interview and kicks off coding/building. */
+    /** Immediately bypasses an unparseable/stuck interview, removes the error card, and kicks off building. */
     fun skipUnparsedInterviewAndBuildNow(userPrompt: String) {
         if (!interviewDispatchGuard.tryAcquire()) return
         _activeInterview.value = null
         _pendingInterviewConfirmation.value = null
+        // Replace/hide the "Questions could not be loaded" error card cleanly instead of stacking.
+        clearUnparsedInterviewErrorCards()
         val fallbackSpec = InterviewParser.buildFallbackSpec(userPrompt, _activeSessionMode.value)
         val skippedState = InterviewWizardState(
             spec = fallbackSpec,
