@@ -80,6 +80,7 @@ fun SettingsScreen(
     onDownloadAgent: (AgentId) -> Unit,
     onSoftRepair: () -> Unit,
     onOpenPermissions: () -> Unit,
+    onOpenBrain: () -> Unit = {},
     onOpenUsage: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
     onOpenAppearance: () -> Unit = {},
@@ -143,7 +144,9 @@ fun SettingsScreen(
 
                 // Grouped Navigation Cards (Account card removed per user request)
                 SettingsSection(title = "WORKSPACE & PREFERENCES") {
-                    SettingsNavRow(R.drawable.ic_sparkle, "Usage", "Real local context, disk & token metrics", onClick = onOpenUsage)
+                    SettingsNavRow(R.drawable.ic_sparkle, "AI Brain & Memory", "Local SQLite + FTS5 memory, rules & backup", onClick = onOpenBrain)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_usage_chart, "Usage", "Real local context, disk & token metrics", onClick = onOpenUsage)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_plugin_puzzle, "Manage plugins", "CLI tools, GitHub CLI & local integrations", onClick = onOpenPlugins)
                     SettingsDivider()

@@ -12,7 +12,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     DB_NAME,
     null,
     DB_VERSION
-) {
+), BrainStore {
     companion object {
         const val DB_NAME = "codegram.db"
         const val DB_VERSION = 5
@@ -184,6 +184,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
         ensureComposerDraftsTable(db)
+        ensureBrainTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -213,7 +214,312 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
         ensureComposerDraftsTable(db)
+        ensureBrainTables(db)
     }
+
+    private fun ensureBrainTables(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS brain_memories (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    scope TEXT NOT NULL,
+                    repo_key TEXT,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    keywords TEXT NOT NULL DEFAULT '',
+                    importance REAL NOT NULL DEFAULT 0.6,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_archived INTEGER NOT NULL DEFAULT 0,
+                    source_chat_id TEXT,
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    last_accessed_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_brain_scope_cat ON brain_memories(scope, category, is_archived)")
+        }
+        runCatching {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS brain_memories_fts USING fts5(
+                    memory_id UNINDEXED,
+                    title,
+                    content,
+                    keywords,
+                    repo_key
+                )
+                """.trimIndent()
+            )
+        }.onFailure {
+            runCatching {
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS brain_memories_fts USING fts4(
+                        memory_id,
+                        title,
+                        content,
+                        keywords,
+                        repo_key
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS chat_rolling_summaries (
+                    chat_id TEXT PRIMARY KEY NOT NULL,
+                    repo_key TEXT,
+                    summary_text TEXT NOT NULL,
+                    last_compacted_msg_id TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
+    }
+
+    override fun upsertMemory(memory: BrainMemory) {
+        val db = writableDatabase
+        ensureBrainTables(db)
+        val cv = ContentValues().apply {
+            put("id", memory.id)
+            put("scope", memory.scope.value)
+            if (memory.repoKey.isNullOrBlank()) putNull("repo_key") else put("repo_key", BrainTextUtils.normalizeRepoKey(memory.repoKey))
+            put("category", memory.category.value)
+            put("title", memory.title)
+            put("content", memory.content)
+            put("keywords", memory.keywords)
+            put("importance", memory.importance.coerceIn(0.1, 1.0))
+            put("is_pinned", if (memory.isPinned) 1 else 0)
+            put("is_archived", if (memory.isArchived) 1 else 0)
+            if (memory.sourceChatId.isNullOrBlank()) putNull("source_chat_id") else put("source_chat_id", memory.sourceChatId)
+            put("access_count", memory.accessCount.coerceAtLeast(0))
+            put("created_at", memory.createdAt)
+            put("updated_at", memory.updatedAt)
+            put("last_accessed_at", memory.lastAccessedAt)
+        }
+        db.insertWithOnConflict("brain_memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        runCatching {
+            db.delete("brain_memories_fts", "memory_id = ?", arrayOf(memory.id))
+            val fts = ContentValues().apply {
+                put("memory_id", memory.id)
+                put("title", memory.title)
+                put("content", memory.content)
+                put("keywords", memory.keywords)
+                put("repo_key", BrainTextUtils.normalizeRepoKey(memory.repoKey) ?: "")
+            }
+            db.insert("brain_memories_fts", null, fts)
+        }
+    }
+
+    override fun getMemory(id: String): BrainMemory? {
+        val db = readableDatabase
+        ensureBrainTables(db)
+        runCatching {
+            db.rawQuery(
+                "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE id = ? LIMIT 1",
+                arrayOf(id)
+            ).use { c ->
+                if (c.moveToFirst()) return readBrainMemoryRow(c)
+            }
+        }
+        return null
+    }
+
+    override fun deleteMemory(id: String) {
+        val db = writableDatabase
+        ensureBrainTables(db)
+        db.delete("brain_memories", "id = ?", arrayOf(id))
+        runCatching { db.delete("brain_memories_fts", "memory_id = ?", arrayOf(id)) }
+    }
+
+    override fun listMemories(includeArchived: Boolean): List<BrainMemory> {
+        val db = readableDatabase
+        ensureBrainTables(db)
+        val out = mutableListOf<BrainMemory>()
+        val sql = if (includeArchived) {
+            "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories ORDER BY is_pinned DESC, updated_at DESC"
+        } else {
+            "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE is_archived = 0 ORDER BY is_pinned DESC, updated_at DESC"
+        }
+        runCatching {
+            db.rawQuery(sql, null).use { c ->
+                while (c.moveToNext()) out += readBrainMemoryRow(c)
+            }
+        }
+        return out
+    }
+
+    override fun searchMemories(query: String, includeArchived: Boolean, limit: Int): List<BrainMemory> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return listMemories(includeArchived).take(limit)
+        val db = readableDatabase
+        ensureBrainTables(db)
+        val ftsQuery = BrainTextUtils.sanitizeFtsQuery(clean)
+        val matchedIds = linkedSetOf<String>()
+        if (ftsQuery.isNotBlank()) {
+            runCatching {
+                db.rawQuery(
+                    "SELECT memory_id FROM brain_memories_fts WHERE brain_memories_fts MATCH ? LIMIT ?",
+                    arrayOf(ftsQuery, limit.toString())
+                ).use { c ->
+                    while (c.moveToNext()) matchedIds += c.getString(0)
+                }
+            }
+        }
+        val archClause = if (includeArchived) "" else "AND is_archived = 0"
+        if (matchedIds.isNotEmpty()) {
+            val placeholders = matchedIds.joinToString(",") { "?" }
+            val out = mutableListOf<BrainMemory>()
+            runCatching {
+                db.rawQuery(
+                    "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE id IN ($placeholders) $archClause ORDER BY is_pinned DESC, updated_at DESC",
+                    matchedIds.toTypedArray()
+                ).use { c ->
+                    while (c.moveToNext()) out += readBrainMemoryRow(c)
+                }
+            }
+            if (out.isNotEmpty()) return out
+        }
+        val like = "%$clean%"
+        val fallback = mutableListOf<BrainMemory>()
+        runCatching {
+            db.rawQuery(
+                "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE (title LIKE ? OR content LIKE ? OR keywords LIKE ? OR COALESCE(repo_key,'') LIKE ?) $archClause ORDER BY is_pinned DESC, updated_at DESC LIMIT ?",
+                arrayOf(like, like, like, like, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) fallback += readBrainMemoryRow(c)
+            }
+        }
+        return fallback
+    }
+
+    override fun bumpMemoryAccess(ids: List<String>, accessedAtMs: Long) {
+        if (ids.isEmpty()) return
+        val db = writableDatabase
+        ensureBrainTables(db)
+        runCatching {
+            val placeholders = ids.joinToString(",") { "?" }
+            val args = arrayOf<Any>(accessedAtMs) + ids.toTypedArray()
+            db.execSQL(
+                "UPDATE brain_memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id IN ($placeholders)",
+                args
+            )
+        }
+    }
+
+    override fun upsertRollingSummary(summary: ChatRollingSummary) {
+        val db = writableDatabase
+        ensureBrainTables(db)
+        val cv = ContentValues().apply {
+            put("chat_id", summary.chatId)
+            if (summary.repoKey.isNullOrBlank()) putNull("repo_key") else put("repo_key", BrainTextUtils.normalizeRepoKey(summary.repoKey))
+            put("summary_text", summary.summaryText)
+            put("last_compacted_msg_id", summary.lastCompactedMsgId)
+            put("updated_at", summary.updatedAt)
+        }
+        db.insertWithOnConflict("chat_rolling_summaries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun getRollingSummary(chatId: String): ChatRollingSummary? {
+        val db = readableDatabase
+        ensureBrainTables(db)
+        runCatching {
+            db.rawQuery(
+                "SELECT chat_id, repo_key, summary_text, last_compacted_msg_id, updated_at FROM chat_rolling_summaries WHERE chat_id = ? LIMIT 1",
+                arrayOf(chatId)
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    return ChatRollingSummary(
+                        chatId = c.getString(0),
+                        repoKey = c.getString(1),
+                        summaryText = c.getString(2),
+                        lastCompactedMsgId = c.getString(3),
+                        updatedAt = c.getLong(4)
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    override fun listRollingSummaries(excludeChatId: String?, limit: Int): List<ChatRollingSummary> {
+        val db = readableDatabase
+        ensureBrainTables(db)
+        val out = mutableListOf<ChatRollingSummary>()
+        val sql = if (excludeChatId.isNullOrBlank()) {
+            "SELECT chat_id, repo_key, summary_text, last_compacted_msg_id, updated_at FROM chat_rolling_summaries ORDER BY updated_at DESC LIMIT ?"
+        } else {
+            "SELECT chat_id, repo_key, summary_text, last_compacted_msg_id, updated_at FROM chat_rolling_summaries WHERE chat_id != ? ORDER BY updated_at DESC LIMIT ?"
+        }
+        val args = if (excludeChatId.isNullOrBlank()) arrayOf(limit.toString()) else arrayOf(excludeChatId, limit.toString())
+        runCatching {
+            db.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    out += ChatRollingSummary(
+                        chatId = c.getString(0),
+                        repoKey = c.getString(1),
+                        summaryText = c.getString(2),
+                        lastCompactedMsgId = c.getString(3),
+                        updatedAt = c.getLong(4)
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    override fun rebuildFtsIndex() {
+        val db = writableDatabase
+        ensureBrainTables(db)
+        runCatching {
+            db.execSQL("DELETE FROM brain_memories_fts")
+            val all = listMemories(includeArchived = true)
+            for (m in all) {
+                val fts = ContentValues().apply {
+                    put("memory_id", m.id)
+                    put("title", m.title)
+                    put("content", m.content)
+                    put("keywords", m.keywords)
+                    put("repo_key", BrainTextUtils.normalizeRepoKey(m.repoKey) ?: "")
+                }
+                db.insert("brain_memories_fts", null, fts)
+            }
+        }
+    }
+
+    fun getBrainStats(): BrainStats {
+        val all = listMemories(includeArchived = true)
+        val active = all.count { !it.isArchived }
+        val archived = all.count { it.isArchived }
+        val sumBytes = listRollingSummaries(null, 500).sumOf { it.summaryText.length.toLong() + 64L }
+        val memBytes = all.sumOf { (it.title.length + it.content.length + it.keywords.length + 128).toLong() }
+        return BrainStats(activeCount = active, archivedCount = archived, approxBytes = memBytes + sumBytes)
+    }
+
+    private fun readBrainMemoryRow(c: android.database.Cursor): BrainMemory = BrainMemory(
+        id = c.getString(0),
+        scope = BrainScope.fromValue(c.getString(1)),
+        repoKey = c.getString(2),
+        category = BrainCategory.fromValue(c.getString(3)),
+        title = c.getString(4) ?: "",
+        content = c.getString(5) ?: "",
+        keywords = c.getString(6) ?: "",
+        importance = c.getDouble(7),
+        isPinned = c.getInt(8) == 1,
+        isArchived = c.getInt(9) == 1,
+        sourceChatId = c.getString(10),
+        accessCount = c.getInt(11),
+        createdAt = c.getLong(12),
+        updatedAt = c.getLong(13),
+        lastAccessedAt = c.getLong(14)
+    )
 
     private fun ensureComposerDraftsTable(db: SQLiteDatabase) {
         runCatching {

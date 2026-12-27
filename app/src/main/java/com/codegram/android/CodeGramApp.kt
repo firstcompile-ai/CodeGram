@@ -17,8 +17,13 @@ import com.codegram.android.data.CodeGramDatabase
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.ApkArtifactDownloader
 import com.codegram.android.data.ApkArtifactMeta
+import com.codegram.android.data.BrainConflictResolver
+import com.codegram.android.data.BrainExtractor
+import com.codegram.android.data.BrainMaintenanceWorker
 import com.codegram.android.data.CanvasArtifactLogic
+import com.codegram.android.data.ChatCompactor
 import com.codegram.android.data.DeliverableManager
+import com.codegram.android.data.SmartBrainContextBuilder
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InstalledAgent
@@ -169,6 +174,27 @@ class CodeGramApp : Application() {
                     }
                     if (InterviewParser.shouldInjectInterviewGuidance(request.promptText)) {
                         promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(request.promptText)}\n\n$promptForCli"
+                    }
+                    if (settings.brainEnabled) {
+                        val brainCtx = runCatching {
+                            SmartBrainContextBuilder.buildContextEnvelope(
+                                store = database,
+                                userQuery = request.visibleUserText.ifBlank { request.promptText },
+                                sessionMode = _activeSessionMode.value,
+                                repoSlug = request.repoSlug.ifBlank { null },
+                                currentChatId = request.chatId
+                            )
+                        }.getOrNull()
+                        if (brainCtx != null && brainCtx.envelope.isNotBlank()) {
+                            val existingSum = runCatching { database.getRollingSummary(request.chatId) }.getOrNull()
+                            val compactionPrefix = if (existingSum != null && request.existingMessages.size > ChatCompactor.COMPACT_MESSAGE_THRESHOLD) {
+                                "[Rolling Summary of earlier turns]\n${existingSum.summaryText}\n\n"
+                            } else ""
+                            promptForCli = "${brainCtx.envelope}\n\n$compactionPrefix$promptForCli"
+                            appScope.launch {
+                                runCatching { database.bumpMemoryAccess(brainCtx.retrievedMemoryIds) }
+                            }
+                        }
                     }
                     runSingleBridgeTurn(
                         handle = handle,
@@ -1027,6 +1053,38 @@ class CodeGramApp : Application() {
                                 if (repaired != raw) {
                                     handle.messages.update { list -> list.map { if (it.id == id) repaired else it } }
                                     runCatching { database.upsertMessage(repaired) }
+                                }
+
+                                // 4. Silent background AI Brain extraction, auto-compaction & overflow maintenance
+                                if (settings.brainEnabled) {
+                                    val userTurnText = handle.messages.value
+                                        .lastOrNull { it.role == "user" }?.content.orEmpty()
+                                    val assistantTurnText = repaired.content
+                                    val repoForBrain = handle.repoSlug.ifBlank { null }
+                                    val msgsSnapshot = handle.messages.value
+                                    appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                        runCatching {
+                                            val extracted = BrainExtractor.extractFromTurn(
+                                                userText = userTurnText,
+                                                assistantText = assistantTurnText,
+                                                chatId = handle.chatId,
+                                                repoSlug = repoForBrain
+                                            )
+                                            extracted.forEach { mem ->
+                                                BrainConflictResolver.applyAction(database, mem)
+                                            }
+                                            val existingSum = database.getRollingSummary(handle.chatId)
+                                            ChatCompactor.compact(
+                                                chatId = handle.chatId,
+                                                repoKey = repoForBrain,
+                                                messages = msgsSnapshot,
+                                                existingSummary = existingSum
+                                            )?.let { res ->
+                                                database.upsertRollingSummary(res.summary)
+                                            }
+                                            BrainMaintenanceWorker.runMaintenance(database)
+                                        }
+                                    }
                                 }
                             }
                         }

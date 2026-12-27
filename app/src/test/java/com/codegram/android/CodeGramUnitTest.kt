@@ -4583,6 +4583,191 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("PasteDetectionLogic.detectBulkPaste("))
     }
 
+    private fun createInMemoryBrainStore(): com.codegram.android.data.BrainStore {
+        val memories = linkedMapOf<String, com.codegram.android.data.BrainMemory>()
+        val summaries = linkedMapOf<String, com.codegram.android.data.ChatRollingSummary>()
+        return object : com.codegram.android.data.BrainStore {
+            override fun upsertMemory(memory: com.codegram.android.data.BrainMemory) { memories[memory.id] = memory }
+            override fun getMemory(id: String) = memories[id]
+            override fun deleteMemory(id: String) { memories.remove(id) }
+            override fun listMemories(includeArchived: Boolean) = memories.values
+                .filter { includeArchived || !it.isArchived }
+                .sortedWith(compareByDescending<com.codegram.android.data.BrainMemory> { it.isPinned }.thenByDescending { it.updatedAt })
+            override fun searchMemories(query: String, includeArchived: Boolean, limit: Int): List<com.codegram.android.data.BrainMemory> {
+                val q = query.lowercase()
+                return listMemories(includeArchived)
+                    .filter { it.title.lowercase().contains(q) || it.content.lowercase().contains(q) || it.keywords.lowercase().contains(q) || (it.repoKey?.lowercase()?.contains(q) == true) }
+                    .take(limit)
+            }
+            override fun bumpMemoryAccess(ids: List<String>, accessedAtMs: Long) {
+                ids.forEach { id -> memories[id]?.let { m -> memories[id] = m.copy(accessCount = m.accessCount + 1, lastAccessedAt = accessedAtMs) } }
+            }
+            override fun upsertRollingSummary(summary: com.codegram.android.data.ChatRollingSummary) { summaries[summary.chatId] = summary }
+            override fun getRollingSummary(chatId: String) = summaries[chatId]
+            override fun listRollingSummaries(excludeChatId: String?, limit: Int) = summaries.values
+                .filter { excludeChatId.isNullOrBlank() || it.chatId != excludeChatId }
+                .sortedByDescending { it.updatedAt }
+                .take(limit)
+            override fun rebuildFtsIndex() {}
+        }
+    }
+
+    @Test
+    fun brainRepositoryFts_twoLayerCrudSearchAndTokenBudgetRanking() {
+        val store = createInMemoryBrainStore()
+        val now = 1_700_000_000_000L
+        val mGlobal = com.codegram.android.data.BrainMemory(
+            id = "g1", scope = com.codegram.android.data.BrainScope.GLOBAL, category = com.codegram.android.data.BrainCategory.PERSONAL,
+            title = "Language preference", content = "User writes Hinglish and prefers concise Kotlin guidance", importance = 0.85, isPinned = true, updatedAt = now
+        )
+        val mRepo = com.codegram.android.data.BrainMemory(
+            id = "r1", scope = com.codegram.android.data.BrainScope.REPO, repoKey = "firstcompile-ai/codegram", category = com.codegram.android.data.BrainCategory.PROJECT,
+            title = "CodeGram stack", content = "Kotlin Jetpack Compose Material 3 SQLite FTS5", importance = 0.80, updatedAt = now
+        )
+        val mOtherRepo = com.codegram.android.data.BrainMemory(
+            id = "r2", scope = com.codegram.android.data.BrainScope.REPO, repoKey = "other/unrelated", category = com.codegram.android.data.BrainCategory.PROJECT,
+            title = "Other repo", content = "Python Flask server", importance = 0.70, updatedAt = now
+        )
+        val mRule = com.codegram.android.data.BrainMemory(
+            id = "f1", scope = com.codegram.android.data.BrainScope.REPO, repoKey = "firstcompile-ai/codegram", category = com.codegram.android.data.BrainCategory.RULE_FIX,
+            title = "No local Gradle", content = "Never run Gradle locally on phone; use GitHub Actions CI", importance = 0.96, updatedAt = now
+        )
+        store.upsertMemory(mGlobal)
+        store.upsertMemory(mRepo)
+        store.upsertMemory(mOtherRepo)
+        store.upsertMemory(mRule)
+        store.upsertRollingSummary(com.codegram.android.data.ChatRollingSummary("prev-chat", "firstcompile-ai/codegram", "Built Canvas Viewer with PdfRenderer and WebView", "m10", now))
+
+        // Search finds FTS-style matches
+        assertEquals(listOf("f1"), store.searchMemories("gradle").map { it.id })
+
+        // Context builder enforces repo scoping + token cap + cross-chat recall
+        val ctx = com.codegram.android.data.SmartBrainContextBuilder.buildContextEnvelope(
+            store = store,
+            userQuery = "Fix Gradle CI build on CodeGram",
+            sessionMode = com.codegram.android.data.SessionMode.TASK,
+            repoSlug = "firstcompile-ai/CodeGram",
+            currentChatId = "new-chat",
+            nowMs = now
+        )
+        assertTrue(ctx.envelope.contains("User Profile & Preferences"))
+        assertTrue(ctx.envelope.contains("Active Project Brain"))
+        assertTrue(ctx.envelope.contains("Mistake Guard"))
+        assertTrue(ctx.envelope.contains("Cross-Chat Recall"))
+        assertFalse("Unrelated repo must not leak", ctx.envelope.contains("Python Flask"))
+        assertTrue(com.codegram.android.data.BrainTextUtils.estimateTokens(ctx.envelope) <= com.codegram.android.data.SmartBrainContextBuilder.MAX_TOKENS)
+        assertTrue(ctx.retrievedMemoryIds.size <= com.codegram.android.data.SmartBrainContextBuilder.MAX_MEMORIES)
+    }
+
+    @Test
+    fun brainConflictResolution_updatesContradictingRuleWithoutDuplicates() {
+        val store = createInMemoryBrainStore()
+        val oldRule = com.codegram.android.data.BrainMemory(
+            id = "old-1", scope = com.codegram.android.data.BrainScope.GLOBAL, category = com.codegram.android.data.BrainCategory.RULE_FIX,
+            title = "Build target preference", content = "Build release APK by default on every push", importance = 0.90, updatedAt = 100L
+        )
+        store.upsertMemory(oldRule)
+
+        val newRule = com.codegram.android.data.BrainMemory(
+            id = "new-2", scope = com.codegram.android.data.BrainScope.GLOBAL, category = com.codegram.android.data.BrainCategory.RULE_FIX,
+            title = "Build target preference", content = "Build debug APK only on pushes; release on demand", importance = 0.95, updatedAt = 200L
+        )
+        com.codegram.android.data.BrainConflictResolver.applyAction(store, newRule, nowMs = 200L)
+
+        val active = store.listMemories(includeArchived = false)
+        assertEquals(1, active.size)
+        assertEquals("old-1", active.first().id)
+        assertTrue(active.first().content.contains("debug APK only"))
+        assertEquals(0.95, active.first().importance, 0.001)
+    }
+
+    @Test
+    fun brainOverflowArchive_protectsPinnedAndCoreRules() {
+        val store = createInMemoryBrainStore()
+        val pinned = com.codegram.android.data.BrainMemory(
+            id = "pin", scope = com.codegram.android.data.BrainScope.GLOBAL, category = com.codegram.android.data.BrainCategory.PERSONAL,
+            title = "Pinned note", content = "Very important user preference", importance = 0.50, isPinned = true, lastAccessedAt = 1L
+        )
+        val ruleFix = com.codegram.android.data.BrainMemory(
+            id = "rule", scope = com.codegram.android.data.BrainScope.GLOBAL, category = com.codegram.android.data.BrainCategory.RULE_FIX,
+            title = "Core CI fix", content = "Always sync git credentials chmod 600", importance = 0.90, lastAccessedAt = 1L
+        )
+        store.upsertMemory(pinned)
+        store.upsertMemory(ruleFix)
+
+        // Add 5 distinct low-importance stale memories -> total 7, cap = 4 -> 3 stale archived, protected untouched
+        for (i in 1..5) {
+            store.upsertMemory(
+                com.codegram.android.data.BrainMemory(
+                    id = "stale-$i", scope = com.codegram.android.data.BrainScope.GLOBAL, category = com.codegram.android.data.BrainCategory.PERSONAL,
+                    title = "Topic alpha$i unique$i", content = "Random temporary chat note number $i xyz$i", importance = 0.30 + (i * 0.02),
+                    accessCount = i, lastAccessedAt = i.toLong()
+                )
+            )
+        }
+        val (_, archivedCount) = com.codegram.android.data.BrainMaintenanceWorker.runMaintenance(store, softCap = 4, nowMs = 999L)
+        assertTrue(archivedCount >= 3)
+        assertFalse("Pinned memory must never be auto-archived", store.getMemory("pin")!!.isArchived)
+        assertFalse("RULE_FIX memory must never be auto-archived", store.getMemory("rule")!!.isArchived)
+        assertTrue(store.listMemories(includeArchived = false).size <= 4)
+    }
+
+    @Test
+    fun brainBackupRoundTrip_preservesScopesPinsArchivesAndSummaries() {
+        val src = createInMemoryBrainStore()
+        src.upsertMemory(
+            com.codegram.android.data.BrainMemory(
+                id = "m1", scope = com.codegram.android.data.BrainScope.REPO, repoKey = "firstcompile-ai/codegram",
+                category = com.codegram.android.data.BrainCategory.RULE_FIX, title = "No moveTaskToBack",
+                content = "Use finish() on double back exit", isPinned = true, isArchived = false, importance = 0.95
+            )
+        )
+        src.upsertMemory(
+            com.codegram.android.data.BrainMemory(
+                id = "m2", scope = com.codegram.android.data.BrainScope.GLOBAL,
+                category = com.codegram.android.data.BrainCategory.PERSONAL, title = "Old archived note",
+                content = "Temporary preference", isPinned = false, isArchived = true, importance = 0.35
+            )
+        )
+        src.upsertRollingSummary(com.codegram.android.data.ChatRollingSummary("c1", "firstcompile-ai/codegram", "Built Dual Mode Chat | Task", "msg-24", 123L))
+
+        val json = com.codegram.android.data.BrainBackupCodec.exportJson(src, 5000L)
+        val dst = createInMemoryBrainStore()
+        val res = com.codegram.android.data.BrainBackupCodec.importJson(dst, json).getOrThrow()
+
+        assertEquals(2, res.imported)
+        assertEquals(1, res.summariesImported)
+        assertEquals(true, dst.getMemory("m1")?.isPinned)
+        assertEquals("firstcompile-ai/codegram", dst.getMemory("m1")?.repoKey)
+        assertEquals(true, dst.getMemory("m2")?.isArchived)
+        assertEquals("Built Dual Mode Chat | Task", dst.getRollingSummary("c1")?.summaryText)
+    }
+
+    @Test
+    fun chatCompaction_preservesSummaryAndRecentTurnsWithoutDeletingUiHistory() {
+        val msgs = (1..30).map { i ->
+            ChatMessage(id = "msg-$i", conversationId = "c1", role = if (i % 2 == 0) "assistant" else "user", content = "Turn message number $i details")
+        }
+        assertTrue(com.codegram.android.data.ChatCompactor.shouldCompact(msgs))
+        val compacted = com.codegram.android.data.ChatCompactor.compact("c1", "firstcompile-ai/codegram", msgs, null, nowMs = 777L)
+        assertNotNull(compacted)
+        assertEquals(12, compacted!!.recentMessages.size)
+        assertEquals("msg-30", compacted.recentMessages.last().id)
+        assertEquals("msg-18", compacted.summary.lastCompactedMsgId)
+        assertTrue(compacted.summary.summaryText.isNotBlank())
+        assertEquals(30, msgs.size) // UI history stays completely intact
+
+        // Source contracts
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("CREATE TABLE IF NOT EXISTS brain_memories"))
+        assertTrue(dbSrc.contains("USING fts5("))
+        assertTrue(dbSrc.contains("CREATE TABLE IF NOT EXISTS chat_rolling_summaries"))
+        val uiSrc = resolveSource("com/codegram/android/ui/settings/BrainMemoryScreen.kt").readText()
+        assertTrue(uiSrc.contains("AI Brain & Memory"))
+        assertTrue(uiSrc.contains("Export"))
+        assertTrue(uiSrc.contains("Import"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

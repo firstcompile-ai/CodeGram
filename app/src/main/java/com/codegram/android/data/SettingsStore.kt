@@ -170,6 +170,12 @@ class SettingsStore(context: Context) {
             prefs.edit().putString("last_active_mode", value.value).commit()
         }
 
+    var brainEnabled: Boolean
+        get() = prefs.getBoolean("brain_enabled", true)
+        set(value) {
+            prefs.edit().putBoolean("brain_enabled", value).apply()
+        }
+
     fun setApiKey(agentId: AgentId, key: String) {
         val clean = key.trim()
         if (clean.isEmpty()) {
