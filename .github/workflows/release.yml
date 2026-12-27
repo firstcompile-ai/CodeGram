@@ -125,11 +125,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          SHA_PATH="${APK_PATH}.sha256"
-          SHA_VAL="$(awk '{print $1}' "$SHA_PATH")"
-          NOTES="$(printf 'CodeGram signed release %s\n\nSHA-256: %s\n' "$TAG" "$SHA_VAL")"
-          gh release create "$TAG" "$APK_PATH" "$SHA_PATH" \
-            --title "CodeGram $TAG" \
-            --notes "$NOTES" || \
-          gh release upload "$TAG" "$APK_PATH" "$SHA_PATH" --clobber
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          RELEASE_APK="app/build/outputs/apk/release/CodeGram-${TAG}.apk"
+          RELEASE_SHA="${RELEASE_APK}.sha256"
+          cp "$APK_SRC" "$RELEASE_APK"
+          (cd "$(dirname "$RELEASE_APK")" && sha256sum "$(basename "$RELEASE_APK")" > "$(basename "$RELEASE_SHA")")
+          SHA_VAL="$(awk '{print $1}' "$RELEASE_SHA")"
+          NOTES="$(printf 'CodeGram signed release %s\n\nAsset: %s\nSHA-256: %s\n' "$TAG" "$(basename "$RELEASE_APK")" "$SHA_VAL")"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RELEASE_APK" "$RELEASE_SHA" --clobber
+            gh release edit "$TAG" --title "CodeGram $TAG" --notes "$NOTES" --draft=false --latest
+          else
+            gh release create "$TAG" "$RELEASE_APK" "$RELEASE_SHA" \
+              --title "CodeGram $TAG" \
+              --notes "$NOTES" \
+              --latest
+          fi
