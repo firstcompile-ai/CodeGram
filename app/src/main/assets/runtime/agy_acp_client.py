@@ -1040,7 +1040,7 @@ class AgyAcpClient:
             "alt": label,
         })
 
-    def _scan_text_for_generated_images(self, text: str, allow_older: bool = False) -> None:
+    def _scan_text_for_generated_images(self, text: str) -> None:
         if not text:
             return
         candidates: list[tuple[str, str]] = []
@@ -1053,7 +1053,7 @@ class AgyAcpClient:
             if not path or ".." in path or not os.path.isfile(path):
                 continue
             try:
-                if allow_older or os.path.getmtime(path) >= self._turn_started_wall - 10.0:
+                if self._turn_started_wall > 0.0 and os.path.getmtime(path) >= self._turn_started_wall:
                     saved = copy_generated_image_file(path, alt or os.path.basename(path))
                     if saved:
                         self._emit_generated_image(saved[0], saved[1], saved[2], source_path=path)
@@ -1090,7 +1090,7 @@ class AgyAcpClient:
                         continue
                     full = os.path.join(dirpath, fname)
                     try:
-                        if os.path.getmtime(full) >= self._turn_started_wall - 1.0:
+                        if self._turn_started_wall > 0.0 and os.path.getmtime(full) >= self._turn_started_wall:
                             saved = copy_generated_image_file(full, fname)
                             if saved:
                                 self._emit_generated_image(saved[0], saved[1], saved[2], source_path=full)
@@ -1147,7 +1147,7 @@ class AgyAcpClient:
                 cleaned = self.mask(text)
                 self._turn_text_buffer += cleaned
                 self._active_usage["output_chars"] = self._active_usage.get("output_chars", 0) + len(cleaned)
-                self._scan_text_for_generated_images(cleaned, allow_older=True)
+                self._scan_text_for_generated_images(cleaned)
                 self.emit({
                     "type": "token",
                     "text": cleaned,

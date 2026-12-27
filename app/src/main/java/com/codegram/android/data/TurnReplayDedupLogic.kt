@@ -19,6 +19,31 @@ object TurnReplayDedupLogic {
     }
 
     /**
+     * Scopes bottom file-chip attachments strictly to files actually created or modified
+     * during the current turn (from real turn diffs and execution-tree edit records),
+     * never arbitrary filenames mentioned only in assistant reply prose.
+     * When a file is resolvable on disk via [resolveLastModifiedMs], enforces mtime >= [turnStartedAtMillis].
+     */
+    fun filterCurrentTurnFileChips(
+        diffPaths: List<String>,
+        editedTreePaths: List<String>,
+        turnStartedAtMillis: Long,
+        resolveLastModifiedMs: (String) -> Long?
+    ): List<String> {
+        val result = linkedSetOf<String>()
+        (diffPaths + editedTreePaths).forEach { raw ->
+            val path = raw.trim()
+            if (path.isEmpty() || path.startsWith("http") || path.contains("..")) return@forEach
+            val mtime = resolveLastModifiedMs(path)
+            if (mtime != null && !isFileFromCurrentTurn(mtime, turnStartedAtMillis)) {
+                return@forEach
+            }
+            result += path
+        }
+        return result.toList().take(8)
+    }
+
+    /**
      * Computes which assistant message ID owns the single rendered APK artifact card
      * for each unique GitHub Actions `(repoSlug, runId)` and artifact path/filename.
      */

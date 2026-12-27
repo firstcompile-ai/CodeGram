@@ -392,20 +392,14 @@ object MarkdownParser {
                 continue
             }
 
-            // Headings H1-H3
-            when {
-                trimmed.startsWith("### ") -> {
-                    blocks += MarkdownBlock.Heading(3, trimmed.removePrefix("### ").trim())
-                    i++; continue
-                }
-                trimmed.startsWith("## ") -> {
-                    blocks += MarkdownBlock.Heading(2, trimmed.removePrefix("## ").trim())
-                    i++; continue
-                }
-                trimmed.startsWith("# ") -> {
-                    blocks += MarkdownBlock.Heading(1, trimmed.removePrefix("# ").trim())
-                    i++; continue
-                }
+            // Headings H1-H6
+            val headingMatch = Regex("""^(#{1,6})\s+(.+)$""").find(trimmed)
+            if (headingMatch != null) {
+                val level = headingMatch.groupValues[1].length
+                val headingText = headingMatch.groupValues[2].trim()
+                blocks += MarkdownBlock.Heading(level, headingText)
+                i++
+                continue
             }
 
             // Blockquotes
@@ -439,8 +433,8 @@ object MarkdownParser {
             while (i < lines.size) {
                 val ln = lines[i]
                 val t = ln.trim()
-                if (t.isEmpty() || t.startsWith("```") || t.startsWith("# ") ||
-                    t.startsWith("## ") || t.startsWith("### ") || t.startsWith(">") ||
+                if (t.isEmpty() || t.startsWith("```") ||
+                    Regex("""^#{1,6}\s+""").containsMatchIn(t) || t.startsWith(">") ||
                     Regex("""^(\s*)[-*]\s+""").containsMatchIn(ln) ||
                     Regex("""^\s*\d+\.\s+""").containsMatchIn(ln)
                 ) break
@@ -747,10 +741,13 @@ fun RichMarkdownView(
         blocks.forEach { block ->
             when (block) {
                 is MarkdownBlock.Heading -> {
-                    val size = when (block.level) {
-                        1 -> 19.sp
-                        2 -> 17.5.sp
-                        else -> 16.sp
+                    val (size, weight) = when (block.level) {
+                        1 -> 19.sp to FontWeight.SemiBold
+                        2 -> 17.5.sp to FontWeight.SemiBold
+                        3 -> 16.sp to FontWeight.SemiBold
+                        4 -> 15.sp to FontWeight.Bold
+                        5 -> 14.sp to FontWeight.Bold
+                        else -> 13.sp to FontWeight.Bold
                     }
                     InlineLinkedText(
                         raw = block.text,
@@ -759,7 +756,7 @@ fun RichMarkdownView(
                         accentColor = accentColor,
                         fontSize = size,
                         lineHeight = size * 1.32f,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = weight,
                         onOpenFile = onOpenFile
                     )
                 }

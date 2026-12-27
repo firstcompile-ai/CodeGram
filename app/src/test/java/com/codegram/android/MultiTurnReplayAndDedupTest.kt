@@ -66,4 +66,29 @@ class MultiTurnReplayAndDedupTest {
         val ciOwners = TurnReplayDedupLogic.resolveFirstMessageIdByCiChip(listOf(m1, m2))
         assertEquals(setOf("a1"), ciOwners)
     }
+
+    @Test
+    fun filtersFileChipsStrictlyToCurrentTurnEditsAndNeverPreExistingFiles() {
+        val acpPy = listOf(
+            File("src/main/assets/runtime/agy_acp_client.py"),
+            File("app/src/main/assets/runtime/agy_acp_client.py")
+        ).first { it.exists() }.readText()
+        assertFalse(acpPy.contains("allow_older=True"))
+        assertFalse(acpPy.contains("_turn_started_wall - 10.0"))
+        assertFalse(acpPy.contains("_turn_started_wall - 1.0"))
+
+        val mtimes = mapOf(
+            "build.yml" to 1_000L,
+            "pty_test.txt" to 2_500L,
+            "NewFile.kt" to 5_000L,
+            "EditedFile.kt" to 7_200L
+        )
+        val chips = TurnReplayDedupLogic.filterCurrentTurnFileChips(
+            diffPaths = listOf("build.yml", "NewFile.kt"),
+            editedTreePaths = listOf("pty_test.txt", "EditedFile.kt", "NewFile.kt"),
+            turnStartedAtMillis = 5_000L,
+            resolveLastModifiedMs = { mtimes[it] }
+        )
+        assertEquals(listOf("NewFile.kt", "EditedFile.kt"), chips)
+    }
 }

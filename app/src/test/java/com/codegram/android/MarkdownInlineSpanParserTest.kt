@@ -72,4 +72,24 @@ class MarkdownInlineSpanParserTest {
         assertTrue(sys.contains("Follow Chat vs Task mode constraints silently"))
         assertTrue(sys.contains("meta-disclaimers"))
     }
+
+    @Test
+    fun parsesH4ToH6HeadingsCleanlyWithoutLiteralHashCharacters() {
+        val sample = """
+            Intro line
+            #### Fourth Level
+            ##### Fifth Level
+            ###### Sixth Level
+            Closing paragraph
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parseBlocks(sample)
+        assertEquals(5, blocks.size)
+        assertEquals(MarkdownBlock.Paragraph("Intro line"), blocks[0])
+        assertEquals(MarkdownBlock.Heading(4, "Fourth Level"), blocks[1])
+        assertEquals(MarkdownBlock.Heading(5, "Fifth Level"), blocks[2])
+        assertEquals(MarkdownBlock.Heading(6, "Sixth Level"), blocks[3])
+        assertEquals(MarkdownBlock.Paragraph("Closing paragraph"), blocks[4])
+        assertTrue(blocks.filterIsInstance<MarkdownBlock.Heading>().none { it.text.contains("#") })
+    }
 }

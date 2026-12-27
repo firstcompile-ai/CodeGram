@@ -2470,24 +2470,43 @@ private fun AssistantTurnBlock(
         ChatModeClutterFilter.shouldShowUndoButton(sessionMode, message.hasFileChanges, message.shadowGitRef) &&
             ChatDisplayGuards.shouldShowUndoButton(message)
     }
-    // Single render source of truth: strictly deduplicated generated images
-    val generatedImages = remember(message.attachments) {
+    // Single render source of truth: strictly deduplicated generated images created/modified in this turn
+    val generatedImages = remember(message.attachments, message.createdAt) {
         GeneratedImageExtractor.deduplicateImageAttachments(message.attachments)
-            .filter { it.isImage && it.hostPath.isNotBlank() }
+            .filter { att ->
+                if (!att.isImage || att.hostPath.isBlank()) return@filter false
+                val srcFile = att.guestPath.takeIf { it.isNotBlank() }?.let { resolveHostFile(it) }
+                val checkFile = if (srcFile != null && srcFile.isFile) srcFile else java.io.File(att.hostPath)
+                checkFile.isFile && TurnReplayDedupLogic.isFileFromCurrentTurn(checkFile.lastModified(), message.createdAt)
+            }
     }
     val nonImageDiffs = remember(message.diffs, generatedImages) {
         message.diffs.filterNot { diff ->
             GeneratedImageExtractor.isDuplicateOfImageAttachments(diff.file, generatedImages)
         }
     }
-    val referencedFiles = remember(sessionMode, cleanDisplayContent, nonImageDiffs, generatedImages) {
+    val editedTreeFilePaths = remember(taskExecutionTree?.entries) {
+        taskExecutionTree?.entries
+            ?.filterIsInstance<com.codegram.android.data.ExecutionTimelineEntry.Edit>()
+            ?.map { it.record.path }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+    }
+    val referencedFiles = remember(sessionMode, nonImageDiffs, editedTreeFilePaths, generatedImages, message.createdAt) {
         if (!ChatModeClutterFilter.shouldShowRawFileChips(sessionMode)) {
             emptyList()
         } else {
-            MarkdownParser.extractFilePaths(cleanDisplayContent, nonImageDiffs)
-                .filterNot { path ->
-                    GeneratedImageExtractor.isDuplicateOfImageAttachments(path, generatedImages)
+            TurnReplayDedupLogic.filterCurrentTurnFileChips(
+                diffPaths = nonImageDiffs.map { it.file },
+                editedTreePaths = editedTreeFilePaths,
+                turnStartedAtMillis = message.createdAt,
+                resolveLastModifiedMs = { path ->
+                    val f = resolveHostFile(path)
+                    if (f != null && f.isFile) f.lastModified() else null
                 }
+            ).filterNot { path ->
+                GeneratedImageExtractor.isDuplicateOfImageAttachments(path, generatedImages)
+            }
         }
     }
     val deliverableCandidates = remember(message.id, sanitizedContentForExtraction, message.toolSteps, sessionMode, isStreaming) {

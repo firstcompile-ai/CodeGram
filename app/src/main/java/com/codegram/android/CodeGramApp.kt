@@ -1738,6 +1738,10 @@ class CodeGramApp : Application() {
 
     private fun appendGeneratedImageToHandle(handle: ActiveSessionHandle, guestPath: String, alt: String) {
         val id = handle.currentAssistantMsgId ?: return
+        val turnStartedAtMillis = handle.messages.value.firstOrNull { it.id == id }?.createdAt ?: 0L
+        val srcFile = prootLauncher.resolveHostFile(guestPath) ?: return
+        if (!srcFile.isFile || srcFile.length() <= 0L) return
+        if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), turnStartedAtMillis)) return
         val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
         if (!hostFile.exists() || hostFile.length() <= 0L) return
         val ext = hostFile.extension.lowercase()
@@ -1786,6 +1790,9 @@ class CodeGramApp : Application() {
         var newAtts = com.codegram.android.data.GeneratedImageExtractor.deduplicateImageAttachments(msg.attachments)
         var changed = newAtts.size != msg.attachments.size
         for (ref in extracted.refs) {
+            val srcFile = prootLauncher.resolveHostFile(ref.guestPath) ?: continue
+            if (!srcFile.isFile || srcFile.length() <= 0L) continue
+            if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), msg.createdAt)) continue
             val copied = prootLauncher.copyToGeneratedImages(ref.guestPath, ref.alt) ?: continue
             val mime = when (copied.extension.lowercase()) {
                 "jpg", "jpeg" -> "image/jpeg"
@@ -2297,6 +2304,10 @@ class CodeGramApp : Application() {
 
     private fun appendAssistantGeneratedImage(guestPath: String, alt: String) {
         val id = currentAssistantMsgId ?: return
+        val turnStartedAtMillis = _activeMessages.value.firstOrNull { it.id == id }?.createdAt ?: 0L
+        val srcFile = prootLauncher.resolveHostFile(guestPath) ?: return
+        if (!srcFile.isFile || srcFile.length() <= 0L) return
+        if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), turnStartedAtMillis)) return
         val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
         if (!hostFile.exists() || hostFile.length() <= 0L) return
         val ext = hostFile.extension.lowercase()

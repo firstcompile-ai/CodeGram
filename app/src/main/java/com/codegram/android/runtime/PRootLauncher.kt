@@ -447,6 +447,9 @@ class PRootLauncher(private val context: Context) {
                 srcFile.inputStream().use { inp ->
                     destFile.outputStream().use { out -> inp.copyTo(out) }
                 }
+                destFile.setLastModified(srcFile.lastModified())
+            } else if (srcFile.lastModified() > destFile.lastModified()) {
+                destFile.setLastModified(srcFile.lastModified())
             }
             if (destFile.isFile && destFile.length() > 0L) destFile else null
         }.getOrNull()
