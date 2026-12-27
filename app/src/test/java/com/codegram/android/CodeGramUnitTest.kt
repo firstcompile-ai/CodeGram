@@ -4984,7 +4984,7 @@ class CodeGramUnitTest {
             cliCandidates = listOf("gho_valid_cli"),
             validator = { tok -> if (tok == "gho_valid_cli") "octocat" else null },
             onRecoveredToken = { tok, _ -> recoveredToken = tok },
-            onNeedsReconnect = { fail("Should not need reconnect when CLI token is valid") },
+            onNeedsReconnect = { throw AssertionError("Should not need reconnect when CLI token is valid") },
             call = { tok ->
                 if (tok == "stale_tok") Result.failure(IllegalStateException("Failed to list repos (HTTP 401)"))
                 else Result.success(listOf("firstcompile-ai/CodeGram"))
@@ -5000,7 +5000,7 @@ class CodeGramUnitTest {
             storedToken = "bad_1",
             cliCandidates = listOf("bad_2"),
             validator = { null },
-            onRecoveredToken = { _, _ -> fail("Should not recover invalid token") },
+            onRecoveredToken = { _, _ -> throw AssertionError("Should not recover invalid token") },
             onNeedsReconnect = { reconnectTriggered = true },
             call = { Result.failure(IllegalStateException("Failed to list repos (HTTP 401)")) }
         )
