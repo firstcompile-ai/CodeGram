@@ -94,7 +94,7 @@ class NetworkDropCheckpointResumeTest {
 
     @Test
     fun checkpointRoundTripsAndLifecycleSavesOnDropThenClearsOnCleanCompletion() = runBlocking {
-        val checkpoints = mutableMapOf<String, InterruptedCheckpoint>()
+        val checkpoints = java.util.concurrent.ConcurrentHashMap<String, InterruptedCheckpoint>()
         val messages = mutableListOf<ChatMessage>()
         val persistence = object : SessionPersistence {
             override suspend fun ensureConversation(conv: Conversation, isExisting: Boolean) {}

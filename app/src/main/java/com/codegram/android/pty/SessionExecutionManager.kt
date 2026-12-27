@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class SessionTurnRequest(
     val chatId: String,
@@ -160,6 +161,9 @@ class ActiveSessionHandle(
     var pendingPersistJob: Job? = null
 
     @Volatile
+    var pendingCheckpointJob: Job? = null
+
+    @Volatile
     var job: Job? = null
 }
 
@@ -183,6 +187,7 @@ class SessionExecutionManager(
     private val cancelledAtByChat = ConcurrentHashMap<String, Long>()
     private val suppressedAutoFixChats = ConcurrentHashMap.newKeySet<String>()
     private val deniedApprovalRequestIds = ConcurrentHashMap.newKeySet<String>()
+    private val checkpointGenByChat = ConcurrentHashMap<String, AtomicLong>()
 
     private val _runningChatIds = MutableStateFlow<Set<String>>(emptySet())
     val runningChatIds: StateFlow<Set<String>> = _runningChatIds.asStateFlow()
@@ -581,6 +586,7 @@ class SessionExecutionManager(
                             if (NetworkErrorClassifier.isNetworkFailure(event.message)) {
                                 wasNetworkDrop = true
                                 finishError = NETWORK_DROP_WARNING_TEXT
+                                drainPendingCheckpoint(handle)
                                 persistCheckpoint(handle, request)
                                 appendErrorAndFlush(handle, NETWORK_DROP_WARNING_TEXT)
                             } else {
@@ -649,9 +655,13 @@ class SessionExecutionManager(
                 releaseComposerRunningStateImmediately(handle)
                 handle.ciStatusText.value = ""
                 if (wasNetworkDrop) {
+                    drainPendingCheckpoint(handle)
                     persistCheckpoint(handle, request)
                 } else if (!wasStopped && finishError.isNullOrBlank()) {
+                    drainPendingCheckpoint(handle)
                     runCatching { persistence.clearInterruptedCheckpoint(handle.chatId) }
+                } else {
+                    drainPendingCheckpoint(handle)
                 }
                 updateTaskTree(handle, flushNow = false) { tree ->
                     TaskExecutionTreeReducer.applyRunStatus(tree, finalStatus, finishError.orEmpty())
@@ -767,12 +777,30 @@ class SessionExecutionManager(
 
     private fun persistStepCheckpointAsync(handle: ActiveSessionHandle, request: SessionTurnRequest) {
         if (handle.sessionMode != SessionMode.TASK) return
-        scope.launch(Dispatchers.IO) {
-            persistCheckpoint(handle, request)
+        val gen = checkpointGenByChat.computeIfAbsent(handle.chatId) { AtomicLong(0L) }.get()
+        handle.pendingCheckpointJob?.cancel()
+        handle.pendingCheckpointJob = scope.launch(Dispatchers.IO) {
+            persistCheckpoint(handle, request, expectedGen = gen)
         }
     }
 
-    private suspend fun persistCheckpoint(handle: ActiveSessionHandle, request: SessionTurnRequest) {
+    private suspend fun drainPendingCheckpoint(handle: ActiveSessionHandle) {
+        checkpointGenByChat.computeIfAbsent(handle.chatId) { AtomicLong(0L) }.incrementAndGet()
+        val pending = handle.pendingCheckpointJob
+        handle.pendingCheckpointJob = null
+        if (pending != null) {
+            pending.cancel()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                pending.join()
+            }
+        }
+    }
+
+    private suspend fun persistCheckpoint(
+        handle: ActiveSessionHandle,
+        request: SessionTurnRequest,
+        expectedGen: Long? = null
+    ) {
         val msgId = handle.currentAssistantMsgId
         val tree = if (msgId != null) handle.executionTrees.value[msgId] else null
         val partial = if (msgId != null) handle.messages.value.firstOrNull { it.id == msgId }?.content.orEmpty() else ""
@@ -783,6 +811,9 @@ class SessionExecutionManager(
             partialOutput = partial,
             branch = request.branch
         )
+        if (expectedGen != null && checkpointGenByChat[handle.chatId]?.get() != expectedGen) {
+            return
+        }
         runCatching { persistence.saveInterruptedCheckpoint(cp) }
     }
 
