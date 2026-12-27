@@ -36,11 +36,13 @@ class ColdStartSplashThemeTest {
         val installIdx = mainActivity.indexOf("installSplashScreen()")
         val superIdx = mainActivity.indexOf("super.onCreate(savedInstanceState)")
         assertTrue("installSplashScreen() must be called before super.onCreate()", installIdx in 1 until superIdx)
+        assertTrue(mainActivity.contains("setKeepOnScreenCondition { viewModel.uiState.value.isBootstrapping }"))
+        assertTrue(mainActivity.contains("setOnExitAnimationListener"))
 
         val bootStart = mainActivity.indexOf("if (state.isBootstrapping)")
-        val bootBlock = mainActivity.substring(bootStart, bootStart + 700)
+        val bootBlock = mainActivity.substring(bootStart, bootStart + 350)
+        assertFalse("Duplicate Compose splash logo must be removed", bootBlock.contains("ic_codegram_mark"))
         assertFalse("Compose splash must not render CircularProgressIndicator dot", bootBlock.contains("CircularProgressIndicator"))
-        assertTrue(bootBlock.contains("ic_codegram_mark"))
-        assertTrue(bootBlock.contains("CodeGram"))
+        assertTrue(bootBlock.contains("AmbientGlowBackground"))
     }
 }

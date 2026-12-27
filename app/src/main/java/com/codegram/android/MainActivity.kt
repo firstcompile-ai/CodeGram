@@ -558,8 +558,16 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        splashScreen.setKeepOnScreenCondition { viewModel.uiState.value.isBootstrapping }
+        splashScreen.setOnExitAnimationListener { splashViewProvider ->
+            splashViewProvider.view.animate()
+                .alpha(0f)
+                .setDuration(180L)
+                .withEndAction { runCatching { splashViewProvider.remove() } }
+                .start()
+        }
         enableEdgeToEdge()
         biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
         handleIncomingIntent(intent)
@@ -665,22 +673,9 @@ class MainActivity : FragmentActivity() {
                 }
 
                 if (state.isBootstrapping) {
-                    val c = CodeGramThemeTokens.colors
-                    AmbientGlowBackground {
-                        Column(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.ic_codegram_mark),
-                                contentDescription = "CodeGram",
-                                modifier = Modifier.size(92.dp)
-                            )
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Text("CodeGram", color = c.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
+                    // Single native Theme.SplashScreen stays visible via setKeepOnScreenCondition;
+                    // render only the matching OLED/Sapphire canvas underneath (zero second logo flash).
+                    AmbientGlowBackground(modifier = Modifier.fillMaxSize()) {}
                     return@CodeGramTheme
                 }
 
