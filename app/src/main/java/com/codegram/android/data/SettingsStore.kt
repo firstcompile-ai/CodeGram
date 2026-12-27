@@ -199,6 +199,56 @@ class SettingsStore(context: Context) {
             prefs.edit().putBoolean("brain_enabled", value).apply()
         }
 
+    var voiceEngine: com.codegram.android.runtime.VoiceEngineType
+        get() = com.codegram.android.runtime.VoiceEngineType.fromId(
+            prefs.getString(KEY_VOICE_ENGINE, com.codegram.android.runtime.VoiceEngineType.OFFLINE_WHISPER.id)
+        )
+        set(value) = prefs.edit().putString(KEY_VOICE_ENGINE, value.id).apply()
+
+    var whisperModelVariant: com.codegram.android.runtime.WhisperModelVariant
+        get() = com.codegram.android.runtime.WhisperModelVariant.fromId(
+            prefs.getString(KEY_WHISPER_MODEL_VARIANT, com.codegram.android.runtime.WhisperModelVariant.BASE.id)
+        )
+        set(value) = prefs.edit().putString(KEY_WHISPER_MODEL_VARIANT, value.id).apply()
+
+    var geminiTranscribeModel: com.codegram.android.runtime.GeminiTranscribeModel
+        get() = com.codegram.android.runtime.GeminiTranscribeModel.fromId(
+            prefs.getString(KEY_GEMINI_TRANSCRIBE_MODEL, com.codegram.android.runtime.GeminiTranscribeModel.GEMINI_3_5_LIVE.modelId)
+        )
+        set(value) = prefs.edit().putString(KEY_GEMINI_TRANSCRIBE_MODEL, value.modelId).apply()
+
+    var voiceLanguageMode: com.codegram.android.runtime.VoiceLanguageMode
+        get() = com.codegram.android.runtime.VoiceLanguageMode.fromId(
+            prefs.getString(KEY_VOICE_LANGUAGE_MODE, com.codegram.android.runtime.VoiceLanguageMode.AUTO.id)
+        )
+        set(value) = prefs.edit().putString(KEY_VOICE_LANGUAGE_MODE, value.id).apply()
+
+    var voiceAutoFallback: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_AUTO_FALLBACK, true)
+        set(value) = prefs.edit().putBoolean(KEY_VOICE_AUTO_FALLBACK, value).apply()
+
+    var groqApiKey: String
+        get() {
+            val enc = prefs.getString(KEY_GROQ_API_KEY_ENC, "") ?: ""
+            return if (enc.isBlank()) "" else TokenCipher.decrypt(enc).trim()
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) prefs.edit().remove(KEY_GROQ_API_KEY_ENC).apply()
+            else prefs.edit().putString(KEY_GROQ_API_KEY_ENC, TokenCipher.encrypt(clean)).apply()
+        }
+
+    var geminiApiKey: String
+        get() {
+            val enc = prefs.getString(KEY_GEMINI_API_KEY_ENC, "") ?: ""
+            return if (enc.isBlank()) "" else TokenCipher.decrypt(enc).trim()
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) prefs.edit().remove(KEY_GEMINI_API_KEY_ENC).apply()
+            else prefs.edit().putString(KEY_GEMINI_API_KEY_ENC, TokenCipher.encrypt(clean)).apply()
+        }
+
     fun setApiKey(agentId: AgentId, key: String) {
         val clean = key.trim()
         if (clean.isEmpty()) {
@@ -281,5 +331,12 @@ class SettingsStore(context: Context) {
         private const val KEY_LAST_APP_UPDATE_CHECK_MS = "last_app_update_check_ms"
         private const val KEY_SKIPPED_AGY_CLI_VERSION = "skipped_agy_cli_version"
         private const val KEY_LAST_AGY_UPDATE_CHECK_MS = "last_agy_update_check_ms"
+        private const val KEY_VOICE_ENGINE = "voice_engine"
+        private const val KEY_WHISPER_MODEL_VARIANT = "whisper_model_variant"
+        private const val KEY_GEMINI_TRANSCRIBE_MODEL = "gemini_transcribe_model"
+        private const val KEY_VOICE_LANGUAGE_MODE = "voice_language_mode"
+        private const val KEY_VOICE_AUTO_FALLBACK = "voice_auto_fallback"
+        private const val KEY_GROQ_API_KEY_ENC = "groq_api_key_enc"
+        private const val KEY_GEMINI_API_KEY_ENC = "gemini_api_key_enc"
     }
 }

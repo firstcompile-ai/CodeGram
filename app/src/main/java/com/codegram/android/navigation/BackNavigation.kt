@@ -57,6 +57,7 @@ object BackNavigationResolver {
         AppScreen.SETTINGS_PLUGINS,
         AppScreen.SETTINGS_APPEARANCE,
         AppScreen.SETTINGS_SECURITY,
+        AppScreen.SETTINGS_VOICE,
         AppScreen.SETTINGS_ABOUT,
         AppScreen.SETTINGS_TERMS,
         AppScreen.SETTINGS_PRIVACY,

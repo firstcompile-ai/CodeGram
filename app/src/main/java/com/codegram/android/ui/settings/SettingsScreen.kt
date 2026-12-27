@@ -86,6 +86,8 @@ fun SettingsScreen(
     onOpenPlugins: () -> Unit = {},
     onOpenAppearance: () -> Unit = {},
     onOpenSecurity: () -> Unit = {},
+    onOpenVoice: () -> Unit = {},
+    voiceSummaryLabel: String = "Offline whisper.cpp · Auto Mix",
     includePrereleaseUpdates: Boolean = false,
     onToggleIncludePrereleaseUpdates: (Boolean) -> Unit = {},
     updateStatusLabel: String = "Check for Updates",
@@ -169,6 +171,8 @@ fun SettingsScreen(
                     SettingsNavRow(R.drawable.ic_shield_lock, "Permissions", approvalPolicy.label, onClick = onOpenPermissions)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_lock, "Security", "Keystore encryption & Biometric Guard", onClick = onOpenSecurity)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_mic, "Voice & Transcription", voiceSummaryLabel, onClick = onOpenVoice)
                 }
 
                 // Diagnostics & Runtime

@@ -202,7 +202,6 @@ fun ChatScreen(
     onCancelVoice: () -> Unit = {},
     onStopVoice: () -> Unit = {},
     onSendVoice: () -> Unit = {},
-    onSwitchVoiceLang: (com.codegram.android.runtime.VoiceLang) -> Unit = {},
     activeConversationPinned: Boolean = false,
     activeConversationArchived: Boolean = false,
     statusToast: String?,
@@ -1121,8 +1120,7 @@ fun ChatScreen(
                         voiceState = liveVoiceState,
                         onCancel = onCancelVoice,
                         onStop = onStopVoice,
-                        onSend = onSendVoice,
-                        onSwitchLanguage = onSwitchVoiceLang
+                        onSend = onSendVoice
                     )
                 } else {
                 Surface(
@@ -1322,7 +1320,7 @@ fun ChatScreen(
                                 }
                             }
 
-                            // Mic button (silent continuous AudioRecord + Vosk on-device streaming STT)
+                            // Mic button (silent continuous 16kHz AudioRecord + whisper.cpp / Groq / Gemini STT)
                             val pulseAlpha = if (isListeningVoice) {
                                 val inf = rememberInfiniteTransition(label = "micPulse")
                                 val a by inf.animateFloat(0.45f, 1f, infiniteRepeatable(tween(450), RepeatMode.Reverse), label = "micA")

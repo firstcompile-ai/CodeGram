@@ -1,7 +1,5 @@
 package com.codegram.android.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
@@ -9,7 +7,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -19,25 +16,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,19 +35,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.runtime.LiveVoiceState
 import com.codegram.android.runtime.LiveVoiceTranscriptMerger
-import com.codegram.android.runtime.VoiceLang
 import com.codegram.android.ui.theme.CodeGramThemeTokens
-import kotlinx.coroutines.delay
 import kotlin.math.sin
 
 private val CyanCore = Color(0xFF38BDF8)
@@ -66,12 +52,12 @@ private val IndigoOuter = Color(0xFF818CF8)
 private val LiquidDotMid = Color(0xFF4C8BF5)
 
 /**
- * Style 2C: Prism Halo + Liquid Voice Dots continuous live inline transcriber.
+ * Locked Style 2C: Prism Halo + Liquid Voice Dots silent 16 kHz voice composer.
  * - Real RMS-driven bottom-edge Prism Halo radial bloom
  * - Strictly ZERO blinking cursor pipe (`|`)
- * - Silky append-only live transcript with brief cyan highlight settling over 260ms
- * - Compact frosted pill (3 staggered Liquid Voice Dots + monospace timer)
- * - 3 crisp circular SVG actions: Cancel (X), Stop (Square), Send (Up Arrow)
+ * - Compact frosted pill (3 staggered Liquid Voice Dots + monospace timer) + active engine pill
+ * - Shows live status (`Listening...` / `Transcribing...` / fallback engine)
+ * - 3 crisp circular SVG actions: Cancel (X), Stop & Insert (Square), Transcribe & Send (Up Arrow)
  */
 @Composable
 fun PrismHaloVoiceComposer(
@@ -79,18 +65,18 @@ fun PrismHaloVoiceComposer(
     onCancel: () -> Unit,
     onStop: () -> Unit,
     onSend: () -> Unit,
-    onSwitchLanguage: (VoiceLang) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
     val rms = voiceState.normalizedRms.coerceIn(0f, 1f)
+    val isBusyTranscribing = voiceState.isTranscribing
     val haloScaleY by animateFloatAsState(
         targetValue = 0.85f + (rms * 0.60f),
         animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
         label = "prismHaloScale"
     )
     val haloAlpha by animateFloatAsState(
-        targetValue = 0.50f + (rms * 0.45f),
+        targetValue = if (isBusyTranscribing) 0.62f else 0.50f + (rms * 0.45f),
         animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
         label = "prismHaloAlpha"
     )
@@ -106,34 +92,6 @@ fun PrismHaloVoiceComposer(
         Color(0xFF2563EB).copy(alpha = 0.20f)
     }
 
-    val scrollState = rememberScrollState()
-    val fullDisplayText = voiceState.combinedFullText
-    LaunchedEffect(fullDisplayText.length) {
-        if (scrollState.maxValue > 0) {
-            scrollState.animateScrollTo(scrollState.maxValue)
-        }
-    }
-
-    // Brief cyan highlight settling cleanly to primary text color over 260ms when partial tokens arrive
-    var highlightPartial by remember { mutableStateOf(false) }
-    LaunchedEffect(voiceState.livePartialText) {
-        if (voiceState.livePartialText.isNotBlank()) {
-            highlightPartial = true
-            delay(100L)
-            highlightPartial = false
-        }
-    }
-    val partialColor by animateColorAsState(
-        targetValue = if (highlightPartial) CyanCore else c.textPrimary.copy(alpha = 0.88f),
-        animationSpec = tween(durationMillis = 260),
-        label = "partialTokenTint"
-    )
-    val partialTranslationY by animateFloatAsState(
-        targetValue = if (highlightPartial) 3f else 0f,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-        label = "partialGlideY"
-    )
-
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = Color.Transparent,
@@ -146,7 +104,6 @@ fun PrismHaloVoiceComposer(
             .background(containerBrush)
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
-            // Breathing Bottom-Edge Prism Halo (real RMS-driven)
             Canvas(
                 modifier = Modifier
                     .matchParentSize()
@@ -178,66 +135,58 @@ fun PrismHaloVoiceComposer(
                     .padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Silky Append-Only Live Transcript Area (STRICTLY ZERO cursor pipe `|`)
+                // Live Status Area
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 38.dp, max = 128.dp)
-                        .verticalScroll(scrollState),
+                        .heightIn(min = 34.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
-                    val baseDraftAndCommitted = LiveVoiceTranscriptMerger.combineFullTranscript(
-                        voiceState.preVoiceDraft,
-                        voiceState.committedText,
-                        ""
-                    )
-                    if (voiceState.isDownloadingModel) {
+                    if (isBusyTranscribing) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = CyanCore,
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = voiceState.statusLabel.ifBlank { "Transcribing..." },
+                                color = CyanCore,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else if (!voiceState.errorMessage.isNullOrBlank()) {
                         Text(
-                            text = voiceState.statusLabel.ifBlank {
-                                "Downloading voice model \u00b7 ${voiceState.downloadProgressPercent}%"
-                            },
-                            color = CyanCore,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    } else if (baseDraftAndCommitted.isEmpty() && voiceState.livePartialText.isEmpty()) {
-                        Text(
-                            text = "Listening\u2026",
-                            color = c.textMuted,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Normal
+                            text = voiceState.errorMessage,
+                            color = c.danger,
+                            fontSize = 13.5.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     } else {
                         Text(
-                            text = buildAnnotatedString {
-                                if (baseDraftAndCommitted.isNotEmpty()) {
-                                    withStyle(SpanStyle(color = c.textPrimary)) {
-                                        append(baseDraftAndCommitted)
-                                    }
-                                }
-                                if (voiceState.livePartialText.isNotBlank()) {
-                                    if (baseDraftAndCommitted.isNotEmpty()) append(" ")
-                                    withStyle(SpanStyle(color = partialColor)) {
-                                        append(voiceState.livePartialText)
-                                    }
-                                }
-                            },
-                            fontSize = 15.sp,
-                            lineHeight = 22.sp,
-                            modifier = Modifier.graphicsLayer {
-                                translationY = partialTranslationY.dp.toPx()
-                            }
+                            text = "Listening... tap Stop to insert for review",
+                            color = c.textMuted,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                // Clean Controls Row: Left Frosted Pill (3 Liquid Dots + Timer) | Right (Cancel, Stop, Send)
+                // Controls Row: Left Frosted Pill (3 Liquid Dots + Timer + Engine/Lang Pill) | Right (Cancel, Stop, Send)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Left cluster: Frosted pill (3 Liquid Voice Dots + timer) + compact EN/HI toggle chip
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -255,7 +204,7 @@ fun PrismHaloVoiceComposer(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                LiquidVoiceDots(rms = rms)
+                                LiquidVoiceDots(rms = if (isBusyTranscribing) 0.35f else rms)
                                 Text(
                                     text = LiveVoiceTranscriptMerger.formatElapsed(voiceState.elapsedSeconds),
                                     color = if (c.isDark) Color(0xFFE2E8F0) else Color(0xFF1E3A8A),
@@ -271,14 +220,10 @@ fun PrismHaloVoiceComposer(
                             border = BorderStroke(
                                 1.dp,
                                 if (c.isDark) Color(0xFF2D3F66) else Color(0xFF93C5FD)
-                            ),
-                            modifier = Modifier
-                                .pressScaleAnimation(pressedScale = 0.92f)
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { onSwitchLanguage(voiceState.language.toggled()) }
+                            )
                         ) {
                             Text(
-                                text = voiceState.language.shortLabel,
+                                text = "${voiceState.activeEngine.shortLabel} · ${voiceState.languageMode.shortLabel}",
                                 color = if (c.isDark) CyanCore else Color(0xFF1D4ED8),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -288,12 +233,11 @@ fun PrismHaloVoiceComposer(
                         }
                     }
 
-                    // 3 crisp circular SVG action buttons: Cancel, Stop, Send
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Cancel (X): discard spoken text & restore preVoiceDraft
+                        // Cancel (X)
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -311,24 +255,30 @@ fun PrismHaloVoiceComposer(
                             CodeGramSvgIcon(R.drawable.ic_close, "Cancel voice input", size = 16.dp, tint = c.textMuted)
                         }
 
-                        // Stop (Square): luminous sapphire circle keeping full combined transcript in composer
+                        // Stop (Square): stop & transcribe into composer input box for review
                         Box(
                             modifier = Modifier
                                 .size(38.dp)
-                                .pressScaleAnimation(pressedScale = 0.92f)
+                                .pressScaleAnimation(enabled = !isBusyTranscribing, pressedScale = 0.92f)
                                 .clip(CircleShape)
                                 .background(
-                                    Brush.linearGradient(listOf(CyanCore, Color(0xFF2563EB)))
+                                    if (isBusyTranscribing) Brush.linearGradient(listOf(c.chip, c.chip))
+                                    else Brush.linearGradient(listOf(CyanCore, Color(0xFF2563EB)))
                                 )
                                 .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
-                                .clickable(onClick = onStop),
+                                .clickable(enabled = !isBusyTranscribing, onClick = onStop),
                             contentAlignment = Alignment.Center
                         ) {
-                            CodeGramSvgIcon(R.drawable.ic_stop_square, "Stop listening", size = 14.dp, tint = Color.White)
+                            CodeGramSvgIcon(
+                                R.drawable.ic_stop_square,
+                                "Stop and transcribe",
+                                size = 14.dp,
+                                tint = if (isBusyTranscribing) c.textMuted else Color.White
+                            )
                         }
 
-                        // Send (Up Arrow): stop listening and dispatch immediately
-                        val canSend = fullDisplayText.isNotBlank()
+                        // Send (Up Arrow): stop, transcribe, and dispatch
+                        val canSend = !isBusyTranscribing && voiceState.isListening
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -340,7 +290,7 @@ fun PrismHaloVoiceComposer(
                         ) {
                             CodeGramSvgIcon(
                                 R.drawable.ic_send_up,
-                                "Send voice message",
+                                "Transcribe and send",
                                 size = 16.dp,
                                 tint = if (canSend) Color.White else c.textMuted
                             )

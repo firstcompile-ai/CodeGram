@@ -121,8 +121,12 @@ class MainActivity : FragmentActivity() {
     private val viewModel: CodeGramViewModel by viewModels()
     private var notificationPermissionRequestedOnce = false
     private var pendingCameraUri: Uri? = null
+    private var pendingMicTestAfterPermission = false
     private val liveVoiceTranscriber by lazy {
-        com.codegram.android.runtime.LiveVoiceTranscriber(context = this) { msg ->
+        com.codegram.android.runtime.LiveVoiceTranscriber(
+            context = this,
+            settings = (application as CodeGramApp).settings
+        ) { msg ->
             viewModel.setVoiceListening(false)
             viewModel.showToast(msg)
         }
@@ -191,7 +195,15 @@ class MainActivity : FragmentActivity() {
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) startSpeechRecognition() else viewModel.showToast("Microphone permission denied")
+        val runMicTest = pendingMicTestAfterPermission
+        pendingMicTestAfterPermission = false
+        if (!granted) {
+            viewModel.showToast("Microphone permission denied")
+        } else if (runMicTest) {
+            liveVoiceTranscriber.runMicTest()
+        } else {
+            startSpeechRecognition()
+        }
     }
 
     private val cameraPermissionLauncher = registerForActivityResult(
@@ -293,13 +305,28 @@ class MainActivity : FragmentActivity() {
 
     private fun toggleVoiceInput() {
         if (liveVoiceTranscriber.state.value.isListening) {
-            val combined = liveVoiceTranscriber.stopAndKeepTranscript()
-            viewModel.setVoiceListening(false)
-            viewModel.updateDraft(combined, hydrateComposer = true)
+            if (liveVoiceTranscriber.state.value.isTranscribing) return
+            liveVoiceTranscriber.stopAndTranscribe { combined, engineUsed ->
+                viewModel.setVoiceListening(false)
+                viewModel.updateDraft(combined, hydrateComposer = true)
+                if (engineUsed.isNotBlank()) {
+                    viewModel.showToast("Transcribed via $engineUsed")
+                }
+            }
             return
         }
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (granted) startSpeechRecognition() else audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    private fun startMicTestWithPermission() {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            liveVoiceTranscriber.runMicTest()
+        } else {
+            pendingMicTestAfterPermission = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     private fun startSpeechRecognition() {
@@ -514,10 +541,10 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        if (liveVoiceTranscriber.state.value.isListening) {
-            val combined = liveVoiceTranscriber.stopAndKeepTranscript()
+        if (liveVoiceTranscriber.state.value.isListening && !liveVoiceTranscriber.state.value.isTranscribing) {
+            val restored = liveVoiceTranscriber.cancel()
             viewModel.setVoiceListening(false)
-            viewModel.updateDraft(combined, hydrateComposer = true)
+            viewModel.updateDraft(restored, hydrateComposer = true)
         }
         viewModel.flushCurrentDraftNow()
         // Re-lock on background without interrupting foreground-service background builds.
@@ -869,20 +896,25 @@ class MainActivity : FragmentActivity() {
                                     viewModel.updateDraft(restored, hydrateComposer = true)
                                 },
                                 onStopVoice = {
-                                    val combined = liveVoiceTranscriber.stopAndKeepTranscript()
-                                    viewModel.setVoiceListening(false)
-                                    viewModel.updateDraft(combined, hydrateComposer = true)
-                                },
-                                onSendVoice = {
-                                    val combined = liveVoiceTranscriber.stopAndKeepTranscript().trim()
-                                    viewModel.setVoiceListening(false)
-                                    if (combined.isNotBlank()) {
-                                        viewModel.updateDraft("", hydrateComposer = true)
-                                        viewModel.sendPrompt(combined)
+                                    liveVoiceTranscriber.stopAndTranscribe { combined, engineUsed ->
+                                        viewModel.setVoiceListening(false)
+                                        viewModel.updateDraft(combined, hydrateComposer = true)
+                                        if (engineUsed.isNotBlank()) {
+                                            viewModel.showToast("Transcribed via $engineUsed")
+                                        }
                                     }
                                 },
-                                onSwitchVoiceLang = { lang ->
-                                    liveVoiceTranscriber.switchLanguage(lang)
+                                onSendVoice = {
+                                    liveVoiceTranscriber.stopAndTranscribe { combined, engineUsed ->
+                                        viewModel.setVoiceListening(false)
+                                        val clean = combined.trim()
+                                        if (clean.isNotBlank() && engineUsed.isNotBlank()) {
+                                            viewModel.updateDraft("", hydrateComposer = true)
+                                            viewModel.sendPrompt(clean)
+                                        } else {
+                                            viewModel.updateDraft(combined, hydrateComposer = true)
+                                        }
+                                    }
                                 },
                                 activeConversationPinned = activeConv?.pinned == true,
                                 activeConversationArchived = activeConv?.archived == true,
@@ -1530,6 +1562,8 @@ class MainActivity : FragmentActivity() {
 
                     AppScreen.SETTINGS_BRAIN -> RenderBrainScreen(state)
 
+                    AppScreen.SETTINGS_VOICE -> RenderVoiceSettingsScreen()
+
                     AppScreen.SETTINGS_ABOUT -> RenderAboutScreen(
                         appUpdateState = appUpdateState,
                         agyUpdateState = agyUpdateState,
@@ -1770,6 +1804,11 @@ class MainActivity : FragmentActivity() {
             onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
             onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
+            onOpenVoice = { viewModel.navigateTo(AppScreen.SETTINGS_VOICE) },
+            voiceSummaryLabel = run {
+                val s = (application as CodeGramApp).settings
+                "${s.voiceEngine.displayName} · ${s.voiceLanguageMode.shortLabel}"
+            },
             onCopyAgentDiagnostics = {
                 viewModel.copyAgentDiagnostics { text ->
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1797,6 +1836,104 @@ class MainActivity : FragmentActivity() {
             onOpenPrivacy = { viewModel.navigateTo(AppScreen.SETTINGS_PRIVACY) },
             onOpenLicenses = { viewModel.navigateTo(AppScreen.SETTINGS_LICENSES) },
             onSignOut = { viewModel.cleanLogoutAndSwitchAccount() }
+        )
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderVoiceSettingsScreen() {
+        val settings = (application as CodeGramApp).settings
+        val modelStatuses by liveVoiceTranscriber.modelManager.statuses.collectAsState()
+        val connResult by liveVoiceTranscriber.connectionTestResult.collectAsState()
+        val isTestingConn by liveVoiceTranscriber.isTestingConnection.collectAsState()
+        val micTestState by liveVoiceTranscriber.micTestState.collectAsState()
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
+
+        var activeEngine by remember { mutableStateOf(settings.voiceEngine) }
+        var activeVariant by remember { mutableStateOf(settings.whisperModelVariant) }
+        var activeGeminiModel by remember { mutableStateOf(settings.geminiTranscribeModel) }
+        var languageMode by remember { mutableStateOf(settings.voiceLanguageMode) }
+        var autoFallback by remember { mutableStateOf(settings.voiceAutoFallback) }
+        var groqKey by remember { mutableStateOf(settings.groqApiKey) }
+        var geminiKey by remember { mutableStateOf(settings.geminiApiKey) }
+
+        LaunchedEffect(Unit) {
+            liveVoiceTranscriber.syncSettings()
+        }
+
+        com.codegram.android.ui.settings.VoiceSettingsScreen(
+            uiState = com.codegram.android.runtime.VoiceSettingsUiState(
+                activeEngine = activeEngine,
+                activeWhisperVariant = activeVariant,
+                activeGeminiModel = activeGeminiModel,
+                languageMode = languageMode,
+                autoFallbackEnabled = autoFallback,
+                groqKeyConfigured = groqKey.isNotBlank(),
+                geminiKeyConfigured = geminiKey.isNotBlank(),
+                modelStatuses = modelStatuses,
+                isTestingConnection = isTestingConn,
+                connectionTestResult = connResult,
+                micTestState = micTestState
+            ),
+            groqSavedKey = groqKey,
+            geminiSavedKey = geminiKey,
+            onSelectEngine = { engine ->
+                settings.voiceEngine = engine
+                activeEngine = engine
+                liveVoiceTranscriber.syncSettings()
+            },
+            onSelectWhisperVariant = { variant ->
+                settings.whisperModelVariant = variant
+                activeVariant = variant
+                liveVoiceTranscriber.syncSettings()
+            },
+            onDownloadModel = { variant -> liveVoiceTranscriber.modelManager.downloadModel(variant) },
+            onCancelDownload = { variant -> liveVoiceTranscriber.modelManager.cancelDownload(variant) },
+            onVerifyModel = { variant ->
+                scope.launch {
+                    val res = liveVoiceTranscriber.modelManager.verifyModel(variant)
+                    viewModel.showToast(res.getOrElse { it.message ?: "Verification failed" })
+                }
+            },
+            onDeleteModel = { variant ->
+                liveVoiceTranscriber.modelManager.deleteModel(variant)
+                viewModel.showToast("Deleted ${variant.displayName}")
+            },
+            onSelectGeminiModel = { gm ->
+                settings.geminiTranscribeModel = gm
+                activeGeminiModel = gm
+            },
+            onSelectLanguageMode = { mode ->
+                settings.voiceLanguageMode = mode
+                languageMode = mode
+                liveVoiceTranscriber.syncSettings()
+            },
+            onToggleAutoFallback = { enabled ->
+                settings.voiceAutoFallback = enabled
+                autoFallback = enabled
+            },
+            onSaveGroqKey = { raw ->
+                settings.groqApiKey = raw
+                groqKey = settings.groqApiKey
+                viewModel.showToast(if (groqKey.isNotBlank()) "Groq API key encrypted & saved" else "Groq API key cleared")
+            },
+            onClearGroqKey = {
+                settings.groqApiKey = ""
+                groqKey = ""
+                viewModel.showToast("Groq API key cleared")
+            },
+            onSaveGeminiKey = { raw ->
+                settings.geminiApiKey = raw
+                geminiKey = settings.geminiApiKey
+                viewModel.showToast(if (geminiKey.isNotBlank()) "Gemini API key encrypted & saved" else "Gemini API key cleared")
+            },
+            onClearGeminiKey = {
+                settings.geminiApiKey = ""
+                geminiKey = ""
+                viewModel.showToast("Gemini API key cleared")
+            },
+            onTestConnection = { engine -> liveVoiceTranscriber.testConnection(engine) },
+            onTestMic = { startMicTestWithPermission() },
+            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
         )
     }
 

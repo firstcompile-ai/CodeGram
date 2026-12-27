@@ -125,9 +125,8 @@ dependencies {
     implementation("org.tukaani:xz:1.10")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
-    // On-device streaming offline speech-to-text (Vosk Android + JNA, prebuilt arm64-v8a native libs).
-    implementation("com.alphacephei:vosk-android:0.3.75")
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    // On-device offline speech-to-text (whisper.cpp prebuilt arm64-v8a AAR, zero NDK needed).
+    implementation("dev.ffmpegkit-maintained:whisper-android:1.0.0")
     // Official Termux VT100/xterm-256color/truecolor emulator (Apache 2.0, MIT-compatible).
     implementation("com.github.termux.termux-app:terminal-emulator:v0.118.3")
 

@@ -27,7 +27,7 @@ class FilesAndCheckpointHardeningTest {
         assertEquals(FileViewerKind.IMAGE, WorkspaceFileManager.classifyFile("hero.webp", 200_000L))
 
         assertEquals(FileViewerKind.BINARY_UNSUPPORTED, WorkspaceFileManager.classifyFile("app-debug.apk", 12_000L))
-        assertEquals(FileViewerKind.BINARY_UNSUPPORTED, WorkspaceFileManager.classifyFile("libvosk.so", 50_000L))
+        assertEquals(FileViewerKind.BINARY_UNSUPPORTED, WorkspaceFileManager.classifyFile("libwhisper.so", 50_000L))
         assertEquals(FileViewerKind.BINARY_UNSUPPORTED, WorkspaceFileManager.classifyFile("bundle.zip", 1000L))
         assertEquals(
             FileViewerKind.BINARY_UNSUPPORTED,
