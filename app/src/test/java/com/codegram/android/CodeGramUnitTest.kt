@@ -561,8 +561,8 @@ class CodeGramUnitTest {
         assertTrue(chatSrc.contains("IconButton(onClick = onNewChat)"))
         assertFalse("Active chat back arrow must not open Drawer", chatSrc.contains("IconButton(onClick = onOpenDrawer) {\n                            CodeGramSvgIcon(R.drawable.ic_back"))
 
-        // #3 Muted Send button when composer empty
-        assertTrue(chatSrc.contains("val canSend = draftText.isNotBlank() || attachments.isNotEmpty()"))
+        // #3 Muted Send button when composer empty (supports typed text, pasted cards, and attachments)
+        assertTrue(chatSrc.contains("val canSend = composerFieldValue.text.isNotBlank() || pastedBlocks.isNotEmpty() || attachments.isNotEmpty()"))
 
         // #5 Real attachment staging metadata & formattedSize
         val att = com.codegram.android.data.ChatAttachment(
