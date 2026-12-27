@@ -375,29 +375,8 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     )
                     AgentEvent.Step(step)
                 }
-                "plan", "plan_update" -> {
-                    val arr = obj.optJSONArray("steps") ?: obj.optJSONArray("entries")
-                    if (arr != null) {
-                        val items = buildList {
-                            for (i in 0 until arr.length()) {
-                                val o = arr.optJSONObject(i) ?: continue
-                                val lbl = o.optString("title", o.optString("label", "")).trim()
-                                if (lbl.isEmpty()) continue
-                                val st = o.optString("status", "pending").lowercase()
-                                val itemId = o.optString("id", "acp-plan-$i").ifBlank { "acp-plan-$i" }
-                                add(
-                                    com.codegram.android.data.TaskChecklistItem(
-                                        id = itemId,
-                                        label = lbl,
-                                        done = st == "completed" || st == "done",
-                                        active = st == "in_progress" || st == "running" || st == "active"
-                                    )
-                                )
-                            }
-                        }
-                        AgentEvent.PlanUpdate(items)
-                    } else null
-                }
+                "plan" -> parsePlanUpdate(obj)
+                "plan_update" -> parsePlanUpdate(obj)
                 "diff" -> AgentEvent.Diff(
                     FileDiff(
                         file = obj.optString("file"),
@@ -493,6 +472,28 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 "error" -> AgentEvent.Error(obj.optString("message", "Unknown agent error"))
                 else -> null
             }
+        }
+
+        private fun parsePlanUpdate(obj: JSONObject): AgentEvent.PlanUpdate? {
+            val arr = obj.optJSONArray("steps") ?: obj.optJSONArray("entries") ?: return null
+            val items = buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val lbl = o.optString("title", o.optString("label", "")).trim()
+                    if (lbl.isEmpty()) continue
+                    val st = o.optString("status", "pending").lowercase()
+                    val itemId = o.optString("id", "acp-plan-$i").ifBlank { "acp-plan-$i" }
+                    add(
+                        com.codegram.android.data.TaskChecklistItem(
+                            id = itemId,
+                            label = lbl,
+                            done = st == "completed" || st == "done",
+                            active = st == "in_progress" || st == "running" || st == "active"
+                        )
+                    )
+                }
+            }
+            return AgentEvent.PlanUpdate(items)
         }
     }
 
