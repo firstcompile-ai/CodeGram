@@ -1045,7 +1045,7 @@ class CodeGramApp : Application() {
                     is AgentEvent.CommandStart,
                     is AgentEvent.CommandOutput,
                     is AgentEvent.CommandDone,
-                    is AgentEvent.FileEdit,
+                    is AgentEvent.FileEdit -> Unit
                     is AgentEvent.RunStatus -> {
                         val s = event.status.lowercase()
                         if (s == "completed" || s == "stopped" || s == "cancelled" || s == "failed" || s == "error") {
