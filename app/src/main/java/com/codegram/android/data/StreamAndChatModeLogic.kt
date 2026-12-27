@@ -385,22 +385,12 @@ object RealThoughtHoldTracker {
         heldThoughtText: String
     ): String {
         if (!isStreaming || hasFinalAnswerContent || hasDeliverableCard) return ""
-        val formatted = rawThoughtText
-            .replace("\r\n", "\n")
-            .replace(Regex("(?m)^#{1,6}\\s*"), "")
-            .replace(Regex("(?m)^\\s*[-*+]\\s+"), "")
-            .replace(Regex("[*`~]+|__+"), "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        return if (formatted.isNotBlank()) {
-            val tail = if (formatted.length > 150) {
-                formatted.takeLast(150).substringAfter(' ', formatted.takeLast(150))
-            } else formatted
-            val clean = tail.trim().trimEnd('.')
-            if (clean.isNotBlank()) "$clean..." else heldThoughtText
-        } else {
-            heldThoughtText
+        val preview = ThoughtPreviewFormatter.latestCleanPreview(rawThoughtText, maxChars = 150)
+        if (preview.isNotBlank()) {
+            val clean = preview.trim().trimEnd('.')
+            return if (clean.isNotBlank()) "$clean..." else heldThoughtText
         }
+        return heldThoughtText
     }
 }
 

@@ -173,6 +173,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     private val sessionPolicies = java.util.concurrent.ConcurrentHashMap<String, ApprovalPolicy>()
     private val sessionWorkspaces = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val pendingApprovalEvents = java.util.concurrent.ConcurrentHashMap<String, AgentEvent.Approval>()
+    private val deniedApprovalIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     fun ensureStarted(extraEnv: Map<String, String> = emptyMap()) {
         val myGen: Long
@@ -596,6 +597,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         systemPrompt: String = "",
         attachments: List<ChatAttachment> = emptyList(),
         cliSessionId: String = "",
+        authActive: Boolean = false,
         extraEnv: Map<String, String> = emptyMap()
     ) {
         sessionPolicies[sessionId] = policy
@@ -628,6 +630,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("effort", effort)
             .put("system_prompt", systemPrompt)
             .put("cli_session_id", cliSessionId)
+            .put("auth_active", authActive)
             .put("attachments", attArr)
         writeJson(payload)
     }
@@ -663,10 +666,64 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         )
     }
 
+    fun updateApprovalPolicy(sessionId: String, policy: ApprovalPolicy): List<String> {
+        if (sessionId.isBlank()) {
+            sessionPolicies.keys.toList().forEach { sessionPolicies[it] = policy }
+        } else {
+            sessionPolicies[sessionId] = policy
+        }
+        val payload = JSONObject()
+            .put("type", "set_approval_policy")
+            .put("session_id", sessionId)
+            .put("approval_policy", policy.value)
+        if (writer != null) {
+            writeJsonSync(payload)
+        } else {
+            writeJson(payload)
+        }
+        val autoResolved = mutableListOf<String>()
+        for ((reqId, event) in pendingApprovalEvents.entries.toList()) {
+            if (sessionId.isNotBlank() && event.sessionId.isNotBlank() && event.sessionId != sessionId) continue
+            if (reqId in deniedApprovalIds) continue
+            val workspace = sessionWorkspaces[event.sessionId].orEmpty()
+            val allowed = policy == ApprovalPolicy.AUTO || (
+                policy == ApprovalPolicy.AUTO_EDIT &&
+                    PermissionPolicyClassifier.decide(
+                        policy = policy,
+                        toolName = event.toolName,
+                        kind = event.kind,
+                        targetOrCommand = event.command,
+                        workspacePath = workspace
+                    ) == PermissionDecision.ALLOW
+                )
+            if (allowed) {
+                val removed = pendingApprovalEvents.remove(reqId) ?: continue
+                val allowId = ApprovalDecisionResolver.allowOptionId(removed.options)
+                    ?: if (removed.options.isEmpty()) "allow_once" else null
+                if (allowId != null) {
+                    writeJsonSync(
+                        JSONObject()
+                            .put("type", "approval_decision")
+                            .put("request_id", reqId)
+                            .put("decision", allowId)
+                    )
+                    autoResolved += reqId
+                }
+            }
+        }
+        return autoResolved
+    }
+
     fun sendApprovalDecision(requestId: String, decision: String): Boolean {
         // Stale / cancelled / duplicate approvals MUST be ignored (never forwarded as allow).
         val pending = pendingApprovalEvents.remove(requestId) ?: return false
         val resolved = ApprovalDecisionResolver.resolve(pending.options, decision)
+        val allowId = ApprovalDecisionResolver.allowOptionId(pending.options)
+        val isAllow = (allowId != null && resolved == allowId) ||
+            (pending.options.isEmpty() && resolved in setOf("allow_once", "allow_session", "allow_always", "allow"))
+        if (!isAllow) {
+            deniedApprovalIds.add(requestId)
+        }
         writeJson(
             JSONObject()
                 .put("type", "approval_decision")

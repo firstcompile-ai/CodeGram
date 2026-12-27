@@ -249,6 +249,12 @@ class CodeGramApp : Application() {
                     if (request.sessionMode == SessionMode.CHAT) {
                         // Non-heuristic Chat output contract: exact requested deliverable only, never fake/substitute files.
                         promptForCli = "${ChatModeClutterFilter.buildChatModeDeliverableDirective()}\n\n$promptForCli"
+                    } else {
+                        // Task mode only: auto-emit real X/Y plan checklist via update_plan/update_steps/todo before editing.
+                        promptForCli = "${CodingAgentSystemPromptEngine.buildTaskPlanChecklistDirective()}\n\n$promptForCli"
+                    }
+                    if (request.isTurn1) {
+                        promptForCli = "${CodingAgentSystemPromptEngine.buildTurn1TitleDirective()}\n\n$promptForCli"
                     }
                     if (settings.brainEnabled) {
                         val brainCtx = runCatching {
@@ -281,6 +287,7 @@ class CodeGramApp : Application() {
                         sessionMode = request.sessionMode,
                         bypassInterviewGate = request.bypassInterviewGate,
                         allowInterviewAutoRetry = request.bypassInterviewGate,
+                        isTurn1 = request.isTurn1,
                         onEvent = onEvent
                     )
                 }
@@ -293,6 +300,10 @@ class CodeGramApp : Application() {
 
                 override fun sendApproval(chatId: String, requestId: String, decision: String) {
                     perChatBridges[chatId]?.sendApprovalDecision(requestId, decision)
+                }
+
+                override fun updateApprovalPolicy(chatId: String, policy: ApprovalPolicy) {
+                    perChatBridges[chatId]?.updateApprovalPolicy(chatId, policy)
                 }
             },
             callbacks = object : SessionLifecycleCallbacks {
@@ -334,12 +345,26 @@ class CodeGramApp : Application() {
                         body = "$title — $summary",
                         isError = isError
                     )
-                    val taskGuestWorkspace = sessionManager.getHandle(chatId)?.workspacePath
+                    val activeHandle = sessionManager.getHandle(chatId)
+                    val taskGuestWorkspace = activeHandle?.workspacePath
                         ?.trim()
                         ?.takeIf { it.isNotBlank() }
                         ?: _activeWorkspacePath.value.trim().takeIf { it.isNotBlank() }
                         ?: "/root/workspace"
-                    refreshDetectedApks(taskGuestWorkspace)
+                    val extraApkGuestPaths = buildList {
+                        val msgs = activeHandle?.messages?.value.orEmpty()
+                        msgs.forEach { msg ->
+                            msg.deliverables.filter { it.fileName.endsWith(".apk", ignoreCase = true) }
+                                .forEach { add(it.guestPath) }
+                            msg.toolSteps.forEach { step ->
+                                DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                    "${step.command}\n${step.detail}\n${step.output}",
+                                    taskGuestWorkspace
+                                ).filter { it.endsWith(".apk", ignoreCase = true) }.forEach { add(it) }
+                            }
+                        }
+                    }.distinct()
+                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths)
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
@@ -362,6 +387,9 @@ class CodeGramApp : Application() {
 
     private val _activeCiStatus = MutableStateFlow("")
     val activeCiStatus: StateFlow<String> = _activeCiStatus.asStateFlow()
+
+    private val _conversationsUpdatedTick = MutableStateFlow(0L)
+    val conversationsUpdatedTick: StateFlow<Long> = _conversationsUpdatedTick.asStateFlow()
 
     data class DetectedRepoSignal(
         val chatId: String,
@@ -899,13 +927,37 @@ class CodeGramApp : Application() {
         CodeGramWorkspaceService.stop(this)
     }
 
-    fun refreshDetectedApks(guestWorkspace: String = _activeWorkspacePath.value) {
-        appScope.launch {
+    fun refreshDetectedApks(
+        guestWorkspace: String = _activeWorkspacePath.value,
+        extraGuestApkPaths: List<String> = emptyList()
+    ) {
+        appScope.launch(Dispatchers.IO) {
             val hostDir = prootLauncher.resolveHostFile(guestWorkspace)
-            val apks = if (hostDir != null) {
-                AndroidBuildHelper.detectBuiltApks(hostDir, guestWorkspace)
+            val fromWorkspace = if (hostDir != null && hostDir.isDirectory) {
+                AndroidBuildHelper.detectVerifiedSignedApks(hostDir, guestWorkspace)
             } else emptyList()
-            _detectedBuiltApks.value = apks
+
+            val fromExtras = extraGuestApkPaths.mapNotNull { guestPath ->
+                if (!guestPath.endsWith(".apk", ignoreCase = true)) return@mapNotNull null
+                if (AndroidBuildHelper.isJunkApkArtifact(guestPath)) return@mapNotNull null
+                val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@mapNotNull null
+                if (!AndroidBuildHelper.isValidSignedApkFile(hostFile)) return@mapNotNull null
+                BuiltApkInfo(
+                    fileName = hostFile.name,
+                    hostPath = hostFile.absolutePath,
+                    guestPath = guestPath,
+                    sizeBytes = hostFile.length(),
+                    lastModified = hostFile.lastModified(),
+                    sha256 = AndroidBuildHelper.computeSha256(hostFile)
+                )
+            }
+
+            val deduped = AndroidBuildHelper.deduplicateApks(fromWorkspace + fromExtras).take(8)
+            val copied = deduped.map { apk ->
+                AndroidBuildHelper.copyVerifiedApkToPhoneDownloads(this@CodeGramApp, apk)
+                    .getOrDefault(apk)
+            }
+            _detectedBuiltApks.value = copied
         }
     }
 
@@ -1473,10 +1525,24 @@ class CodeGramApp : Application() {
         sessionMode: SessionMode = SessionMode.CHAT,
         bypassInterviewGate: Boolean = false,
         allowInterviewAutoRetry: Boolean = false,
+        isTurn1: Boolean = false,
         onEvent: suspend (AgentEvent) -> Unit
     ) {
         val bridge = StdioAgentBridge(prootLauncher)
         perChatBridges[handle.chatId] = bridge
+        val smartTitleApplied = java.util.concurrent.atomic.AtomicBoolean(false)
+        val titleMarkerFilter = com.codegram.android.data.StreamingTitleMarkerFilter { extractedTitle ->
+            if (isTurn1 && smartTitleApplied.compareAndSet(false, true)) {
+                appScope.launch(Dispatchers.IO) {
+                    val updated = runCatching {
+                        database.updateAutoTitleIfNotUserRenamed(handle.chatId, extractedTitle)
+                    }.getOrDefault(false)
+                    if (updated) {
+                        _conversationsUpdatedTick.value += 1L
+                    }
+                }
+            }
+        }
         // Real deliverable detection: snapshot the project workspace before the turn and diff on success.
         val hostWorkspaceDir = DeliverableDetectionLogic.resolveHostWorkspaceDir(
             guestWorkspace = workspace,
@@ -1494,22 +1560,32 @@ class CodeGramApp : Application() {
                 when (event) {
                     is AgentEvent.Ready -> Unit
                     is AgentEvent.GeneratedImage -> {
-                        if (DeliverableDetectionLogic.isSupportedDeliverableName(event.localPath) &&
+                        val candidateHost = prootLauncher.resolveHostFile(event.localPath)
+                        val isValidImg = candidateHost != null &&
+                            candidateHost.isFile &&
+                            candidateHost.length() > 1024L &&
+                            DeliverableDetectionLogic.probeMimeType(candidateHost).startsWith("image/")
+                        if (isValidImg &&
+                            DeliverableDetectionLogic.isSupportedDeliverableName(event.localPath) &&
                             !DeliverableDetectionLogic.isIgnoredPath(event.localPath)
                         ) {
                             generatedImageTargets.add(event.localPath)
                         }
-                        appendGeneratedImageToHandle(handle, event.localPath, event.alt)
+                        if (isValidImg) {
+                            appendGeneratedImageToHandle(handle, event.localPath, event.alt)
+                        }
                     }
                     is AgentEvent.Token -> {
-                        val delSlug = com.codegram.android.data.DeleteRepoConfirmationValidator.extractDeleteRequestSlug(event.text)
+                        val filteredChunk = titleMarkerFilter.feed(event.text)
+                        if (filteredChunk.isEmpty()) return@collect
+                        val delSlug = com.codegram.android.data.DeleteRepoConfirmationValidator.extractDeleteRequestSlug(filteredChunk)
                         if (delSlug != null) {
                             _pendingDeleteRepoSlug.value = delSlug
                         }
                         val scrubbed = if (delSlug != null) {
-                            com.codegram.android.data.DeleteRepoConfirmationValidator.stripDeleteRequestTags(event.text)
+                            com.codegram.android.data.DeleteRepoConfirmationValidator.stripDeleteRequestTags(filteredChunk)
                         } else {
-                            event.text
+                            filteredChunk
                         }
                         if (scrubbed.isNotEmpty()) {
                             handleLiveRepoAndPushDetection(handle, sessionMode, scrubbed, workspace)
@@ -1525,6 +1601,10 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.Done -> {
+                        val flushedTitleTail = titleMarkerFilter.finish()
+                        if (flushedTitleTail.isNotEmpty()) {
+                            onEvent(AgentEvent.Token(flushedTitleTail))
+                        }
                         var triggerBypassRetry = false
                         handle.currentAssistantMsgId?.let { id ->
                             val raw = handle.messages.value.firstOrNull { it.id == id }
@@ -1773,6 +1853,10 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.TurnDone -> {
+                        val flushedTail = titleMarkerFilter.finish()
+                        if (flushedTail.isNotEmpty()) {
+                            onEvent(AgentEvent.Token(flushedTail))
+                        }
                         // Immediately forward turn_done so Stop resets to Send arrow (<50ms).
                         onEvent(event)
                         if (sessionMode == SessionMode.TASK) {
@@ -1844,6 +1928,7 @@ class CodeGramApp : Application() {
                 systemPrompt = "",
                 attachments = attachments,
                 cliSessionId = cliSessionId,
+                authActive = ptyAuthManager.isLiveSessionRunning(),
                 extraEnv = buildAgentEnv()
             )
             shouldRetryAfterBypass = turnDone.await()
@@ -1882,16 +1967,13 @@ class CodeGramApp : Application() {
         val id = handle.currentAssistantMsgId ?: return
         val turnStartedAtMillis = handle.messages.value.firstOrNull { it.id == id }?.createdAt ?: 0L
         val srcFile = prootLauncher.resolveHostFile(guestPath) ?: return
-        if (!srcFile.isFile || srcFile.length() <= 0L) return
+        if (!srcFile.isFile || srcFile.length() <= 1024L) return
+        val sniffedMime = DeliverableDetectionLogic.probeMimeType(srcFile)
+        if (!sniffedMime.startsWith("image/")) return
         if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), turnStartedAtMillis)) return
         val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
-        if (!hostFile.exists() || hostFile.length() <= 0L) return
-        val ext = hostFile.extension.lowercase()
-        val mime = when (ext) {
-            "jpg", "jpeg" -> "image/jpeg"
-            "webp" -> "image/webp"
-            else -> "image/png"
-        }
+        if (!hostFile.exists() || hostFile.length() <= 1024L) return
+        val mime = sniffedMime
         val att = ChatAttachment(
             id = "gen-${UUID.randomUUID().toString().take(8)}",
             displayName = alt.ifBlank { hostFile.name },
@@ -1933,14 +2015,13 @@ class CodeGramApp : Application() {
         var changed = newAtts.size != msg.attachments.size
         for (ref in extracted.refs) {
             val srcFile = prootLauncher.resolveHostFile(ref.guestPath) ?: continue
-            if (!srcFile.isFile || srcFile.length() <= 0L) continue
+            if (!srcFile.isFile || srcFile.length() <= 1024L) continue
+            val sniffedMime = DeliverableDetectionLogic.probeMimeType(srcFile)
+            if (!sniffedMime.startsWith("image/")) continue
             if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), msg.createdAt)) continue
             val copied = prootLauncher.copyToGeneratedImages(ref.guestPath, ref.alt) ?: continue
-            val mime = when (copied.extension.lowercase()) {
-                "jpg", "jpeg" -> "image/jpeg"
-                "webp" -> "image/webp"
-                else -> "image/png"
-            }
+            if (!copied.isFile || copied.length() <= 1024L) continue
+            val mime = sniffedMime
             val candidate = ChatAttachment(
                 id = "gen-${UUID.randomUUID().toString().take(8)}",
                 displayName = ref.alt.ifBlank { copied.name },
@@ -2165,6 +2246,7 @@ class CodeGramApp : Application() {
             val activeBranch = binding.branch
             val workspace = binding.workspacePath
             val isExistingLockedProject = binding.isExistingLockedProject
+            val isTurn1 = existing == null && existingMessagesSnap.none { it.role == "user" }
             val convTitle = existing?.title ?: (trimmed.ifBlank { pastedBlocks.firstOrNull()?.previewSnippet(1)?.take(42) ?: attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42)
             if (existing == null) {
                 database.upsertConversation(
@@ -2248,6 +2330,7 @@ class CodeGramApp : Application() {
                 approvalPolicy = turnApprovalPolicy,
                 createdAt = now,
                 isExistingLockedProject = isExistingLockedProject,
+                isTurn1 = isTurn1 && existing?.titleUserRenamed != true,
                 onUserMessagePersisted = onUserMessagePersisted
             )
             if (bypassInterviewGate) {
@@ -2431,6 +2514,19 @@ class CodeGramApp : Application() {
         }
     }
 
+    fun applyApprovalPolicyLive(policy: ApprovalPolicy) {
+        settings.approvalPolicy = policy
+        val resolvedIds = sessionManager.updateApprovalPolicy(policy).toMutableSet()
+        resolvedIds += stdioAgentBridge.updateApprovalPolicy("", policy)
+        perChatBridges.forEach { (cid, bridge) ->
+            resolvedIds += bridge.updateApprovalPolicy(cid, policy)
+        }
+        val activePending = _pendingApproval.value
+        if (activePending != null && activePending.requestId in resolvedIds) {
+            _pendingApproval.value = null
+        }
+    }
+
     fun respondToApproval(decision: String) {
         val req = _pendingApproval.value ?: return
         val convId = _activeConversationId.value
@@ -2462,16 +2558,13 @@ class CodeGramApp : Application() {
         val id = currentAssistantMsgId ?: return
         val turnStartedAtMillis = _activeMessages.value.firstOrNull { it.id == id }?.createdAt ?: 0L
         val srcFile = prootLauncher.resolveHostFile(guestPath) ?: return
-        if (!srcFile.isFile || srcFile.length() <= 0L) return
+        if (!srcFile.isFile || srcFile.length() <= 1024L) return
+        val sniffedMime = DeliverableDetectionLogic.probeMimeType(srcFile)
+        if (!sniffedMime.startsWith("image/")) return
         if (!TurnReplayDedupLogic.isFileFromCurrentTurn(srcFile.lastModified(), turnStartedAtMillis)) return
         val hostFile = prootLauncher.copyToGeneratedImages(guestPath, alt) ?: return
-        if (!hostFile.exists() || hostFile.length() <= 0L) return
-        val ext = hostFile.extension.lowercase()
-        val mime = when (ext) {
-            "jpg", "jpeg" -> "image/jpeg"
-            "webp" -> "image/webp"
-            else -> "image/png"
-        }
+        if (!hostFile.exists() || hostFile.length() <= 1024L) return
+        val mime = sniffedMime
         val att = ChatAttachment(
             id = "gen-${UUID.randomUUID().toString().take(8)}",
             displayName = alt.ifBlank { hostFile.name },

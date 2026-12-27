@@ -678,6 +678,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(detectedBuiltApks = apks) }
             }
         }
+        viewModelScope.launch {
+            app.conversationsUpdatedTick.collect { tick ->
+                if (tick > 0L) {
+                    val convs = withContext(Dispatchers.IO) {
+                        db.listConversations(_uiState.value.searchQuery)
+                    }
+                    _uiState.update { it.copy(conversations = convs) }
+                }
+            }
+        }
     }
 
     private fun runSafeStartup() {
@@ -3367,7 +3377,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun applyApprovalPolicy(policy: ApprovalPolicy) {
-        settings.approvalPolicy = policy
+        app.applyApprovalPolicyLive(policy)
         _uiState.update { it.copy(approvalPolicy = policy) }
     }
 

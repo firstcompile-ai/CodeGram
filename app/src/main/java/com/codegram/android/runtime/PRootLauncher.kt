@@ -372,8 +372,21 @@ class PRootLauncher(private val context: Context) {
         val clean = guestPath.trim().removePrefix("file://").substringBefore('?').substringBefore('#')
         if (clean.contains("..")) return null
         return when {
-            clean == "/sdcard" -> File("/storage/emulated/0")
-            clean.startsWith("/sdcard/") -> File("/storage/emulated/0", clean.removePrefix("/sdcard/"))
+            clean == "/sdcard" -> {
+                val real = File("/storage/emulated/0")
+                if (hasAllFilesAccess() && real.exists()) real else File(rootfsDir, "sdcard")
+            }
+            clean.startsWith("/sdcard/") -> {
+                val rel = clean.removePrefix("/sdcard/")
+                val real = File("/storage/emulated/0", rel)
+                val guestStub = File(rootfsDir, "sdcard/$rel")
+                when {
+                    guestStub.exists() && (!hasAllFilesAccess() || !real.exists()) -> guestStub
+                    real.exists() -> real
+                    guestStub.exists() -> guestStub
+                    else -> real
+                }
+            }
             clean == "/root/workspace" -> workspaceDir
             clean.startsWith("/root/workspace/") -> File(workspaceDir, clean.removePrefix("/root/workspace/"))
             clean.startsWith("/root/.codegram_generated_images/") -> {
@@ -410,10 +423,10 @@ class PRootLauncher(private val context: Context) {
             clean.startsWith("/") -> {
                 // Direct host file inside app private storage (already copied)
                 val direct = File(clean)
-                if (clean.startsWith(appContext.filesDir.absolutePath) && direct.isFile) {
+                if (clean.startsWith(appContext.filesDir.absolutePath) && direct.exists()) {
                     direct
                 } else {
-                    File(rootfsDir, clean.removePrefix("/")).takeIf { it.isFile }
+                    File(rootfsDir, clean.removePrefix("/")).takeIf { it.exists() }
                 }
             }
             else -> null
@@ -427,9 +440,16 @@ class PRootLauncher(private val context: Context) {
      */
     fun copyToGeneratedImages(guestPath: String, displayNameHint: String = ""): File? {
         val srcFile = resolveHostFile(guestPath) ?: return null
-        if (!srcFile.isFile || srcFile.length() <= 0L) return null
-        val ext = srcFile.extension.lowercase().let {
-            if (it in setOf("jpg", "jpeg", "png", "webp")) it else "png"
+        if (!srcFile.isFile || srcFile.length() <= 1024L) return null
+        val sniffedMime = com.codegram.android.data.DeliverableDetectionLogic.probeMimeType(srcFile)
+        if (!sniffedMime.startsWith("image/")) return null
+        val ext = when (sniffedMime.lowercase()) {
+            "image/jpeg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/png" -> "png"
+            else -> srcFile.extension.lowercase().let {
+                if (it in setOf("jpg", "jpeg", "png", "webp")) it else return null
+            }
         }
         generatedImagesDir.mkdirs()
         // If already stored inside filesDir/generated_images/, return directly without duplicating.
@@ -439,19 +459,18 @@ class PRootLauncher(private val context: Context) {
             return srcFile
         }
         val hashSuffix = com.codegram.android.data.GeneratedImageExtractor.computeSha256(srcFile)
-            .take(20)
+            .take(8)
             .ifBlank { Integer.toHexString(canonicalSrc.hashCode() xor srcFile.length().toInt()) }
-        val destFile = File(generatedImagesDir, "$hashSuffix.$ext")
+        val destFile = File(generatedImagesDir, "img_${System.currentTimeMillis()}_$hashSuffix.$ext")
         return runCatching {
-            if (!destFile.isFile || destFile.length() != srcFile.length()) {
-                srcFile.inputStream().use { inp ->
-                    destFile.outputStream().use { out -> inp.copyTo(out) }
-                }
-                destFile.setLastModified(srcFile.lastModified())
-            } else if (srcFile.lastModified() > destFile.lastModified()) {
-                destFile.setLastModified(srcFile.lastModified())
+            srcFile.inputStream().use { inp ->
+                destFile.outputStream().use { out -> inp.copyTo(out) }
             }
-            if (destFile.isFile && destFile.length() > 0L) destFile else null
+            destFile.setLastModified(srcFile.lastModified())
+            if (destFile.isFile && destFile.length() > 1024L) destFile else {
+                destFile.delete()
+                null
+            }
         }.getOrNull()
     }
 

@@ -1174,16 +1174,18 @@ private fun CanvasHtmlWebView(
     AndroidView(
         factory = { context ->
             WebView(context).apply {
-                var baseScale = 0f
-                var currentScale = 0f
                 HtmlPreviewSandbox.configureSandboxWebView(this, allowZoom = true)
+                isVerticalScrollBarEnabled = true
+                isHorizontalScrollBarEnabled = true
+                overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
                 setOnTouchListener { v, event ->
-                    val isMultiTouch = event.pointerCount >= 2
-                    val isZoomedIn = baseScale > 0f && currentScale > baseScale * 1.02f
-                    if (isMultiTouch || isZoomedIn) {
-                        v.parent?.requestDisallowInterceptTouchEvent(true)
-                    } else if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                        }
                     }
                     false
                 }
@@ -1194,11 +1196,7 @@ private fun CanvasHtmlWebView(
                     rootDir = rootDir,
                     onPageStarted = onPageStarted,
                     onPageCommitVisible = onPageFinished,
-                    onPageFinished = onPageFinished,
-                    onScaleChanged = { oldScale, newScale ->
-                        if (baseScale <= 0f) baseScale = oldScale.coerceAtLeast(0.1f)
-                        currentScale = newScale
-                    }
+                    onPageFinished = onPageFinished
                 )
                 tag = loadKey
                 loadSandboxedHtmlPreview(this, hostFile, safeHtml, reloadTick)

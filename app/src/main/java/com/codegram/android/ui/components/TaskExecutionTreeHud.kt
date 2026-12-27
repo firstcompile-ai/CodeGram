@@ -116,6 +116,8 @@ fun TaskExecutionTreeHud(
     var thoughtExpanded by remember(state.messageId) { mutableStateOf(false) }
 
     val hasThought = state.thought.text.isNotBlank() || state.thought.heading.isNotBlank()
+    val hasInterimUpdates = state.interimUpdates.isNotEmpty()
+    var interimExpanded by remember(state.messageId) { mutableStateOf(false) }
 
     // Borderless, cardless layout directly on the OLED background
     Column(
@@ -178,8 +180,8 @@ fun TaskExecutionTreeHud(
             )
         }
 
-        // 2. Borderless Real Activity Stream (tap-to-expand Thought, Explored, Ran, Edited, Checklist)
-        if (hasThought || groups.isNotEmpty() || state.planSteps.isNotEmpty()) {
+        // 2. Borderless Real Activity Stream (tap-to-expand Thought, Updates, Explored, Ran, Edited, Checklist)
+        if (hasThought || hasInterimUpdates || groups.isNotEmpty() || state.planSteps.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -204,6 +206,16 @@ fun TaskExecutionTreeHud(
                             clipboard.setText(AnnotatedString(state.thought.text))
                             onNotify("Thought copied")
                         }
+                    )
+                }
+
+                if (hasInterimUpdates) {
+                    InterimUpdatesHudRow(
+                        updates = state.interimUpdates,
+                        expanded = interimExpanded,
+                        innerBg = innerBg,
+                        innerBorder = innerBorder,
+                        onToggle = { interimExpanded = !interimExpanded }
                     )
                 }
 
@@ -467,6 +479,74 @@ private fun ThoughtHudRow(
                             .heightIn(max = 220.dp)
                             .verticalScroll(rememberScrollState())
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InterimUpdatesHudRow(
+    updates: List<String>,
+    expanded: Boolean,
+    innerBg: Color,
+    innerBorder: Color,
+    onToggle: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val label = if (updates.size == 1) "Progress note (1)" else "Progress notes (${updates.size})"
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            HollowCircleDot(color = c.textMuted)
+            Text(
+                text = label,
+                color = c.textPrimary.copy(alpha = 0.84f),
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            CodeGramSvgIcon(
+                if (expanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down,
+                null,
+                size = 14.dp,
+                tint = c.textMuted
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(tween(140)) + expandVertically(tween(160)),
+            exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = innerBg,
+                border = if (innerBorder == Color.Transparent) null else BorderStroke(1.dp, innerBorder),
+                modifier = Modifier.fillMaxWidth().padding(start = 18.dp, top = 4.dp, bottom = 2.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(10.dp)
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    updates.forEach { note ->
+                        Text(
+                            text = note,
+                            color = c.textPrimary.copy(alpha = 0.82f),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
                 }
             }
         }

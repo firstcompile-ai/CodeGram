@@ -62,6 +62,7 @@ data class SessionTurnRequest(
     val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     val createdAt: Long = System.currentTimeMillis(),
     val isExistingLockedProject: Boolean = false,
+    val isTurn1: Boolean = false,
     val onUserMessagePersisted: (() -> Unit)? = null
 )
 
@@ -92,6 +93,7 @@ interface SessionTurnRunner {
     )
     fun stop(chatId: String)
     fun sendApproval(chatId: String, requestId: String, decision: String)
+    fun updateApprovalPolicy(chatId: String, policy: ApprovalPolicy) {}
 }
 
 /**
@@ -105,7 +107,7 @@ class ActiveSessionHandle(
     val workspacePath: String,
     val repoSlug: String = "",
     val sessionMode: SessionMode = SessionMode.CHAT,
-    val approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
+    @Volatile var approvalPolicy: ApprovalPolicy = ApprovalPolicy.AUTO_EDIT,
     initialMessages: List<ChatMessage> = emptyList()
 ) {
     val messages: MutableStateFlow<List<ChatMessage>> = MutableStateFlow(initialMessages)
@@ -133,8 +135,12 @@ class ActiveSessionHandle(
     val turnBuffer: StringBuilder = StringBuilder()
     val turnArtifacts: LinkedHashMap<String, CanvasArtifact> = LinkedHashMap()
 
+    @Volatile
+    var lastInterimText: String = ""
+
     fun resetTurnState(turnId: String = UUID.randomUUID().toString()) {
         activeTurnId = turnId
+        lastInterimText = ""
         synchronized(turnBuffer) { turnBuffer.setLength(0) }
         synchronized(turnArtifacts) { turnArtifacts.clear() }
     }
@@ -176,6 +182,7 @@ class SessionExecutionManager(
     private val activeSessions = ConcurrentHashMap<String, ActiveSessionHandle>()
     private val cancelledAtByChat = ConcurrentHashMap<String, Long>()
     private val suppressedAutoFixChats = ConcurrentHashMap.newKeySet<String>()
+    private val deniedApprovalRequestIds = ConcurrentHashMap.newKeySet<String>()
 
     private val _runningChatIds = MutableStateFlow<Set<String>>(emptySet())
     val runningChatIds: StateFlow<Set<String>> = _runningChatIds.asStateFlow()
@@ -335,6 +342,7 @@ class SessionExecutionManager(
                             flushAssistantNow(handle)
                         }
                         is AgentEvent.FileExplore -> {
+                            routeInterimTextToExecutionTree(handle)
                             updateTaskTree(handle, flushNow = false) { tree ->
                                 TaskExecutionTreeReducer.upsertExplore(
                                     tree,
@@ -343,6 +351,7 @@ class SessionExecutionManager(
                             }
                         }
                         is AgentEvent.CommandStart -> {
+                            routeInterimTextToExecutionTree(handle)
                             updateTaskTree(handle, flushNow = false) { tree ->
                                 TaskExecutionTreeReducer.upsertCommandStart(tree, event.id, event.command, event.cwd)
                             }
@@ -372,6 +381,7 @@ class SessionExecutionManager(
                             persistStepCheckpointAsync(handle, request)
                         }
                         is AgentEvent.FileEdit -> {
+                            routeInterimTextToExecutionTree(handle)
                             updateTaskTree(handle, flushNow = true) { tree ->
                                 TaskExecutionTreeReducer.upsertFileEdit(
                                     tree,
@@ -411,6 +421,7 @@ class SessionExecutionManager(
                             }
                         }
                         is AgentEvent.ToolStart -> {
+                            routeInterimTextToExecutionTree(handle)
                             val step = ToolStep(
                                 id = event.callId,
                                 label = event.summary,
@@ -585,8 +596,18 @@ class SessionExecutionManager(
                                 val source = if (handle.turnBuffer.isNotEmpty()) handle.turnBuffer.toString() else ""
                                 source
                             }
+                            val fallbackInterim = handle.lastInterimText
+                            handle.lastInterimText = ""
+                            updateTaskTree(handle, flushNow = false) { tree ->
+                                TaskExecutionTreeReducer.clearLiveStatusText(tree)
+                            }
                             updateAssistant(handle) { msg ->
-                                val base = if (finalized.isNotBlank()) finalized else msg.content
+                                val base = when {
+                                    finalized.isNotBlank() -> finalized
+                                    msg.content.isNotBlank() -> msg.content
+                                    fallbackInterim.isNotBlank() -> fallbackInterim
+                                    else -> ""
+                                }
                                 msg.copy(
                                     content = AssistantStreamAccumulator.deduplicateRepeatedBlocks(base),
                                     shadowGitRef = event.shadowGitRef
@@ -813,12 +834,58 @@ class SessionExecutionManager(
         )
     }
 
+    /**
+     * Thread-safely pushes an updated [ApprovalPolicy] live into active Chat/Task sessions
+     * mid-turn and auto-resolves any currently pending permission card allowed by the new mode.
+     * Never overrides a card the user has already denied.
+     */
+    fun updateApprovalPolicy(policy: ApprovalPolicy, sessionId: String? = null): List<String> {
+        val targets = if (sessionId.isNullOrBlank()) {
+            activeSessions.values.toList()
+        } else {
+            listOfNotNull(activeSessions[sessionId])
+        }
+        val autoResolved = mutableListOf<String>()
+        for (handle in targets) {
+            handle.approvalPolicy = policy
+            turnRunner.updateApprovalPolicy(handle.chatId, policy)
+            val pending = handle.pendingApproval.value ?: continue
+            if (pending.requestId in deniedApprovalRequestIds) continue
+            val allowByNewMode = when (policy) {
+                ApprovalPolicy.AUTO -> true
+                ApprovalPolicy.AUTO_EDIT -> PermissionPolicyClassifier.decide(
+                    policy = policy,
+                    toolName = pending.toolName,
+                    kind = pending.kind,
+                    targetOrCommand = pending.command,
+                    workspacePath = handle.workspacePath
+                ) == PermissionDecision.ALLOW
+                ApprovalPolicy.ASK -> false
+            }
+            if (allowByNewMode) {
+                val allowId = ApprovalDecisionResolver.allowOptionId(pending.options)
+                    ?: if (pending.options.isEmpty()) "allow_once" else null
+                if (allowId != null && handle.pendingApproval.compareAndSet(pending, null)) {
+                    turnRunner.sendApproval(handle.chatId, pending.requestId, allowId)
+                    autoResolved += pending.requestId
+                }
+            }
+        }
+        return autoResolved
+    }
+
     fun respondToApproval(chatId: String, requestId: String, decision: String): Boolean {
         val handle = activeSessions[chatId] ?: return false
         val pending = handle.pendingApproval.value ?: return false
         if (pending.requestId != requestId) return false
         // Unknown/blank/denied decisions always resolve to a real reject option or cancel.
         val resolved = ApprovalDecisionResolver.resolve(pending.options, decision)
+        val allowId = ApprovalDecisionResolver.allowOptionId(pending.options)
+        val isAllow = (allowId != null && resolved == allowId) ||
+            (pending.options.isEmpty() && resolved in setOf("allow_once", "allow_session", "allow_always", "allow"))
+        if (!isAllow) {
+            deniedApprovalRequestIds.add(requestId)
+        }
         turnRunner.sendApproval(chatId, requestId, resolved)
         handle.pendingApproval.value = null
         return true
@@ -846,6 +913,34 @@ class SessionExecutionManager(
         val nextCount = handle.messages.value.firstOrNull { it.id == handle.currentAssistantMsgId }?.buildMilestones?.size ?: 0
         if (nextCount > prevCount) {
             scheduleDebouncedPersist(handle)
+        }
+    }
+
+    /**
+     * Routes mid-turn progress prose emitted BEFORE a subsequent tool call out of the visible
+     * main chat bubble and into the collapsible Execution Tree / single replaceable live status
+     * header. Never discards `codegram-interview` JSON blocks. Preserves `lastInterimText` so
+     * a turn ending right after a tool call with zero trailing prose never finishes blank.
+     */
+    private fun routeInterimTextToExecutionTree(handle: ActiveSessionHandle) {
+        val interim = synchronized(handle.turnBuffer) {
+            val current = handle.turnBuffer.toString()
+            if (current.isBlank()) return
+            if (current.contains("codegram-interview", ignoreCase = true) ||
+                current.contains("codegram_interview", ignoreCase = true)
+            ) {
+                return
+            }
+            handle.turnBuffer.setLength(0)
+            current.trim()
+        }
+        if (interim.isEmpty()) return
+        handle.lastInterimText = interim
+        updateAssistant(handle) { msg -> msg.copy(content = "") }
+        if (handle.sessionMode == SessionMode.TASK) {
+            updateTaskTree(handle, flushNow = false) { tree ->
+                TaskExecutionTreeReducer.recordInterimProgress(tree, interim)
+            }
         }
     }
 

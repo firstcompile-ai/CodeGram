@@ -92,6 +92,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 repo_locked INTEGER NOT NULL DEFAULT 0,
                 last_stopped_by_user INTEGER NOT NULL DEFAULT 0,
                 cancelled_at_ms INTEGER NOT NULL DEFAULT 0,
+                title_user_renamed INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -196,6 +197,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN repo_locked INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN last_stopped_by_user INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cancelled_at_ms INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN title_user_renamed INTEGER NOT NULL DEFAULT 0") }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
@@ -237,6 +239,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN repo_locked INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN last_stopped_by_user INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cancelled_at_ms INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN title_user_renamed INTEGER NOT NULL DEFAULT 0") }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
@@ -1055,7 +1058,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 
     fun getConversation(id: String): Conversation? {
         readableDatabase.rawQuery(
-            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked " +
+            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
                 "FROM $TABLE_CONVERSATIONS WHERE id = ? LIMIT 1",
             arrayOf(id)
         ).use { c ->
@@ -1075,7 +1078,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 repoBranch = c.getString(11),
                 lastStoppedByUser = c.getInt(12) == 1,
                 cancelledAtMs = c.getLong(13),
-                repoLocked = c.getInt(14) == 1
+                repoLocked = c.getInt(14) == 1,
+                titleUserRenamed = c.getInt(15) == 1
             )
         }
     }
@@ -1172,9 +1176,23 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun renameConversation(id: String, newTitle: String) {
         val values = ContentValues().apply {
             put("title", newTitle.trim())
+            put("title_user_renamed", 1)
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.update(TABLE_CONVERSATIONS, values, "id = ?", arrayOf(id))
+    }
+
+    /** Updates a conversation title from Turn-1 AI marker ONLY if the user has never renamed it. */
+    fun updateAutoTitleIfNotUserRenamed(id: String, smartTitle: String): Boolean {
+        val clean = ChatTitleMarkerLogic.sanitizeTitle(smartTitle) ?: return false
+        if (id.isBlank()) return false
+        val values = ContentValues().apply { put("title", clean) }
+        return writableDatabase.update(
+            TABLE_CONVERSATIONS,
+            values,
+            "id = ? AND title_user_renamed = 0",
+            arrayOf(id)
+        ) > 0
     }
 
     fun setConversationPinned(id: String, pinned: Boolean) {
@@ -1200,14 +1218,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val trimmed = searchQuery.trim()
         val cursor = if (trimmed.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
                     "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 null
             )
         } else {
             val like = "%$trimmed%"
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
                     "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
                     "ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 arrayOf(like, like)
@@ -1230,7 +1248,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     repoBranch = c.getString(11),
                     lastStoppedByUser = c.getInt(12) == 1,
                     cancelledAtMs = c.getLong(13),
-                    repoLocked = c.getInt(14) == 1
+                    repoLocked = c.getInt(14) == 1,
+                    titleUserRenamed = c.getInt(15) == 1
                 )
             }
         }
@@ -1258,14 +1277,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val trimmed = searchQuery.trim()
         val cursor = if (trimmed.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
                     "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT ? OFFSET ?",
                 arrayOf(limit.toString(), offset.toString())
             )
         } else {
             val like = "%$trimmed%"
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
                     "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
                     "ORDER BY pinned DESC, updated_at DESC LIMIT ? OFFSET ?",
                 arrayOf(like, like, limit.toString(), offset.toString())
@@ -1288,7 +1307,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     repoBranch = c.getString(11),
                     lastStoppedByUser = c.getInt(12) == 1,
                     cancelledAtMs = c.getLong(13),
-                    repoLocked = c.getInt(14) == 1
+                    repoLocked = c.getInt(14) == 1,
+                    titleUserRenamed = c.getInt(15) == 1
                 )
             }
         }

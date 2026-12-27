@@ -35,6 +35,83 @@ from typing import Callable
 
 GENERATED_IMAGES_DIR = "/root/.codegram_generated_images"
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+MIN_VALID_IMAGE_BYTES = 1024
+SESSION_PROMPT_IDLE_TIMEOUT_SEC = 300.0
+SESSION_PROMPT_HARD_CAP_SEC = 3600.0
+
+
+class BuiltinTools:
+    GENERATE_IMAGE = "generate_image"
+
+
+def ensure_generate_image_in_enabled_tools(config: dict | None) -> dict | None:
+    """If runner config restricts enabled_tools, explicitly include BuiltinTools.GENERATE_IMAGE."""
+    if not isinstance(config, dict) or "enabled_tools" not in config:
+        return config
+    raw = config.get("enabled_tools")
+    if raw is None:
+        return config
+    updated = dict(config)
+    if isinstance(raw, list):
+        if BuiltinTools.GENERATE_IMAGE not in raw:
+            updated["enabled_tools"] = list(raw) + [BuiltinTools.GENERATE_IMAGE]
+    elif isinstance(raw, tuple):
+        if BuiltinTools.GENERATE_IMAGE not in raw:
+            updated["enabled_tools"] = list(raw) + [BuiltinTools.GENERATE_IMAGE]
+    elif isinstance(raw, set):
+        updated["enabled_tools"] = sorted(raw | {BuiltinTools.GENERATE_IMAGE})
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if parts and BuiltinTools.GENERATE_IMAGE not in parts:
+            parts.append(BuiltinTools.GENERATE_IMAGE)
+            updated["enabled_tools"] = ",".join(parts)
+    return updated
+
+
+def detect_valid_image_mime(data: bytes) -> str | None:
+    """Validates real PNG, JPEG, or WEBP magic bytes (never trusts file extensions alone)."""
+    if not data or len(data) < 12:
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def is_valid_image_file(path: str) -> tuple[bool, str]:
+    """Verifies file exists, size > 1 KB, and has a valid PNG/JPEG/WEBP magic header."""
+    if not path or not os.path.isfile(path):
+        return False, ""
+    try:
+        size = os.path.getsize(path)
+        if size <= MIN_VALID_IMAGE_BYTES:
+            return False, ""
+        with open(path, "rb") as fh:
+            header = fh.read(16)
+        mime = detect_valid_image_mime(header)
+        return (mime is not None), (mime or "")
+    except OSError:
+        return False, ""
+
+
+def _ext_for_image_mime(mime_type: str, fallback_ext: str = ".png") -> str:
+    mt = (mime_type or "").lower()
+    if "jpeg" in mt or "jpg" in mt:
+        return ".jpg"
+    if "webp" in mt:
+        return ".webp"
+    if "png" in mt:
+        return ".png"
+    return fallback_ext if fallback_ext in IMAGE_EXTS else ".png"
+
+
+def _unique_generated_image_name(digest: str, ext: str) -> str:
+    ts_ms = int(time.time() * 1000)
+    short_hash = (digest[:8] if digest else uuid.uuid4().hex[:8]).lower()
+    return f"img_{ts_ms}_{short_hash}{ext}"
 MD_IMAGE_LINK_RE = re.compile(
     r"!?\[([^\]]*)\]\(\s*(?:file://)?(/[^)\s#?]+\.(?:png|jpg|jpeg|webp))(?:[?#][^)\s]*)?\s*\)",
     re.IGNORECASE,
@@ -71,22 +148,24 @@ def save_generated_image_base64(b64_data: str, mime_type: str = "image/png", alt
         return None
     try:
         raw = base64.b64decode(b64_data)
-        if not raw:
+        if not raw or len(raw) <= MIN_VALID_IMAGE_BYTES:
             return None
-        ext = ".png"
-        mt = (mime_type or "").lower()
-        if "jpeg" in mt or "jpg" in mt:
-            ext = ".jpg"
-        elif "webp" in mt:
-            ext = ".webp"
+        detected_mime = detect_valid_image_mime(raw[:16])
+        if not detected_mime:
+            return None
+        ext = _ext_for_image_mime(detected_mime or mime_type)
         out_dir = _ensure_generated_dir()
         digest = _sha256_bytes(raw)
-        fname = f"{digest[:20]}{ext}"
+        fname = _unique_generated_image_name(digest, ext)
         dest = os.path.join(out_dir, fname)
-        if not os.path.isfile(dest) or os.path.getsize(dest) != len(raw):
-            with open(dest, "wb") as fh:
-                fh.write(raw)
-        if os.path.getsize(dest) <= 0:
+        with open(dest, "wb") as fh:
+            fh.write(raw)
+        valid, _ = is_valid_image_file(dest)
+        if not valid:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
             return None
         return dest, (alt or fname), digest
     except Exception:
@@ -96,23 +175,25 @@ def save_generated_image_base64(b64_data: str, mime_type: str = "image/png", alt
 def copy_generated_image_file(src_path: str, alt: str = "") -> tuple[str, str, str] | None:
     if not src_path or not os.path.isfile(src_path):
         return None
-    ext = os.path.splitext(src_path)[1].lower()
-    if ext not in IMAGE_EXTS:
+    valid, detected_mime = is_valid_image_file(src_path)
+    if not valid:
         return None
+    ext = _ext_for_image_mime(detected_mime, os.path.splitext(src_path)[1].lower())
     try:
-        src_size = os.path.getsize(src_path)
-        if src_size <= 0:
-            return None
         real_src = os.path.realpath(src_path)
         digest = _sha256_file(real_src)
         out_dir = _ensure_generated_dir()
         if os.path.realpath(out_dir) == os.path.dirname(real_src):
             return real_src, (alt or os.path.basename(real_src)), digest
-        fname = f"{digest[:20]}{ext}" if digest else os.path.basename(real_src)
+        fname = _unique_generated_image_name(digest, ext)
         dest = os.path.join(out_dir, fname)
-        if not os.path.isfile(dest) or os.path.getsize(dest) != src_size:
-            shutil.copy2(real_src, dest)
-        if os.path.getsize(dest) <= 0:
+        shutil.copy2(real_src, dest)
+        dest_valid, _ = is_valid_image_file(dest)
+        if not dest_valid:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
             return None
         return dest, (alt or os.path.basename(real_src)), digest
     except Exception:
@@ -756,7 +837,11 @@ class AgyAcpClient:
         self._active_usage: dict = {}
         self._active_denied_count = 0
         self._active_permission_waiters: dict[str, queue.Queue] = {}
+        self._pending_permission_meta: dict[str, dict] = {}
+        self._denied_request_ids: set[str] = set()
         self._perm_lock = threading.Lock()
+        self._last_activity_mono: float = 0.0
+        self._cancel_event = threading.Event()
 
         # Live thinking & tool step tracking matched strictly by ID
         self._active_thinking_id: str | None = None
@@ -768,8 +853,10 @@ class AgyAcpClient:
         self._emitted_images: set[str] = set()
         self._emitted_image_hashes: set[str] = set()
         self._emitted_image_name_sizes: set[tuple[str, int]] = set()
+        self._saw_generate_image_tool_this_turn: bool = False
         self._turn_started_wall: float = 0.0
         self._tool_states: dict[str, dict] = {}
+        self._runner_help_cache: str | None = None
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -862,6 +949,109 @@ class AgyAcpClient:
             if isinstance(pcaps, dict):
                 self.supports_image = bool(pcaps.get("image"))
         return True, ""
+
+    def _binary_supports_flag(self, flag: str) -> bool:
+        if self._runner_help_cache is None:
+            try:
+                res = subprocess.run(
+                    [self.binary, "--help"],
+                    env=self.env_builder(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=8,
+                )
+                self._runner_help_cache = res.stdout or ""
+            except Exception:
+                self._runner_help_cache = ""
+        return flag in self._runner_help_cache
+
+    def _acp_advertises_generate_image(self) -> bool:
+        """Checks whether the active ACP session advertises generate_image (or alias)."""
+        haystack = json.dumps({
+            "init": self.init_result or {},
+            "configs": self._session_configs,
+        }).lower()
+        return any(k in haystack for k in (BuiltinTools.GENERATE_IMAGE, "create_image", "imagen", "image_gen"))
+
+    def _run_headless_generate_image_fallback(
+        self,
+        prompt_text: str,
+        workspace: str,
+        model_id: str,
+        auth_active: bool,
+    ) -> tuple[bool, str]:
+        """Official headless `agy --print --print-timeout 120s` fallback using existing Google OAuth.
+        Zero API keys, zero token interception, never runs concurrently with an active login.
+        """
+        if auth_active or os.environ.get("CODEGRAM_AUTH_ACTIVE") == "1":
+            return False, "Cannot generate image via fallback while Antigravity sign-in is active. Finish signing in and retry."
+        out_dir = _ensure_generated_dir()
+        started_wall = time.time()
+        fallback_prompt = (
+            f"Generate the requested image using your built-in `{BuiltinTools.GENERATE_IMAGE}` tool "
+            f"and save the real PNG/JPEG/WEBP file directly inside `{out_dir}/`. "
+            "Do NOT create placeholder, SVG, HTML, Markdown, or renamed files. "
+            "If `generate_image` is unavailable or quota fails, reply honestly with the exact error.\n\n"
+            f"Request: {prompt_text}"
+        )
+        cmd = [self.binary, "--print", fallback_prompt]
+        if self._binary_supports_flag("--print-timeout"):
+            cmd += ["--print-timeout", "120s"]
+        if model_id and model_id != "default" and self._binary_supports_flag("--model"):
+            cmd += ["--model", model_id]
+        if self._binary_supports_flag("--add-dir"):
+            cmd += ["--add-dir", out_dir]
+
+        env = self.env_builder()
+        env = ensure_generate_image_in_enabled_tools(env) or env
+        # Strip any accidental API keys so this strictly uses the user's existing OAuth session.
+        for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+            env.pop(key, None)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=workspace if os.path.isdir(workspace) else "/root/workspace",
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=128,
+            )
+            combined = self.mask(f"{proc.stdout or ''}\n{proc.stderr or ''}").strip()
+        except subprocess.TimeoutExpired:
+            return False, "Image generation fallback timed out after 120s."
+        except Exception as exc:
+            return False, self.mask(f"Image generation fallback failed to launch: {exc}")
+
+        before_count = len(self._emitted_images)
+        self._turn_started_wall = min(self._turn_started_wall or started_wall, started_wall)
+        self._scan_text_for_generated_images(combined)
+        self._scan_workspace_new_images(workspace)
+        self._scan_generated_dir_new_images(started_wall)
+        if len(self._emitted_images) > before_count:
+            return True, ""
+
+        snippet = combined[-320:].strip() if combined else f"agy --print exited with code {proc.returncode}"
+        return False, f"Image generation did not produce a valid image file (>1 KB PNG/JPEG/WEBP): {snippet}"
+
+    def _scan_generated_dir_new_images(self, since_wall: float) -> None:
+        out_dir = _ensure_generated_dir()
+        if not os.path.isdir(out_dir):
+            return
+        for fname in os.listdir(out_dir):
+            if os.path.splitext(fname)[1].lower() not in IMAGE_EXTS:
+                continue
+            full = os.path.join(out_dir, fname)
+            try:
+                if os.path.getmtime(full) >= since_wall:
+                    valid, _ = is_valid_image_file(full)
+                    if valid:
+                        digest = _sha256_file(full)
+                        self._emit_generated_image(full, fname, digest, source_path=full)
+            except OSError:
+                continue
 
     def _send(self, payload: dict) -> bool:
         proc = self._proc
@@ -980,9 +1170,80 @@ class AgyAcpClient:
             self._active_thinking_text = ""
             self._active_thinking_start = 0.0
 
+    def _touch_activity(self) -> None:
+        self._last_activity_mono = time.monotonic()
+
+    def _rpc_with_activity_timeout(
+        self,
+        method: str,
+        params: dict,
+        idle_timeout: float = SESSION_PROMPT_IDLE_TIMEOUT_SEC,
+        hard_cap: float = SESSION_PROMPT_HARD_CAP_SEC,
+        poll_interval: float = 0.25,
+    ) -> tuple[dict | None, str]:
+        """Waits on an RPC using an activity-based idle timeout plus a hard safety cap.
+        Aborts promptly on user Stop/Cancel (`self._cancel_event`).
+        """
+        with self._pending_lock:
+            rid = self._next_id
+            self._next_id += 1
+            q: queue.Queue = queue.Queue()
+            self._pending_rpcs[rid] = q
+
+        if not self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}):
+            with self._pending_lock:
+                self._pending_rpcs.pop(rid, None)
+            return None, f"ACP stdin closed before sending {method}"
+
+        start_mono = time.monotonic()
+        self._last_activity_mono = start_mono
+        resp = None
+        while True:
+            if self._cancel_event.is_set():
+                try:
+                    resp = q.get(timeout=0.75)
+                except queue.Empty:
+                    with self._pending_lock:
+                        self._pending_rpcs.pop(rid, None)
+                    return {"result": {"stopReason": "cancelled"}}, ""
+                break
+            now = time.monotonic()
+            remaining_cap = hard_cap - (now - start_mono)
+            if remaining_cap <= 0:
+                with self._pending_lock:
+                    self._pending_rpcs.pop(rid, None)
+                sid = self._active_acp_sid
+                if sid and self.is_alive():
+                    self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+                return None, f"ACP request '{method}' exceeded hard cap of {int(hard_cap)}s"
+            remaining_idle = idle_timeout - (now - self._last_activity_mono)
+            if remaining_idle <= 0:
+                with self._pending_lock:
+                    self._pending_rpcs.pop(rid, None)
+                sid = self._active_acp_sid
+                if sid and self.is_alive():
+                    self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+                return None, f"ACP request '{method}' timed out after {int(idle_timeout)}s idle"
+            wait_s = max(0.01, min(poll_interval, remaining_idle, remaining_cap))
+            try:
+                resp = q.get(timeout=wait_s)
+                break
+            except queue.Empty:
+                continue
+
+        if resp is None:
+            return None, f"agy acp process exited during '{method}'"
+        if "error" in resp and resp["error"]:
+            err_obj = resp["error"]
+            if isinstance(err_obj, dict):
+                return resp, str(err_obj.get("message") or json.dumps(err_obj))
+            return resp, str(err_obj)
+        return resp, ""
+
     def _emit_thought_delta(self, raw_chunk: str, from_transcript: bool = False) -> None:
         if not raw_chunk:
             return
+        self._touch_activity()
         cleaned = self.mask(raw_chunk)
         if not cleaned.strip() and not cleaned:
             return
@@ -1012,13 +1273,14 @@ class AgyAcpClient:
         })
 
     def _emit_generated_image(self, local_path: str, alt: str = "", content_hash: str = "", source_path: str = "") -> None:
-        if not local_path or not os.path.isfile(local_path):
+        valid, _ = is_valid_image_file(local_path)
+        if not valid:
             return
         try:
             size_bytes = os.path.getsize(local_path)
         except OSError:
             return
-        if size_bytes <= 0:
+        if size_bytes <= MIN_VALID_IMAGE_BYTES:
             return
         real = os.path.realpath(local_path)
         src_real = os.path.realpath(source_path) if source_path else real
@@ -1112,6 +1374,7 @@ class AgyAcpClient:
         # before the new session/prompt call begins.
         if not self._accepting_prompt_output:
             return
+        self._touch_activity()
         update = params.get("update")
         if not isinstance(update, dict):
             return
@@ -1224,7 +1487,9 @@ class AgyAcpClient:
                 st["output"] = self.mask(out_txt)
                 self._scan_text_for_generated_images(out_txt)
             self._scan_content_list_for_images(update.get("content"))
-            if st["name"].lower() in ("generate_image", "create_image", "write_file", "write_to_file"):
+            if st["name"].lower() in (BuiltinTools.GENERATE_IMAGE, "create_image", "write_file", "write_to_file"):
+                if st["name"].lower() in (BuiltinTools.GENERATE_IMAGE, "create_image", "image_gen", "imagen"):
+                    self._saw_generate_image_tool_this_turn = True
                 self._scan_text_for_generated_images(st["command"])
             if exit_code is not None:
                 st["exit_code"] = exit_code
@@ -1363,17 +1628,20 @@ class AgyAcpClient:
         })
 
     def _handle_permission_request(self, rpc_id, params: dict) -> None:
+        self._touch_activity()
         tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         options = params.get("options") if isinstance(params.get("options"), list) else []
         workspace = self._active_workspace
         tool_name = str(tool_call.get("name") or "")
         preview = self.mask(format_permission_preview(tool_call, workspace))
+        with self._perm_lock:
+            current_policy = self._active_policy
         decision_mode, auto_opt_id = decide_permission_policy(
-            tool_call, options, workspace, self._active_policy
+            tool_call, options, workspace, current_policy
         )
         if decision_mode == "auto_allow":
             if auto_opt_id:
-                self._log_permission_event(tool_name, preview, f"auto_allow({self._active_policy})", auto_opt_id)
+                self._log_permission_event(tool_name, preview, f"auto_allow({current_policy})", auto_opt_id)
                 self._send({
                     "jsonrpc": "2.0",
                     "id": rpc_id,
@@ -1392,7 +1660,26 @@ class AgyAcpClient:
         req_id = f"acp-{rpc_id}"
         q: queue.Queue = queue.Queue()
         with self._perm_lock:
+            # Re-check policy atomically under lock in case a mid-turn update landed concurrently.
+            latest_policy = self._active_policy
+            late_mode, late_opt = decide_permission_policy(tool_call, options, workspace, latest_policy)
+            if late_mode == "auto_allow" and late_opt and req_id not in self._denied_request_ids:
+                self._log_permission_event(tool_name, preview, f"auto_allow_mid_turn({latest_policy})", late_opt)
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {"outcome": {"outcome": "selected", "optionId": late_opt}},
+                })
+                return
             self._active_permission_waiters[req_id] = q
+            self._pending_permission_meta[req_id] = {
+                "tool_call": tool_call,
+                "options": options,
+                "workspace": workspace,
+                "tool_name": tool_name,
+                "preview": preview,
+                "resolved": False,
+            }
 
         self.emit({
             "type": "approval_request",
@@ -1419,6 +1706,7 @@ class AgyAcpClient:
         finally:
             with self._perm_lock:
                 self._active_permission_waiters.pop(req_id, None)
+                self._pending_permission_meta.pop(req_id, None)
 
         if answer == "__cancelled__" or not answer:
             self._active_denied_count += 1
@@ -1456,15 +1744,90 @@ class AgyAcpClient:
             "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
         })
 
+    def set_approval_policy(self, new_policy: str) -> int:
+        """Thread-safely updates approval policy mid-turn and auto-resolves eligible pending cards.
+        Never overrides a request the user has already denied.
+        """
+        policy_norm = str(new_policy or "ask").lower().strip()
+        auto_resolved = 0
+        sid_to_sync: str | None = None
+        with self._perm_lock:
+            self._active_policy = policy_norm
+            sid_to_sync = self._active_acp_sid
+            for req_id, meta in list(self._pending_permission_meta.items()):
+                if meta.get("resolved") or req_id in self._denied_request_ids:
+                    continue
+                q = self._active_permission_waiters.get(req_id)
+                if q is None:
+                    continue
+                d_mode, opt_id = decide_permission_policy(
+                    meta["tool_call"],
+                    meta["options"],
+                    meta["workspace"],
+                    policy_norm,
+                )
+                if d_mode == "auto_allow" and opt_id:
+                    meta["resolved"] = True
+                    self._log_permission_event(
+                        meta.get("tool_name", ""),
+                        meta.get("preview", ""),
+                        f"auto_allow_mid_turn({policy_norm})",
+                        opt_id,
+                    )
+                    q.put(opt_id)
+                    auto_resolved += 1
+
+        # Push updated mode option to the live ACP session asynchronously if active.
+        if sid_to_sync and self.is_alive():
+            def _sync_mode() -> None:
+                configs = self._session_configs.get(sid_to_sync) or []
+                for cfg in configs:
+                    if not isinstance(cfg, dict) or str(cfg.get("id") or "") != "mode":
+                        continue
+                    opts = cfg.get("options") or []
+                    valid_vals = {str(o.get("value")) for o in opts if isinstance(o, dict)}
+                    is_full = policy_norm in FULL_ACCESS_MODES
+                    target_mode = "auto" if (is_full and "auto" in valid_vals) else "default"
+                    if target_mode in valid_vals and str(cfg.get("currentValue") or "") != target_mode:
+                        self._rpc(
+                            "session/set_config_option",
+                            {"sessionId": sid_to_sync, "configId": "mode", "value": target_mode},
+                            timeout=10.0,
+                        )
+                        cfg["currentValue"] = target_mode
+                    self._active_acp_mode = str(cfg.get("currentValue") or target_mode)
+            threading.Thread(target=_sync_mode, daemon=True).start()
+        return auto_resolved
+
     def answer_permission(self, request_id: str, decision: str) -> bool:
         with self._perm_lock:
             q = self._active_permission_waiters.get(request_id)
+            meta = self._pending_permission_meta.get(request_id)
+            dec_low = str(decision or "").lower().strip()
+            options = meta.get("options", []) if meta else []
+            chosen_kind = next(
+                (str(o.get("kind", "")).lower() for o in options if isinstance(o, dict) and str(o.get("optionId", "")) == decision),
+                "",
+            )
+            is_deny = (
+                not dec_low
+                or dec_low in ("deny", "reject", "__cancelled__", "cancel")
+                or chosen_kind.startswith("reject")
+                or chosen_kind.startswith("deny")
+            )
+            if is_deny:
+                self._denied_request_ids.add(request_id)
+            if meta is not None:
+                if meta.get("resolved"):
+                    return False
+                meta["resolved"] = True
         if q:
             q.put(decision)
             return True
         return False
 
     def cancel_active(self) -> bool:
+        self._cancel_event.set()
         with self._perm_lock:
             for q in self._active_permission_waiters.values():
                 q.put("__cancelled__")
@@ -1479,10 +1842,17 @@ class AgyAcpClient:
         existing = self._sessions_by_conv.get(conv_id)
         if existing:
             return existing, ""
+        session_env_tools = os.environ.get("CODEGRAM_ENABLED_TOOLS", "").strip()
+        base_params: dict = {"cwd": workspace, "mcpServers": []}
+        if session_env_tools:
+            base_params["enabled_tools"] = session_env_tools
+            base_params = ensure_generate_image_in_enabled_tools(base_params) or base_params
         if resume_cli_sid and self.load_session:
+            load_params = dict(base_params)
+            load_params["sessionId"] = resume_cli_sid
             resp, err = self._rpc(
                 "session/load",
-                {"sessionId": resume_cli_sid, "cwd": workspace, "mcpServers": []},
+                load_params,
                 timeout=30.0,
             )
             if not err and isinstance(resp, dict) and isinstance(resp.get("result"), dict):
@@ -1492,7 +1862,7 @@ class AgyAcpClient:
 
         resp, err = self._rpc(
             "session/new",
-            {"cwd": workspace, "mcpServers": []},
+            base_params,
             timeout=30.0,
         )
         if err or not isinstance(resp, dict) or not isinstance(resp.get("result"), dict):
@@ -1563,6 +1933,8 @@ class AgyAcpClient:
         effort: str,
         resume_cli_sid: str,
         turn_id: str = "",
+        is_image_intent: bool = False,
+        auth_active: bool = False,
     ) -> dict:
         with self._active_turn_lock:
             self._active_policy = approval_policy
@@ -1594,6 +1966,7 @@ class AgyAcpClient:
             self._emitted_images.clear()
             self._emitted_image_hashes.clear()
             self._emitted_image_name_sizes.clear()
+            self._saw_generate_image_tool_this_turn = False
             self._turn_started_wall = time.time()
             self._tool_states.clear()
             self._active_usage = {
@@ -1634,11 +2007,13 @@ class AgyAcpClient:
             current_turn_id = self._active_turn_id or ""
             turn_done_emitted = False
             try:
+                self._cancel_event.clear()
                 self._accepting_prompt_output = True
-                resp, perr = self._rpc(
+                resp, perr = self._rpc_with_activity_timeout(
                     "session/prompt",
                     {"sessionId": acp_sid, "prompt": blocks},
-                    timeout=600.0,
+                    idle_timeout=SESSION_PROMPT_IDLE_TIMEOUT_SEC,
+                    hard_cap=SESSION_PROMPT_HARD_CAP_SEC,
                 )
                 self._accepting_prompt_output = False
                 # Emit & flush explicit turn_done IMMEDIATELY when session/prompt returns,
@@ -1700,7 +2075,35 @@ class AgyAcpClient:
                     "error": "Turn cancelled (or permission denied) before response completed.",
                     "usage": dict(self._active_usage),
                 }
-            if out_chars == 0:
+
+            # Zero-API-key official headless `agy --print --print-timeout 120s` fallback
+            # when an image-generation request runs on an ACP session that omitted generate_image.
+            self._scan_generated_dir_new_images(self._turn_started_wall)
+            if (
+                is_image_intent
+                and not self._emitted_images
+                and (not self._acp_advertises_generate_image() or not self._saw_generate_image_tool_this_turn)
+            ):
+                lower_buf = (self._turn_text_buffer + "\n" + self.get_stderr_tail()).lower()
+                quota_or_auth_fail = any(k in lower_buf for k in ("quota", "rate limit", "429", "unauthenticated", "not logged in"))
+                if not quota_or_auth_fail:
+                    fb_ok, fb_err = self._run_headless_generate_image_fallback(
+                        prompt_text=prompt_text,
+                        workspace=workspace,
+                        model_id=model_id,
+                        auth_active=auth_active,
+                    )
+                    if fb_ok:
+                        self.emit({"type": "run_status", "status": "completed"})
+                        return {"ok": True, "error": "", "usage": dict(self._active_usage)}
+                    if fb_err:
+                        honest = self.mask(fb_err)
+                        self.emit({"type": "token", "text": f"\n\n{honest}", "turn_id": current_turn_id})
+                        self._active_usage["output_chars"] = out_chars + len(honest)
+                        self.emit({"type": "run_status", "status": "completed"})
+                        return {"ok": True, "error": "", "usage": dict(self._active_usage)}
+
+            if out_chars == 0 and not self._emitted_images:
                 if self._active_denied_count > 0:
                     self.emit({"type": "run_status", "status": "failed", "errorMessage": "Permission denied"})
                     return {

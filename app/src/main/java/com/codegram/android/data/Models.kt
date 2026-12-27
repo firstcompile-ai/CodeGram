@@ -705,7 +705,8 @@ data class Conversation(
     val repoBranch: String? = null,
     val repoLocked: Boolean = false,
     val lastStoppedByUser: Boolean = false,
-    val cancelledAtMs: Long = 0L
+    val cancelledAtMs: Long = 0L,
+    val titleUserRenamed: Boolean = false
 )
 
 enum class ConversationFilter(val label: String) {
