@@ -1958,6 +1958,7 @@ class CodeGramApp : Application() {
                 attachments = attachments,
                 cliSessionId = cliSessionId,
                 authActive = ptyAuthManager.isLiveSessionRunning(),
+                policySeq = globalPolicySeq.get(),
                 extraEnv = buildAgentEnv()
             )
             shouldRetryAfterBypass = turnDone.await()
@@ -2545,12 +2546,15 @@ class CodeGramApp : Application() {
         }
     }
 
+    private val globalPolicySeq = java.util.concurrent.atomic.AtomicLong(0L)
+
     fun applyApprovalPolicyLive(policy: ApprovalPolicy) {
+        val seq = globalPolicySeq.incrementAndGet()
         settings.approvalPolicy = policy
         val resolvedIds = sessionManager.updateApprovalPolicy(policy).toMutableSet()
-        resolvedIds += stdioAgentBridge.updateApprovalPolicy("", policy)
+        resolvedIds += stdioAgentBridge.updateApprovalPolicy("", policy, policySeq = seq)
         perChatBridges.forEach { (cid, bridge) ->
-            resolvedIds += bridge.updateApprovalPolicy(cid, policy)
+            resolvedIds += bridge.updateApprovalPolicy(cid, policy, policySeq = seq)
         }
         val activePending = _pendingApproval.value
         if (activePending != null && activePending.requestId in resolvedIds) {

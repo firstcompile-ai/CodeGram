@@ -833,6 +833,9 @@ class AgyAcpClient:
         self._turn_text_buffer: str = ""
         self._accepting_prompt_output: bool = False
         self._active_policy: str = "ask"
+        self._policy_version: int = 0
+        self._policy_seq: int = 0
+        self._mode_sync_lock = threading.Lock()
         self._active_workspace: str = "/root/workspace"
         self._active_usage: dict = {}
         self._active_denied_count = 0
@@ -1744,15 +1747,48 @@ class AgyAcpClient:
             "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
         })
 
-    def set_approval_policy(self, new_policy: str) -> int:
+    def _sync_acp_mode_for_version(self, sid: str, policy_norm: str, target_version: int) -> None:
+        if not sid or not self.is_alive():
+            return
+        with self._mode_sync_lock:
+            with self._perm_lock:
+                if target_version < self._policy_version:
+                    return
+                latest_policy = self._active_policy
+            configs = self._session_configs.get(sid) or []
+            for cfg in configs:
+                if not isinstance(cfg, dict) or str(cfg.get("id") or "") != "mode":
+                    continue
+                opts = cfg.get("options") or []
+                valid_vals = {str(o.get("value")) for o in opts if isinstance(o, dict)}
+                is_full = latest_policy in FULL_ACCESS_MODES
+                target_mode = "auto" if (is_full and "auto" in valid_vals) else "default"
+                if target_mode in valid_vals and str(cfg.get("currentValue") or "") != target_mode:
+                    self._rpc(
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "mode", "value": target_mode},
+                        timeout=10.0,
+                    )
+                    cfg["currentValue"] = target_mode
+                self._active_acp_mode = str(cfg.get("currentValue") or target_mode)
+
+    def set_approval_policy(self, new_policy: str, policy_seq: int = 0) -> int:
         """Thread-safely updates approval policy mid-turn and auto-resolves eligible pending cards.
-        Never overrides a request the user has already denied.
+        Never overrides a request the user has already denied. Ignores stale policy_seq updates.
         """
         policy_norm = str(new_policy or "ask").lower().strip()
         auto_resolved = 0
         sid_to_sync: str | None = None
+        new_version = 0
         with self._perm_lock:
+            if policy_seq > 0 and policy_seq < self._policy_seq:
+                return 0
+            if policy_seq > 0:
+                self._policy_seq = policy_seq
+            self._policy_version += 1
+            new_version = self._policy_version
             self._active_policy = policy_norm
+            self._log_permission_event("policy_sync", f"seq={policy_seq} ver={new_version}", f"policy_set({policy_norm})", None)
             sid_to_sync = self._active_acp_sid
             for req_id, meta in list(self._pending_permission_meta.items()):
                 if meta.get("resolved") or req_id in self._denied_request_ids:
@@ -1777,26 +1813,13 @@ class AgyAcpClient:
                     q.put(opt_id)
                     auto_resolved += 1
 
-        # Push updated mode option to the live ACP session asynchronously if active.
+        # Push updated mode option to the live ACP session asynchronously without blocking stdin loop.
         if sid_to_sync and self.is_alive():
-            def _sync_mode() -> None:
-                configs = self._session_configs.get(sid_to_sync) or []
-                for cfg in configs:
-                    if not isinstance(cfg, dict) or str(cfg.get("id") or "") != "mode":
-                        continue
-                    opts = cfg.get("options") or []
-                    valid_vals = {str(o.get("value")) for o in opts if isinstance(o, dict)}
-                    is_full = policy_norm in FULL_ACCESS_MODES
-                    target_mode = "auto" if (is_full and "auto" in valid_vals) else "default"
-                    if target_mode in valid_vals and str(cfg.get("currentValue") or "") != target_mode:
-                        self._rpc(
-                            "session/set_config_option",
-                            {"sessionId": sid_to_sync, "configId": "mode", "value": target_mode},
-                            timeout=10.0,
-                        )
-                        cfg["currentValue"] = target_mode
-                    self._active_acp_mode = str(cfg.get("currentValue") or target_mode)
-            threading.Thread(target=_sync_mode, daemon=True).start()
+            threading.Thread(
+                target=self._sync_acp_mode_for_version,
+                args=(sid_to_sync, policy_norm, new_version),
+                daemon=True,
+            ).start()
         return auto_resolved
 
     def answer_permission(self, request_id: str, decision: str) -> bool:
@@ -1914,8 +1937,10 @@ class AgyAcpClient:
                     self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "thought_level", "value": target_eff}, timeout=15.0)
                     cfg["currentValue"] = target_eff
             elif cid == "mode":
-                # Full Access chooses auto mode when advertised; Request review strictly enforces default.
-                is_full = str(approval_policy or "").lower().strip() in FULL_ACCESS_MODES
+                # Always read latest live policy (never a stale turn-start snapshot).
+                with self._perm_lock:
+                    live_policy = self._active_policy
+                is_full = str(live_policy or "").lower().strip() in FULL_ACCESS_MODES
                 target_mode = "auto" if (is_full and "auto" in valid_vals) else "default"
                 if target_mode in valid_vals and current != target_mode:
                     self._rpc("session/set_config_option", {"sessionId": acp_sid, "configId": "mode", "value": target_mode}, timeout=15.0)
@@ -1935,9 +1960,16 @@ class AgyAcpClient:
         turn_id: str = "",
         is_image_intent: bool = False,
         auth_active: bool = False,
+        policy_seq: int = 0,
     ) -> dict:
         with self._active_turn_lock:
-            self._active_policy = approval_policy
+            # Never let a stale turn-start snapshot overwrite a newer live mid-turn policy switch.
+            with self._perm_lock:
+                if self._policy_version == 0 or (policy_seq > 0 and policy_seq >= self._policy_seq):
+                    self._active_policy = str(approval_policy or "ask").lower().strip()
+                    if policy_seq > 0:
+                        self._policy_seq = policy_seq
+                live_policy = self._active_policy
             self._active_workspace = workspace
             self._active_turn_id = None
             self._turn_text_buffer = ""
@@ -1950,10 +1982,17 @@ class AgyAcpClient:
             if not acp_sid:
                 return {"ok": False, "error": serr, "usage": {}}
 
-            self._apply_config(acp_sid, model_id, effort, approval_policy)
-
+            # Publish active acp_sid BEFORE _apply_config so mid-turn switches during setup sync immediately.
             self._active_conv_id = conv_id
             self._active_acp_sid = acp_sid
+            with self._perm_lock:
+                pre_cfg_version = self._policy_version
+            self._apply_config(acp_sid, model_id, effort, live_policy)
+            with self._perm_lock:
+                post_cfg_version = self._policy_version
+                post_cfg_policy = self._active_policy
+            if post_cfg_version != pre_cfg_version:
+                self._sync_acp_mode_for_version(acp_sid, post_cfg_policy, post_cfg_version)
             self._active_turn_id = turn_id or f"turn-{int(time.time() * 1000)}"
             self._turn_text_buffer = ""
             self._active_denied_count = 0

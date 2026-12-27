@@ -17,6 +17,7 @@ import com.codegram.android.runtime.PRootLauncher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -169,11 +170,36 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     @Volatile
     private var running = false
 
-    // Per-session policy snapshots + pending approvals so Kotlin independently enforces modes.
+    // Per-session live policy map + dedicated FIFO control channel so mid-turn switches NEVER
+    // block the Main UI thread, NEVER drop during spawn, and NEVER regress to stale snapshots.
     private val sessionPolicies = java.util.concurrent.ConcurrentHashMap<String, ApprovalPolicy>()
     private val sessionWorkspaces = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val pendingApprovalEvents = java.util.concurrent.ConcurrentHashMap<String, AgentEvent.Approval>()
     private val deniedApprovalIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val policySeqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    private var latestGlobalPolicy: ApprovalPolicy? = null
+    private val controlChannel = Channel<JSONObject>(Channel.UNLIMITED)
+
+    init {
+        scope.launch {
+            for (obj in controlChannel) {
+                var waited = 0
+                while (writer == null && waited < 60) {
+                    kotlinx.coroutines.delay(50)
+                    waited++
+                }
+                val w = writer ?: continue
+                runCatching {
+                    synchronized(this@StdioAgentBridge) {
+                        w.write(obj.toString())
+                        w.newLine()
+                        w.flush()
+                    }
+                }
+            }
+        }
+    }
 
     fun ensureStarted(extraEnv: Map<String, String> = emptyMap()) {
         val myGen: Long
@@ -241,7 +267,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     private suspend fun parseEvent(line: String) {
         val event = parseEventLine(line) ?: return
         if (event is AgentEvent.Approval) {
-            val policy = sessionPolicies[event.sessionId] ?: sessionPolicies.values.lastOrNull()
+            val policy = sessionPolicies[event.sessionId] ?: latestGlobalPolicy ?: sessionPolicies.values.lastOrNull()
             val workspace = sessionWorkspaces[event.sessionId].orEmpty()
             val autoAllow = policy != null && (
                 policy == ApprovalPolicy.AUTO || (
@@ -598,9 +624,12 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         attachments: List<ChatAttachment> = emptyList(),
         cliSessionId: String = "",
         authActive: Boolean = false,
+        policySeq: Long = 0L,
         extraEnv: Map<String, String> = emptyMap()
     ) {
-        sessionPolicies[sessionId] = policy
+        val effectivePolicy = latestGlobalPolicy ?: policy
+        val seq = if (policySeq > 0L) policySeq else policySeqCounter.incrementAndGet()
+        sessionPolicies[sessionId] = effectivePolicy
         sessionWorkspaces[sessionId] = workspace
         val mergedEnv = extraEnv.toMutableMap().apply { put("PYTHONUNBUFFERED", "1") }
         ensureStarted(mergedEnv)
@@ -625,14 +654,15 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("workspace", workspace)
             .put("prompt", prompt)
             .put("turn_id", turnId)
-            .put("approval_policy", policy.value)
+            .put("approval_policy", effectivePolicy.value)
+            .put("policy_seq", seq)
             .put("model_id", modelId)
             .put("effort", effort)
             .put("system_prompt", systemPrompt)
             .put("cli_session_id", cliSessionId)
             .put("auth_active", authActive)
             .put("attachments", attArr)
-        writeJson(payload)
+        controlChannel.trySend(payload)
     }
 
     fun probeMcpServer(
@@ -666,21 +696,26 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         )
     }
 
-    fun updateApprovalPolicy(sessionId: String, policy: ApprovalPolicy): List<String> {
+    fun updateApprovalPolicy(
+        sessionId: String,
+        policy: ApprovalPolicy,
+        policySeq: Long = 0L
+    ): List<String> {
+        val seq = if (policySeq > 0L) policySeq else policySeqCounter.incrementAndGet()
         if (sessionId.isBlank()) {
+            latestGlobalPolicy = policy
             sessionPolicies.keys.toList().forEach { sessionPolicies[it] = policy }
         } else {
+            latestGlobalPolicy = policy
             sessionPolicies[sessionId] = policy
         }
         val payload = JSONObject()
             .put("type", "set_approval_policy")
             .put("session_id", sessionId)
             .put("approval_policy", policy.value)
-        if (writer != null) {
-            writeJsonSync(payload)
-        } else {
-            writeJson(payload)
-        }
+            .put("policy_seq", seq)
+        // Non-blocking enqueue onto dedicated IO FIFO channel (never touches pipe on Main thread).
+        controlChannel.trySend(payload)
         val autoResolved = mutableListOf<String>()
         for ((reqId, event) in pendingApprovalEvents.entries.toList()) {
             if (sessionId.isNotBlank() && event.sessionId.isNotBlank() && event.sessionId != sessionId) continue
@@ -701,7 +736,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 val allowId = ApprovalDecisionResolver.allowOptionId(removed.options)
                     ?: if (removed.options.isEmpty()) "allow_once" else null
                 if (allowId != null) {
-                    writeJsonSync(
+                    controlChannel.trySend(
                         JSONObject()
                             .put("type", "approval_decision")
                             .put("request_id", reqId)
