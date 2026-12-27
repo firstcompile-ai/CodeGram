@@ -93,11 +93,11 @@ object InterviewTriggerDetector {
     )
 
     private val VERB_FIRST_COMPLEX_RE = Regex(
-        "(?i)\\b(build|create|make|develop|design|generate|write|bana|banao|bana\\s*do|bana\\s*de|likho)\\b.{0,45}\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|master\\s*prompt|system\\s*prompt|prompt|pdf|report|document|proposal|resume|ebook|html|script|tool|bot|extension|game|saas|clone)\\b"
+        "(?i)\\b(build|create|make|develop|design|generate|write|bana|banao|bana\\s*do|bana\\s*de|likho)\\b.{0,45}\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|master\\s*prompt|system\\s*prompt|prompt|pdf|notes|resume|cv|guide|handbook|report|document|proposal|ebook|html|\\.md|\\.pdf|\\.txt|\\.html|script|tool|bot|extension|game|saas|clone)\\b"
     )
 
     private val NOUN_FIRST_COMPLEX_RE = Regex(
-        "(?i)\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|pdf|report|document|proposal|resume|ebook|game|saas|tool)\\b.{0,30}\\b(bana|banana|banani|banwana|banao|bana\\s*do|bana\\s*de|chahiye|ka\\s*plan|ka\\s*spec|specification|blueprint)\\b|ऐप\\s*(बनाना|बनाओ|बना\\s*दो|बना)|वेबसाइट\\s*(बनाना|बनाओ|बना\\s*दो|बना)|पीडीएफ\\s*(बनाना|बनाओ|बना\\s*दो|बना)"
+        "(?i)\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|pdf|notes|resume|cv|guide|handbook|report|document|proposal|ebook|game|saas|tool|\\.md|\\.pdf|\\.txt|\\.html)\\b.{0,30}\\b(bana|banana|banani|banwana|banao|bana\\s*do|bana\\s*de|chahiye|ka\\s*plan|ka\\s*spec|specification|blueprint)\\b|ऐप\\s*(बनाना|बनाओ|बना\\s*दो|बना)|वेबसाइट\\s*(बनाना|बनाओ|बना\\s*दो|बना)|पीडीएफ\\s*(बनाना|बनाओ|बना\\s*दो|बना)"
     )
 
     private val EXPLICIT_INTERVIEW_RE = Regex(
@@ -230,7 +230,7 @@ object InterviewParser {
             appendLine("[CodeGram Mandatory Adaptive Interview & Deliverable Rules]")
             appendLine("- First perform real deep thinking on the user's request.")
             appendLine("- HARD GATE: Because this request asks for a Master Prompt, Android App, Website, PDF, Document, or complex project specification without locked answers yet, you are STRICTLY FORBIDDEN from outputting a raw generic Master Prompt or any `[placeholder]` template (like `[Web / Mobile / Desktop]` or `[e.g., Next.js]`) on Turn 1.")
-            appendLine("- On Turn 1, output ONLY a concise 1-line intro followed by ONE fenced `codegram-interview` JSON block (ZERO duplicate questions; match the user's exact language — Hindi, Hinglish, or English):")
+            appendLine("- HARD NATIVE-POPUP-ONLY CONTRACT: NEVER ask numbered (`1. / 2.`) or `A) / B) / C)` clarifying questions in plain chat text. On Turn 1, output ONLY a concise 1-line intro followed by ONE fenced `codegram-interview` JSON block (ZERO duplicate questions; match the user's exact language — Hindi, Hinglish, or English):")
             if (isMasterPrompt) {
                 appendLine("  - Master Prompt interview: emit 5 to 6 sharp, concrete questions covering (1) Platform/Tech Stack, (2) Core Features, (3) Storage/Cloud Sync, (4) UI Style/Theme, (5) Offline/Auth, (6) Output Target/Extras.")
                 appendLine("  - Set `project_type` to `\"master_prompt\"`.")
@@ -241,7 +241,7 @@ object InterviewParser {
             appendLine("  - Schema: {\"project_type\":\"android_app|website|master_prompt|pdf|document\",\"title\":\"...\",\"language\":\"en|hi|hinglish\",\"questions\":[{\"id\":\"q1\",\"text\":\"...\",\"options\":[\"...\"],\"multi_select\":false,\"allow_custom\":true}]}")
             appendLine("- Do NOT output `- [ ]` markdown checklists in your Turn 1 reply.")
             appendLine("- When later generating real deliverable files (Master Prompt `.md`, PDF `.pdf`, text `.txt`, HTML `.html`, JSON `.json`, CSV `.csv`, ZIP `.zip`), write REAL non-empty files to disk so CodeGram renders its Canvas CardView (`Open` button) and saves it into `Downloads/CodeGram/{apks,prompts,docs}/`.")
-            appendLine("- For PDF (`.pdf`) deliverables, generate publication-grade PDFs using ReportLab or WeasyPrint with clean typography, styled headers, structured tables, accent bars, and balanced margins (never ugly raw text dumps).")
+            appendLine("- For PDF (`.pdf`) deliverables in Chat mode, DO NOT install/run WeasyPrint, ReportLab, raw Python PDF encoders, or PNG loops. Instead, write ONE clean, print-styled HTML + CSS file (`@page { size: A4; margin: 14mm; }`, `<!-- codegram-pdf-export -->` at top, filename `<slug>-pdf.html`) in 1 single turn so CodeGram converts it natively on-device into a crisp vector `.pdf` in < 1.5s.")
             appendLine("- For HTML website (`.html`) deliverables, build self-contained responsive HTML/CSS/JS so CodeGram renders it cleanly inside the in-app Canvas Viewer (zero localhost server required).")
             if (ChatModeClutterFilter.shouldIncludeEngineeringReport(sessionMode)) {
                 appendLine("- After completing any build, output a thorough truthful Final Summary with: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) a Markdown Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
@@ -318,9 +318,9 @@ object InterviewParser {
                 appendLine("- Write the complete tailored Master Prompt to a REAL non-empty Markdown file named `$fileSlug.md` in your current working directory (so CodeGram saves it to `Downloads/CodeGram/prompts/$fileSlug.md`).")
                 appendLine("- Keep your chat reply concise: warm 1 to 2 line confirmation asking if they want edits (do NOT dump raw directory paths, helper scripts, or a giant `- [ ]` checklist).")
             } else if (isChatDeliverable) {
-                appendLine("- Save the REAL non-empty deliverable file (`.pdf`, `.html`, `.md`, `.txt`, `.json`, `.csv`) cleanly in your current working directory.")
-                appendLine("- For PDFs, use publication-grade ReportLab/WeasyPrint layout with clean typography, headers, structured tables, and balanced margins.")
-                appendLine("- Keep your chat reply to a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero `generate_*.py` mentions, zero raw `/root/chats/...` paths, zero `%PDF-1.4` xref audit logs, zero Test Checklist tables).")
+                appendLine("- For PDFs (`.pdf`), DO NOT use WeasyPrint, ReportLab, Python PDF scripts, or PNG verification loops — write ONE clean, print-styled HTML + CSS file (`@page { size: A4; margin: 14mm; }`, `<!-- codegram-pdf-export -->` at top, filename `<slug>-pdf.html`) in ONE single turn so CodeGram converts it natively on-device into a crisp vector `.pdf` in < 1.5s.")
+                appendLine("- For other deliverables (`.html`, `.md`, `.txt`, `.json`, `.csv`), save the REAL non-empty file cleanly in your current working directory.")
+                appendLine("- Keep your chat reply to a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero `generate_*.py` mentions, zero raw `/root/chats/...` paths, zero `%PDF-1.4` xref audit logs, zero Test Checklist tables, zero `(file:///)` links).")
             } else {
                 appendLine("- Save real non-empty deliverable files (`.md`, `.pdf`, `.txt`, `.html`, `.json`, `.csv`, `.zip`) and print exact absolute file paths.")
                 appendLine("- For Android apps, build on GitHub Actions cloud CI (zero heavy local Gradle) and push so CodeGram downloads the APK to `Downloads/CodeGram/apks/`.")

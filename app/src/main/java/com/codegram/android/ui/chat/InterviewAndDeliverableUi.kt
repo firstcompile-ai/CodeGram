@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -287,8 +288,9 @@ fun AdaptiveInterviewBottomSheet(
 }
 
 /**
- * Compact 1-line expandable Locked/Skipped Requirements chip persisted in SQLite.
- * Starts collapsed so it never eats half the screen; auto-expands only while awaiting confirmation.
+ * Gemini-style right-aligned expandable `Responded to N questions` card persisted in SQLite.
+ * Collapsed by default (shows header + subtle Q1 preview + down chevron); tapping expands
+ * cleanly to show every bold Question + exact selected Answer with up chevron.
  */
 @Composable
 fun LockedRequirementsCard(
@@ -298,77 +300,115 @@ fun LockedRequirementsCard(
 ) {
     val c = CodeGramThemeTokens.colors
     val lines = rawContent.removePrefix(InterviewParser.LOCKED_CARD_MARKER).trim().lines()
-    val rawHeader = lines.firstOrNull().orEmpty().replace("**", "").trim()
-    val compactTitle = rawHeader
-        .replace(" (Locked)", " \u00b7 Locked")
-        .replace(" (Awaiting confirmation)", " \u00b7 Confirm")
-        .ifBlank { "Requirements \u00b7 Locked" }
     val bodyLines = lines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
+    val qaPairs = remember(bodyLines) {
+        bodyLines.mapNotNull { ln ->
+            val cleaned = ln.replace(Regex("^\\d+\\.\\s*"), "").replace("**", "").trim()
+            if (cleaned.contains("->")) {
+                cleaned.substringBefore("->").trim() to cleaned.substringAfter("->").trim()
+            } else {
+                null
+            }
+        }
+    }
+    val nonQaNotes = remember(bodyLines) {
+        bodyLines.filterNot { it.contains("->") }.map { it.replace("**", "").trim() }
+    }
+    val headerLabel = if (qaPairs.isNotEmpty()) {
+        val count = qaPairs.size
+        "Responded to $count ${if (count == 1) "question" else "questions"}"
+    } else {
+        "Skipped interview"
+    }
+    val previewLine = qaPairs.firstOrNull()?.first ?: nonQaNotes.firstOrNull().orEmpty()
     var expanded by remember(rawContent, actionLabel != null) { mutableStateOf(actionLabel != null) }
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = if (c.isDark) Color(0xFF0E1525) else Color(0xFFF0F5FF),
-        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.42f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = bodyLines.isNotEmpty()) { expanded = !expanded }
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = if (c.isDark) Color(0xFF141824) else Color(0xFFF0F4FC),
+            border = BorderStroke(1.dp, if (c.isDark) Color(0xFF252D42) else c.borderStrong.copy(alpha = 0.7f)),
+            modifier = Modifier
+                .widthIn(min = 210.dp, max = 310.dp)
+                .fillMaxWidth(0.82f)
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(enabled = qaPairs.isNotEmpty() || nonQaNotes.isNotEmpty()) { expanded = !expanded }
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(c.accent.copy(alpha = 0.16f)),
-                    contentAlignment = Alignment.Center
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    CodeGramSvgIcon(R.drawable.ic_lock, null, size = 12.dp, tint = c.accent)
-                }
-                Text(
-                    text = compactTitle,
-                    color = c.textPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (bodyLines.isNotEmpty()) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = headerLabel,
+                            color = c.textPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!expanded && previewLine.isNotBlank()) {
+                            Text(
+                                text = previewLine,
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
                     CodeGramSvgIcon(
-                        resId = if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+                        resId = if (expanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down,
                         contentDescription = if (expanded) "Collapse" else "Expand",
-                        size = 15.dp,
+                        size = 17.dp,
                         tint = c.textMuted
                     )
                 }
-            }
-            AnimatedVisibility(visible = expanded && bodyLines.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    bodyLines.forEach { ln ->
-                        Text(
-                            text = ln.replace("**", ""),
-                            color = c.textMuted,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp
-                        )
+                AnimatedVisibility(visible = expanded && (qaPairs.isNotEmpty() || nonQaNotes.isNotEmpty())) {
+                    Column(
+                        modifier = Modifier.padding(top = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        qaPairs.forEach { (question, answer) ->
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = question,
+                                    color = c.textPrimary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    lineHeight = 17.sp
+                                )
+                                Text(
+                                    text = answer,
+                                    color = c.textMuted,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.5.sp
+                                )
+                            }
+                        }
+                        nonQaNotes.forEach { note ->
+                            Text(
+                                text = note,
+                                color = c.textMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 16.5.sp
+                            )
+                        }
                     }
                 }
-            }
-            if (!actionLabel.isNullOrBlank() && onAction != null) {
-                Spacer(modifier = Modifier.height(2.dp))
-                SapphirePillButton(
-                    text = actionLabel,
-                    height = 40.dp,
-                    onClick = onAction
-                )
+                if (!actionLabel.isNullOrBlank() && onAction != null) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    SapphirePillButton(
+                        text = actionLabel,
+                        height = 40.dp,
+                        onClick = onAction
+                    )
+                }
             }
         }
     }

@@ -86,6 +86,7 @@ fun NavigationDrawerContent(
     activeConversationId: String? = null,
     generatingConversationId: String? = null,
     runningConversationIds: Set<String> = emptySet(),
+    draftChatIds: Set<String> = emptySet(),
     onSearchChange: (String) -> Unit,
     onFilterChange: (ConversationFilter) -> Unit,
     onNewChat: () -> Unit,
@@ -405,6 +406,7 @@ fun NavigationDrawerContent(
                                     conversation = conv,
                                     isSelected = isSelected,
                                     isRunning = isRunningTurn,
+                                    hasDraft = conv.id in draftChatIds,
                                     selectedBg = selectedPillBg,
                                     onClick = { onOpenConversation(conv) },
                                     onLongPress = { onConversationLongPress(conv) }
@@ -575,6 +577,7 @@ private fun MenuConversationRow(
     conversation: Conversation,
     isSelected: Boolean,
     isRunning: Boolean,
+    hasDraft: Boolean = false,
     selectedBg: Color,
     onClick: () -> Unit,
     onLongPress: () -> Unit
@@ -608,6 +611,23 @@ private fun MenuConversationRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
+        if (hasDraft) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (c.isDark) Color(0xFF1F2A3E) else Color(0xFFFEF3C7),
+                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF33476A) else Color(0xFFF59E0B).copy(alpha = 0.4f))
+            ) {
+                Text(
+                    text = "Draft",
+                    color = if (c.isDark) Color(0xFF93C5FD) else Color(0xFFB45309),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    maxLines = 1
+                )
+            }
+        }
         if (conversation.sessionMode == com.codegram.android.data.SessionMode.TASK) {
             Spacer(modifier = Modifier.width(6.dp))
             Surface(

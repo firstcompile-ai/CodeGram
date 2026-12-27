@@ -25,6 +25,8 @@ import com.codegram.android.data.ChatCompactor
 import com.codegram.android.data.ChatModeClutterFilter
 import com.codegram.android.data.DeliverableCardTransitionLogic
 import com.codegram.android.data.DeliverableManager
+import com.codegram.android.data.NativePdfExportDetector
+import com.codegram.android.runtime.NativeHtmlToPdfConverter
 import com.codegram.android.data.SmartBrainContextBuilder
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
@@ -1147,21 +1149,78 @@ class CodeGramApp : Application() {
                                 onEvent(event)
 
                                 // 2. Persist Canvas artifacts (1:1) & auto-save real deliverables into Downloads/CodeGram/{apks,prompts,docs}/
+                                // + Fast native on-device HTML-to-PDF conversion (< 1.5s) whenever PDF-intent HTML is produced.
                                 val toolPathsText = updatedRaw.toolSteps.joinToString("\n") { "${it.label} ${it.command}" }
                                 val rawDelivPaths = (DeliverableManager.extractDeliverablePaths(updatedRaw.content) +
                                     DeliverableManager.extractDeliverablePaths(toolPathsText)).distinct()
                                 val delivPaths = ChatModeClutterFilter.filterDeliverableCandidates(rawDelivPaths, sessionMode)
+                                val userIntentPrompt = handle.messages.value
+                                    .lastOrNull { it.role == "user" }?.content.orEmpty().ifBlank { rawUserPrompt }
                                 if (delivPaths.isNotEmpty()) {
+                                    // Auto-cancel any pending interview popup once a deliverable file is already built
+                                    if (interviewDispatchGuard.shouldAutoCancelPendingInterview(
+                                            hasPendingInterview = _activeInterview.value != null || _pendingInterviewConfirmation.value != null,
+                                            hasDirectUserReply = false,
+                                            hasDeliverableCreated = true
+                                        )
+                                    ) {
+                                        _activeInterview.value = null
+                                        _pendingInterviewConfirmation.value = null
+                                        interviewDispatchGuard.reset()
+                                    }
                                     appScope.launch {
+                                        val convertedPdfGuestPaths = mutableListOf<String>()
                                         delivPaths.forEach { guestPath ->
                                             val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@forEach
                                             if (hostFile.isFile && hostFile.length() > 0L) {
+                                                val htmlSnippet = if (hostFile.name.endsWith(".html", ignoreCase = true) ||
+                                                    hostFile.name.endsWith(".htm", ignoreCase = true)
+                                                ) {
+                                                    runCatching { hostFile.readText(Charsets.UTF_8) }.getOrDefault("")
+                                                } else ""
+                                                val shouldConvertToPdf = NativePdfExportDetector.isHtmlPdfExportSource(
+                                                    fileName = hostFile.name,
+                                                    htmlContent = htmlSnippet,
+                                                    userPrompt = userIntentPrompt
+                                                )
+                                                if (shouldConvertToPdf && htmlSnippet.isNotBlank()) {
+                                                    val targetPdfName = NativePdfExportDetector.targetPdfFileName(hostFile.name)
+                                                    val targetPdfHost = File(hostFile.parentFile, targetPdfName)
+                                                    val targetPdfGuest = "${guestPath.substringBeforeLast('/')}/$targetPdfName"
+                                                    val convResult = NativeHtmlToPdfConverter.convertHtmlToPdf(
+                                                        context = this@CodeGramApp,
+                                                        htmlContent = htmlSnippet,
+                                                        outputPdfFile = targetPdfHost
+                                                    )
+                                                    val pdfFile = convResult.getOrNull()
+                                                    if (pdfFile != null && pdfFile.isFile && pdfFile.length() > 0L) {
+                                                        CanvasArtifactLogic.buildArtifact(
+                                                            messageId = updatedRaw.id,
+                                                            guestPath = targetPdfGuest,
+                                                            hostFile = pdfFile,
+                                                            hintText = updatedRaw.content
+                                                        )?.let { artifact ->
+                                                            handle.recordTurnArtifact(artifact)
+                                                            runCatching { database.upsertCanvasArtifact(artifact) }
+                                                        }
+                                                        runCatching {
+                                                            DeliverableManager.saveFileToDownloads(
+                                                                context = this@CodeGramApp,
+                                                                sourceFile = pdfFile,
+                                                                category = com.codegram.android.data.DeliverableCategory.DOCS
+                                                            )
+                                                        }
+                                                        convertedPdfGuestPaths += targetPdfGuest
+                                                        return@forEach
+                                                    }
+                                                }
                                                 CanvasArtifactLogic.buildArtifact(
                                                     messageId = updatedRaw.id,
                                                     guestPath = guestPath,
                                                     hostFile = hostFile,
                                                     hintText = updatedRaw.content
                                                 )?.let { artifact ->
+                                                    handle.recordTurnArtifact(artifact)
                                                     runCatching { database.upsertCanvasArtifact(artifact) }
                                                 }
                                                 val cat = DeliverableManager.classifyCategory(hostFile.name, updatedRaw.content)
@@ -1171,6 +1230,27 @@ class CodeGramApp : Application() {
                                                         sourceFile = hostFile,
                                                         category = cat
                                                     )
+                                                }
+                                            }
+                                        }
+                                        if (convertedPdfGuestPaths.isNotEmpty()) {
+                                            val pdfStepLines = convertedPdfGuestPaths.mapIndexed { idx, p ->
+                                                ToolStep(
+                                                    id = "native-pdf-$idx-${updatedRaw.id.take(6)}",
+                                                    label = "Created ${p.substringAfterLast('/')}",
+                                                    status = StepStatus.DONE,
+                                                    kind = "pdf_export",
+                                                    command = p
+                                                )
+                                            }
+                                            handle.messages.update { list ->
+                                                list.map { msg ->
+                                                    if (msg.id == updatedRaw.id) {
+                                                        val mergedSteps = (msg.toolSteps + pdfStepLines).distinctBy { it.id }
+                                                        val updated = msg.copy(toolSteps = mergedSteps)
+                                                        runCatching { database.upsertMessage(updated) }
+                                                        updated
+                                                    } else msg
                                                 }
                                             }
                                         }
@@ -1257,7 +1337,8 @@ class CodeGramApp : Application() {
             perChatBridges.remove(handle.chatId)?.shutdown()
         }
         if (shouldRetryAfterBypass) {
-            // Clear stale leaked content before auto-retry so output never concatenates 2x/3x
+            // Clear stale leaked content & turnBuffer before auto-retry so output never concatenates 2x/3x
+            handle.resetTurnState()
             handle.currentAssistantMsgId?.let { id ->
                 handle.messages.update { list -> list.map { if (it.id == id) it.copy(content = "") else it } }
             }
@@ -1417,17 +1498,25 @@ class CodeGramApp : Application() {
             return
         }
 
-        // Confirmation gate: if waiting on user confirmation after a Master Prompt interview,
-        // accept concise replies ("yes", "prompt do", "generate") to kick off generation cleanly.
-        val pendingConfirm = _pendingInterviewConfirmation.value
-        if (!bypassInterviewGate && pendingConfirm != null && attachments.isEmpty() && pastedBlocks.isEmpty()) {
-            if (InterviewTriggerDetector.isConfirmationReply(trimmed)) {
+        // Auto-cancel pending popup interview immediately when user sends a direct reply in chat
+        if (!bypassInterviewGate && trimmed.isNotBlank() &&
+            interviewDispatchGuard.shouldAutoCancelPendingInterview(
+                hasPendingInterview = _activeInterview.value != null || _pendingInterviewConfirmation.value != null,
+                hasDirectUserReply = true,
+                hasDeliverableCreated = false
+            )
+        ) {
+            val pendingConfirm = _pendingInterviewConfirmation.value
+            if (pendingConfirm != null && attachments.isEmpty() && pastedBlocks.isEmpty() &&
+                InterviewTriggerDetector.isConfirmationReply(trimmed)
+            ) {
                 confirmPendingInterviewAndGenerate()
                 onUserMessagePersisted?.invoke()
                 return
-            } else {
-                _pendingInterviewConfirmation.value = null
             }
+            _activeInterview.value = null
+            _pendingInterviewConfirmation.value = null
+            interviewDispatchGuard.reset()
         }
         if (!bypassInterviewGate) {
             interviewDispatchGuard.reset()

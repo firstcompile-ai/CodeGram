@@ -269,6 +269,18 @@ class InterviewDispatchGuard {
 
     fun isLocked(): Boolean = inFlight.get()
 
+    /**
+     * Auto-cancels any pending popup interview immediately when the user sends a direct
+     * text reply OR a deliverable file has already been generated for that request.
+     */
+    fun shouldAutoCancelPendingInterview(
+        hasPendingInterview: Boolean,
+        hasDirectUserReply: Boolean,
+        hasDeliverableCreated: Boolean
+    ): Boolean {
+        return hasPendingInterview && (hasDirectUserReply || hasDeliverableCreated)
+    }
+
     fun buildPayload(
         state: InterviewWizardState,
         sessionMode: SessionMode = SessionMode.TASK

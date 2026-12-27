@@ -947,6 +947,7 @@ class MainActivity : FragmentActivity() {
                                     activeConversationId = state.activeConversationId,
                                     generatingConversationId = if (state.isGenerating) state.activeConversationId else null,
                                     runningConversationIds = state.runningConversationIds,
+                                    draftChatIds = state.draftChatIds,
                                     onSearchChange = { viewModel.updateSearchQuery(it) },
                                     onFilterChange = { viewModel.setConversationFilter(it) },
                                     onNewChat = {

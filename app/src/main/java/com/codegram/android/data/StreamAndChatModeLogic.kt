@@ -320,12 +320,122 @@ object ChatModeClutterFilter {
     fun buildChatModeDeliverableDirective(): String {
         return buildString {
             appendLine("[CodeGram Chat Mode Output Contract]")
-            appendLine("- Write the REAL requested deliverable file (`.pdf`, `.html`, `.md`, `.txt`, `.json`, `.csv`) cleanly on disk.")
-            appendLine("- For PDFs, use publication-grade ReportLab/WeasyPrint layout with clean typography, headers, structured tables, and balanced margins.")
-            appendLine("- For HTML files, keep CSS/JS self-contained and responsive (zero localhost server required).")
+            appendLine("- For PDF requests (`.pdf`): DO NOT install/run WeasyPrint, ReportLab, raw Python PDF byte encoders, or render PNG verification loops.")
+            appendLine("- Instead, write ONE clean, self-contained, print-styled HTML + CSS document (`@page { size: A4; margin: 14mm; }`, clean typography, tables, metric cards, full Unicode/Hindi/Hinglish font support) with `<!-- codegram-pdf-export -->` at the top and filename `<slug>-pdf.html` in ONE single turn. CodeGram converts it natively on-device into a crisp vector `.pdf` in < 1.5s.")
+            appendLine("- For HTML websites, `.md`, `.txt`, `.json`, `.csv`: write the REAL non-empty file cleanly in your current working directory (self-contained responsive HTML/CSS/JS, zero localhost server required).")
             appendLine("- STRICTLY keep your chat reply to a warm, concise 1 to 2 line summary in the user's language (for example, that the document is ready and asking if they want edits or extra sections).")
             appendLine("- DO NOT output a 4-section engineering report (`What Was Built`, `Exact Files Created`, `Build/CI Status`, `Test Checklist`).")
-            appendLine("- DO NOT mention helper scripts (`generate_*.py`), `%PDF-1.4` / `xref` logs, or dump raw directory listings in your chat reply.")
+            appendLine("- DO NOT mention helper scripts (`generate_*.py`), `%PDF-1.4` / `xref` logs, or dump raw directory listings or `(file:///)` links in your chat reply.")
         }.trim()
+    }
+}
+
+/**
+ * Hold-Until-Next-Real-Thought state tracker (zero fake "Writing response..." fallback).
+ * - Before any real `agy` thought arrives: returns `""` (UI shows ONLY the 3x3 sapphire dot matrix).
+ * - Once a real thought arrives: holds it visible until the NEXT real thought replaces it.
+ * - The instant final answer text or Deliverable CardView begins rendering: returns `""` and hides cleanly.
+ */
+object RealThoughtHoldTracker {
+    fun resolveDisplayedThought(
+        isStreaming: Boolean,
+        hasFinalAnswerContent: Boolean,
+        hasDeliverableCard: Boolean,
+        rawThoughtText: String,
+        heldThoughtText: String
+    ): String {
+        if (!isStreaming || hasFinalAnswerContent || hasDeliverableCard) return ""
+        val formatted = rawThoughtText
+            .replace("\r\n", "\n")
+            .replace(Regex("(?m)^#{1,6}\\s*"), "")
+            .replace(Regex("(?m)^\\s*[-*+]\\s+"), "")
+            .replace(Regex("[*`~]+|__+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (formatted.isNotBlank()) {
+            val tail = if (formatted.length > 150) {
+                formatted.takeLast(150).substringAfter(' ', formatted.takeLast(150))
+            } else formatted
+            val clean = tail.trim().trimEnd('.')
+            if (clean.isNotBlank()) "$clean..." else heldThoughtText
+        } else {
+            heldThoughtText
+        }
+    }
+}
+
+/**
+ * Detects HTML files generated as fast print-styled sources for on-device native HTML-to-PDF conversion.
+ */
+object NativePdfExportDetector {
+    const val PDF_EXPORT_MARKER = "<!-- codegram-pdf-export -->"
+
+    fun isHtmlPdfExportSource(fileName: String, htmlContent: String, userPrompt: String = ""): Boolean {
+        val lower = fileName.lowercase(Locale.US)
+        if (!lower.endsWith(".html") && !lower.endsWith(".htm")) return false
+        if (lower.endsWith("-pdf.html") || lower.endsWith("_pdf.html")) return true
+        if (htmlContent.contains(PDF_EXPORT_MARKER, ignoreCase = true)) return true
+        if (userPrompt.contains("pdf", ignoreCase = true) && !userPrompt.contains("website", ignoreCase = true)) {
+            return true
+        }
+        return false
+    }
+
+    fun targetPdfFileName(htmlFileName: String): String {
+        val stem = htmlFileName
+            .substringBeforeLast('.')
+            .removeSuffix("-pdf")
+            .removeSuffix("_pdf")
+            .trim('-', '_')
+            .ifBlank { "document" }
+        return "$stem.pdf"
+    }
+}
+
+/**
+ * Smart visibility policy for the Copy button below assistant messages.
+ * Hidden on 1-line interview intros, Stop confirmations, and short card handoff captions.
+ */
+object ChatCopyButtonPolicy {
+    private val STOP_CONFIRM_RE = Regex("(?i)^(stopped|cancelled|canceled|rok diya|band kar diya|task stopped)\\b")
+    private val INTERVIEW_INTRO_RE = Regex("(?i)(quick questions|kuch sawal|bas yeh details|yeh details bata|answer a few|tailor this for you|pehle kuch)")
+
+    fun shouldShowCopyButton(
+        displayText: String,
+        hasDeliverableCard: Boolean,
+        isStreaming: Boolean,
+        isStopConfirmation: Boolean = false
+    ): Boolean {
+        if (isStreaming) return false
+        val trimmed = displayText.trim()
+        if (trimmed.isEmpty()) return false
+        if (isStopConfirmation || (trimmed.length <= 80 && STOP_CONFIRM_RE.containsMatchIn(trimmed))) {
+            return false
+        }
+        val lines = trimmed.lines().filter { it.isNotBlank() }
+        // Hide Copy on short 1-line interview intros
+        if (lines.size <= 1 && trimmed.length <= 140 && INTERVIEW_INTRO_RE.containsMatchIn(trimmed)) {
+            return false
+        }
+        // Hide Copy on short 1-2 line handoff captions paired with a Canvas Deliverable CardView
+        if (hasDeliverableCard && lines.size <= 2 && trimmed.length <= 220 && !trimmed.contains("```")) {
+            return false
+        }
+        return true
+    }
+}
+
+/**
+ * Sanitizes broken empty `(file:///)` Markdown links into clean plain text labels.
+ */
+object LinkSanitizer {
+    private val BROKEN_FILE_LINK_RE = Regex("\\[([^\\]]+)\\]\\(\\s*file:///*\\s*\\)")
+    private val BARE_EMPTY_FILE_URI_RE = Regex("\\(\\s*file:///*\\s*\\)")
+
+    fun stripBrokenFileLinks(text: String): String {
+        if (!text.contains("file://", ignoreCase = true)) return text
+        var out = BROKEN_FILE_LINK_RE.replace(text) { it.groupValues[1] }
+        out = BARE_EMPTY_FILE_URI_RE.replace(out, "")
+        return out
     }
 }

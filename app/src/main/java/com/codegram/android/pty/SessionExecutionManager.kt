@@ -4,6 +4,7 @@ import com.codegram.android.data.AgentId
 import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.data.AssistantStreamAccumulator
 import com.codegram.android.data.BuildMilestoneTracker
+import com.codegram.android.data.CanvasArtifact
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
@@ -101,6 +102,27 @@ class ActiveSessionHandle(
 
     @Volatile
     var currentAssistantMsgId: String? = null
+
+    @Volatile
+    var activeTurnId: String = UUID.randomUUID().toString()
+
+    // Layer 2 strict per-turn buffers: NEVER seeded from earlier assistant turns
+    val turnBuffer: StringBuilder = StringBuilder()
+    val turnArtifacts: LinkedHashMap<String, CanvasArtifact> = LinkedHashMap()
+
+    fun resetTurnState(turnId: String = UUID.randomUUID().toString()) {
+        activeTurnId = turnId
+        synchronized(turnBuffer) { turnBuffer.setLength(0) }
+        synchronized(turnArtifacts) { turnArtifacts.clear() }
+    }
+
+    fun recordTurnArtifact(artifact: CanvasArtifact) {
+        val key = artifact.hostPath.ifBlank { artifact.guestPath }.lowercase()
+        if (key.isEmpty()) return
+        synchronized(turnArtifacts) {
+            turnArtifacts[key] = artifact
+        }
+    }
 
     @Volatile
     var lastPersistMs: Long = 0L
@@ -235,9 +257,13 @@ class SessionExecutionManager(
                             if (event.text.isNotBlank() && handle.activeThoughtBuffer.value.isNotEmpty()) {
                                 handle.activeThoughtBuffer.value = ""
                             }
-                            updateAssistant(handle) { msg ->
-                                msg.copy(content = AssistantStreamAccumulator.mergeToken(msg.content, event.text))
+                            val merged = synchronized(handle.turnBuffer) {
+                                val next = AssistantStreamAccumulator.mergeToken(handle.turnBuffer.toString(), event.text)
+                                handle.turnBuffer.setLength(0)
+                                handle.turnBuffer.append(next)
+                                next
                             }
+                            updateAssistant(handle) { msg -> msg.copy(content = merged) }
                             scheduleDebouncedPersist(handle)
                         }
                         is AgentEvent.ThoughtDelta -> {
@@ -327,9 +353,14 @@ class SessionExecutionManager(
                             markStoppedAndFlush(handle)
                         }
                         is AgentEvent.Done -> {
+                            val finalized = synchronized(handle.turnBuffer) {
+                                val source = if (handle.turnBuffer.isNotEmpty()) handle.turnBuffer.toString() else ""
+                                source
+                            }
                             updateAssistant(handle) { msg ->
+                                val base = if (finalized.isNotBlank()) finalized else msg.content
                                 msg.copy(
-                                    content = AssistantStreamAccumulator.deduplicateRepeatedBlocks(msg.content),
+                                    content = AssistantStreamAccumulator.deduplicateRepeatedBlocks(base),
                                     shadowGitRef = event.shadowGitRef
                                 )
                             }

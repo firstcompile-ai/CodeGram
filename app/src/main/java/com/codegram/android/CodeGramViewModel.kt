@@ -135,6 +135,7 @@ data class MainUiState(
     val draftText: String = "",
     val pastedBlocks: List<com.codegram.android.data.PastedPromptBlock> = emptyList(),
     val activeDraftKey: String = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT,
+    val draftChatIds: Set<String> = emptySet(),
     val draftHydrationVersion: Int = 0,
     val profileDisplayName: String? = null,
     val selectedModelId: String = "",
@@ -617,25 +618,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         if (selectedModel != storedModel && selectedModel.isNotBlank()) {
                             settings.setSelectedModelId(activeAgent, selectedModel)
                         }
-                        val resumeChatId = settings.lastActiveChatId
-                        val resumeConv = if (!resumeChatId.isNullOrBlank()) {
-                            runCatching { db.getConversation(resumeChatId) }.getOrNull()
-                        } else null
-                        val resumeMode = resumeConv?.sessionMode ?: settings.lastActiveMode
-                        val resumeDraftKey = com.codegram.android.data.ComposerDraftKeys.resolve(resumeConv?.id, resumeMode)
+                        // Clean cold-reopen contract: ALWAYS launch cleanly on fresh Chat Home (activeChatId = null).
+                        // Per-chat unsent drafts stay persisted in SQLite and restore when opened from History menu.
+                        val resumeMode = com.codegram.android.data.SessionMode.CHAT
+                        val resumeDraftKey = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
                         val savedComposerDraft = runCatching { db.getComposerDraft(resumeDraftKey) }.getOrNull()
                         val newChatDraft = savedComposerDraft?.inputText
-                            ?: settings.getDraft(if (resumeConv != null) resumeConv.id else "new")
+                            ?: settings.getDraft("new")
                         val restoredPasted = savedComposerDraft?.pastedBlocks.orEmpty()
                         val restoredAttachments = savedComposerDraft?.attachments.orEmpty()
-                        val resumeMessages = if (resumeConv != null) {
-                            runCatching { db.listMessages(resumeConv.id) }.getOrDefault(emptyList())
-                        } else emptyList()
-                        if (resumeConv != null) {
-                            app.openConversation(resumeConv)
-                        } else {
-                            app.setActiveSessionMode(resumeMode)
-                        }
+                        val savedDraftIds = runCatching { db.listDraftChatIds() }.getOrDefault(emptySet())
+                        settings.lastActiveChatId = null
+                        settings.lastActiveMode = resumeMode
+                        app.setActiveSessionMode(resumeMode)
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
 
@@ -680,6 +675,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             pastedBlocks = restoredPasted,
                             attachments = restoredAttachments,
                             activeDraftKey = resumeDraftKey,
+                            draftChatIds = savedDraftIds,
                             draftHydrationVersion = 1,
                             sessionMode = resumeMode,
                             profileDisplayName = profileName,
@@ -690,8 +686,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             approvalRules = rules,
                             workspacePath = workspace,
                             conversations = convs,
-                            activeConversationId = resumeConv?.id ?: app.activeConversationId.value,
-                            messages = if (resumeConv != null && app.activeMessages.value.isEmpty()) resumeMessages else app.activeMessages.value,
+                            activeConversationId = null,
+                            messages = emptyList(),
                             isGenerating = app.isGenerating.value,
                             pendingApproval = app.pendingApproval.value,
                             terminalTabs = app.terminalTabs.value,
@@ -1955,6 +1951,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             delay(200L)
             val snap = snapshotCurrentDraft()
             runCatching { db.saveComposerDraft(snap) }
+            val ids = runCatching { db.listDraftChatIds() }.getOrDefault(_uiState.value.draftChatIds)
+            _uiState.update { it.copy(draftChatIds = ids) }
             isDraftDirty = false
         }
     }
@@ -1966,6 +1964,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         val snap = snapshotCurrentDraft()
         if (isDraftDirty || !snap.isEmpty) {
             runCatching { db.saveComposerDraft(snap) }
+            val ids = runCatching { db.listDraftChatIds() }.getOrDefault(_uiState.value.draftChatIds)
+            _uiState.update { it.copy(draftChatIds = ids) }
             isDraftDirty = false
         }
     }
@@ -2122,6 +2122,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             pastedBlocks = pasted,
             onUserMessagePersisted = {
                 runCatching { db.deleteComposerDraft(outgoingKey) }
+                val ids = runCatching { db.listDraftChatIds() }.getOrDefault(emptySet())
+                _uiState.update { it.copy(draftChatIds = ids) }
             }
         )
     }

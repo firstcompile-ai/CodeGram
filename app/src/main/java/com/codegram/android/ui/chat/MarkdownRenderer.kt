@@ -297,12 +297,15 @@ object StreamingIndicatorLogic {
         }
 
         return if (sessionMode == SessionMode.CHAT) {
+            // Zero fake fallbacks: never emit "Writing response..." or fake "Thinking..." text.
             val label = when {
                 imageStatusLabel.isNotBlank() -> imageStatusLabel.trim()
                 activeToolLabel.isNotBlank() -> activeToolLabel.trim()
                 activeCiLabel.isNotBlank() -> activeCiLabel.trim()
-                hasTextContent -> "Writing response\u2026"
-                else -> "Thinking\u2026"
+                else -> ""
+            }
+            if (label.isBlank() && !hasRealTools) {
+                return StreamingIndicatorState.Idle
             }
             StreamingIndicatorState.LiquidShimmerIndicator(
                 label = label,
@@ -315,7 +318,6 @@ object StreamingIndicatorLogic {
                 imageStatusLabel.isNotBlank() -> imageStatusLabel.trim()
                 activeToolLabel.isNotBlank() -> activeToolLabel.trim()
                 hasTextContent && effectiveBgActive -> "Building in background"
-                hasTextContent -> "Generating changes"
                 else -> "Preparing workspace"
             }
             StreamingIndicatorState.DotMatrixWaveIndicator(
@@ -1012,6 +1014,110 @@ fun LiquidShimmerIndicatorRow(
  * Option 5 (Task mode) — borderless 3x3 micro-LED Dot Matrix Wave row (Pro Dev style).
  * Diagonal cascade wave via Compose Canvas + crisp monospace stage label + elapsed timer.
  */
+/**
+ * Option 5: Crisp 3x3 Sapphire Dot Matrix Wave + continuous Neon Sapphire Glint sweep
+ * directly on 100% real `agy` thought text (maxLines = 2, trailing `...`, 180ms fade swap).
+ * When no real thought has arrived yet, renders ONLY the 3x3 sapphire dot matrix (zero fake text).
+ */
+@Composable
+fun MatrixNeonGlintThoughtRow(
+    realThoughtText: String,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    val infinite = rememberInfiniteTransition(label = "matrixNeonGlint")
+    val phase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
+        label = "matrixWavePhase"
+    )
+    val glintShift by infinite.animateFloat(
+        initialValue = -220f,
+        targetValue = 820f,
+        animationSpec = infiniteRepeatable(tween(1850, easing = LinearEasing), RepeatMode.Restart),
+        label = "neonGlintSweep"
+    )
+
+    val mutedDot = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.28f) else Color(0xFF94A3B8).copy(alpha = 0.35f)
+    val brightDot = if (c.isDark) Color(0xFFBFDBFE) else Color(0xFF2563EB)
+    val glintBrush = if (c.isDark) {
+        Brush.linearGradient(
+            colors = listOf(
+                Color(0xFF7E92B8),
+                Color(0xFF38BDF8),
+                Color(0xFFFFFFFF),
+                Color(0xFF7E92B8)
+            ),
+            start = Offset(glintShift, 0f),
+            end = Offset(glintShift + 260f, 0f)
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                Color(0xFF475569),
+                Color(0xFF2563EB),
+                Color(0xFF0F172A),
+                Color(0xFF475569)
+            ),
+            start = Offset(glintShift, 0f),
+            end = Offset(glintShift + 260f, 0f)
+        )
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Canvas(
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(18.dp)
+        ) {
+            val dotPx = 4.dp.toPx()
+            val gapPx = 3.dp.toPx()
+            val radiusPx = dotPx / 2f
+            for (row in 0..2) {
+                for (col in 0..2) {
+                    val diag = row + col
+                    val wave = ((sin((phase * 2.0 * PI) - (diag * 0.85)) + 1.0) / 2.0).toFloat()
+                    val dotColor = lerp(mutedDot, brightDot, wave)
+                    val cx = col * (dotPx + gapPx) + radiusPx
+                    val cy = row * (dotPx + gapPx) + radiusPx
+                    drawCircle(
+                        color = dotColor,
+                        radius = radiusPx * (0.82f + 0.20f * wave),
+                        center = Offset(cx, cy)
+                    )
+                }
+            }
+        }
+        if (realThoughtText.isNotBlank()) {
+            AnimatedContent(
+                targetState = realThoughtText,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(180)) },
+                modifier = Modifier.weight(1f),
+                label = "realThoughtHoldSwap"
+            ) { thought ->
+                Text(
+                    text = thought,
+                    style = TextStyle(
+                        brush = glintBrush,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun DotMatrixWaveIndicatorRow(
     state: StreamingIndicatorState.DotMatrixWaveIndicator,

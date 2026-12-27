@@ -604,6 +604,31 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         db.delete("composer_drafts", "draft_key = ?", arrayOf(draftKey))
     }
 
+    /** Returns all draft_keys that currently hold non-empty unsent text, pasted cards, or attachments. */
+    fun listDraftChatIds(): Set<String> {
+        val db = readableDatabase
+        ensureComposerDraftsTable(db)
+        val out = mutableSetOf<String>()
+        runCatching {
+            db.rawQuery(
+                "SELECT draft_key, input_text, pasted_blocks_json, attachments_json FROM composer_drafts",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0) ?: continue
+                    val txt = c.getString(1)?.trim().orEmpty()
+                    val pasted = c.getString(2)?.trim().orEmpty()
+                    val atts = c.getString(3)?.trim().orEmpty()
+                    val hasContent = txt.isNotEmpty() ||
+                        (pasted.isNotEmpty() && pasted != "[]") ||
+                        (atts.isNotEmpty() && atts != "[]")
+                    if (hasContent) out += key
+                }
+            }
+        }
+        return out
+    }
+
     private fun ensureCanvasArtifactsTable(db: SQLiteDatabase) {
         runCatching {
             db.execSQL(

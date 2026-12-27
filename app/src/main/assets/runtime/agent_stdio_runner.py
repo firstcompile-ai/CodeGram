@@ -794,7 +794,11 @@ def _emit_token(txt: str, usage_state: dict) -> None:
             _finalize_thought(usage_state)
             usage_state["output_chars"] += len(cleaned)
             usage_state["emitted_text"] = (prev + cleaned)[-32000:]
-            emit({"type": "token", "text": cleaned})
+            emit({
+                "type": "token",
+                "text": cleaned,
+                "turn_id": str(usage_state.get("turn_id", "")),
+            })
 
 
 def _extract_thoughts_from_obj(obj: dict) -> str:
@@ -906,6 +910,16 @@ class AgyAdapter(BaseAdapter):
             init_obj = obj.get("init") or {}
             if isinstance(init_obj, dict) and init_obj.get("conversation_id"):
                 _record_cli_session(usage_state["session_id"], self.agent_id, str(init_obj["conversation_id"]), usage_state)
+            # Layer 1 turn isolation: mark fresh turn boundary and clear any stale buffered text
+            usage_state["turn_started"] = True
+            usage_state["emitted_text"] = ""
+            usage_state["output_chars"] = 0
+            return
+
+        # Discard any replayed event explicitly tagged with a previous turn_id
+        ev_turn_id = str(obj.get("turn_id") or "").strip()
+        cur_turn_id = str(usage_state.get("turn_id") or "").strip()
+        if ev_turn_id and cur_turn_id and ev_turn_id != cur_turn_id:
             return
 
         if ev == "step_update":
@@ -1267,6 +1281,8 @@ def execute_chat(msg: dict) -> None:
     step_tracker: dict[str, float] = {}
     usage_state = {
         "session_id": session_id,
+        "turn_id": turn_id,
+        "turn_started": False,
         "cli_session_id": cli_session_id,
         "reported": False,
         "input_tokens": 0,

@@ -4196,16 +4196,18 @@ class CodeGramUnitTest {
             )
         )
 
-        // Chat Mode -> Option 1: LiquidShimmerIndicator (preparing / thinking / image / responding)
-        val chatThinking = logic.resolve(
-            sessionMode = chatMode,
-            isStreaming = true,
-            hasTextContent = false,
-            isBackgroundBuildActive = false,
-            activeCiLabel = "",
-            activeToolLabel = ""
-        ) as com.codegram.android.ui.chat.StreamingIndicatorState.LiquidShimmerIndicator
-        assertEquals("Thinking\u2026", chatThinking.label)
+        // Chat Mode -> ZERO fake "Writing response..." or "Thinking..." fallbacks (returns Idle when no real event)
+        assertEquals(
+            com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
+            logic.resolve(
+                sessionMode = chatMode,
+                isStreaming = true,
+                hasTextContent = false,
+                isBackgroundBuildActive = false,
+                activeCiLabel = "",
+                activeToolLabel = ""
+            )
+        )
 
         val chatImage = logic.resolve(
             sessionMode = chatMode,
@@ -4218,15 +4220,17 @@ class CodeGramUnitTest {
         ) as com.codegram.android.ui.chat.StreamingIndicatorState.LiquidShimmerIndicator
         assertEquals("Preparing request\u2026", chatImage.label)
 
-        val chatResponding = logic.resolve(
-            sessionMode = chatMode,
-            isStreaming = true,
-            hasTextContent = true,
-            isBackgroundBuildActive = false,
-            activeCiLabel = "",
-            activeToolLabel = ""
-        ) as com.codegram.android.ui.chat.StreamingIndicatorState.LiquidShimmerIndicator
-        assertEquals("Writing response\u2026", chatResponding.label)
+        assertEquals(
+            com.codegram.android.ui.chat.StreamingIndicatorState.Idle,
+            logic.resolve(
+                sessionMode = chatMode,
+                isStreaming = true,
+                hasTextContent = true,
+                isBackgroundBuildActive = false,
+                activeCiLabel = "",
+                activeToolLabel = ""
+            )
+        )
 
         // Task background build never hijacks Chat mode once chat streaming stops
         assertEquals(
@@ -4315,14 +4319,17 @@ class CodeGramUnitTest {
         assertEquals(chatMode, com.codegram.android.data.SessionMode.fromValue("chat"))
         assertEquals(taskMode, com.codegram.android.data.SessionMode.fromValue("task"))
 
-        // Auto-promotion: English + Hinglish Android App / APK / Website / CI intents
-        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "Build an Android app with notes"))
-        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "Please create a full website for my cafe"))
-        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "ek android app banao"))
-        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "apk bana do bhai"))
-        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "website bana de portfolio"))
-        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "Fix the failing GitHub CI build"))
-        assertEquals(taskMode, logic.resolveModeForPrompt(chatMode, "Create a modern website"))
+        // Auto-promotion permanently disabled: HTML websites, PDFs, MD, TXT & apps stay in Chat
+        // until the user switches to Task manually.
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "Build an Android app with notes"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "Please create a full website for my cafe"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "ek android app banao"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "ek website banao"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "apk bana do bhai"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "website bana de portfolio"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "Fix the failing GitHub CI build"))
+        assertEquals(chatMode, logic.resolveModeForPrompt(chatMode, "Create a modern website"))
+        assertEquals(chatMode, logic.resolveModeForPrompt(chatMode, "ek website banao"))
 
         // Normal chat, image gen, and master prompt requests stay in Chat mode
         assertFalse(logic.shouldAutoPromoteToTask(chatMode, "hi"))
@@ -4877,10 +4884,13 @@ class CodeGramUnitTest {
         assertTrue(bridgeSrc.contains("\"thought_delta\", \"thinking_delta\", \"reasoning_delta\""))
 
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
-        assertTrue(chatSrc.contains("LiveThoughtTwoLineFormatter.format("))
-        assertTrue(chatSrc.contains("Color(0xFF8E9AB8)"))
-        assertTrue(chatSrc.contains("Color(0xFF5A657D)"))
+        assertTrue(chatSrc.contains("MatrixNeonGlintThoughtRow("))
+        assertTrue(chatSrc.contains("RealThoughtHoldTracker.resolveDisplayedThought("))
         assertTrue(chatSrc.contains("fadeOut(tween(180)) + shrinkVertically(tween(180))"))
+        val mdSrc = resolveSource("com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
+        assertTrue(mdSrc.contains("fun MatrixNeonGlintThoughtRow("))
+        assertTrue(mdSrc.contains("Color(0xFF38BDF8)"))
+        assertTrue(mdSrc.contains("Color(0xFF7E92B8)"))
     }
 
     @Test
@@ -5471,6 +5481,150 @@ class CodeGramUnitTest {
         // Idle with no artifact -> Hidden
         val hidden = logic.resolveCardState(chat, isStreaming = false, userPrompt = "hi", toolSteps = emptyList(), readyArtifact = null)
         assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, hidden)
+    }
+
+    @Test
+    fun zeroDuplicateTurn_freshBufferNoOldPrependAndCanonicalDedup() {
+        val h = com.codegram.android.pty.ActiveSessionHandle(
+            chatId = "c1",
+            title = "PDF Chat",
+            agentId = com.codegram.android.data.AgentId.AGY,
+            workspacePath = "/root/chats/c1"
+        )
+        // Layer 2: fresh empty turnBuffer & turnArtifacts per turn_id (zero old-turn prepend)
+        h.turnBuffer.append("Perfect! Aapka PDF bana deta hoon.")
+        h.resetTurnState("turn-2")
+        assertEquals("turn-2", h.activeTurnId)
+        assertEquals("", h.turnBuffer.toString())
+        assertTrue(h.turnArtifacts.isEmpty())
+
+        // Duplicate canonical file artifact collapses strictly to 1 entry
+        val a1 = com.codegram.android.data.CanvasArtifact(
+            id = "1", messageId = "m2", title = "Guide", fileName = "guide.pdf",
+            guestPath = "/root/chats/c1/guide.pdf", hostPath = "/host/guide.pdf",
+            type = com.codegram.android.data.CanvasArtifactType.PDF, sizeBytes = 1024L,
+            category = com.codegram.android.data.DeliverableCategory.DOCS, savedDisplayPath = "Downloads/CodeGram/docs/guide.pdf"
+        )
+        val a2 = a1.copy(id = "2")
+        h.recordTurnArtifact(a1)
+        h.recordTurnArtifact(a2)
+        assertEquals(1, h.turnArtifacts.size)
+
+        // Streaming + Final TurnResult replaces idempotently (zero 2x/3x duplication)
+        val acc = com.codegram.android.data.AssistantStreamAccumulator
+        val merged = acc.mergeToken("Guide ready. ", "Guide ready. Tap Open.")
+        assertEquals("Guide ready. Tap Open.", merged)
+        assertEquals("Guide ready. Tap Open.", acc.mergeFinalText(merged, "Guide ready. Tap Open."))
+
+        // Layer 1 (runner turn_id) & Layer 3 (LazyColumn distinctBy id)
+        val pySrc = File(resolveSource("com/codegram/android/CodeGramApp.kt").parentFile!!.parentFile!!.parentFile!!.parentFile!!.parentFile!!, "assets/runtime/agent_stdio_runner.py").readText()
+        assertTrue(pySrc.contains("\"turn_id\": turn_id"))
+        assertTrue(pySrc.contains("ev_turn_id != cur_turn_id"))
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("val uniqueMessages = messages.distinctBy { it.id }"))
+    }
+
+    @Test
+    fun realThoughtHoldState_noFakeWritingFallbackAndHoldsUntilNextRealThought() {
+        val tracker = com.codegram.android.data.RealThoughtHoldTracker
+
+        // Before any real thought arrives -> empty (renders ONLY 3x3 sapphire dot matrix)
+        assertEquals("", tracker.resolveDisplayedThought(true, false, false, "", ""))
+
+        // Real thought arrives -> shown cleanly with trailing ...
+        val t1 = tracker.resolveDisplayedThought(true, false, false, "**Structuring PDF layout**", "")
+        assertEquals("Structuring PDF layout...", t1)
+
+        // Pause between tool calls with no new thought -> HOLDS exact previous real thought
+        val held = tracker.resolveDisplayedThought(true, false, false, "", t1)
+        assertEquals(t1, held)
+
+        // Next real thought arrives -> replaces smoothly
+        val t2 = tracker.resolveDisplayedThought(true, false, false, "Generating styled HTML tables", held)
+        assertEquals("Generating styled HTML tables...", t2)
+
+        // Final answer or Deliverable CardView begins -> hides cleanly
+        assertEquals("", tracker.resolveDisplayedThought(true, true, false, "Still thinking", t2))
+        assertEquals("", tracker.resolveDisplayedThought(true, false, true, "Still thinking", t2))
+        assertEquals("", tracker.resolveDisplayedThought(false, false, false, "Done", t2))
+
+        // Zero fake "Writing response..." fallback anywhere in MarkdownRenderer.kt
+        val mdSrc = resolveSource("com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
+        assertFalse(mdSrc.contains("\"Writing response\\u2026\""))
+        assertTrue(mdSrc.contains("Brush.linearGradient("))
+        assertTrue(mdSrc.contains("fun MatrixNeonGlintThoughtRow("))
+    }
+
+    @Test
+    fun interviewPopupLifecycle_turn1PopupAutoCancelAndRespondedCard() {
+        val det = com.codegram.android.data.InterviewTriggerDetector
+        assertTrue(det.shouldTriggerPopupInterview("ek pdf file bana"))
+        assertTrue(det.shouldTriggerPopupInterview("ek html website bana"))
+        assertTrue(det.shouldTriggerPopupInterview("create a resume pdf"))
+        assertTrue(det.shouldTriggerPopupInterview("notes app ka master prompt banana hai"))
+        assertTrue(det.shouldTriggerPopupInterview("write a .md guide"))
+
+        // Auto-cancel pending interview on direct user reply OR deliverable already created
+        val guard = com.codegram.android.data.InterviewDispatchGuard()
+        assertTrue(guard.shouldAutoCancelPendingInterview(true, hasDirectUserReply = true, hasDeliverableCreated = false))
+        assertTrue(guard.shouldAutoCancelPendingInterview(true, hasDirectUserReply = false, hasDeliverableCreated = true))
+        assertFalse(guard.shouldAutoCancelPendingInterview(false, hasDirectUserReply = true, hasDeliverableCreated = true))
+        assertFalse(guard.shouldAutoCancelPendingInterview(true, hasDirectUserReply = false, hasDeliverableCreated = false))
+
+        // Native-popup-only contract forbids plain-text numbered / A) B) C) questions
+        val guidance = com.codegram.android.data.InterviewParser.buildInterviewGuidanceBlock("ek pdf file bana")
+        assertTrue(guidance.contains("HARD NATIVE-POPUP-ONLY CONTRACT"))
+        assertTrue(guidance.contains("Native") || guidance.contains("codegram-interview"))
+
+        // Native HTML-to-PDF detector recognizes export sources
+        val pdfDet = com.codegram.android.data.NativePdfExportDetector
+        assertTrue(pdfDet.isHtmlPdfExportSource("guide-pdf.html", "<html></html>"))
+        assertTrue(pdfDet.isHtmlPdfExportSource("report.html", "<!-- codegram-pdf-export --><html></html>"))
+        assertEquals("guide.pdf", pdfDet.targetPdfFileName("guide-pdf.html"))
+        assertFalse(pdfDet.isHtmlPdfExportSource("portfolio.html", "<html></html>", "build a portfolio website"))
+
+        // Gemini-style Responded to N questions expandable card
+        val uiSrc = resolveSource("com/codegram/android/ui/chat/InterviewAndDeliverableUi.kt").readText()
+        assertTrue(uiSrc.contains("Responded to \$count"))
+        assertTrue(uiSrc.contains("ic_chevron_up"))
+        assertTrue(uiSrc.contains("ic_chevron_down"))
+    }
+
+    @Test
+    fun chatNoRedirectAndUiGuards_staysInChatCopyRulesLinksPencilAndColdHomeDraft() {
+        val chatMode = com.codegram.android.data.SessionMode.CHAT
+        // Zero Chat -> Task auto-redirect
+        assertEquals(chatMode, com.codegram.android.data.SessionModeLogic.resolveModeForPrompt(chatMode, "ek website banao"))
+        assertEquals(chatMode, com.codegram.android.data.SessionModeLogic.resolveModeForPrompt(chatMode, "create an HTML page"))
+        assertEquals(chatMode, com.codegram.android.data.SessionModeLogic.resolveModeForPrompt(chatMode, "build a notes app"))
+
+        // Smart Copy button policy
+        val copy = com.codegram.android.data.ChatCopyButtonPolicy
+        assertFalse(copy.shouldShowCopyButton("Bas yeh details bata dijiye.", hasDeliverableCard = false, isStreaming = false))
+        assertFalse(copy.shouldShowCopyButton("Stopped.", hasDeliverableCard = false, isStreaming = false))
+        assertFalse(copy.shouldShowCopyButton("Aapka PDF ready hai! Batayein agar koi edit chahiye.", hasDeliverableCard = true, isStreaming = false))
+        assertTrue(copy.shouldShowCopyButton("Kotlin coroutines use structured concurrency so every launched child job cancels cleanly with its parent scope.\n\nUse viewModelScope for UI work and Dispatchers.IO for disk or network operations.", hasDeliverableCard = false, isStreaming = false))
+
+        // Clean broken (file:///) link sanitizer
+        assertEquals(
+            "Saved CodeGram_Sample_Test_Report.pdf successfully.",
+            com.codegram.android.data.LinkSanitizer.stripBrokenFileLinks("Saved [CodeGram_Sample_Test_Report.pdf](file:///) successfully.")
+        )
+
+        // Context-aware Pencil icon hidden on Home, visible inside open conversations
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("HIDDEN on Home (activeChatId == null)"))
+        assertTrue(chatSrc.contains("Borderless open right-aligned user text"))
+        assertTrue(chatSrc.contains("LinkSanitizer.stripBrokenFileLinks("))
+        assertTrue(chatSrc.contains("ChatCopyButtonPolicy.shouldShowCopyButton("))
+
+        // Cold launch lands cleanly on Chat Home while History menu shows Draft badge & restores per-chat SQLite draft
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertTrue(vmSrc.contains("activeConversationId = null"))
+        assertTrue(vmSrc.contains("db.listDraftChatIds()"))
+        val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
+        assertTrue(drawerSrc.contains("draftChatIds: Set<String>"))
+        assertTrue(drawerSrc.contains("text = \"Draft\""))
     }
 
     private fun resolveSource(relJavaPath: String): File {

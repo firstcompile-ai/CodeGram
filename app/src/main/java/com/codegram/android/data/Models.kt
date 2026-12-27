@@ -591,14 +591,13 @@ object SessionModeLogic {
     fun shouldShowTaskChrome(mode: SessionMode): Boolean = mode == SessionMode.TASK
 
     fun shouldAutoPromoteToTask(currentMode: SessionMode, prompt: String): Boolean {
-        if (currentMode == SessionMode.TASK) return false
-        val txt = prompt.trim()
-        if (txt.length < 6) return false
-        return TASK_PROMOTION_RE.containsMatchIn(txt)
+        // Permanently disabled: HTML websites, PDFs, MD, TXT, and master prompts stay 100% in Chat.
+        // The user switches to Task manually whenever they want GitHub repo / APK CI work.
+        return false
     }
 
     fun resolveModeForPrompt(currentMode: SessionMode, prompt: String): SessionMode {
-        return if (shouldAutoPromoteToTask(currentMode, prompt)) SessionMode.TASK else currentMode
+        return currentMode
     }
 }
 

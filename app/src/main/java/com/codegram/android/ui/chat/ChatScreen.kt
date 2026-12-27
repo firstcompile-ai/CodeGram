@@ -37,10 +37,13 @@ import com.codegram.android.data.ApkArtifactMeta
 import com.codegram.android.data.ApkArtifactStateMachine
 import com.codegram.android.data.CanvasArtifact
 import com.codegram.android.data.CanvasArtifactLogic
+import com.codegram.android.data.ChatCopyButtonPolicy
 import com.codegram.android.data.ChatModeClutterFilter
 import com.codegram.android.data.DeliverableCardState
 import com.codegram.android.data.DeliverableCardTransitionLogic
 import com.codegram.android.data.DeliverableFile
+import com.codegram.android.data.LinkSanitizer
+import com.codegram.android.data.RealThoughtHoldTracker
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
 import com.codegram.android.data.GitHubCiAutomation
@@ -427,14 +430,7 @@ fun ChatScreen(
                             )
                         }
                         }
-                        IconButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onNewChat()
-                            }
-                        ) {
-                            CodeGramSvgIcon(R.drawable.ic_new_chat, "New chat", size = 22.dp, tint = c.textPrimary)
-                        }
+                        // Context-aware Pencil icon: strictly HIDDEN on Home (activeChatId == null)
                     }
                 } else {
                     Row(
@@ -467,6 +463,14 @@ fun ChatScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                        IconButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onNewChat()
+                            }
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_new_chat, "New chat", size = 20.dp, tint = c.textPrimary)
                         }
                         IconButton(onClick = { overflowExpanded = true }) {
                             CodeGramSvgIcon(R.drawable.ic_more_vert, "Conversation menu", size = 22.dp, tint = c.textPrimary)
@@ -538,7 +542,9 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             item { Spacer(modifier = Modifier.height(4.dp)) }
-                            items(messages, key = { it.id }) { msg ->
+                            // Layer 3 single-source-of-truth: strictly deduplicate by unique message.id
+                            val uniqueMessages = messages.distinctBy { it.id }
+                            items(uniqueMessages, key = { it.id }) { msg ->
                                 val shouldAnimate = remember(msg.id) {
                                     !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
                                 }
@@ -1868,22 +1874,18 @@ private fun UserBubble(
         }
 
         if (text.isNotBlank()) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = if (c.isDark) Color(0xFF1A2136) else c.userBubble,
-                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF2A3554) else c.border),
+            // Borderless open right-aligned user text (zero card/box fill or border)
+            Text(
+                text = text,
+                color = c.textPrimary,
+                fontSize = 15.5.sp,
+                lineHeight = 22.5.sp,
+                textAlign = TextAlign.End,
                 modifier = Modifier
-                    .widthIn(max = 300.dp)
+                    .widthIn(max = 310.dp)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
                     .combinedClickable(onClick = {}, onLongClick = onLongPress)
-            ) {
-                Text(
-                    text = text,
-                    color = c.textPrimary,
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                )
-            }
+            )
         }
     }
 }
@@ -2333,7 +2335,9 @@ private fun AssistantTurnBlock(
         )
     }
     val cleanDisplayContent = remember(sanitizedContentForExtraction, sessionMode) {
-        ChatModeClutterFilter.stripChatModePathsAndNoise(sanitizedContentForExtraction, sessionMode)
+        LinkSanitizer.stripBrokenFileLinks(
+            ChatModeClutterFilter.stripChatModePathsAndNoise(sanitizedContentForExtraction, sessionMode)
+        )
     }
     val showUndo = remember(sessionMode, message.diffs, message.shadowGitRef) {
         ChatModeClutterFilter.shouldShowUndoButton(sessionMode, message.hasFileChanges, message.shadowGitRef) &&
@@ -2611,32 +2615,34 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Borderless, card-free 2-line live thoughts tail preview with trailing `...`
-        // Disappears cleanly the instant final answer text starts or the turn ends/stops.
-        val liveThoughtLine = remember(message.thoughtsText, cleanDisplayContent, isStreaming) {
-            if (LiveThoughtTwoLineFormatter.shouldShowLiveThoughts(isStreaming, message.thoughtsText, cleanDisplayContent)) {
-                LiveThoughtTwoLineFormatter.format(message.thoughtsText)
-            } else ""
+        // Option 5: 3x3 Sapphire Dot Matrix + Neon Glint directly on 100% real `agy` thoughts
+        // Hold-Until-Next-Real-Thought rule: zero fake "Writing response..." / "Thinking..." fallbacks.
+        var heldRealThought by remember(message.id) { mutableStateOf("") }
+        val hasDeliverableCardNow = primaryDeliverableCardState !is DeliverableCardState.Hidden
+        val activeRealThought = RealThoughtHoldTracker.resolveDisplayedThought(
+            isStreaming = isStreaming,
+            hasFinalAnswerContent = cleanDisplayContent.isNotBlank(),
+            hasDeliverableCard = hasDeliverableCardNow,
+            rawThoughtText = message.thoughtsText,
+            heldThoughtText = heldRealThought
+        )
+        if (activeRealThought.isNotBlank()) {
+            heldRealThought = activeRealThought
         }
-        var lastLiveThoughtText by remember(message.id) { mutableStateOf("") }
-        if (liveThoughtLine.isNotBlank()) {
-            lastLiveThoughtText = liveThoughtLine
-        }
+        val showMatrixThoughtRow = isStreaming &&
+            sessionMode == SessionMode.CHAT &&
+            cleanDisplayContent.isBlank() &&
+            !hasDeliverableCardNow &&
+            !showImagePlaceholder &&
+            !hasInProgressInterview
         AnimatedVisibility(
-            visible = liveThoughtLine.isNotBlank(),
+            visible = showMatrixThoughtRow,
             enter = fadeIn(tween(150)) + expandVertically(tween(150)),
             exit = fadeOut(tween(180)) + shrinkVertically(tween(180))
         ) {
-            Text(
-                text = if (liveThoughtLine.isNotBlank()) liveThoughtLine else lastLiveThoughtText,
-                color = if (c.isDark) Color(0xFF8E9AB8) else Color(0xFF5A657D),
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp)
+            MatrixNeonGlintThoughtRow(
+                realThoughtText = activeRealThought,
+                modifier = Modifier.padding(top = 2.dp)
             )
         }
 
@@ -2772,30 +2778,40 @@ private fun AssistantTurnBlock(
             }
         }
 
-        if (!isStreaming && (cleanDisplayContent.isNotBlank() || message.hasFileChanges)) {
+        val showCopyButton = remember(cleanDisplayContent, primaryDeliverableCardState, isStreaming) {
+            ChatCopyButtonPolicy.shouldShowCopyButton(
+                displayText = cleanDisplayContent,
+                hasDeliverableCard = primaryDeliverableCardState is DeliverableCardState.Ready,
+                isStreaming = isStreaming
+            )
+        }
+        val showCiButton = ciRef != null && ciRef.htmlUrl.isNotBlank()
+        if (!isStreaming && (showCopyButton || showCiButton || showUndo)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = c.chip,
-                    border = BorderStroke(1.dp, c.border),
-                    modifier = Modifier
-                        .pressScaleAnimation(pressedScale = 0.94f)
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable {
-                            clipboard.setText(AnnotatedString(cleanDisplayContent.ifBlank { message.content }))
-                            onNotify("Copied")
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                if (showCopyButton) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.chip,
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier
+                            .pressScaleAnimation(pressedScale = 0.94f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                clipboard.setText(AnnotatedString(cleanDisplayContent.ifBlank { message.content }))
+                                onNotify("Copied")
+                            }
                     ) {
-                        CodeGramSvgIcon(R.drawable.ic_copy, "Copy response", size = 13.5.dp, tint = c.textMuted)
-                        Text("Copy", color = c.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            CodeGramSvgIcon(R.drawable.ic_copy, "Copy response", size = 13.5.dp, tint = c.textMuted)
+                            Text("Copy", color = c.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
                 }
                 if (ciRef != null && ciRef.htmlUrl.isNotBlank()) {
