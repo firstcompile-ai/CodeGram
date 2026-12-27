@@ -1046,7 +1046,17 @@ class CodeGramApp : Application() {
                     is AgentEvent.CommandOutput,
                     is AgentEvent.CommandDone,
                     is AgentEvent.FileEdit,
-                    is AgentEvent.RunStatus -> Unit
+                    is AgentEvent.RunStatus -> {
+                        val s = event.status.lowercase()
+                        if (s == "completed" || s == "stopped" || s == "cancelled" || s == "failed" || s == "error") {
+                            _isStopping.value = false
+                            _isGenerating.value = false
+                        }
+                    }
+                    is AgentEvent.TurnDone -> {
+                        _isStopping.value = false
+                        _isGenerating.value = false
+                    }
                     is AgentEvent.Done -> finalizeAssistantTurn(event.shadowGitRef, null)
                     is AgentEvent.SessionId -> {
                         appScope.launch {
