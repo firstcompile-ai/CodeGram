@@ -75,6 +75,85 @@ data class InterviewWizardState(
 }
 
 /**
+ * Mandatory Pre-Generation Interview Gate supporting English, Hinglish, and Hindi Devanagari.
+ * Detects underspecified Master Prompt, App, Website, and Project Specification requests
+ * regardless of verb-first or noun-first word order, while honoring explicit skip phrases.
+ */
+object InterviewTriggerDetector {
+    private val SIMPLE_CHAT_RE = Regex(
+        "(?i)^\\s*(hi|hello|hey|thanks|thank\\s+you|ok|okay|yes|no|bye|kya\\s+haal|namaste|sup|yo)[!.\\s]*$"
+    )
+
+    private val SKIP_INTERVIEW_RE = Regex(
+        "(?i)\\b(skip\\s*(the\\s*)?interview|without\\s*(an?\\s*)?interview|no\\s+interview|bypass\\s+interview|interview\\s+mat\\s+lo|bina\\s+interview|seedhe\\s+prompt\\s+do|skip\\s*&\\s*(generate|build))\\b|इंटरव्यू\\s*मत\\s*लो|बिना\\s*इंटरव्यू|सीधे\\s*प्रॉम्प्ट\\s*दो"
+    )
+
+    private val MASTER_PROMPT_RE = Regex(
+        "(?i)\\b(master\\s*prompt|system\\s*prompt|prompt\\s+banana|prompt\\s+banao|prompt\\s+bana\\s*do|prompt\\s+bana\\s*de|prompt\\s+do|prompt\\s+likho|prompt\\s+chahiye|ka\\s+prompt|ki\\s+prompt|ke\\s+liye\\s+prompt|(create|generate|write|make|draft)\\s+(a|an|me|the)?\\s*\\w*\\s*prompt)\\b|मास्टर\\s*प्रॉम्प्ट|प्रॉम्प्ट\\s*(बनाना|बनाओ|बना\\s*दो|दो|लिखो|चाहिए)"
+    )
+
+    private val VERB_FIRST_COMPLEX_RE = Regex(
+        "(?i)\\b(build|create|make|develop|design|generate|write|banao|bana\\s*do|bana\\s*de|likho)\\b.{0,45}\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|master\\s*prompt|system\\s*prompt|prompt|pdf|report|document|proposal|resume|ebook|html|script|tool|bot|extension|game|saas|clone)\\b"
+    )
+
+    private val NOUN_FIRST_COMPLEX_RE = Regex(
+        "(?i)\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|pdf|report|document|proposal|resume|ebook|game|saas|tool)\\b.{0,30}\\b(banana|banani|banwana|banao|bana\\s*do|bana\\s*de|chahiye|ka\\s*plan|ka\\s*spec|specification|blueprint)\\b|ऐप\\s*(बनाना|बनाओ|बना\\s*दो)|वेबसाइट\\s*(बनाना|बनाओ|बना\\s*दो)|पीडीएफ\\s*(बनाना|बनाओ|बना\\s*दो)"
+    )
+
+    private val EXPLICIT_INTERVIEW_RE = Regex(
+        "(?i)\\b(interview\\s+lo|ask\\s+me\\s+questions|pehle\\s+sawal\\s+pucho|sawal\\s+pucho)\\b|इंटरव्यू\\s*लो|सवाल\\s*पूछो"
+    )
+
+    private val CONFIRM_REPLY_RE = Regex(
+        "(?i)^\\s*(yes|yep|yeah|ok|okay|haan|ha|han|confirm|proceed|start|go\\s+ahead|generate|generate\\s+prompt|generate\\s+master\\s+prompt|prompt\\s+do|build\\s+now|bana\\s*do|theek\\s+hai|thik\\s+hai|done|chalo|shuru\\s+karo|हां|हाँ|प्रॉम्प्ट\\s*दो|बना\\s*दो|ठीक\\s*है)[!.\\s]*$"
+    )
+
+    fun shouldSkipInterview(prompt: String): Boolean {
+        return SKIP_INTERVIEW_RE.containsMatchIn(prompt)
+    }
+
+    fun isMasterPromptRequest(prompt: String): Boolean {
+        return MASTER_PROMPT_RE.containsMatchIn(prompt)
+    }
+
+    fun isMasterPromptProject(projectType: String, originalPrompt: String = ""): Boolean {
+        if (projectType.contains("prompt", ignoreCase = true)) return true
+        return originalPrompt.isNotBlank() && isMasterPromptRequest(originalPrompt)
+    }
+
+    fun isConfirmationReply(prompt: String): Boolean {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return false
+        val wordCount = trimmed.split(Regex("\\s+")).size
+        if (wordCount > 8) return false
+        return CONFIRM_REPLY_RE.matches(trimmed)
+    }
+
+    fun shouldTriggerPopupInterview(prompt: String): Boolean {
+        val trimmed = prompt.trim()
+        if (trimmed.length < 8) return false
+        if (SIMPLE_CHAT_RE.matches(trimmed)) return false
+        if (trimmed.contains(InterviewParser.LOCKED_CARD_MARKER)) return false
+        if (trimmed.contains("Do NOT emit another `codegram-interview` block")) return false
+        if (trimmed.contains("Confirmed user requirements (LOCKED):")) return false
+        if (shouldSkipInterview(trimmed)) return false
+        return EXPLICIT_INTERVIEW_RE.containsMatchIn(trimmed) ||
+            MASTER_PROMPT_RE.containsMatchIn(trimmed) ||
+            VERB_FIRST_COMPLEX_RE.containsMatchIn(trimmed) ||
+            NOUN_FIRST_COMPLEX_RE.containsMatchIn(trimmed)
+    }
+
+    fun slugifyTitle(title: String, fallback: String = "master-prompt"): String {
+        val slug = title.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+            .take(48)
+            .trim('-')
+        return slug.ifBlank { fallback }
+    }
+}
+
+/**
  * Adaptive Bottom-Sheet Interview Engine powered by 100% real `agy` deep thinking.
  * Parses fenced ```` ```codegram-interview ``` ```` JSON payloads, prevents duplicate questions,
  * builds Locked Requirements Summary Cards, and generates the kickoff build prompt.
@@ -85,14 +164,6 @@ object InterviewParser {
     private val INTERVIEW_FENCE_RE = Regex(
         "```\\s*codegram-interview\\s*\\n([\\s\\S]*?)```",
         RegexOption.IGNORE_CASE
-    )
-
-    private val COMPLEX_TASK_RE = Regex(
-        "(?i)\\b(build|create|make|develop|design|generate|write|banao|bana\\s*do|bana\\s*de|likho)\\b.{0,45}\\b(android\\s*app|app|apk|website|web\\s*app|landing\\s*page|portfolio|dashboard|master\\s*prompt|system\\s*prompt|prompt|pdf|report|document|proposal|resume|ebook|html|script|tool|bot|extension|game|saas|clone)\\b"
-    )
-
-    private val SIMPLE_CHAT_RE = Regex(
-        "(?i)^\\s*(hi|hello|hey|thanks|thank\\s+you|ok|okay|yes|no|bye|kya\\s+haal|namaste|sup|yo)[!.\\s]*$"
     )
 
     fun extractInterviewBlock(rawText: String): Pair<InterviewSpec?, String> {
@@ -145,23 +216,26 @@ object InterviewParser {
     }
 
     fun shouldInjectInterviewGuidance(prompt: String): Boolean {
-        val trimmed = prompt.trim()
-        if (trimmed.length < 8) return false
-        if (SIMPLE_CHAT_RE.matches(trimmed)) return false
-        if (trimmed.contains(LOCKED_CARD_MARKER)) return false
-        return COMPLEX_TASK_RE.containsMatchIn(trimmed)
+        return InterviewTriggerDetector.shouldTriggerPopupInterview(prompt)
     }
 
     fun buildInterviewGuidanceBlock(userPrompt: String): String {
+        val isMasterPrompt = InterviewTriggerDetector.isMasterPromptRequest(userPrompt)
         return buildString {
-            appendLine("[CodeGram Adaptive Interview & Deliverable Rules]")
+            appendLine("[CodeGram Mandatory Adaptive Interview & Deliverable Rules]")
             appendLine("- First perform real deep thinking on the user's request.")
-            appendLine("- If this is an Android App, Website, Master Prompt, PDF, Document, or complex coding task AND key requirements are missing/ambiguous, DO NOT guess or start a blind build yet. Instead, output a single fenced `codegram-interview` JSON block (NO duplicate questions; match the user's exact language — Hindi, Hinglish, or English):")
-            appendLine("  - Simpler files/prompts/docs: 4 to 6 sharp questions.")
-            appendLine("  - Full Android Apps / Websites: 10 to 15 sharp non-duplicate questions.")
+            appendLine("- HARD GATE: Because this request asks for a Master Prompt, Android App, Website, PDF, Document, or complex project specification without locked answers yet, you are STRICTLY FORBIDDEN from outputting a raw generic Master Prompt or any `[placeholder]` template (like `[Web / Mobile / Desktop]` or `[e.g., Next.js]`) on Turn 1.")
+            appendLine("- On Turn 1, output ONLY a concise 1-line intro followed by ONE fenced `codegram-interview` JSON block (ZERO duplicate questions; match the user's exact language — Hindi, Hinglish, or English):")
+            if (isMasterPrompt) {
+                appendLine("  - Master Prompt interview: emit 5 to 6 sharp, concrete questions covering (1) Platform/Tech Stack, (2) Core Features, (3) Storage/Cloud Sync, (4) UI Style/Theme, (5) Offline/Auth, (6) Output Target/Extras.")
+                appendLine("  - Set `project_type` to `\"master_prompt\"`.")
+            } else {
+                appendLine("  - Simpler files/prompts/docs: 4 to 6 sharp questions.")
+                appendLine("  - Full Android Apps / Websites: 10 to 15 sharp non-duplicate questions covering Platform/Tech Stack, Core Features, Storage/Sync, UI Style/Theme, Offline/Auth, Extras.")
+            }
             appendLine("  - Schema: {\"project_type\":\"android_app|website|master_prompt|pdf|document\",\"title\":\"...\",\"language\":\"en|hi|hinglish\",\"questions\":[{\"id\":\"q1\",\"text\":\"...\",\"options\":[\"...\"],\"multi_select\":false,\"allow_custom\":true}]}")
-            appendLine("- If the request is already fully specified or simple Q&A, build/answer directly without an interview.")
-            appendLine("- When generating real deliverable files (Master Prompt `.md`, PDF `.pdf`, text `.txt`, HTML `.html`, JSON `.json`, CSV `.csv`, ZIP `.zip`), write REAL non-empty files to disk and print each exact absolute file path so CodeGram renders its CardView and saves it into `Downloads/CodeGram/{apks,prompts,docs}/`.")
+            appendLine("- Do NOT output `- [ ]` markdown checklists in your Turn 1 reply.")
+            appendLine("- When later generating real deliverable files (Master Prompt `.md`, PDF `.pdf`, text `.txt`, HTML `.html`, JSON `.json`, CSV `.csv`, ZIP `.zip`), write REAL non-empty files to disk and print each exact absolute file path so CodeGram renders its Canvas CardView (`Open` button) and saves it into `Downloads/CodeGram/{apks,prompts,docs}/`.")
             appendLine("- For PDF (`.pdf`) deliverables, generate publication-grade PDFs using ReportLab or WeasyPrint with clean typography, styled headers, structured tables, accent bars, and balanced margins (never ugly raw text dumps).")
             appendLine("- For HTML website (`.html`) deliverables, build self-contained responsive HTML/CSS/JS so CodeGram renders it cleanly inside the in-app Canvas Viewer (zero localhost server required).")
             appendLine("- After completing any build, output a thorough truthful Final Summary with: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) a Markdown Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
@@ -171,11 +245,17 @@ object InterviewParser {
     fun buildLockedRequirementsMarkdown(
         spec: InterviewSpec,
         answers: List<InterviewAnswer>,
-        skipped: Boolean
+        skipped: Boolean,
+        awaitingConfirmation: Boolean = false
     ): String {
+        val statusSuffix = when {
+            skipped -> " (Skipped remaining — proceeding now)"
+            awaitingConfirmation -> " (Awaiting confirmation)"
+            else -> " (Locked)"
+        }
         return buildString {
             appendLine(LOCKED_CARD_MARKER)
-            appendLine("**${spec.title}**" + if (skipped) " (Skipped remaining — building now)" else " (Locked)")
+            appendLine("**${spec.title}**$statusSuffix")
             if (answers.isNotEmpty()) {
                 appendLine()
                 answers.forEachIndexed { idx, ans ->
@@ -183,6 +263,10 @@ object InterviewParser {
                 }
             } else {
                 appendLine("Proceeding directly with smart defaults based on your request.")
+            }
+            if (awaitingConfirmation) {
+                appendLine()
+                appendLine("Confirm below to generate your tailored Master Prompt (or reply \"yes\" / \"prompt do\").")
             }
         }.trim()
     }
@@ -193,8 +277,15 @@ object InterviewParser {
         answers: List<InterviewAnswer>,
         skipped: Boolean
     ): String {
+        val isMasterPrompt = InterviewTriggerDetector.isMasterPromptProject(spec.projectType, originalRequest)
+        val fileSlug = InterviewTriggerDetector.slugifyTitle(spec.title, "master-prompt")
+            .let { if (it.endsWith("-prompt")) it else "$it-master-prompt" }
         return buildString {
-            appendLine("Build the requested ${spec.projectType}: ${spec.title}.")
+            if (isMasterPrompt) {
+                appendLine("Generate the final, deeply tailored Master Prompt for: ${spec.title}.")
+            } else {
+                appendLine("Build the requested ${spec.projectType}: ${spec.title}.")
+            }
             if (originalRequest.isNotBlank()) {
                 appendLine("Original user request: $originalRequest")
             }
@@ -206,14 +297,21 @@ object InterviewParser {
                 }
             }
             if (skipped) {
-                appendLine("User selected 'Skip & Build Now' for remaining questions — use production-grade defaults and proceed immediately.")
+                appendLine("User selected Skip for remaining questions — use concrete, opinionated production-grade defaults and proceed immediately.")
             }
             appendLine()
             appendLine("Execution requirements:")
-            appendLine("- Do NOT emit another `codegram-interview` block; execute the real build right now.")
-            appendLine("- Save real non-empty deliverable files (`.md`, `.pdf`, `.txt`, `.html`, `.json`, `.csv`, `.zip`) and print exact absolute file paths.")
-            appendLine("- For Android apps, build on GitHub Actions cloud CI (zero heavy local Gradle) and push so CodeGram downloads the APK to `Downloads/CodeGram/apks/`.")
-            appendLine("- When finished, output a truthful Final Summary containing: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
+            appendLine("- Do NOT emit another `codegram-interview` block; execute immediately.")
+            appendLine("- ZERO `[placeholder]` brackets allowed (NEVER write `[Web / Mobile / Desktop]`, `[e.g., Next.js]`, `[Insert X]`, or generic fill-in-the-blank templates). Lock every technical choice to the exact confirmed answers above.")
+            if (isMasterPrompt) {
+                appendLine("- Write the complete tailored Master Prompt to a REAL non-empty Markdown file named `$fileSlug.md` in your current working directory (so CodeGram saves it to `Downloads/CodeGram/prompts/$fileSlug.md`).")
+                appendLine("- Print the exact absolute file path of `$fileSlug.md` clearly in your response so CodeGram displays the Canvas CardView with an `Open` button.")
+                appendLine("- Keep your chat reply concise: short confirmation summary + exact saved file path (do not dump a redundant giant `- [ ]` checklist).")
+            } else {
+                appendLine("- Save real non-empty deliverable files (`.md`, `.pdf`, `.txt`, `.html`, `.json`, `.csv`, `.zip`) and print exact absolute file paths.")
+                appendLine("- For Android apps, build on GitHub Actions cloud CI (zero heavy local Gradle) and push so CodeGram downloads the APK to `Downloads/CodeGram/apks/`.")
+                appendLine("- When finished, output a truthful Final Summary containing: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
+            }
         }.trim()
     }
 }

@@ -143,8 +143,9 @@ import com.codegram.android.data.GreetingFormatter
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.SmartScrollLogic
+import com.codegram.android.data.ChecklistBarPolicy
 import com.codegram.android.data.StepStatus
-import com.codegram.android.data.TaskChecklistParser
+import com.codegram.android.data.TaskChecklistItem
 import com.codegram.android.data.ThoughtDisplayLogic
 import com.codegram.android.data.ThoughtDisplayMode
 import com.codegram.android.data.ToolStep
@@ -239,6 +240,9 @@ fun ChatScreen(
     buildCompletedSteps: Int = 0,
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
+    livePlanItems: List<TaskChecklistItem> = emptyList(),
+    hasPendingInterviewConfirmation: Boolean = false,
+    onConfirmPendingInterview: () -> Unit = {},
     onOpenFilesSheet: () -> Unit = {},
     onOpenSubagentsSheet: () -> Unit = {},
     onReconnectStream: () -> Unit = {},
@@ -338,10 +342,6 @@ fun ChatScreen(
     val contextPercent = maxOf(estimatedCtx, liveContextPercent).coerceIn(0, 100)
     val contextWarning = ContextEstimator.shouldShowCompactWarning(contextPercent)
     val totalChangedFilesCount = remember(messages) { messages.flatMap { it.diffs }.map { it.file }.distinct().size }
-    val checklistItems = remember(messages.lastOrNull()?.content) {
-        val last = messages.lastOrNull()
-        if (last?.role == "assistant") TaskChecklistParser.parseFromMarkdown(last.content) else emptyList()
-    }
     val projectLabel = remember(workspacePath, githubRepoSlug, activeBranch) {
         ProjectPillFormatter.formatLabel(workspacePath, githubRepoSlug, branch = activeBranch)
     }
@@ -559,7 +559,15 @@ fun ChatScreen(
                                 ) {
                                     if (msg.role == "user") {
                                         if (msg.content.trimStart().startsWith(InterviewParser.LOCKED_CARD_MARKER)) {
-                                            LockedRequirementsCard(rawContent = msg.content)
+                                            val isLatestLockedCard = hasPendingInterviewConfirmation &&
+                                                msg.id == messages.lastOrNull {
+                                                    it.role == "user" && it.content.trimStart().startsWith(InterviewParser.LOCKED_CARD_MARKER)
+                                                }?.id
+                                            LockedRequirementsCard(
+                                                rawContent = msg.content,
+                                                actionLabel = if (isLatestLockedCard) "Generate Master Prompt" else null,
+                                                onAction = if (isLatestLockedCard) onConfirmPendingInterview else null
+                                            )
                                         } else {
                                             UserBubble(
                                                 text = msg.content,
@@ -644,10 +652,10 @@ fun ChatScreen(
                     }
                 }
 
-                // Docked Task Checklist Pill directly above composer when agent emits a multi-step plan
-                if (checklistItems.isNotEmpty()) {
+                // Docked Task Checklist Pill: strictly hidden in Chat mode and never scraped from Markdown prose.
+                if (ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)) {
                     DockedTaskChecklistPill(
-                        items = checklistItems,
+                        items = livePlanItems,
                         isRunning = isGenerating,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                     )

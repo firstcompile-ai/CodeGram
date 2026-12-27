@@ -28,6 +28,7 @@ import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.InterviewParser
+import com.codegram.android.data.InterviewTriggerDetector
 import com.codegram.android.data.InterviewWizardState
 import com.codegram.android.data.ModelOption
 import com.codegram.android.data.ChatTaskIsolation
@@ -180,7 +181,7 @@ class CodeGramApp : Application() {
                             }
                         }
                     }
-                    if (InterviewParser.shouldInjectInterviewGuidance(request.promptText) && request.repoSlug.isNotBlank()) {
+                    if (InterviewParser.shouldInjectInterviewGuidance(request.promptText)) {
                         promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(request.promptText)}\n\n$promptForCli"
                     }
                     if (settings.brainEnabled) {
@@ -210,6 +211,7 @@ class CodeGramApp : Application() {
                         promptText = promptForCli,
                         attachments = request.attachments,
                         cliSessionId = request.cliSessionId,
+                        rawUserPrompt = request.visibleUserText,
                         onEvent = onEvent
                     )
                 }
@@ -290,6 +292,9 @@ class CodeGramApp : Application() {
     private val _activeInterview = MutableStateFlow<InterviewWizardState?>(null)
     val activeInterview: StateFlow<InterviewWizardState?> = _activeInterview.asStateFlow()
 
+    private val _pendingInterviewConfirmation = MutableStateFlow<InterviewWizardState?>(null)
+    val pendingInterviewConfirmation: StateFlow<InterviewWizardState?> = _pendingInterviewConfirmation.asStateFlow()
+
     private val _apkArtifacts = MutableStateFlow<Map<String, ApkArtifactMeta>>(emptyMap())
     val apkArtifacts: StateFlow<Map<String, ApkArtifactMeta>> = _apkArtifacts.asStateFlow()
 
@@ -339,24 +344,41 @@ class CodeGramApp : Application() {
         val current = _activeInterview.value ?: return
         val next = current.submitCurrentAnswer(selectedOptions, customText)
         if (next.completed) {
-            finalizeInterviewAndStartBuild(next)
+            val isMasterPrompt = InterviewTriggerDetector.isMasterPromptProject(
+                next.spec.projectType,
+                next.originalPrompt
+            )
+            if (isMasterPrompt && !next.skipped) {
+                _activeInterview.value = null
+                _pendingInterviewConfirmation.value = next
+                postLockedRequirementsMessage(next, awaitingConfirmation = true)
+            } else {
+                finalizeInterviewAndStartBuild(next)
+            }
         } else {
             _activeInterview.value = next
         }
     }
 
+    fun confirmPendingInterviewAndGenerate() {
+        val pending = _pendingInterviewConfirmation.value ?: return
+        _pendingInterviewConfirmation.value = null
+        dispatchInterviewKickoff(pending)
+    }
+
     fun skipInterviewAndBuildNow() {
         val current = _activeInterview.value ?: return
+        _pendingInterviewConfirmation.value = null
         finalizeInterviewAndStartBuild(current.skipAndBuildNow())
     }
 
-    private fun finalizeInterviewAndStartBuild(state: InterviewWizardState) {
-        _activeInterview.value = null
+    private fun postLockedRequirementsMessage(state: InterviewWizardState, awaitingConfirmation: Boolean) {
         val convId = _activeConversationId.value ?: UUID.randomUUID().toString()
         val lockedMd = InterviewParser.buildLockedRequirementsMarkdown(
             spec = state.spec,
             answers = state.answers,
-            skipped = state.skipped
+            skipped = state.skipped,
+            awaitingConfirmation = awaitingConfirmation
         )
         val lockedMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
@@ -370,6 +392,9 @@ class CodeGramApp : Application() {
         appScope.launch {
             runCatching { database.upsertMessage(lockedMsg) }
         }
+    }
+
+    private fun dispatchInterviewKickoff(state: InterviewWizardState) {
         val kickoff = InterviewParser.buildKickoffPrompt(
             originalRequest = state.originalPrompt,
             spec = state.spec,
@@ -377,6 +402,13 @@ class CodeGramApp : Application() {
             skipped = state.skipped
         )
         sendCodingPrompt(kickoff, emptyList(), settings.activeAgentId)
+    }
+
+    private fun finalizeInterviewAndStartBuild(state: InterviewWizardState) {
+        _activeInterview.value = null
+        _pendingInterviewConfirmation.value = null
+        postLockedRequirementsMessage(state, awaitingConfirmation = false)
+        dispatchInterviewKickoff(state)
     }
 
     private val _baseSetupProgress = MutableStateFlow(SetupProgress())
@@ -892,12 +924,14 @@ class CodeGramApp : Application() {
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
         _activeCiStatus.value = ""
+        _pendingInterviewConfirmation.value = null
     }
 
     fun openConversation(conv: Conversation) {
         val targetId = conv.id
         _activeConversationId.value = targetId
         _activeSessionMode.value = conv.sessionMode
+        _pendingInterviewConfirmation.value = null
         settings.lastActiveChatId = targetId
         settings.lastActiveMode = conv.sessionMode
         attachUiObserverToChat(targetId)
@@ -990,6 +1024,7 @@ class CodeGramApp : Application() {
         promptText: String,
         attachments: List<ChatAttachment>,
         cliSessionId: String,
+        rawUserPrompt: String = "",
         onEvent: suspend (AgentEvent) -> Unit
     ) {
         val bridge = StdioAgentBridge(prootLauncher)
@@ -1021,11 +1056,14 @@ class CodeGramApp : Application() {
                                 // 1. Detect adaptive interview JSON block cleanly (only when emitted by real agy)
                                 val (interviewSpec, withoutFence) = InterviewParser.extractInterviewBlock(raw.content)
                                 val updatedRaw = if (interviewSpec != null) {
+                                    val orig = rawUserPrompt.ifBlank { promptText.substringAfterLast("\n\n") }
+                                    val isMp = InterviewTriggerDetector.isMasterPromptProject(interviewSpec.projectType, orig)
+                                    val skipText = if (isMp) "Skip & Generate Now" else "Skip & Build Now"
                                     _activeInterview.value = InterviewWizardState(
                                         spec = interviewSpec,
-                                        originalPrompt = promptText.substringAfterLast("\n\n")
+                                        originalPrompt = orig
                                     )
-                                    raw.copy(content = withoutFence.ifBlank { "Ready to tailor this for you — answer a few quick questions below or tap Skip & Build Now." })
+                                    raw.copy(content = withoutFence.ifBlank { "Ready to tailor this for you — answer a few quick questions below or tap $skipText." })
                                 } else raw
 
                                 // 2. Persist Canvas artifacts (1:1) & auto-save real deliverables into Downloads/CodeGram/{apks,prompts,docs}/
@@ -1266,6 +1304,21 @@ class CodeGramApp : Application() {
         }
 
         if (currentId != null && sessionManager.isRunning(currentId)) return
+
+        // Confirmation gate: if waiting on user confirmation after a Master Prompt interview,
+        // accept concise replies ("yes", "prompt do", "generate") to kick off generation cleanly.
+        val pendingConfirm = _pendingInterviewConfirmation.value
+        if (pendingConfirm != null && attachments.isEmpty() && pastedBlocks.isEmpty()) {
+            if (InterviewTriggerDetector.isConfirmationReply(trimmed)) {
+                _pendingInterviewConfirmation.value = null
+                dispatchInterviewKickoff(pendingConfirm)
+                onUserMessagePersisted?.invoke()
+                return
+            } else {
+                _pendingInterviewConfirmation.value = null
+            }
+        }
+
         ensureAgentBridgeObserver()
         currentCodingAgentId = agentId
 

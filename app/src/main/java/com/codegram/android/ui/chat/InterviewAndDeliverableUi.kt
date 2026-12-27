@@ -54,6 +54,7 @@ import com.codegram.android.data.DeliverableCategory
 import com.codegram.android.data.DeliverableFile
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InterviewParser
+import com.codegram.android.data.InterviewTriggerDetector
 import com.codegram.android.data.InterviewWizardState
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
@@ -87,6 +88,13 @@ fun AdaptiveInterviewBottomSheet(
         label = "interviewProgress"
     )
     val canAdvance = selected.isNotEmpty() || customText.isNotBlank() || q.options.isEmpty()
+
+    val isMasterPrompt = InterviewTriggerDetector.isMasterPromptProject(
+        wizardState.spec.projectType,
+        wizardState.originalPrompt
+    )
+    val skipLabel = if (isMasterPrompt) "Skip & Generate Now" else "Skip & Build Now"
+    val finalCtaLabel = if (isMasterPrompt) "Lock & Review" else "Lock & Build Now"
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -139,7 +147,7 @@ fun AdaptiveInterviewBottomSheet(
                 }
 
                 Text(
-                    text = "Skip & Build Now",
+                    text = skipLabel,
                     color = c.accent,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -268,7 +276,7 @@ fun AdaptiveInterviewBottomSheet(
             }
 
             SapphirePillButton(
-                text = if (wizardState.isLastQuestion) "Lock & Build Now" else "Next",
+                text = if (wizardState.isLastQuestion) finalCtaLabel else "Next",
                 height = 46.dp,
                 enabled = canAdvance,
                 onClick = { onSubmitAnswer(selected, customText) }
@@ -281,7 +289,11 @@ fun AdaptiveInterviewBottomSheet(
  * Clean inline chat card rendered for Locked Requirements Summary messages persisted in SQLite.
  */
 @Composable
-fun LockedRequirementsCard(rawContent: String) {
+fun LockedRequirementsCard(
+    rawContent: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
     val c = CodeGramThemeTokens.colors
     val lines = rawContent.removePrefix(InterviewParser.LOCKED_CARD_MARKER).trim().lines()
     val header = lines.firstOrNull().orEmpty().replace("**", "").trim()
@@ -324,6 +336,14 @@ fun LockedRequirementsCard(rawContent: String) {
                     color = c.textMuted,
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp
+                )
+            }
+            if (!actionLabel.isNullOrBlank() && onAction != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                SapphirePillButton(
+                    text = actionLabel,
+                    height = 40.dp,
+                    onClick = onAction
                 )
             }
         }

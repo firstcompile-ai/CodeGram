@@ -5123,6 +5123,91 @@ class CodeGramUnitTest {
         assertTrue(dbSrc.contains("fun markConversationStopped("))
     }
 
+    @Test
+    fun interviewTriggerDetector_masterPromptAndAppRequestsTriggerAndSkipBypasses() {
+        val det = com.codegram.android.data.InterviewTriggerDetector
+        // Mandatory popup interview triggers (EN, Hinglish, Hindi Devanagari, verb-first & noun-first)
+        assertTrue(det.shouldTriggerPopupInterview("mujhe master prompt banana hai ek notes app ka"))
+        assertTrue(det.shouldTriggerPopupInterview("notes app ka prompt"))
+        assertTrue(det.shouldTriggerPopupInterview("master prompt do"))
+        assertTrue(det.shouldTriggerPopupInterview("create a master prompt for a todo app"))
+        assertTrue(det.shouldTriggerPopupInterview("build a notes app"))
+        assertTrue(det.shouldTriggerPopupInterview("ek website banana hai portfolio ke liye"))
+        assertTrue(det.shouldTriggerPopupInterview("interview lo pehle"))
+        assertTrue(det.shouldTriggerPopupInterview("मुझे एक नोट्स ऐप का मास्टर प्रॉम्प्ट बनाना है"))
+
+        // Simple greetings & explicit skip phrases bypass cleanly
+        assertFalse(det.shouldTriggerPopupInterview("hi"))
+        assertFalse(det.shouldTriggerPopupInterview("thanks"))
+        assertFalse(det.shouldTriggerPopupInterview("mujhe notes app ka master prompt do, skip interview"))
+        assertFalse(det.shouldTriggerPopupInterview("without interview build a notes app"))
+        assertFalse(det.shouldTriggerPopupInterview("interview mat lo seedhe prompt do"))
+
+        // Confirmation replies for the post-interview summary gate
+        assertTrue(det.isConfirmationReply("yes"))
+        assertTrue(det.isConfirmationReply("haan"))
+        assertTrue(det.isConfirmationReply("prompt do"))
+        assertTrue(det.isConfirmationReply("Generate Master Prompt"))
+        assertFalse(det.isConfirmationReply("actually add dark mode and firebase auth with Google login and offline sync"))
+
+        // Kickoff prompt must NOT re-trigger Turn 1 interview gate and must forbid placeholders
+        val spec = com.codegram.android.data.InterviewSpec(
+            projectType = "master_prompt",
+            title = "Notes App",
+            language = "hinglish",
+            questions = listOf(com.codegram.android.data.InterviewQuestion("q1", "Platform?", listOf("Android Kotlin")))
+        )
+        val answers = listOf(com.codegram.android.data.InterviewAnswer("q1", "Platform?", listOf("Android Kotlin"), ""))
+        val kickoff = com.codegram.android.data.InterviewParser.buildKickoffPrompt(
+            originalRequest = "mujhe master prompt banana hai ek notes app ka",
+            spec = spec,
+            answers = answers,
+            skipped = false
+        )
+        assertFalse(det.shouldTriggerPopupInterview(kickoff))
+        assertTrue(kickoff.contains("ZERO `[placeholder]` brackets"))
+        assertTrue(kickoff.contains("Downloads/CodeGram/prompts/notes-app-master-prompt.md"))
+
+        // Turn 1 guidance forbids generic placeholders & runs in both Chat and Task modes (not gated on repoSlug)
+        val guidance = com.codegram.android.data.InterviewParser.buildInterviewGuidanceBlock("mujhe master prompt banana hai ek notes app ka")
+        assertTrue(guidance.contains("[Web / Mobile / Desktop]"))
+        assertTrue(guidance.contains("STRICTLY FORBIDDEN"))
+
+        val lockedAwait = com.codegram.android.data.InterviewParser.buildLockedRequirementsMarkdown(
+            spec = spec,
+            answers = answers,
+            skipped = false,
+            awaitingConfirmation = true
+        )
+        assertTrue(lockedAwait.contains("Awaiting confirmation"))
+
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertFalse(appSrc.contains("shouldInjectInterviewGuidance(request.promptText) && request.repoSlug.isNotBlank()"))
+        assertTrue(appSrc.contains("confirmPendingInterviewAndGenerate"))
+        val uiSrc = resolveSource("com/codegram/android/ui/chat/InterviewAndDeliverableUi.kt").readText()
+        assertTrue(uiSrc.contains("Skip & Generate Now"))
+    }
+
+    @Test
+    fun checklistBarIsolation_neverScrapesMarkdownAndHiddenInChatMode() {
+        val sampleItems = listOf(
+            com.codegram.android.data.TaskChecklistItem("t1", "Cloud sync & user authentication", done = false, active = true)
+        )
+        // Strictly hidden in Chat mode even if running with items
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, true, sampleItems))
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, false, sampleItems))
+        // Hidden in Task mode when idle or empty
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, false, sampleItems))
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, true, emptyList()))
+        // Visible in Task mode ONLY when running with structured plan items
+        assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, true, sampleItems))
+
+        // ChatScreen must NEVER scrape assistant Markdown checkboxes into the bottom task bar
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertFalse(chatSrc.contains("TaskChecklistParser.parseFromMarkdown("))
+        assertTrue(chatSrc.contains("ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

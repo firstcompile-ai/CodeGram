@@ -183,6 +183,8 @@ data class MainUiState(
     val isStopping: Boolean = false,
     val turnActivitySteps: List<ToolStep>? = null,
     val activeInterview: com.codegram.android.data.InterviewWizardState? = null,
+    val pendingInterviewConfirmation: com.codegram.android.data.InterviewWizardState? = null,
+    val activePlanItems: List<TaskChecklistItem> = emptyList(),
     val apkArtifacts: Map<String, com.codegram.android.data.ApkArtifactMeta> = emptyMap(),
     val apkDownloadProgress: Map<String, Int> = emptyMap(),
     val apkDownloadErrors: Map<String, String> = emptyMap(),
@@ -420,6 +422,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.activeInterview.collect { wizard ->
                 _uiState.update { it.copy(activeInterview = wizard) }
+            }
+        }
+        viewModelScope.launch {
+            app.pendingInterviewConfirmation.collect { pending ->
+                _uiState.update { it.copy(pendingInterviewConfirmation = pending) }
+            }
+        }
+        viewModelScope.launch {
+            app.activePlanItems.collect { plan ->
+                _uiState.update { it.copy(activePlanItems = plan) }
             }
         }
         viewModelScope.launch {
@@ -2152,6 +2164,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun skipInterviewAndBuildNow() {
         app.skipInterviewAndBuildNow()
+    }
+
+    fun confirmPendingInterviewAndGenerate() {
+        app.confirmPendingInterviewAndGenerate()
     }
 
     fun dismissInterview() {

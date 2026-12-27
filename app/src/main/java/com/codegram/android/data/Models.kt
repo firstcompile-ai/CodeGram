@@ -812,6 +812,20 @@ object UnifiedDiffParser {
     }
 }
 
+object ChecklistBarPolicy {
+    /**
+     * Never render the pinned task checklist bar in Chat mode or from scraped Markdown prose.
+     * In Task mode, show it strictly when an active run emits structured plan items.
+     */
+    fun shouldShow(
+        sessionMode: SessionMode,
+        isRunning: Boolean,
+        structuredPlanItems: List<TaskChecklistItem>
+    ): Boolean {
+        return sessionMode == SessionMode.TASK && isRunning && structuredPlanItems.isNotEmpty()
+    }
+}
+
 object TaskChecklistParser {
     private val checkRegex = Regex("^\\s*[-*]\\s+\\[([ xX])]\\s+(.+)$")
 
