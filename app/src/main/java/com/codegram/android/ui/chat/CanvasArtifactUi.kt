@@ -6,6 +6,7 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -109,6 +111,9 @@ import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -391,7 +396,9 @@ fun CanvasViewerFullScreen(
                             pdfPageCount = total
                         },
                         onScrollDelta = { scrollingDown ->
-                            if (!aiEditExpanded) chromeVisible = !scrollingDown
+                            if (!aiEditExpanded && artifact.type != CanvasArtifactType.PDF) {
+                                chromeVisible = !scrollingDown
+                            }
                         }
                     )
                 }
@@ -973,6 +980,94 @@ private fun CanvasHtmlWebView(
     )
 }
 
+/**
+ * Process-scoped LRU bitmap cache for PdfRenderer pages so fast scrolling never flashes blank white rectangles.
+ */
+private object PdfBitmapPageCache {
+    private val maxBytes = (Runtime.getRuntime().maxMemory() / 8L)
+        .toInt()
+        .coerceIn(8 * 1024 * 1024, 48 * 1024 * 1024)
+
+    private val cache = object : LruCache<String, Bitmap>(maxBytes) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    fun key(hostPath: String, lastModifiedMs: Long, pageIndex: Int, targetWidth: Int): String =
+        "$hostPath|$lastModifiedMs|$pageIndex|$targetWidth"
+
+    fun get(key: String): Bitmap? {
+        val bmp = cache.get(key) ?: return null
+        return if (bmp.isRecycled) {
+            cache.remove(key)
+            null
+        } else {
+            bmp
+        }
+    }
+
+    fun put(key: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            cache.put(key, bitmap)
+        }
+    }
+
+    fun evictPath(hostPath: String) {
+        val prefix = "$hostPath|"
+        val snapshot = cache.snapshot().keys
+        snapshot.forEach { k ->
+            if (k.startsWith(prefix)) {
+                cache.remove(k)
+            }
+        }
+    }
+}
+
+private class PdfDocumentSession(
+    val hostPath: String,
+    val lastModifiedMs: Long,
+    val pageCount: Int,
+    val aspectRatios: List<Float>,
+    private val pfd: ParcelFileDescriptor,
+    private val renderer: PdfRenderer,
+    private val mutex: Mutex = Mutex()
+) {
+    @Volatile
+    private var closed = false
+
+    suspend fun renderPage(pageIndex: Int, targetWidthPx: Int): Bitmap? = withContext(Dispatchers.IO) {
+        val safeWidth = targetWidthPx.coerceIn(640, 1440)
+        val cacheKey = PdfBitmapPageCache.key(hostPath, lastModifiedMs, pageIndex, safeWidth)
+        PdfBitmapPageCache.get(cacheKey)?.let { return@withContext it }
+        mutex.withLock {
+            if (closed || pageIndex !in 0 until pageCount) return@withLock null
+            PdfBitmapPageCache.get(cacheKey)?.let { return@withLock it }
+            runCatching {
+                renderer.openPage(pageIndex).use { page ->
+                    val ratio = (page.height.toFloat() / page.width.coerceAtLeast(1).toFloat())
+                        .coerceIn(0.4f, 2.5f)
+                    val w = safeWidth
+                    val h = (w * ratio).toInt().coerceIn(320, 2200)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    AndroidCanvas(bmp).drawColor(AndroidColor.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    PdfBitmapPageCache.put(cacheKey, bmp)
+                    bmp
+                }
+            }.getOrNull()
+        }
+    }
+
+    suspend fun closeSafely() = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (!closed) {
+                closed = true
+                runCatching { renderer.close() }
+                runCatching { pfd.close() }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CanvasPdfRendererView(
     hostPath: String,
@@ -981,17 +1076,35 @@ private fun CanvasPdfRendererView(
     onPageState: (current: Int, total: Int) -> Unit,
     onScrollDelta: (scrollingDown: Boolean) -> Unit = {}
 ) {
-    var pages by remember(hostPath, reloadTick) { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var session by remember(hostPath, reloadTick) { mutableStateOf<PdfDocumentSession?>(null) }
+    var isInitialLoading by remember(hostPath, reloadTick) { mutableStateOf(true) }
     var loadError by remember(hostPath, reloadTick) { mutableStateOf<String?>(null) }
+    var bitmapVersion by remember(hostPath, reloadTick) { mutableIntStateOf(0) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     val listState = rememberLazyListState()
     var prevIndex by remember { mutableIntStateOf(0) }
     var prevOffset by remember { mutableIntStateOf(0) }
+    val targetWidthPx = 1200
+    val defaultA4Ratio = 595f / 842f
 
     val currentPage by remember {
-        derivedStateOf { (listState.firstVisibleItemIndex + 1).coerceAtLeast(1) }
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val visible = layout.visibleItemsInfo
+            if (visible.isEmpty()) {
+                (listState.firstVisibleItemIndex + 1).coerceAtLeast(1)
+            } else {
+                val best = visible.maxByOrNull { item ->
+                    val start = maxOf(item.offset, layout.viewportStartOffset)
+                    val end = minOf(item.offset + item.size, layout.viewportEndOffset)
+                    (end - start).coerceAtLeast(0)
+                }
+                ((best?.index ?: listState.firstVisibleItemIndex) + 1).coerceAtLeast(1)
+            }
+        }
     }
+
     LaunchedEffect(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
         val idx = listState.firstVisibleItemIndex
         val off = listState.firstVisibleItemScrollOffset
@@ -1003,122 +1116,277 @@ private fun CanvasPdfRendererView(
         prevIndex = idx
         prevOffset = off
     }
-    LaunchedEffect(currentPage, pages.size) {
-        if (pages.isNotEmpty()) {
-            onPageState(currentPage.coerceAtMost(pages.size), pages.size)
+
+    LaunchedEffect(currentPage, session?.pageCount) {
+        val total = session?.pageCount ?: 0
+        if (total > 0) {
+            onPageState(currentPage.coerceIn(1, total), total)
         }
     }
 
     LaunchedEffect(hostPath, reloadTick) {
+        isInitialLoading = true
         loadError = null
-        val rendered = withContext(Dispatchers.IO) {
+        if (reloadTick > 0) {
+            PdfBitmapPageCache.evictPath(hostPath)
+        }
+        val opened = withContext(Dispatchers.IO) {
             runCatching {
                 val file = File(hostPath)
                 require(file.isFile && file.length() > 0L) { "PDF file not found." }
+                val mtime = file.lastModified()
                 val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                pfd.use { fd ->
-                    PdfRenderer(fd).use { renderer ->
-                        val count = renderer.pageCount.coerceAtMost(40)
-                        val out = ArrayList<Bitmap>(count)
-                        for (i in 0 until count) {
-                            renderer.openPage(i).use { page ->
-                                val scale = (1280f / page.width.coerceAtLeast(1)).coerceIn(1f, 2.5f)
-                                val w = (page.width * scale).toInt().coerceIn(320, 1600)
-                                val h = (page.height * scale).toInt().coerceIn(320, 2400)
-                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                AndroidCanvas(bmp).drawColor(AndroidColor.WHITE)
-                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                out += bmp
-                            }
-                        }
-                        out
+                val renderer = try {
+                    PdfRenderer(pfd)
+                } catch (t: Throwable) {
+                    runCatching { pfd.close() }
+                    throw t
+                }
+                val count = renderer.pageCount
+                val ratios = ArrayList<Float>(count.coerceAtLeast(0))
+                for (i in 0 until count) {
+                    renderer.openPage(i).use { page ->
+                        val r = page.width.coerceAtLeast(1).toFloat() / page.height.coerceAtLeast(1).toFloat()
+                        ratios += r.coerceIn(0.4f, 2.5f)
                     }
                 }
-            }
-        }
-        rendered.onSuccess { list ->
-            pages = list
-            onPageState(if (list.isNotEmpty()) 1 else 0, list.size)
-        }.onFailure { err ->
-            loadError = err.message ?: "Unable to render PDF."
-            onPageState(0, 0)
-        }
-    }
-
-    DisposableEffect(hostPath, reloadTick) {
-        onDispose {
-            pages.forEach { bmp -> if (!bmp.isRecycled) bmp.recycle() }
-        }
-    }
-
-    when {
-        loadError != null -> {
-            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    text = loadError.orEmpty(),
-                    color = if (isDark) Color(0xFFFCA5A5) else Color(0xFFDC2626),
-                    fontSize = 13.5.sp
+                PdfDocumentSession(
+                    hostPath = hostPath,
+                    lastModifiedMs = mtime,
+                    pageCount = count,
+                    aspectRatios = ratios,
+                    pfd = pfd,
+                    renderer = renderer
                 )
             }
         }
-        pages.isEmpty() -> {
-            CanvasLoadingShimmer(label = "Rendering PDF\u2026", isDark = isDark)
+        opened.onSuccess { doc ->
+            session = doc
+            if (doc.pageCount > 0) {
+                // Pre-render Page 1 (and warm Page 2) before revealing pages cleanly
+                doc.renderPage(0, targetWidthPx)
+                bitmapVersion++
+                onPageState(1, doc.pageCount)
+                isInitialLoading = false
+                if (doc.pageCount > 1) {
+                    doc.renderPage(1, targetWidthPx)
+                    bitmapVersion++
+                }
+            } else {
+                onPageState(0, 0)
+                loadError = "PDF has no renderable pages."
+                isInitialLoading = false
+            }
+        }.onFailure { err ->
+            loadError = err.message ?: "Unable to render PDF."
+            onPageState(0, 0)
+            isInitialLoading = false
         }
-        else -> {
-            LazyColumn(
-                state = listState,
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 92.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (zoomScale > 1.15f) {
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
-                                } else {
-                                    zoomScale = 2.2f
+    }
+
+    // Pre-fetch neighboring pages on Dispatchers.IO while scrolling to eliminate blank white flashes.
+    LaunchedEffect(session, currentPage) {
+        val doc = session ?: return@LaunchedEffect
+        val center = (currentPage - 1).coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
+        val window = ((center - 1).coerceAtLeast(0))..((center + 2).coerceAtMost(doc.pageCount - 1))
+        for (idx in window) {
+            val key = PdfBitmapPageCache.key(doc.hostPath, doc.lastModifiedMs, idx, targetWidthPx)
+            if (PdfBitmapPageCache.get(key) == null) {
+                if (doc.renderPage(idx, targetWidthPx) != null) {
+                    bitmapVersion++
+                }
+            }
+        }
+    }
+
+    DisposableEffect(session) {
+        val doc = session
+        onDispose {
+            if (doc != null) {
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    doc.closeSafely()
+                }
+            }
+        }
+    }
+
+    val pageSurfaceBg = if (isDark) Color(0xFF060A13) else Color(0xFFF1F5F9)
+    val pageBorderColor = if (isDark) Color(0xFF1F2A44) else Color(0xFFDCE3EE)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(pageSurfaceBg)
+            .statusBarsPadding()
+    ) {
+        when {
+            loadError != null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 24.dp, end = 24.dp, top = 76.dp, bottom = 92.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = loadError.orEmpty(),
+                        color = if (isDark) Color(0xFFFCA5A5) else Color(0xFFDC2626),
+                        fontSize = 13.5.sp
+                    )
+                }
+            }
+            isInitialLoading || session == null -> {
+                CanvasPdfLoadingSkeleton(isDark = isDark)
+            }
+            else -> {
+                val doc = session!!
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 74.dp, bottom = 104.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (zoomScale > 1.15f) {
+                                        zoomScale = 1f
+                                        panOffset = Offset.Zero
+                                    } else {
+                                        zoomScale = 2.2f
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextZoom = (zoomScale * zoom).coerceIn(1f, 3.2f)
+                                zoomScale = nextZoom
+                                panOffset = if (nextZoom > 1.02f) {
+                                    Offset(
+                                        (panOffset.x + pan.x).coerceIn(-700f, 700f),
+                                        (panOffset.y + pan.y).coerceIn(-500f, 500f)
+                                    )
+                                } else Offset.Zero
+                            }
+                        }
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = panOffset.x
+                            translationY = panOffset.y
+                        }
+                ) {
+                    items(count = doc.pageCount, key = { it }) { pageIndex ->
+                        val ratio = doc.aspectRatios.getOrElse(pageIndex) { defaultA4Ratio }
+                        val cacheKey = PdfBitmapPageCache.key(doc.hostPath, doc.lastModifiedMs, pageIndex, targetWidthPx)
+                        val cachedBmp = remember(cacheKey, bitmapVersion) { PdfBitmapPageCache.get(cacheKey) }
+                        var pageBmp by remember(cacheKey) { mutableStateOf(cachedBmp) }
+
+                        LaunchedEffect(cacheKey, bitmapVersion) {
+                            val hit = PdfBitmapPageCache.get(cacheKey)
+                            if (hit != null) {
+                                pageBmp = hit
+                            } else {
+                                doc.renderPage(pageIndex, targetWidthPx)?.let { bmp ->
+                                    pageBmp = bmp
                                 }
                             }
-                        )
-                    }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val nextZoom = (zoomScale * zoom).coerceIn(1f, 3.2f)
-                            zoomScale = nextZoom
-                            panOffset = if (nextZoom > 1.02f) {
-                                Offset(
-                                    (panOffset.x + pan.x).coerceIn(-700f, 700f),
-                                    (panOffset.y + pan.y).coerceIn(-500f, 500f)
-                                )
-                            } else Offset.Zero
                         }
-                    }
-                    .graphicsLayer {
-                        scaleX = zoomScale
-                        scaleY = zoomScale
-                        translationX = panOffset.x
-                        translationY = panOffset.y
-                    }
-            ) {
-                itemsIndexed(pages) { _, bmp ->
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color.White,
-                        shadowElevation = 2.dp,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "PDF page",
-                            contentScale = ContentScale.FillWidth,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = Color.White,
+                            shadowElevation = if (isDark) 6.dp else 4.dp,
+                            border = BorderStroke(1.dp, pageBorderColor),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(ratio)
+                        ) {
+                            val bmp = pageBmp
+                            if (bmp != null && !bmp.isRecycled) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "PDF page ${pageIndex + 1} of ${doc.pageCount}",
+                                    contentScale = ContentScale.FillWidth,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                PdfSinglePageSkeleton(isDark = isDark)
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CanvasPdfLoadingSkeleton(isDark: Boolean) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 16.dp, end = 16.dp, top = 74.dp, bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = if (isDark) Color(0xFF0E1525) else Color.White,
+            shadowElevation = if (isDark) 6.dp else 4.dp,
+            border = BorderStroke(1.dp, if (isDark) Color(0xFF1F2A44) else Color(0xFFDCE3EE)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(595f / 842f)
+        ) {
+            PdfSinglePageSkeleton(isDark = isDark)
+        }
+    }
+}
+
+@Composable
+private fun PdfSinglePageSkeleton(isDark: Boolean) {
+    val infinite = rememberInfiniteTransition(label = "pdfPageSkeleton")
+    val sweep by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1_250, easing = LinearEasing), RepeatMode.Restart),
+        label = "pdfSkeletonSweep"
+    )
+    val base = if (isDark) Color(0xFF10182A) else Color(0xFFF3F6FA)
+    val highlight = if (isDark) Color(0xFF1D2C4D) else Color(0xFFE3EAF4)
+    val barColor = if (isDark) Color(0xFF1C2740) else Color(0xFFE2E8F0)
+    val brush = Brush.linearGradient(
+        colors = listOf(base, highlight, base),
+        start = Offset(sweep * 900f - 300f, 0f),
+        end = Offset(sweep * 900f + 120f, 260f)
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(brush)
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxWidth(0.55f).height(18.dp).clip(RoundedCornerShape(4.dp)).background(barColor))
+        Box(modifier = Modifier.fillMaxWidth(0.32f).height(10.dp).clip(RoundedCornerShape(4.dp)).background(barColor.copy(alpha = 0.7f)))
+        Spacer(modifier = Modifier.height(10.dp))
+        repeat(4) { idx ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(if (idx == 3) 0.72f else 1f)
+                    .height(11.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(barColor.copy(alpha = 0.65f))
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(84.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(barColor.copy(alpha = 0.48f))
+        )
     }
 }
 
