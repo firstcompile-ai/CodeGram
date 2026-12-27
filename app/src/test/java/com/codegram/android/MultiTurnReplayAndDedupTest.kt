@@ -54,6 +54,7 @@ class MultiTurnReplayAndDedupTest {
                 repoSlug = "firstcompile-ai/PulseNotes",
                 runId = 123456L,
                 runNumber = 1,
+                fileName = "PulseNotes-debug-1.apk",
                 stagedPath = "/data/files/apks/PulseNotes-debug-1.apk",
                 htmlUrl = runUrl
             )
