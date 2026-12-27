@@ -162,6 +162,8 @@ object InterviewParser {
             appendLine("  - Schema: {\"project_type\":\"android_app|website|master_prompt|pdf|document\",\"title\":\"...\",\"language\":\"en|hi|hinglish\",\"questions\":[{\"id\":\"q1\",\"text\":\"...\",\"options\":[\"...\"],\"multi_select\":false,\"allow_custom\":true}]}")
             appendLine("- If the request is already fully specified or simple Q&A, build/answer directly without an interview.")
             appendLine("- When generating real deliverable files (Master Prompt `.md`, PDF `.pdf`, text `.txt`, HTML `.html`, JSON `.json`, CSV `.csv`, ZIP `.zip`), write REAL non-empty files to disk and print each exact absolute file path so CodeGram renders its CardView and saves it into `Downloads/CodeGram/{apks,prompts,docs}/`.")
+            appendLine("- For PDF (`.pdf`) deliverables, generate publication-grade PDFs using ReportLab or WeasyPrint with clean typography, styled headers, structured tables, accent bars, and balanced margins (never ugly raw text dumps).")
+            appendLine("- For HTML website (`.html`) deliverables, build self-contained responsive HTML/CSS/JS so CodeGram renders it cleanly inside the in-app Canvas Viewer (zero localhost server required).")
             appendLine("- After completing any build, output a thorough truthful Final Summary with: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) a Markdown Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
         }.trim()
     }

@@ -17,6 +17,7 @@ import com.codegram.android.data.CodeGramDatabase
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.ApkArtifactDownloader
 import com.codegram.android.data.ApkArtifactMeta
+import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GitHubCiAutomation
@@ -983,13 +984,21 @@ class CodeGramApp : Application() {
                                     raw.copy(content = withoutFence.ifBlank { "Ready to tailor this for you — answer a few quick questions below or tap Skip & Build Now." })
                                 } else raw
 
-                                // 2. Auto-save any newly produced real deliverable files into Downloads/CodeGram/{apks,prompts,docs}/
+                                // 2. Persist Canvas artifacts (1:1) & auto-save real deliverables into Downloads/CodeGram/{apks,prompts,docs}/
                                 val delivPaths = DeliverableManager.extractDeliverablePaths(updatedRaw.content)
                                 if (delivPaths.isNotEmpty()) {
                                     appScope.launch {
                                         delivPaths.forEach { guestPath ->
                                             val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@forEach
                                             if (hostFile.isFile && hostFile.length() > 0L) {
+                                                CanvasArtifactLogic.buildArtifact(
+                                                    messageId = updatedRaw.id,
+                                                    guestPath = guestPath,
+                                                    hostFile = hostFile,
+                                                    hintText = updatedRaw.content
+                                                )?.let { artifact ->
+                                                    runCatching { database.upsertCanvasArtifact(artifact) }
+                                                }
                                                 val cat = DeliverableManager.classifyCategory(hostFile.name, updatedRaw.content)
                                                 runCatching {
                                                     DeliverableManager.saveFileToDownloads(

@@ -341,8 +341,53 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun shareCanvasArtifact(artifact: com.codegram.android.data.CanvasArtifact) {
+        runCatching {
+            val src = java.io.File(artifact.hostPath)
+            if (!src.isFile || src.length() <= 0L) {
+                viewModel.showToast("File not found")
+                return
+            }
+            val shareDir = java.io.File(cacheDir, "canvas_share").apply { mkdirs() }
+            val staged = java.io.File(shareDir, src.name)
+            src.copyTo(staged, overwrite = true)
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "${packageName}.fileprovider", staged)
+            val mime = com.codegram.android.data.DeliverableManager.mimeTypeForExtension(
+                src.extension.ifBlank { artifact.type.value }
+            )
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, artifact.title)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Share ${artifact.fileName}"))
+        }.onFailure {
+            viewModel.showToast("Share unavailable")
+        }
+    }
+
+    private fun copyCanvasCode(artifact: com.codegram.android.data.CanvasArtifact, sourceText: String) {
+        val textToCopy = if (artifact.type == com.codegram.android.data.CanvasArtifactType.PDF) {
+            com.codegram.android.data.CanvasArtifactLogic.extractReadablePdfText(java.io.File(artifact.hostPath))
+        } else {
+            sourceText
+        }
+        if (textToCopy.isBlank()) {
+            viewModel.showToast("No selectable text to copy")
+            return
+        }
+        val cm = getSystemService(android.content.ClipboardManager::class.java)
+        cm?.setPrimaryClip(android.content.ClipData.newPlainText(artifact.fileName, textToCopy))
+        viewModel.showToast("Copied to clipboard")
+    }
+
     private fun openDeliverable(deliverable: com.codegram.android.data.DeliverableFile) {
-        if (deliverable.extension in setOf("md", "txt", "html", "htm", "json", "csv")) {
+        com.codegram.android.data.CanvasArtifactLogic.fromDeliverable("open", deliverable)?.let { art ->
+            viewModel.openCanvasArtifact(art)
+            return
+        }
+        if (deliverable.extension in setOf("json", "csv")) {
             viewModel.openFullFileViewer(deliverable.guestPath)
             return
         }
@@ -462,8 +507,8 @@ class MainActivity : FragmentActivity() {
             val updateState by updateMgr.state.collectAsState()
             var isMenuOpen by remember { mutableStateOf(false) }
             val doubleBackExit = remember { DoubleBackExitController() }
-            LaunchedEffect(state.currentScreen, isMenuOpen, state.showReviewChanges, state.fullFileViewerPath) {
-                if (state.currentScreen != AppScreen.MAIN_CHAT || isMenuOpen || state.showReviewChanges || state.fullFileViewerPath != null) {
+            LaunchedEffect(state.currentScreen, isMenuOpen, state.showReviewChanges, state.fullFileViewerPath, state.activeCanvasArtifact) {
+                if (state.currentScreen != AppScreen.MAIN_CHAT || isMenuOpen || state.showReviewChanges || state.fullFileViewerPath != null || state.activeCanvasArtifact != null) {
                     doubleBackExit.reset()
                 }
             }
@@ -747,6 +792,7 @@ class MainActivity : FragmentActivity() {
                                 onOpenTurnActivity = { viewModel.openTurnActivity(it) },
                                 onOpenReviewChanges = { viewModel.openReviewChanges() },
                                 onOpenDeliverable = { openDeliverable(it) },
+                                onOpenCanvasArtifact = { viewModel.openCanvasArtifact(it) },
                                 onDownloadDeliverable = { viewModel.downloadDeliverableFile(it) },
                                 onOpenHtmlPreview = { viewModel.openHtmlInPreview(it) },
                                 resolveHostFile = { viewModel.resolveHostFile(it) },
@@ -1130,6 +1176,24 @@ class MainActivity : FragmentActivity() {
                                     )
                                 },
                                 onBack = { viewModel.closeFullFileViewer() }
+                            )
+                        }
+
+                        state.activeCanvasArtifact?.let { activeCanvas ->
+                            BackHandler(enabled = true) { viewModel.closeCanvasArtifact() }
+                            com.codegram.android.ui.chat.CanvasViewerFullScreen(
+                                artifact = activeCanvas,
+                                sourceText = state.canvasSourceText,
+                                isLoading = state.canvasIsLoading,
+                                isAiEditing = state.canvasAiEditPending,
+                                reloadTick = state.canvasReloadTick,
+                                onReload = { viewModel.reloadActiveCanvas() },
+                                onDownload = { viewModel.downloadCanvasArtifact(it) },
+                                onShare = { shareCanvasArtifact(it) },
+                                onCopyCode = { art, src -> copyCanvasCode(art, src) },
+                                onSubmitAiEdit = { art, inst -> viewModel.submitCanvasAiEdit(art, inst) },
+                                onOpenFileLink = { path -> viewModel.openFullFileViewer(path) },
+                                onBack = { viewModel.closeCanvasArtifact() }
                             )
                         }
 

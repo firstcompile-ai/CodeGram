@@ -4357,6 +4357,114 @@ class CodeGramUnitTest {
         assertTrue(modeUiSrc.contains("spring("))
     }
 
+    @Test
+    fun canvasArtifact_detectionDedupTabsDownloadRoutingAndAiEdit() {
+        val logic = com.codegram.android.data.CanvasArtifactLogic
+        val htmlType = com.codegram.android.data.CanvasArtifactType.HTML
+        val pdfType = com.codegram.android.data.CanvasArtifactType.PDF
+        val mdType = com.codegram.android.data.CanvasArtifactType.MARKDOWN
+        val txtType = com.codegram.android.data.CanvasArtifactType.TEXT
+
+        // 1. Canvas file detection
+        assertTrue(logic.isCanvasFile("landing_page.html"))
+        assertTrue(logic.isCanvasFile("index.htm"))
+        assertTrue(logic.isCanvasFile("report.pdf"))
+        assertTrue(logic.isCanvasFile("master_prompt.md"))
+        assertTrue(logic.isCanvasFile("notes.txt"))
+        assertFalse(logic.isCanvasFile("app-debug.apk"))
+        assertFalse(logic.isCanvasFile("archive.zip"))
+        assertFalse(logic.isCanvasFile("data.json"))
+
+        // 2. Code | Preview defaults per file type
+        assertEquals(com.codegram.android.data.CanvasTab.PREVIEW, logic.defaultTabFor(htmlType))
+        assertEquals(com.codegram.android.data.CanvasTab.PREVIEW, logic.defaultTabFor(pdfType))
+        assertEquals(com.codegram.android.data.CanvasTab.PREVIEW, logic.defaultTabFor(mdType))
+        assertEquals(com.codegram.android.data.CanvasTab.PREVIEW, logic.defaultTabFor(txtType))
+        assertTrue(logic.canShowCodeTab(htmlType))
+        assertTrue(logic.canShowCodeTab(mdType))
+        assertTrue(logic.canShowCodeTab(txtType))
+        assertFalse(logic.canShowCodeTab(pdfType))
+
+        // 3. Human-readable title derivation & subtitle formatting
+        assertEquals("Notes App Landing Page", logic.deriveHumanTitle("notes_app-landing_page.html"))
+        assertEquals("Apex Gym Portal", logic.deriveHumanTitle("site.html", "<html><head><title>Apex Gym Portal</title></head></html>"))
+        assertEquals("Launch Master Prompt", logic.deriveHumanTitle("p.md", "# Launch Master Prompt\n\nBody"))
+
+        // 4. Download subfolder routing (docs/ vs prompts/)
+        assertEquals(com.codegram.android.data.DeliverableCategory.PROMPTS, logic.downloadCategoryFor("master_prompt.md"))
+        assertEquals(com.codegram.android.data.DeliverableCategory.DOCS, logic.downloadCategoryFor("landing.html"))
+        assertEquals(com.codegram.android.data.DeliverableCategory.DOCS, logic.downloadCategoryFor("report.pdf"))
+        assertEquals(com.codegram.android.data.DeliverableCategory.DOCS, logic.downloadCategoryFor("readme.txt"))
+        assertEquals(
+            "Downloads/CodeGram/prompts/master_prompt.md",
+            com.codegram.android.data.DeliverableManager.resolveDownloadsDisplayPath(
+                "master_prompt.md",
+                logic.downloadCategoryFor("master_prompt.md")
+            )
+        )
+        assertEquals(
+            "Downloads/CodeGram/docs/report.pdf",
+            com.codegram.android.data.DeliverableManager.resolveDownloadsDisplayPath(
+                "report.pdf",
+                logic.downloadCategoryFor("report.pdf")
+            )
+        )
+
+        // 5. Strict 1:1 deduplication
+        val a1 = com.codegram.android.data.CanvasArtifact(
+            id = "1", messageId = "m1", title = "Landing Page", fileName = "landing.html",
+            guestPath = "/root/workspace/landing.html", hostPath = "/files/root/landing.html",
+            type = htmlType, sizeBytes = 14336L,
+            category = com.codegram.android.data.DeliverableCategory.DOCS,
+            savedDisplayPath = "Downloads/CodeGram/docs/landing.html"
+        )
+        val a1DupPath = a1.copy(id = "2", guestPath = "./landing.html")
+        val a1DupSize = a1.copy(id = "3", hostPath = "/files/alt/landing.html")
+        val a2Pdf = a1.copy(
+            id = "4", title = "Annual Report", fileName = "report.pdf",
+            guestPath = "/root/workspace/report.pdf", hostPath = "/files/root/report.pdf",
+            type = pdfType, sizeBytes = 253952L
+        )
+        val deduped = logic.deduplicateArtifacts(listOf(a1, a1DupPath, a1DupSize, a2Pdf))
+        assertEquals(2, deduped.size)
+        assertEquals("HTML Website \u00b7 14 KB", logic.subtitleFor(a1))
+        assertEquals("PDF Document \u00b7 248 KB", logic.subtitleFor(a2Pdf))
+
+        // 6. Inline AI Edit prompt targeting exact file path in-place
+        val editHtml = logic.buildAiEditPrompt(a1, "Switch hero gradient to midnight sapphire")
+        assertTrue(editHtml.contains("/root/workspace/landing.html"))
+        assertTrue(editHtml.contains("Switch hero gradient to midnight sapphire"))
+        assertTrue(editHtml.contains("zero localhost server"))
+        val editPdf = logic.buildAiEditPrompt(a2Pdf, "Add a summary table on page 2")
+        assertTrue(editPdf.contains("/root/workspace/report.pdf"))
+        assertTrue(editPdf.contains("ReportLab/WeasyPrint"))
+
+        // 7. Source contracts: sandboxed WebView, native PdfRenderer, 3-item menu, SQLite persistence, ViewModel AI edit
+        val uiSrc = resolveSource("com/codegram/android/ui/chat/CanvasArtifactUi.kt").readText()
+        assertTrue(uiSrc.contains("fun CanvasArtifactCardView("))
+        assertTrue(uiSrc.contains("fun CanvasViewerFullScreen("))
+        assertTrue(uiSrc.contains("allowFileAccess = false"))
+        assertTrue(uiSrc.contains("loadDataWithBaseURL("))
+        assertTrue(uiSrc.contains("PdfRenderer("))
+        assertTrue(uiSrc.contains("statusBarsPadding()"))
+        assertTrue(uiSrc.contains("navigationBarsPadding()"))
+        assertTrue(uiSrc.contains("Ask CodeGram to edit this file"))
+        assertTrue(uiSrc.contains("\"Download\""))
+        assertTrue(uiSrc.contains("\"Share\""))
+        assertTrue(uiSrc.contains("\"Copy code\""))
+
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("CREATE TABLE IF NOT EXISTS canvas_artifacts"))
+        assertTrue(dbSrc.contains("fun upsertCanvasArtifact("))
+
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertTrue(vmSrc.contains("fun openCanvasArtifact("))
+        assertTrue(vmSrc.contains("fun submitCanvasAiEdit("))
+
+        val interviewSrc = resolveSource("com/codegram/android/data/InterviewEngine.kt").readText()
+        assertTrue(interviewSrc.contains("ReportLab or WeasyPrint"))
+    }
+
     private fun resolveSource(relJavaPath: String): File {
         val fromApp = File("src/main/java/$relJavaPath")
         if (fromApp.exists()) return fromApp

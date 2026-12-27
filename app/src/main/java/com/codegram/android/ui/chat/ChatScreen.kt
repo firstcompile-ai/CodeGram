@@ -35,6 +35,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.ApkArtifactMeta
 import com.codegram.android.data.ApkArtifactStateMachine
+import com.codegram.android.data.CanvasArtifact
+import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.DeliverableFile
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
@@ -210,6 +212,7 @@ fun ChatScreen(
     onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
     onOpenReviewChanges: () -> Unit = {},
     onOpenDeliverable: (DeliverableFile) -> Unit = {},
+    onOpenCanvasArtifact: (CanvasArtifact) -> Unit = {},
     onDownloadDeliverable: (DeliverableFile) -> Unit = {},
     onOpenHtmlPreview: (String) -> Unit = {},
     resolveHostFile: (String) -> java.io.File? = { null },
@@ -567,6 +570,7 @@ fun ChatScreen(
                                             onOpenTurnActivity = onOpenTurnActivity,
                                             onOpenReviewChanges = onOpenReviewChanges,
                                             onOpenDeliverable = onOpenDeliverable,
+                                            onOpenCanvasArtifact = onOpenCanvasArtifact,
                                             onDownloadDeliverable = onDownloadDeliverable,
                                             onOpenHtmlPreview = onOpenHtmlPreview,
                                             resolveHostFile = resolveHostFile,
@@ -2219,6 +2223,7 @@ private fun AssistantTurnBlock(
     onOpenTurnActivity: (List<ToolStep>) -> Unit = {},
     onOpenReviewChanges: () -> Unit = {},
     onOpenDeliverable: (DeliverableFile) -> Unit = {},
+    onOpenCanvasArtifact: (CanvasArtifact) -> Unit = {},
     onDownloadDeliverable: (DeliverableFile) -> Unit = {},
     onOpenHtmlPreview: (String) -> Unit = {},
     resolveHostFile: (String) -> java.io.File? = { null },
@@ -2478,7 +2483,7 @@ private fun AssistantTurnBlock(
             )
         }
 
-        // Deduplicated multi-format real deliverable CardViews (PDF, MD, TXT, HTML, JSON, CSV, ZIP, APK)
+        // Deduplicated In-Chat Canvas Artifact CardViews (.html, .pdf, .md, .txt) + other deliverables
         if (!isStreaming && cleanDisplayContent.isNotBlank()) {
             val deliverables = remember(message.id, cleanDisplayContent) {
                 val paths = DeliverableManager.extractDeliverablePaths(cleanDisplayContent)
@@ -2494,9 +2499,35 @@ private fun AssistantTurnBlock(
                 }
                 DeliverableManager.deduplicateDeliverables(built)
             }
-            if (deliverables.isNotEmpty()) {
+            val canvasArtifacts = remember(deliverables) {
+                CanvasArtifactLogic.deduplicateArtifacts(
+                    deliverables.mapNotNull { item ->
+                        CanvasArtifactLogic.fromDeliverable(message.id, item, cleanDisplayContent)
+                    }
+                )
+            }
+            val canvasHostKeys = remember(canvasArtifacts) {
+                canvasArtifacts.map { it.hostPath.lowercase() }.toSet()
+            }
+            val otherDeliverables = remember(deliverables, canvasHostKeys) {
+                deliverables.filterNot { item ->
+                    CanvasArtifactLogic.isCanvasFile(item.fileName) &&
+                        item.hostPath.lowercase() in canvasHostKeys
+                }
+            }
+            if (canvasArtifacts.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    deliverables.forEach { item ->
+                    canvasArtifacts.forEach { artifact ->
+                        CanvasArtifactCardView(
+                            artifact = artifact,
+                            onOpen = { onOpenCanvasArtifact(artifact) }
+                        )
+                    }
+                }
+            }
+            if (otherDeliverables.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    otherDeliverables.forEach { item ->
                         DeliverableFileCardView(
                             deliverable = item,
                             onOpen = { onOpenDeliverable(item) },

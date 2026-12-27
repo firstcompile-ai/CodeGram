@@ -181,6 +181,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
+        ensureCanvasArtifactsTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -208,6 +209,82 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
+        ensureCanvasArtifactsTable(db)
+    }
+
+    private fun ensureCanvasArtifactsTable(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS canvas_artifacts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    message_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    guest_path TEXT NOT NULL,
+                    host_path TEXT NOT NULL,
+                    artifact_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    category TEXT NOT NULL DEFAULT 'docs',
+                    saved_display_path TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_canvas_msg_path ON canvas_artifacts(message_id, host_path)")
+        }
+    }
+
+    fun upsertCanvasArtifact(artifact: CanvasArtifact) {
+        val db = writableDatabase
+        ensureCanvasArtifactsTable(db)
+        val cv = ContentValues().apply {
+            put("id", artifact.id)
+            put("message_id", artifact.messageId)
+            put("title", artifact.title)
+            put("file_name", artifact.fileName)
+            put("guest_path", artifact.guestPath)
+            put("host_path", artifact.hostPath)
+            put("artifact_type", artifact.type.value)
+            put("size_bytes", artifact.sizeBytes)
+            put("category", artifact.category.subdir)
+            put("saved_display_path", artifact.savedDisplayPath)
+            put("updated_at", artifact.updatedAt)
+        }
+        db.insertWithOnConflict("canvas_artifacts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun listCanvasArtifacts(): List<CanvasArtifact> {
+        val db = readableDatabase
+        ensureCanvasArtifactsTable(db)
+        val out = mutableListOf<CanvasArtifact>()
+        runCatching {
+            db.rawQuery(
+                "SELECT id, message_id, title, file_name, guest_path, host_path, artifact_type, size_bytes, category, saved_display_path, updated_at FROM canvas_artifacts ORDER BY updated_at DESC LIMIT 200",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val catSub = c.getString(8) ?: "docs"
+                    val cat = if (catSub == DeliverableCategory.PROMPTS.subdir) {
+                        DeliverableCategory.PROMPTS
+                    } else DeliverableCategory.DOCS
+                    out += CanvasArtifact(
+                        id = c.getString(0),
+                        messageId = c.getString(1) ?: "",
+                        title = c.getString(2) ?: "",
+                        fileName = c.getString(3) ?: "",
+                        guestPath = c.getString(4) ?: "",
+                        hostPath = c.getString(5) ?: "",
+                        type = CanvasArtifactType.fromValue(c.getString(6)),
+                        sizeBytes = c.getLong(7),
+                        category = cat,
+                        savedDisplayPath = c.getString(9) ?: "",
+                        updatedAt = c.getLong(10)
+                    )
+                }
+            }
+        }
+        return out
     }
 
     private fun ensureApkArtifactsTable(db: SQLiteDatabase) {

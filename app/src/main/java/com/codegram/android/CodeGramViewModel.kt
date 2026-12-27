@@ -188,6 +188,11 @@ data class MainUiState(
     val reviewChangesSummary: UnifiedDiffSummary = UnifiedDiffSummary(emptyList(), 0, 0),
     val fullFileViewerPath: String? = null,
     val fullFileViewerContent: String? = null,
+    val activeCanvasArtifact: com.codegram.android.data.CanvasArtifact? = null,
+    val canvasSourceText: String = "",
+    val canvasIsLoading: Boolean = false,
+    val canvasAiEditPending: Boolean = false,
+    val canvasReloadTick: Int = 0,
     val showConversationFilesSheet: Boolean = false,
     val showSubagentsSheet: Boolean = false,
     val subagents: List<SubagentTaskInfo> = emptyList(),
@@ -1966,6 +1971,147 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
         }
     }
+
+    // --- In-App Canvas Viewer (`Code | Preview`) & Inline AI Edit ---
+
+    fun openCanvasArtifact(artifact: com.codegram.android.data.CanvasArtifact) {
+        _uiState.update {
+            it.copy(
+                activeCanvasArtifact = artifact,
+                canvasSourceText = "",
+                canvasIsLoading = true,
+                canvasAiEditPending = false
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { db.upsertCanvasArtifact(artifact) }
+            val hostFile = java.io.File(artifact.hostPath).takeIf { it.isFile && it.length() > 0L }
+                ?: launcher.resolveHostFile(artifact.guestPath)
+            val refreshed = if (hostFile != null && hostFile.isFile) {
+                com.codegram.android.data.CanvasArtifactLogic.buildArtifact(
+                    messageId = artifact.messageId,
+                    guestPath = artifact.guestPath,
+                    hostFile = hostFile
+                ) ?: artifact
+            } else artifact
+            val content = if (refreshed.type == com.codegram.android.data.CanvasArtifactType.PDF) {
+                ""
+            } else {
+                hostFile?.takeIf { it.isFile }?.let { f ->
+                    runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("")
+                }.orEmpty()
+            }
+            _uiState.update {
+                if (it.activeCanvasArtifact?.id == artifact.id) {
+                    it.copy(
+                        activeCanvasArtifact = refreshed,
+                        canvasSourceText = content,
+                        canvasIsLoading = false,
+                        canvasReloadTick = it.canvasReloadTick + 1
+                    )
+                } else it
+            }
+        }
+    }
+
+    fun closeCanvasArtifact() {
+        _uiState.update {
+            it.copy(
+                activeCanvasArtifact = null,
+                canvasSourceText = "",
+                canvasIsLoading = false,
+                canvasAiEditPending = false
+            )
+        }
+    }
+
+    fun reloadActiveCanvas() {
+        val current = _uiState.value.activeCanvasArtifact ?: return
+        openCanvasArtifact(current)
+    }
+
+    fun downloadCanvasArtifact(artifact: com.codegram.android.data.CanvasArtifact) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = java.io.File(artifact.hostPath).takeIf { it.isFile && it.length() > 0L }
+                ?: launcher.resolveHostFile(artifact.guestPath)
+            if (file == null || !file.isFile || file.length() <= 0L) {
+                _uiState.update { it.copy(statusToast = "File not found") }
+                return@launch
+            }
+            val res = com.codegram.android.data.DeliverableManager.saveFileToDownloads(
+                context = app,
+                sourceFile = file,
+                category = artifact.category,
+                targetFileName = artifact.fileName
+            )
+            _uiState.update {
+                it.copy(
+                    statusToast = res.fold(
+                        onSuccess = { saved -> "Saved to $saved" },
+                        onFailure = { err -> err.message ?: "Download failed" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun submitCanvasAiEdit(artifact: com.codegram.android.data.CanvasArtifact, instruction: String) {
+        val clean = instruction.trim()
+        if (clean.isEmpty()) return
+        val prompt = com.codegram.android.data.CanvasArtifactLogic.buildAiEditPrompt(artifact, clean)
+        _uiState.update { it.copy(canvasAiEditPending = true) }
+        app.sendCodingPrompt(prompt, emptyList())
+        viewModelScope.launch {
+            // Wait for agy to start running (up to 4s), then wait for turn completion
+            var started = false
+            for (i in 0 until 20) {
+                if (app.isGenerating.value) {
+                    started = true
+                    break
+                }
+                delay(200L)
+            }
+            if (started) {
+                while (app.isGenerating.value) {
+                    delay(350L)
+                }
+            }
+            // Reload the updated file from disk into both Preview & Code tabs live
+            val active = _uiState.value.activeCanvasArtifact
+            if (active != null && active.guestPath == artifact.guestPath) {
+                val updated = withContext(Dispatchers.IO) {
+                    val f = java.io.File(active.hostPath).takeIf { it.isFile && it.length() > 0L }
+                        ?: launcher.resolveHostFile(active.guestPath)
+                    val art = if (f != null && f.isFile) {
+                        com.codegram.android.data.CanvasArtifactLogic.buildArtifact(
+                            messageId = active.messageId,
+                            guestPath = active.guestPath,
+                            hostFile = f
+                        ) ?: active
+                    } else active
+                    runCatching { db.upsertCanvasArtifact(art) }
+                    val txt = if (art.type == com.codegram.android.data.CanvasArtifactType.PDF) {
+                        ""
+                    } else {
+                        f?.takeIf { it.isFile }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrDefault("") }.orEmpty()
+                    }
+                    art to txt
+                }
+                _uiState.update {
+                    it.copy(
+                        activeCanvasArtifact = updated.first,
+                        canvasSourceText = updated.second,
+                        canvasAiEditPending = false,
+                        canvasReloadTick = it.canvasReloadTick + 1,
+                        statusToast = "Canvas updated"
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(canvasAiEditPending = false) }
+            }
+        }
+    }
+
     fun closeTurnActivity() {
         _uiState.update { it.copy(turnActivitySteps = null) }
     }
