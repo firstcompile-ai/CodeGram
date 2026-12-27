@@ -1,6 +1,8 @@
 package com.codegram.android
 
 import com.codegram.android.update.AppUpdateChecker
+import com.codegram.android.update.HttpResponseData
+import com.codegram.android.update.ReleaseCheckResult
 import com.codegram.android.update.VersionComparator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +10,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 class VersionComparatorAndReleaseParserTest {
 
@@ -16,8 +20,15 @@ class VersionComparatorAndReleaseParserTest {
         assertTrue(VersionComparator.isNewer("v1.0.3", "1.0.2"))
         assertTrue(VersionComparator.isNewer("v1.2.0", "1.1.9"))
         assertTrue(VersionComparator.isNewer("2.0.0", "1.99.99"))
+        assertTrue(VersionComparator.isNewer("v2.0.1", "2.0.0", remoteVersionCode = null, currentVersionCode = 4))
         assertFalse(VersionComparator.isNewer("v1.0.2", "1.0.2"))
         assertFalse(VersionComparator.isNewer("v1.0.1", "1.0.2"))
+
+        // Pre-release SemVer ordering
+        assertTrue(VersionComparator.isNewer("v2.0.1", "2.0.1-beta.1"))
+        assertTrue(VersionComparator.isNewer("v2.0.1-beta.2", "2.0.1-beta.1"))
+        assertTrue(VersionComparator.isNewer("v2.0.1-beta.1", "2.0.0"))
+        assertFalse(VersionComparator.isNewer("v2.0.1-beta.1", "2.0.1"))
 
         // Build code tie-breaker when semantic version matches
         assertTrue(VersionComparator.isNewer("v1.0.2+build4", "1.0.2", remoteVersionCode = 4, currentVersionCode = 3))
@@ -116,5 +127,103 @@ class VersionComparatorAndReleaseParserTest {
 
         // Already up to date returns null
         assertNull(AppUpdateChecker.selectBestUpdate(stable, "1.0.5", 3))
+    }
+
+    @Test
+    fun fallsBackToUnauthenticatedOnExpiredToken401AndFindsV201() {
+        val v201Json = """
+            [
+              {
+                "tag_name": "v2.0.1",
+                "name": "CodeGram v2.0.1",
+                "prerelease": false,
+                "draft": false,
+                "body": "SHA-256: e30dca34bf387abed8f1f3bd7adc1540ad13ba70c288dd2271c90d86004608dd",
+                "assets": [
+                  {
+                    "name": "CodeGram-v2.0.1.apk",
+                    "browser_download_url": "https://github.com/firstcompile-ai/CodeGram/releases/download/v2.0.1/CodeGram-v2.0.1.apk",
+                    "size": 14746774
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val seenTokens = mutableListOf<String>()
+        val result = AppUpdateChecker.fetchLatestUpdateWithExecutor(
+            currentVersionName = "2.0.0",
+            currentVersionCode = 4,
+            includePrerelease = false,
+            githubToken = "Bearer expired_token_123\n"
+        ) { url, token ->
+            seenTokens += token
+            assertEquals(AppUpdateChecker.RELEASES_API_URL, url)
+            if (token.isNotBlank()) HttpResponseData(401, """{"message":"Bad credentials"}""")
+            else HttpResponseData(200, v201Json)
+        }
+
+        assertEquals(listOf("expired_token_123", ""), seenTokens)
+        assertTrue(result is ReleaseCheckResult.UpdateFound)
+        val rel = (result as ReleaseCheckResult.UpdateFound).release
+        assertEquals("v2.0.1", rel.tagName)
+        assertEquals("CodeGram-v2.0.1.apk", rel.apkFileName)
+    }
+
+    @Test
+    fun fallsBackToLatestReleaseEndpointAndReportsRealErrors() {
+        val singleLatestJson = """
+            {
+              "tag_name": "v2.0.1",
+              "name": "CodeGram v2.0.1",
+              "prerelease": false,
+              "draft": false,
+              "body": "Stable release",
+              "assets": [
+                {
+                  "name": "CodeGram-v2.0.1.apk",
+                  "browser_download_url": "https://example.com/CodeGram-v2.0.1.apk",
+                  "size": 14746774
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val seenUrls = mutableListOf<String>()
+        val fallbackRes = AppUpdateChecker.fetchLatestUpdateWithExecutor(
+            currentVersionName = "2.0.0",
+            currentVersionCode = 4,
+            includePrerelease = false
+        ) { url, _ ->
+            seenUrls += url
+            if (url == AppUpdateChecker.RELEASES_API_URL) HttpResponseData(200, "[]")
+            else HttpResponseData(200, singleLatestJson)
+        }
+        assertEquals(
+            listOf(AppUpdateChecker.RELEASES_API_URL, AppUpdateChecker.LATEST_RELEASE_API_URL),
+            seenUrls
+        )
+        assertTrue(fallbackRes is ReleaseCheckResult.UpdateFound)
+
+        val rateLimitRes = AppUpdateChecker.fetchLatestUpdateWithExecutor("2.0.0", 4, false) { _, _ ->
+            HttpResponseData(403, "")
+        }
+        assertEquals(ReleaseCheckResult.Failed("GitHub rate limit (HTTP 403)"), rateLimitRes)
+
+        val http500Res = AppUpdateChecker.fetchLatestUpdateWithExecutor("2.0.0", 4, false) { _, _ ->
+            HttpResponseData(500, "")
+        }
+        assertEquals(ReleaseCheckResult.Failed("GitHub check failed (HTTP 500)"), http500Res)
+
+        assertEquals(
+            "No internet connection (DNS failed)",
+            AppUpdateChecker.formatNetworkFailure(UnknownHostException("api.github.com"))
+        )
+        assertEquals(
+            "GitHub request timed out",
+            AppUpdateChecker.formatNetworkFailure(SocketTimeoutException("timeout"))
+        )
+        assertEquals("CodeGram-Android/2.0.0", AppUpdateChecker.buildUserAgent("2.0.0"))
+        assertEquals("CodeGram-Android", AppUpdateChecker.buildUserAgent(""))
     }
 }

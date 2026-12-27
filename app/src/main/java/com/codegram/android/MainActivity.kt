@@ -1785,7 +1785,10 @@ class MainActivity : FragmentActivity() {
                 is AppUpdateUiState.Downloading -> "Downloading ${u.percent}% — tap to view"
                 is AppUpdateUiState.ReadyToInstall -> "Ready to install — tap to open"
                 is AppUpdateUiState.PermissionNeeded -> "Install permission needed"
-                is AppUpdateUiState.Error -> "Could not check — tap to retry"
+                is AppUpdateUiState.Error -> {
+                    val reason = u.message.trim().removeSuffix(".")
+                    if (reason.isNotBlank()) "$reason — tap to retry" else "Could not check — tap to retry"
+                }
                 else -> "GitHub Releases auto-updater"
             },
             onCheckForUpdates = onCheckForUpdates,

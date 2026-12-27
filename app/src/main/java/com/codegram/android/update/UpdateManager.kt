@@ -145,7 +145,8 @@ class UpdateManager(context: Context) {
                 val req = Request.Builder()
                     .url(LATEST_RELEASE_API_URL)
                     .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "CodeGram-Android/${BuildConfig.VERSION_NAME}")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .header("User-Agent", AppUpdateChecker.buildUserAgent(BuildConfig.VERSION_NAME))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -163,10 +164,10 @@ class UpdateManager(context: Context) {
                 } else if (manual) {
                     _state.value = UpdateState.UpToDate
                 }
-            }.onFailure {
+            }.onFailure { err ->
                 // Silent fail on automatic background check so offline usage is never blocked.
                 if (manual) {
-                    _state.value = UpdateState.Error(null, "Could not check for updates right now.")
+                    _state.value = UpdateState.Error(null, AppUpdateChecker.formatNetworkFailure(err))
                 }
             }
         }

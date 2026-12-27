@@ -107,7 +107,6 @@ class AppUpdateManager(
         }
 
         scope.launch {
-            settings.lastAppUpdateCheckMs = System.currentTimeMillis()
             val result = AppUpdateChecker.fetchLatestUpdate(
                 currentVersionName = BuildConfig.VERSION_NAME,
                 currentVersionCode = BuildConfig.VERSION_CODE,
@@ -116,6 +115,7 @@ class AppUpdateManager(
             )
             when (result) {
                 is ReleaseCheckResult.UpdateFound -> {
+                    settings.lastAppUpdateCheckMs = System.currentTimeMillis()
                     val release = result.release
                     pendingRelease = release
                     _state.value = AppUpdateUiState.UpdateAvailable(release)
@@ -125,6 +125,7 @@ class AppUpdateManager(
                     startDownload(release)
                 }
                 is ReleaseCheckResult.UpToDate -> {
+                    settings.lastAppUpdateCheckMs = System.currentTimeMillis()
                     if (manual) {
                         _state.value = AppUpdateUiState.UpToDate
                     }
