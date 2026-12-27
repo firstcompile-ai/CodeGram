@@ -3907,7 +3907,10 @@ class CodeGramUnitTest {
         assertTrue(svcSrc.contains("hasActiveWorkspaceWork()"))
 
         val uiSrc = resolveSource("com/codegram/android/ui/chat/InterviewAndDeliverableUi.kt").readText()
-        assertTrue(uiSrc.contains("Skip & Build Now"))
+        assertTrue(uiSrc.contains("Skip all"))
+        assertTrue(uiSrc.contains("Next Question"))
+        assertTrue(uiSrc.contains("Confirm & Build"))
+        assertTrue(uiSrc.contains("ic_chevron_left"))
         assertTrue(uiSrc.contains("Open Live Preview"))
         assertTrue(uiSrc.contains("fun DeliverableFileCardView("))
     }
@@ -5203,7 +5206,7 @@ class CodeGramUnitTest {
         assertFalse(appSrc.contains("shouldInjectInterviewGuidance(request.promptText) && request.repoSlug.isNotBlank()"))
         assertTrue(appSrc.contains("confirmPendingInterviewAndGenerate"))
         val uiSrc = resolveSource("com/codegram/android/ui/chat/InterviewAndDeliverableUi.kt").readText()
-        assertTrue(uiSrc.contains("Skip & Generate Now"))
+        assertTrue(uiSrc.contains("Skip all"))
     }
 
     @Test
