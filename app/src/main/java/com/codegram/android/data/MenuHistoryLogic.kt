@@ -31,7 +31,8 @@ object MenuHistoryLogic {
         return conversations.filter { conv ->
             val matchesFilter = when (filter) {
                 ConversationFilter.ALL -> true
-                ConversationFilter.ACTIVE -> !conv.archived
+                ConversationFilter.CHATS -> !conv.archived && conv.sessionMode == SessionMode.CHAT
+                ConversationFilter.TASKS -> !conv.archived && conv.sessionMode == SessionMode.TASK
                 ConversationFilter.ARCHIVED -> conv.archived
             }
             if (!matchesFilter) return@filter false

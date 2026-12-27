@@ -608,6 +608,23 @@ private fun MenuConversationRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
+        if (conversation.sessionMode == com.codegram.android.data.SessionMode.TASK) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = c.accent.copy(alpha = if (c.isDark) 0.16f else 0.11f),
+                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.35f))
+            ) {
+                Text(
+                    text = "Task",
+                    color = c.accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    maxLines = 1
+                )
+            }
+        }
         if (isRunning) {
             Spacer(modifier = Modifier.width(8.dp))
             Box(

@@ -130,6 +130,7 @@ data class MainUiState(
     val actionMenuMessage: ChatMessage? = null,
     val prefillPrompt: String? = null,
     val conversationFilter: ConversationFilter = ConversationFilter.ALL,
+    val sessionMode: com.codegram.android.data.SessionMode = com.codegram.android.data.SessionMode.CHAT,
     val actionMenuConversation: Conversation? = null,
     val draftText: String = "",
     val profileDisplayName: String? = null,
@@ -353,6 +354,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     runCatching { db.listConversations(_uiState.value.searchQuery) }.getOrDefault(_uiState.value.conversations)
                 }
                 _uiState.update { it.copy(activeConversationId = convId, conversations = convs) }
+            }
+        }
+        viewModelScope.launch {
+            app.activeSessionMode.collect { mode ->
+                _uiState.update { it.copy(sessionMode = mode) }
             }
         }
         viewModelScope.launch {
@@ -1742,6 +1748,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setSessionMode(mode: com.codegram.android.data.SessionMode) {
+        app.setActiveSessionMode(mode)
+        _uiState.update { it.copy(sessionMode = mode) }
+    }
+
     fun startNewChat() {
         app.startNewChat()
         val draft = settings.getDraft("new")
@@ -1751,6 +1762,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 messages = emptyList(),
                 attachments = emptyList(),
                 draftText = draft,
+                sessionMode = com.codegram.android.data.SessionMode.CHAT,
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }
@@ -1777,6 +1789,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 draftText = draft,
                 selectedModelId = modelId,
                 availableModels = models,
+                sessionMode = conv.sessionMode,
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }

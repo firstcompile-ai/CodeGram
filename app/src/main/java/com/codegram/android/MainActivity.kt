@@ -696,6 +696,8 @@ class MainActivity : FragmentActivity() {
                             ChatScreen(
                                 activeAgentId = state.activeAgentId,
                                 activeConversationTitle = activeConv?.title,
+                                sessionMode = state.sessionMode,
+                                onSelectSessionMode = { viewModel.setSessionMode(it) },
                                 messages = state.messages,
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
@@ -811,7 +813,7 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 contextualWorkspaceSlot = {
-                                    if (!state.showSectionTabs) {
+                                    if (!state.showSectionTabs && com.codegram.android.data.SessionModeLogic.shouldShowTaskChrome(state.sessionMode)) {
                                         ContextualWorkspaceStrip(
                                             runningTerminalJobs = state.runningTerminalJobs,
                                             isPreviewReady = state.isPreviewReady,
@@ -829,12 +831,14 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 builtApkSlot = {
-                                    state.detectedBuiltApks.firstOrNull()?.let { apk ->
-                                        BuiltApkInstallCard(
-                                            apk = apk,
-                                            onInstall = { viewModel.installBuiltApk(it) },
-                                            onDismiss = { viewModel.dismissBuiltApkCard() }
-                                        )
+                                    if (com.codegram.android.data.SessionModeLogic.shouldShowTaskChrome(state.sessionMode)) {
+                                        state.detectedBuiltApks.firstOrNull()?.let { apk ->
+                                            BuiltApkInstallCard(
+                                                apk = apk,
+                                                onInstall = { viewModel.installBuiltApk(it) },
+                                                onDismiss = { viewModel.dismissBuiltApkCard() }
+                                            )
+                                        }
                                     }
                                 },
                                 pendingApprovalSlot = {

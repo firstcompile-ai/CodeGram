@@ -24,6 +24,8 @@ import com.codegram.android.data.InstalledAgent
 import com.codegram.android.data.InterviewParser
 import com.codegram.android.data.InterviewWizardState
 import com.codegram.android.data.ModelOption
+import com.codegram.android.data.SessionMode
+import com.codegram.android.data.SessionModeLogic
 import com.codegram.android.data.SettingsStore
 import com.codegram.android.data.SetupProgress
 import com.codegram.android.data.StepStatus
@@ -359,6 +361,17 @@ class CodeGramApp : Application() {
     // App-scoped active coding turn state (zero-drop across rotation / app switch)
     private val _activeConversationId = MutableStateFlow<String?>(null)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
+
+    private val _activeSessionMode = MutableStateFlow(SessionMode.CHAT)
+    val activeSessionMode: StateFlow<SessionMode> = _activeSessionMode.asStateFlow()
+
+    fun setActiveSessionMode(mode: SessionMode) {
+        _activeSessionMode.value = mode
+        val cid = _activeConversationId.value
+        if (cid != null) {
+            appScope.launch { runCatching { database.updateConversationMode(cid, mode) } }
+        }
+    }
 
     private val _activeMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val activeMessages: StateFlow<List<ChatMessage>> = _activeMessages.asStateFlow()
@@ -829,6 +842,7 @@ class CodeGramApp : Application() {
         activeViewObserverJob?.cancel()
         activeViewObserverJob = null
         _activeConversationId.value = null
+        _activeSessionMode.value = SessionMode.CHAT
         _activeMessages.value = emptyList()
         _isGenerating.value = false
         _isStopping.value = false
@@ -840,6 +854,7 @@ class CodeGramApp : Application() {
     fun openConversation(conv: Conversation) {
         val targetId = conv.id
         _activeConversationId.value = targetId
+        _activeSessionMode.value = conv.sessionMode
         attachUiObserverToChat(targetId)
     }
 
@@ -1137,7 +1152,10 @@ class CodeGramApp : Application() {
 
         val now = System.currentTimeMillis()
         val workspace = _activeWorkspacePath.value.ifBlank { settings.activeWorkspacePath }
-        val repoSlug = settings.githubRepoSlug.trim()
+        val effectiveMode = SessionModeLogic.resolveModeForPrompt(_activeSessionMode.value, trimmed)
+        val promotedToTask = effectiveMode == SessionMode.TASK && _activeSessionMode.value == SessionMode.CHAT
+        _activeSessionMode.value = effectiveMode
+        val repoSlug = if (effectiveMode == SessionMode.TASK) settings.githubRepoSlug.trim() else ""
         val activeBranch = settings.activeBranch.ifBlank { "main" }
         // Reuse the exact activeConversationId across Turn 1, Turn 2, ... Turn N.
         val convId = currentId ?: UUID.randomUUID().toString()
@@ -1174,12 +1192,16 @@ class CodeGramApp : Application() {
                         workspacePath = workspace,
                         pinned = false,
                         createdAt = now,
-                        updatedAt = now
+                        updatedAt = now,
+                        sessionMode = effectiveMode
                     )
                 )
             } else {
                 // Non-destructive metadata touch: preserves title, createdAt, and all child messages.
                 database.touchConversation(id = convId, agentId = agentId, updatedAt = now)
+                if (promotedToTask || existing.sessionMode != effectiveMode) {
+                    database.updateConversationMode(convId, effectiveMode)
+                }
             }
             val resumeCliSessionId = if (existing?.agentId == agentId) existing.cliSessionId else ""
             val isolatedWorkspace = if (repoSlug.isNotBlank()) {

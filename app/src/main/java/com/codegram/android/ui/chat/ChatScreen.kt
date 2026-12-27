@@ -40,6 +40,8 @@ import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InterviewParser
+import com.codegram.android.data.SessionMode
+import com.codegram.android.data.SessionModeLogic
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -165,6 +167,8 @@ import java.util.Calendar
 fun ChatScreen(
     activeAgentId: AgentId,
     activeConversationTitle: String?,
+    sessionMode: SessionMode = SessionMode.CHAT,
+    onSelectSessionMode: (SessionMode) -> Unit = {},
     messages: List<ChatMessage>,
     attachments: List<ChatAttachment>,
     isGenerating: Boolean,
@@ -443,30 +447,60 @@ fun ChatScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .padding(horizontal = 28.dp),
+                            .padding(horizontal = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
                         Image(
                             painter = painterResource(id = R.drawable.ic_codegram_mark),
                             contentDescription = "CodeGram emblem",
-                            modifier = Modifier.size(92.dp)
+                            modifier = Modifier.size(80.dp)
                         )
-                        Spacer(modifier = Modifier.height(22.dp))
-                        Text(
-                            text = greeting,
-                            color = c.textPrimary,
-                            fontSize = 27.sp,
-                            fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "What should we work on?",
-                            color = c.textMuted,
-                            fontSize = 15.sp,
-                            textAlign = TextAlign.Center
-                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+                        AnimatedContent(
+                            targetState = sessionMode,
+                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
+                            label = "homeModeCrossfade"
+                        ) { mode ->
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = if (mode == SessionMode.CHAT) "Where should we start?" else "What can we build today?",
+                                    color = c.textPrimary,
+                                    fontSize = 25.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(22.dp))
+                                val suggestions = if (mode == SessionMode.CHAT) {
+                                    listOf(
+                                        R.drawable.ic_sparkle to "Generate a concept image",
+                                        R.drawable.ic_file_code to "Create a master prompt (.md)",
+                                        R.drawable.ic_code to "Explain or debug code"
+                                    )
+                                } else {
+                                    listOf(
+                                        R.drawable.ic_download to "Build an Android APK",
+                                        R.drawable.ic_browser_code to "Create a modern website",
+                                        R.drawable.ic_github to "Fix a failing GitHub CI build"
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    suggestions.forEach { (iconRes, label) ->
+                                        ModeQuickSuggestionRow(
+                                            iconRes = iconRes,
+                                            label = label,
+                                            onClick = { onDraftChange(label) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else {
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -707,64 +741,98 @@ fun ChatScreen(
                     }
                 }
 
-                // Contextual indicators (Terminal running count, Preview ready, Files changed, Git repo)
-                contextualWorkspaceSlot()
+                // Task-only chrome: strictly hidden in Chat mode, smoothly revealed in Task mode
+                AnimatedVisibility(
+                    visible = SessionModeLogic.shouldShowTaskChrome(sessionMode),
+                    enter = fadeIn(tween(180)) + expandVertically(),
+                    exit = fadeOut(tween(140)) + shrinkVertically()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Contextual indicators (Terminal running count, Build Status, Files changed, Git repo)
+                        contextualWorkspaceSlot()
 
-                // Detected on-device built APK 1-tap installer card
-                builtApkSlot()
+                        // Detected on-device built APK 1-tap installer card
+                        builtApkSlot()
+                    }
+                }
 
                 // Inline ACP permission card (survives screen changes, uses exact server options)
                 pendingApprovalSlot()
 
-                // Floating Project Pill + compact Ask/Turbo chip directly above composer (NOT inside composer)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                // Centered Chat | Task segmented sliding pill above composer on empty Home screen
+                AnimatedVisibility(
+                    visible = !isActiveConversation,
+                    enter = fadeIn(tween(180)) + expandVertically(),
+                    exit = fadeOut(tween(140)) + shrinkVertically()
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = if (c.isDark) Color(0xFF141720) else c.chip,
-                        border = BorderStroke(1.dp, if (c.isDark) Color(0xFF262B38) else c.border),
+                    Box(
                         modifier = Modifier
-                            .weight(1f, fill = false)
-                            .pressScaleAnimation(pressedScale = 0.96f)
-                            .clickable {
-                                if (hasProject) showProjectPillPopup = true else onOpenFolderPicker()
-                            }
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, bottom = 6.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        ChatTaskSlidingPill(
+                            activeMode = sessionMode,
+                            onSelectMode = onSelectSessionMode
+                        )
+                    }
+                }
+
+                // Floating Project Pill directly above composer (Task mode ONLY)
+                AnimatedVisibility(
+                    visible = SessionModeLogic.shouldShowTaskChrome(sessionMode),
+                    enter = fadeIn(tween(180)) + expandVertically(),
+                    exit = fadeOut(tween(140)) + shrinkVertically()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = if (c.isDark) Color(0xFF141720) else c.chip,
+                            border = BorderStroke(1.dp, if (c.isDark) Color(0xFF262B38) else c.border),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .pressScaleAnimation(pressedScale = 0.96f)
+                                .clickable {
+                                    if (hasProject) showProjectPillPopup = true else onOpenFolderPicker()
+                                }
                         ) {
-                            CodeGramSvgIcon(
-                                resId = when {
-                                    hasProject && githubRepoSlug.isNotBlank() -> R.drawable.ic_github
-                                    hasProject -> R.drawable.ic_folder
-                                    else -> R.drawable.ic_add_box
-                                },
-                                contentDescription = null,
-                                size = 15.dp,
-                                tint = if (hasProject) c.accent else c.textMuted
-                            )
-                            Spacer(modifier = Modifier.width(7.dp))
-                            Text(
-                                text = projectLabel,
-                                color = if (hasProject) c.textPrimary else c.textMuted,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            CodeGramSvgIcon(
-                                resId = R.drawable.ic_chevron_down,
-                                contentDescription = null,
-                                size = 14.dp,
-                                tint = c.textMuted
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CodeGramSvgIcon(
+                                    resId = when {
+                                        hasProject && githubRepoSlug.isNotBlank() -> R.drawable.ic_github
+                                        hasProject -> R.drawable.ic_folder
+                                        else -> R.drawable.ic_add_box
+                                    },
+                                    contentDescription = null,
+                                    size = 15.dp,
+                                    tint = if (hasProject) c.accent else c.textMuted
+                                )
+                                Spacer(modifier = Modifier.width(7.dp))
+                                Text(
+                                    text = projectLabel,
+                                    color = if (hasProject) c.textPrimary else c.textMuted,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                CodeGramSvgIcon(
+                                    resId = R.drawable.ic_chevron_down,
+                                    contentDescription = null,
+                                    size = 14.dp,
+                                    tint = c.textMuted
+                                )
+                            }
                         }
                     }
                 }
@@ -794,7 +862,11 @@ fun ChatScreen(
                         ) {
                             if (draftText.isEmpty()) {
                                 Text(
-                                    text = if (isActiveConversation) "Steer or ask" else "Describe a task or ask a question",
+                                    text = when {
+                                        isActiveConversation -> "Steer or ask"
+                                        sessionMode == SessionMode.CHAT -> "Ask CodeGram"
+                                        else -> "Describe a task..."
+                                    },
                                     color = c.textMuted,
                                     fontSize = 15.sp
                                 )

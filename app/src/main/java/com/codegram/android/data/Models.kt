@@ -567,6 +567,41 @@ data class InstalledAgent(
     val installedAt: Long
 )
 
+enum class SessionMode(val value: String, val label: String) {
+    CHAT("chat", "Chat"),
+    TASK("task", "Task");
+
+    companion object {
+        fun fromValue(v: String?): SessionMode =
+            if (v.equals("task", ignoreCase = true)) TASK else CHAT
+    }
+}
+
+object SessionModeLogic {
+    private val TASK_PROMOTION_RE = Regex(
+        "(?i)(" +
+            "\\b(?:build|create|make|develop|ship|generate)\\b.{0,30}\\b(?:android\\s*app|apk|full\\s*website|website|web\\s*app|portfolio|landing\\s*page|mobile\\s*app)\\b" +
+            "|\\b(?:android\\s*app|apk|website|web\\s*app|app)\\b.{0,22}\\b(?:banao|bana\\s*do|bana\\s*de|banaye|build\\s*karo)\\b" +
+            "|\\b(?:banao|bana\\s*do|bana\\s*de)\\b.{0,22}\\b(?:android\\s*app|apk|website|web\\s*app|app)\\b" +
+            "|\\bfix\\b.{0,25}\\b(?:github\\s*ci|actions|gradle\\s*build|failing\\s*build)\\b" +
+            ")"
+    )
+
+    /** Strict UI separation: repo pill, Terminal, Build Status, and files-changed chips ONLY in Task mode. */
+    fun shouldShowTaskChrome(mode: SessionMode): Boolean = mode == SessionMode.TASK
+
+    fun shouldAutoPromoteToTask(currentMode: SessionMode, prompt: String): Boolean {
+        if (currentMode == SessionMode.TASK) return false
+        val txt = prompt.trim()
+        if (txt.length < 6) return false
+        return TASK_PROMOTION_RE.containsMatchIn(txt)
+    }
+
+    fun resolveModeForPrompt(currentMode: SessionMode, prompt: String): SessionMode {
+        return if (shouldAutoPromoteToTask(currentMode, prompt)) SessionMode.TASK else currentMode
+    }
+}
+
 data class Conversation(
     val id: String,
     val title: String,
@@ -576,12 +611,14 @@ data class Conversation(
     val archived: Boolean = false,
     val createdAt: Long,
     val updatedAt: Long,
-    val cliSessionId: String = ""
+    val cliSessionId: String = "",
+    val sessionMode: SessionMode = SessionMode.CHAT
 )
 
 enum class ConversationFilter(val label: String) {
     ALL("All"),
-    ACTIVE("Active"),
+    CHATS("Chats"),
+    TASKS("Tasks"),
     ARCHIVED("Archived")
 }
 

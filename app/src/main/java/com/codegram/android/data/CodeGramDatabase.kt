@@ -86,6 +86,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
                 cli_session_id TEXT NOT NULL DEFAULT '',
+                session_mode TEXT NOT NULL DEFAULT 'chat',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -174,6 +175,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
         }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'chat'")
+            db.execSQL("UPDATE $TABLE_CONVERSATIONS SET session_mode = 'task' WHERE workspace_path LIKE '%/workspaces/%' OR workspace_path != '/root/workspace'")
+        }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
     }
@@ -196,6 +201,10 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         }
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'chat'")
+            db.execSQL("UPDATE $TABLE_CONVERSATIONS SET session_mode = 'task' WHERE workspace_path LIKE '%/workspaces/%' OR workspace_path != '/root/workspace'")
         }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
@@ -313,7 +322,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 
     fun getConversation(id: String): Conversation? {
         readableDatabase.rawQuery(
-            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id " +
+            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode " +
                 "FROM $TABLE_CONVERSATIONS WHERE id = ? LIMIT 1",
             arrayOf(id)
         ).use { c ->
@@ -327,7 +336,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 archived = c.getInt(5) == 1,
                 createdAt = c.getLong(6),
                 updatedAt = c.getLong(7),
-                cliSessionId = c.getString(8) ?: ""
+                cliSessionId = c.getString(8) ?: "",
+                sessionMode = SessionMode.fromValue(c.getString(9))
             )
         }
     }
@@ -346,6 +356,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("pinned", if (conv.pinned) 1 else 0)
             put("archived", if (conv.archived) 1 else 0)
             if (conv.cliSessionId.isNotBlank()) put("cli_session_id", conv.cliSessionId)
+            put("session_mode", conv.sessionMode.value)
             put("created_at", conv.createdAt)
             put("updated_at", conv.updatedAt)
         }
@@ -354,6 +365,16 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         if (updated == 0) {
             db.insertWithOnConflict(TABLE_CONVERSATIONS, null, values, SQLiteDatabase.CONFLICT_IGNORE)
         }
+    }
+
+    fun updateConversationMode(id: String, mode: SessionMode) {
+        if (id.isBlank()) return
+        writableDatabase.update(
+            TABLE_CONVERSATIONS,
+            ContentValues().apply { put("session_mode", mode.value) },
+            "id = ?",
+            arrayOf(id)
+        )
     }
 
     fun touchConversation(id: String, agentId: AgentId, updatedAt: Long) {
@@ -406,14 +427,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val trimmed = searchQuery.trim()
         val cursor = if (trimmed.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode " +
                     "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 null
             )
         } else {
             val like = "%$trimmed%"
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode " +
                     "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
                     "ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 arrayOf(like, like)
@@ -430,7 +451,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     archived = c.getInt(5) == 1,
                     createdAt = c.getLong(6),
                     updatedAt = c.getLong(7),
-                    cliSessionId = c.getString(8) ?: ""
+                    cliSessionId = c.getString(8) ?: "",
+                    sessionMode = SessionMode.fromValue(c.getString(9))
                 )
             }
         }

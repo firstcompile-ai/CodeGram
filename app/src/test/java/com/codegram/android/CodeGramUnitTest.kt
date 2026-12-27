@@ -423,7 +423,7 @@ class CodeGramUnitTest {
         assertTrue(ContextEstimator.estimatePercent(listOf(msg), maxContextTokens = 10_000) == 10)
 
         // Filter pills & Effort levels
-        assertEquals(listOf("All", "Active", "Archived"), ConversationFilter.entries.map { it.label })
+        assertEquals(listOf("All", "Chats", "Tasks", "Archived"), ConversationFilter.entries.map { it.label })
         assertEquals(listOf("Low", "Medium", "High", "XHigh"), EffortLevel.entries.map { it.label })
         val defaultModel = ModelOption("default", "CLI Default", "Uses CLI default")
         assertEquals("default", defaultModel.id)
@@ -3009,16 +3009,18 @@ class CodeGramUnitTest {
     @Test
     fun menuHistoryLogic_filtersAllActiveArchivedSearchAndCollapses() {
         val convs = listOf(
-            com.codegram.android.data.Conversation("1", "Fix Gradle Build", AgentId.AGY, "/root/workspace/CodeGram", pinned = false, archived = false, createdAt = 1L, updatedAt = 10L),
-            com.codegram.android.data.Conversation("2", "Usage Screen Hero Ring", AgentId.AGY, "/root/workspace/CodeGram", pinned = true, archived = false, createdAt = 2L, updatedAt = 20L),
-            com.codegram.android.data.Conversation("3", "Old Archived Chat", AgentId.AGY, "/root/workspace/Legacy", pinned = false, archived = true, createdAt = 3L, updatedAt = 30L)
+            com.codegram.android.data.Conversation("1", "Fix Gradle Build", AgentId.AGY, "/root/workspace/CodeGram", pinned = false, archived = false, createdAt = 1L, updatedAt = 10L, sessionMode = com.codegram.android.data.SessionMode.TASK),
+            com.codegram.android.data.Conversation("2", "Usage Screen Hero Ring", AgentId.AGY, "/root/workspace/CodeGram", pinned = true, archived = false, createdAt = 2L, updatedAt = 20L, sessionMode = com.codegram.android.data.SessionMode.CHAT),
+            com.codegram.android.data.Conversation("3", "Old Archived Chat", AgentId.AGY, "/root/workspace/Legacy", pinned = false, archived = true, createdAt = 3L, updatedAt = 30L, sessionMode = com.codegram.android.data.SessionMode.TASK)
         )
         assertEquals(3, com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ALL, "").size)
-        assertEquals(listOf("1", "2"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ACTIVE, "").map { it.id })
+        assertEquals(listOf("2"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.CHATS, "").map { it.id })
+        assertEquals(listOf("1"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.TASKS, "").map { it.id })
         assertEquals(listOf("3"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ARCHIVED, "").map { it.id })
         assertEquals(listOf("2"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ALL, "hero ring").map { it.id })
         assertEquals(listOf("3"), com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ALL, "legacy").map { it.id })
-        assertTrue(com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.ACTIVE, "archived").isEmpty())
+        assertTrue(com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.CHATS, "archived").isEmpty())
+        assertTrue(com.codegram.android.data.MenuHistoryLogic.filterConversations(convs, ConversationFilter.TASKS, "hero ring").isEmpty())
 
         var menu = com.codegram.android.data.HistoryMenuState()
         assertTrue(menu.historyExpanded)
@@ -4241,6 +4243,62 @@ class CodeGramUnitTest {
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("StreamingIndicatorLogic.resolve("))
         assertTrue(chatSrc.contains("fadeOut(tween(180)) + shrinkVertically()"))
+    }
+
+    @Test
+    fun dualMode_chatVsTaskSeparationAutoPromoteAndFilter() {
+        val chatMode = com.codegram.android.data.SessionMode.CHAT
+        val taskMode = com.codegram.android.data.SessionMode.TASK
+        val logic = com.codegram.android.data.SessionModeLogic
+
+        // Strict UI separation: repo/build chips hidden in Chat, shown in Task
+        assertFalse(logic.shouldShowTaskChrome(chatMode))
+        assertTrue(logic.shouldShowTaskChrome(taskMode))
+        assertEquals(chatMode, com.codegram.android.data.SessionMode.fromValue(null))
+        assertEquals(chatMode, com.codegram.android.data.SessionMode.fromValue("chat"))
+        assertEquals(taskMode, com.codegram.android.data.SessionMode.fromValue("task"))
+
+        // Auto-promotion: English + Hinglish Android App / APK / Website / CI intents
+        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "Build an Android app with notes"))
+        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "Please create a full website for my cafe"))
+        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "ek android app banao"))
+        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "apk bana do bhai"))
+        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "website bana de portfolio"))
+        assertTrue(logic.shouldAutoPromoteToTask(chatMode, "Fix the failing GitHub CI build"))
+        assertEquals(taskMode, logic.resolveModeForPrompt(chatMode, "Create a modern website"))
+
+        // Normal chat, image gen, and master prompt requests stay in Chat mode
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "hi"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "Explain coroutines in Kotlin"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "Generate a concept image of a futuristic car"))
+        assertFalse(logic.shouldAutoPromoteToTask(chatMode, "Create a master prompt (.md) for UI review"))
+        assertEquals(chatMode, logic.resolveModeForPrompt(chatMode, "Explain how SQLite indexes work"))
+        assertFalse(logic.shouldAutoPromoteToTask(taskMode, "build an android app"))
+
+        // SQLite migration & session_mode persistence
+        val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
+        assertTrue(dbSrc.contains("session_mode TEXT NOT NULL DEFAULT 'chat'"))
+        assertTrue(dbSrc.contains("fun updateConversationMode("))
+
+        // History Menu filter options & Task badge
+        assertEquals(listOf("All", "Chats", "Tasks", "Archived"), ConversationFilter.entries.map { it.label })
+        val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
+        assertTrue(drawerSrc.contains("SessionMode.TASK"))
+        assertTrue(drawerSrc.contains("text = \"Task\""))
+
+        // ChatScreen dual-mode greetings, placeholders, pill switcher & strict chrome gating
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("Where should we start?"))
+        assertTrue(chatSrc.contains("What can we build today?"))
+        assertTrue(chatSrc.contains("Ask CodeGram"))
+        assertTrue(chatSrc.contains("Describe a task..."))
+        assertTrue(chatSrc.contains("ChatTaskSlidingPill("))
+        assertTrue(chatSrc.contains("SessionModeLogic.shouldShowTaskChrome(sessionMode)"))
+
+        // ModeSwitcherUi spring pill
+        val modeUiSrc = resolveSource("com/codegram/android/ui/chat/ModeSwitcherUi.kt").readText()
+        assertTrue(modeUiSrc.contains("animateDpAsState"))
+        assertTrue(modeUiSrc.contains("spring("))
     }
 
     private fun resolveSource(relJavaPath: String): File {
