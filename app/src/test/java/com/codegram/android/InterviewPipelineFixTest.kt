@@ -108,4 +108,39 @@ class InterviewPipelineFixTest {
         assertTrue(appSrc.contains("openedInterviewThisTurn"))
         assertTrue(appSrc.contains("!openedInterviewThisTurn && realDeliverableExistsOnDisk"))
     }
+
+    @Test
+    fun wizardStepBackPreservesSelectionsAndCustomInputWithoutDuplicates() {
+        val spec = com.codegram.android.data.InterviewSpec(
+            projectType = "android_app",
+            title = "App Setup",
+            questions = listOf(
+                com.codegram.android.data.InterviewQuestion("q1", "Theme?", listOf("OLED Dark", "Light")),
+                com.codegram.android.data.InterviewQuestion("q2", "Auth?", listOf("None", "GitHub OAuth")),
+                com.codegram.android.data.InterviewQuestion("q3", "Extra?", listOf("Charts", "Export"))
+            )
+        )
+        var wizard = com.codegram.android.data.InterviewWizardState(spec = spec, originalPrompt = "build app")
+        // Step 1 -> Step 2
+        wizard = wizard.submitCurrentAnswer(listOf("OLED Dark"), "Pure black")
+        assertEquals(1, wizard.currentIndex)
+        // Step 2: pick accidentally and type draft, then tap Back to Step 1
+        wizard = wizard.stepBack(listOf("GitHub OAuth"), "Need device flow")
+        assertEquals(0, wizard.currentIndex)
+        assertEquals(listOf("OLED Dark"), wizard.answerFor("q1")?.selectedOptions)
+        assertEquals("Pure black", wizard.answerFor("q1")?.customText)
+        assertEquals(listOf("GitHub OAuth"), wizard.answerFor("q2")?.selectedOptions)
+        assertEquals("Need device flow", wizard.answerFor("q2")?.customText)
+        // Revise Step 1 and advance back to Step 2 — draft stays intact & no duplicate answer rows
+        wizard = wizard.submitCurrentAnswer(listOf("Light"), "Crisp white")
+        assertEquals(1, wizard.currentIndex)
+        assertEquals(2, wizard.answers.size)
+        assertEquals(listOf("Light"), wizard.answerFor("q1")?.selectedOptions)
+        assertEquals("Crisp white", wizard.answerFor("q1")?.customText)
+        assertEquals(listOf("GitHub OAuth"), wizard.answerFor("q2")?.selectedOptions)
+        assertEquals("Need device flow", wizard.answerFor("q2")?.customText)
+        // Step 1 Back is a safe no-op
+        val atStart = wizard.stepBack(listOf("Light"), "").let { it.stepBack(listOf("Light"), "") }
+        assertEquals(0, atStart.currentIndex)
+    }
 }

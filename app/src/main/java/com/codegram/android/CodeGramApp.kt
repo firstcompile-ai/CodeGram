@@ -509,6 +509,12 @@ class CodeGramApp : Application() {
         finalizeInterviewAndStartBuildLocked(skippedState)
     }
 
+    fun stepBackInterview(selectedOptions: List<String>, customText: String) {
+        val current = _activeInterview.value ?: return
+        val prev = current.stepBack(selectedOptions, customText)
+        _activeInterview.value = prev
+    }
+
     fun submitInterviewAnswer(selectedOptions: List<String>, customText: String) {
         val current = _activeInterview.value ?: return
         val next = current.submitCurrentAnswer(selectedOptions, customText)

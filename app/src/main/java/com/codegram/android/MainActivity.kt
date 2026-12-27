@@ -1235,6 +1235,7 @@ class MainActivity : FragmentActivity() {
                             com.codegram.android.ui.chat.AdaptiveInterviewBottomSheet(
                                 wizardState = wizard,
                                 onSubmitAnswer = { opts, custom -> viewModel.submitInterviewAnswer(opts, custom) },
+                                onStepBack = { opts, custom -> viewModel.stepBackInterview(opts, custom) },
                                 onSkipAndBuildNow = { viewModel.skipInterviewAndBuildNow() },
                                 onDismiss = { viewModel.dismissInterview() }
                             )

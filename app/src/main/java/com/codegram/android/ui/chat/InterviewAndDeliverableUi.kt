@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,11 +43,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,25 +59,24 @@ import com.codegram.android.data.DeliverableCategory
 import com.codegram.android.data.DeliverableFile
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.InterviewParser
-import com.codegram.android.data.InterviewTriggerDetector
 import com.codegram.android.data.InterviewWizardState
 import com.codegram.android.ui.components.CodeGramSvgIcon
-import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
 /**
- * Adaptive 1-Question-at-a-Time Bottom-Sheet Interview Wizard (OLED Dark + Light Mode).
- * - Live progress bar + counter (`3 / 12`)
- * - Top-right "Skip & Build Now"
- * - Single-select / Multi-select option cards + custom text input
- * - NO Back button (fast, minimal forward flow)
+ * Style 3 (Minimal Pro Editorial) Adaptive Bottom-Sheet Interview Wizard.
+ * - Minimal drag handle, left Back chevron (hidden on step 1), uppercase STEP X OF Y kicker, right Skip all link
+ * - Large bold question above hairline-divided borderless option rows (sapphire text + trailing vector check)
+ * - Preserves selected options and custom input when stepping Back to revisit earlier questions
+ * - Clean custom input above full-width pill-shaped primary gradient Next Question / Confirm & Build CTA
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AdaptiveInterviewBottomSheet(
     wizardState: InterviewWizardState,
     onSubmitAnswer: (selectedOptions: List<String>, customText: String) -> Unit,
+    onStepBack: (selectedOptions: List<String>, customText: String) -> Unit = { _, _ -> },
     onSkipAndBuildNow: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -82,207 +84,295 @@ fun AdaptiveInterviewBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val q = wizardState.currentQuestion ?: return
 
-    var selected by remember(q.id) { mutableStateOf<List<String>>(emptyList()) }
-    var customText by remember(q.id) { mutableStateOf("") }
+    val savedAnswer = wizardState.answerFor(q.id)
+    var selected by remember(q.id, wizardState.currentIndex) {
+        mutableStateOf(savedAnswer?.selectedOptions.orEmpty())
+    }
+    var customText by remember(q.id, wizardState.currentIndex) {
+        mutableStateOf(savedAnswer?.customText.orEmpty())
+    }
+    var isInputFocused by remember { mutableStateOf(false) }
+
     val progress by animateFloatAsState(
         targetValue = wizardState.progressFraction,
         animationSpec = tween(260),
         label = "interviewProgress"
     )
     val canAdvance = selected.isNotEmpty() || customText.isNotBlank() || q.options.isEmpty()
+    val canGoBack = wizardState.currentIndex > 0
 
-    val isMasterPrompt = InterviewTriggerDetector.isMasterPromptProject(
-        wizardState.spec.projectType,
-        wizardState.originalPrompt
+    val stepNumber = (wizardState.currentIndex + 1).coerceAtMost(wizardState.totalQuestions.coerceAtLeast(1))
+    val stepKicker = "STEP $stepNumber OF ${wizardState.totalQuestions}"
+    val ctaLabel = if (wizardState.isLastQuestion) "Confirm & Build" else "Next Question"
+
+    val sheetBg = if (c.isDark) Color(0xFF060910) else Color(0xFFFFFFFF)
+    val handleColor = if (c.isDark) Color(0xFF2B364E) else Color(0xFFCBD5E1)
+    val dividerColor = if (c.isDark) Color(0xFF1A2233) else Color(0xFFE2E8F0)
+    val sapphireText = if (c.isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
+    val kickerColor = if (c.isDark) Color(0xFF7CA7F5) else Color(0xFF2563EB)
+    val backBg = if (c.isDark) Color(0xFF101727) else Color(0xFFF1F5F9)
+    val inputBg = if (c.isDark) Color(0xFF0D1322) else Color(0xFFF5F8FC)
+    val primaryGradient = Brush.horizontalGradient(
+        colors = if (c.isDark) {
+            listOf(Color(0xFF1E3A8A), Color(0xFF2563EB), Color(0xFF3B82F6))
+        } else {
+            listOf(Color(0xFF1E3A8A), Color(0xFF2563EB))
+        }
     )
-    val skipLabel = if (isMasterPrompt) "Skip & Generate Now" else "Skip & Build Now"
-    val finalCtaLabel = if (isMasterPrompt) "Lock & Review" else "Lock & Build Now"
+    val disabledBg = if (c.isDark) Color(0xFF131A29) else Color(0xFFE2E8F0)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = if (c.isDark) Color(0xFF0E121B) else c.card,
+        containerColor = sheetBg,
         contentColor = c.textPrimary,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 6.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(handleColor)
+            )
+        }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .imePadding()
+                .padding(horizontal = 22.dp)
+                .padding(top = 6.dp, bottom = 24.dp)
         ) {
-            // Header row: progress counter + Skip & Build Now
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+            // Minimal Editorial Header: Back chevron (hidden on step 1) | dead-center STEP X OF Y | Skip all
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .size(36.dp)
+                        .alpha(if (canGoBack) 1f else 0f)
+                        .clip(CircleShape)
+                        .background(backBg)
+                        .clickable(enabled = canGoBack) { onStepBack(selected, customText) },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f),
-                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.4f))
-                    ) {
-                        Text(
-                            text = wizardState.progressLabel,
-                            color = c.accent,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                        )
-                    }
-                    Text(
-                        text = wizardState.spec.title,
-                        color = c.textMuted,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.width(120.dp)
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_chevron_left,
+                        contentDescription = "Previous question",
+                        size = 18.dp,
+                        tint = c.textPrimary
                     )
                 }
 
                 Text(
-                    text = skipLabel,
-                    color = c.accent,
-                    fontSize = 12.5.sp,
+                    text = stepKicker,
+                    color = kickerColor,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.4.sp,
+                    maxLines = 1,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+
+                Text(
+                    text = "Skip all",
+                    color = c.textMuted,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .align(Alignment.CenterEnd)
+                        .clip(RoundedCornerShape(999.dp))
                         .clickable(onClick = onSkipAndBuildNow)
-                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
                 )
             }
 
-            // Sleek live progress bar
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Hairline editorial progress track
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(c.border.copy(alpha = 0.55f))
+                    .height(2.dp)
+                    .clip(CircleShape)
+                    .background(dividerColor)
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(progress.coerceIn(0.05f, 1f))
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(c.accent)
+                        .height(2.dp)
+                        .clip(CircleShape)
+                        .background(sapphireText)
                 )
             }
 
-            // 1 focused question at a time with smooth slide transition
-            AnimatedContent(
-                targetState = q,
-                transitionSpec = {
-                    (slideInHorizontally(tween(220)) { it / 5 } + fadeIn(tween(180))) togetherWith
-                        (slideOutHorizontally(tween(180)) { -it / 5 } + fadeOut(tween(150)))
-                },
-                label = "interviewQuestionStep"
-            ) { activeQ ->
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = activeQ.text,
-                        color = c.textPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        lineHeight = 23.sp
-                    )
-                    if (activeQ.multiSelect) {
-                        Text("Select one or more options", color = c.textMuted, fontSize = 12.sp)
-                    }
+            Spacer(modifier = Modifier.height(22.dp))
 
-                    activeQ.options.forEach { option ->
-                        val isChosen = option in selected
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (isChosen) c.accent.copy(alpha = if (c.isDark) 0.16f else 0.11f) else c.chip,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isChosen) c.accent.copy(alpha = 0.7f) else c.border
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .pressScaleAnimation(pressedScale = 0.985f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    selected = if (activeQ.multiSelect) {
-                                        if (isChosen) selected - option else selected + option
-                                    } else {
-                                        listOf(option)
-                                    }
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clip(if (activeQ.multiSelect) RoundedCornerShape(5.dp) else CircleShape)
-                                        .background(if (isChosen) c.accent else Color.Transparent)
-                                        .border(
-                                            1.5.dp,
-                                            if (isChosen) c.accent else c.textMuted.copy(alpha = 0.6f),
-                                            if (activeQ.multiSelect) RoundedCornerShape(5.dp) else CircleShape
-                                        ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (isChosen) {
-                                        CodeGramSvgIcon(R.drawable.ic_check, null, size = 12.dp, tint = Color.White)
-                                    }
-                                }
-                                Text(
-                                    text = option,
-                                    color = c.textPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isChosen) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                    }
-
-                    if (activeQ.allowCustom) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp)
-                                .background(c.diffBg, RoundedCornerShape(14.dp))
-                                .border(1.dp, c.border, RoundedCornerShape(14.dp))
-                                .padding(horizontal = 14.dp),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            if (customText.isEmpty()) {
-                                Text(activeQ.placeholder, color = c.textMuted, fontSize = 13.5.sp)
-                            }
-                            BasicTextField(
-                                value = customText,
-                                onValueChange = { customText = it },
-                                singleLine = true,
-                                textStyle = TextStyle(color = c.textPrimary, fontSize = 14.sp),
-                                cursorBrush = SolidColor(c.accent),
-                                modifier = Modifier.fillMaxWidth()
+            // Scrollable editorial question + hairline-divided borderless option rows
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                AnimatedContent(
+                    targetState = wizardState.currentIndex,
+                    transitionSpec = {
+                        val forward = targetState >= initialState
+                        val enterOffset: (Int) -> Int = { if (forward) it / 5 else -it / 5 }
+                        val exitOffset: (Int) -> Int = { if (forward) -it / 5 else it / 5 }
+                        (slideInHorizontally(tween(220), enterOffset) + fadeIn(tween(180))) togetherWith
+                            (slideOutHorizontally(tween(180), exitOffset) + fadeOut(tween(140)))
+                    },
+                    label = "interviewQuestionStep"
+                ) { stepIdx ->
+                    val activeQ = wizardState.spec.questions.getOrNull(stepIdx) ?: return@AnimatedContent
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = activeQ.text,
+                            color = c.textPrimary,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 29.sp,
+                            letterSpacing = (-0.3).sp
+                        )
+                        if (activeQ.multiSelect) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Select all that apply",
+                                color = c.textMuted,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Normal
                             )
+                        }
+
+                        if (activeQ.options.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(18.dp))
+                            val stepSelected = if (stepIdx == wizardState.currentIndex) {
+                                selected
+                            } else {
+                                wizardState.answerFor(activeQ.id)?.selectedOptions.orEmpty()
+                            }
+                            activeQ.options.forEachIndexed { idx, option ->
+                                val isChosen = option in stepSelected
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = stepIdx == wizardState.currentIndex) {
+                                            selected = if (activeQ.multiSelect) {
+                                                if (isChosen) selected - option else selected + option
+                                            } else {
+                                                listOf(option)
+                                            }
+                                        }
+                                        .padding(vertical = 15.dp, horizontal = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Text(
+                                        text = option,
+                                        color = if (isChosen) sapphireText else c.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = if (isChosen) FontWeight.SemiBold else FontWeight.Normal,
+                                        lineHeight = 21.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isChosen) {
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_check,
+                                            contentDescription = "Selected",
+                                            size = 18.dp,
+                                            tint = sapphireText
+                                        )
+                                    } else {
+                                        Spacer(modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (idx < activeQ.options.lastIndex) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(1.dp)
+                                            .background(dividerColor)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            SapphirePillButton(
-                text = if (wizardState.isLastQuestion) finalCtaLabel else "Next",
-                height = 46.dp,
-                enabled = canAdvance,
-                onClick = { onSubmitAnswer(selected, customText) }
-            )
+            if (q.allowCustom) {
+                Spacer(modifier = Modifier.height(18.dp))
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+                            .background(inputBg)
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (customText.isEmpty()) {
+                            Text(
+                                text = q.placeholder.ifBlank { "Type your own answer..." },
+                                color = c.textMuted,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = customText,
+                            onValueChange = { customText = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = c.textPrimary, fontSize = 14.5.sp),
+                            cursorBrush = SolidColor(sapphireText),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { isInputFocused = it.isFocused }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (isInputFocused) 2.dp else 1.dp)
+                            .background(if (isInputFocused) sapphireText else dividerColor)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // Full-width pill-shaped primary gradient CTA button
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .pressScaleAnimation(pressedScale = if (canAdvance) 0.985f else 1f)
+                    .clip(CircleShape)
+                    .then(
+                        if (canAdvance) {
+                            Modifier.background(primaryGradient)
+                        } else {
+                            Modifier.background(disabledBg)
+                        }
+                    )
+                    .clickable(enabled = canAdvance) {
+                        onSubmitAnswer(selected, customText)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = ctaLabel,
+                    color = if (canAdvance) Color.White else c.textMuted.copy(alpha = 0.7f),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.2.sp
+                )
+            }
         }
     }
 }

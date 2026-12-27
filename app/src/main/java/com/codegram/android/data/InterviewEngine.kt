@@ -53,6 +53,18 @@ data class InterviewWizardState(
         get() = if (totalQuestions <= 0) 0f else ((currentIndex + 1).coerceAtMost(totalQuestions).toFloat() / totalQuestions.toFloat()).coerceIn(0f, 1f)
     val isLastQuestion: Boolean get() = totalQuestions > 0 && currentIndex >= totalQuestions - 1
 
+    fun answerFor(questionId: String): InterviewAnswer? =
+        answers.firstOrNull { it.questionId == questionId }
+
+    private fun upsertAnswer(entry: InterviewAnswer): List<InterviewAnswer> {
+        val idx = answers.indexOfFirst { it.questionId == entry.questionId }
+        return if (idx >= 0) {
+            answers.toMutableList().apply { set(idx, entry) }
+        } else {
+            answers + entry
+        }
+    }
+
     fun submitCurrentAnswer(selectedOptions: List<String>, customText: String): InterviewWizardState {
         val q = currentQuestion ?: return copy(completed = true)
         val entry = InterviewAnswer(
@@ -61,12 +73,30 @@ data class InterviewWizardState(
             selectedOptions = selectedOptions.distinct(),
             customText = customText.trim()
         )
-        val nextAnswers = answers + entry
+        val nextAnswers = upsertAnswer(entry)
         return if (currentIndex + 1 >= totalQuestions) {
             copy(answers = nextAnswers, completed = true, skipped = false)
         } else {
             copy(currentIndex = currentIndex + 1, answers = nextAnswers, completed = false)
         }
+    }
+
+    fun stepBack(selectedOptions: List<String>, customText: String): InterviewWizardState {
+        if (currentIndex <= 0) return this
+        val q = currentQuestion
+        val nextAnswers = if (q != null && (selectedOptions.isNotEmpty() || customText.isNotBlank())) {
+            upsertAnswer(
+                InterviewAnswer(
+                    questionId = q.id,
+                    questionText = q.text,
+                    selectedOptions = selectedOptions.distinct(),
+                    customText = customText.trim()
+                )
+            )
+        } else {
+            answers
+        }
+        return copy(currentIndex = currentIndex - 1, answers = nextAnswers, completed = false, skipped = false)
     }
 
     fun skipAndBuildNow(): InterviewWizardState {

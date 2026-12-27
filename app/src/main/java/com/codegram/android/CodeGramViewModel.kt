@@ -2612,6 +2612,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(turnActivitySteps = steps) }
     }
 
+    fun stepBackInterview(selectedOptions: List<String>, customText: String) {
+        app.stepBackInterview(selectedOptions, customText)
+    }
+
     fun submitInterviewAnswer(selectedOptions: List<String>, customText: String) {
         app.submitInterviewAnswer(selectedOptions, customText)
     }
