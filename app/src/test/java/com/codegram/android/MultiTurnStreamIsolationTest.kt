@@ -26,15 +26,20 @@ class MultiTurnStreamIsolationTest {
 
     @Test
     fun turn2StartsStrictlyWithNewTextAndDropsLateTurn1Tokens() = runBlocking {
+        val messagesLock = Any()
         val messages = mutableListOf<ChatMessage>()
         val persistence = object : SessionPersistence {
             override suspend fun ensureConversation(conv: Conversation, isExisting: Boolean) {}
             override suspend fun upsertMessage(message: ChatMessage) {
-                messages.removeAll { it.id == message.id }
-                messages += message
+                synchronized(messagesLock) {
+                    messages.removeAll { it.id == message.id }
+                    messages += message
+                }
             }
             override suspend fun listMessages(chatId: String): List<ChatMessage> =
-                messages.filter { it.conversationId == chatId }
+                synchronized(messagesLock) {
+                    messages.filter { it.conversationId == chatId }
+                }
             override suspend fun updateCliSessionId(chatId: String, cliSessionId: String) {}
             override suspend fun recordUsage(chatId: String, event: AgentEvent.Usage) {}
             override suspend fun upsertTaskExecutionTree(tree: TaskExecutionTreeState) {}
@@ -98,13 +103,13 @@ class MultiTurnStreamIsolationTest {
                 sessionMode = SessionMode.CHAT,
                 promptText = "kya kar sakte ho",
                 visibleUserText = "kya kar sakte ho",
-                existingMessages = messages.toList()
+                existingMessages = synchronized(messagesLock) { messages.toList() }
             ),
             isExistingConversation = true
         )
         h2.job?.join()
 
-        val assistants = messages.filter { it.role == "assistant" }
+        val assistants = synchronized(messagesLock) { messages.filter { it.role == "assistant" } }
         assertEquals(2, assistants.size)
         assertEquals("Hi! How can I help you today?", assistants[0].content)
         assertTrue(
