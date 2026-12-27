@@ -5610,7 +5610,8 @@ class CodeGramUnitTest {
         assertFalse(copy.shouldShowCopyButton("Bas yeh details bata dijiye.", hasDeliverableCard = false, isStreaming = false))
         assertFalse(copy.shouldShowCopyButton("Stopped.", hasDeliverableCard = false, isStreaming = false))
         assertFalse(copy.shouldShowCopyButton("Aapka PDF ready hai! Batayein agar koi edit chahiye.", hasDeliverableCard = true, isStreaming = false))
-        assertTrue(copy.shouldShowCopyButton("Kotlin coroutines use structured concurrency so every launched child job cancels cleanly with its parent scope.\n\nUse viewModelScope for UI work and Dispatchers.IO for disk or network operations.", hasDeliverableCard = false, isStreaming = false))
+        assertFalse(copy.shouldShowCopyButton("Hello! How can I help you today?", hasDeliverableCard = false, isStreaming = false))
+        assertTrue(copy.shouldShowCopyButton("Kotlin coroutines use structured concurrency so every launched child job cancels cleanly with its parent scope.\n\nUse viewModelScope for UI work and Dispatchers.IO for disk or network operations.\nAlways handle CancellationException cleanly and avoid blocking main threads during file I/O or network calls.\nKeep repositories stateless and testable with injected coroutine dispatchers.", hasDeliverableCard = false, isStreaming = false))
 
         // Clean broken (file:///) link sanitizer
         assertEquals(
