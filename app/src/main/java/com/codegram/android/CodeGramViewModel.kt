@@ -2060,7 +2060,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (clean.isEmpty()) return
         val prompt = com.codegram.android.data.CanvasArtifactLogic.buildAiEditPrompt(artifact, clean)
         _uiState.update { it.copy(canvasAiEditPending = true) }
-        app.sendCodingPrompt(prompt, emptyList())
+        app.sendCodingPrompt(prompt, emptyList(), _uiState.value.activeAgentId)
         viewModelScope.launch {
             // Wait for agy to start running (up to 4s), then wait for turn completion
             var started = false

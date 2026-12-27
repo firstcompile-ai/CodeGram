@@ -416,7 +416,7 @@ fun CanvasViewerFullScreen(
                 // Smooth Loading / AI-Edit Shimmer Overlay
                 val showShimmer = isLoading || isAiEditing ||
                     (artifact.type == CanvasArtifactType.HTML && selectedTab == CanvasTab.PREVIEW && webPageLoading)
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showShimmer,
                     enter = fadeIn(tween(180)),
                     exit = fadeOut(tween(240))
