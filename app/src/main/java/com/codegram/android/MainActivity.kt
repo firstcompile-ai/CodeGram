@@ -1114,14 +1114,12 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 builtApkSlot = {
-                                    if (com.codegram.android.data.SessionModeLogic.shouldShowTaskChrome(state.sessionMode)) {
-                                        state.detectedBuiltApks.firstOrNull()?.let { apk ->
-                                            BuiltApkInstallCard(
-                                                apk = apk,
-                                                onInstall = { viewModel.installBuiltApk(it) },
-                                                onDismiss = { viewModel.dismissBuiltApkCard() }
-                                            )
-                                        }
+                                    state.detectedBuiltApks.firstOrNull()?.let { apk ->
+                                        BuiltApkInstallCard(
+                                            apk = apk,
+                                            onInstall = { viewModel.installBuiltApk(it) },
+                                            onDismiss = { viewModel.dismissBuiltApkCard() }
+                                        )
                                     }
                                 },
                                 pendingApprovalSlot = {

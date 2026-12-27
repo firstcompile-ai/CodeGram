@@ -88,6 +88,25 @@ class ApkAutoDetectAndFilterTest {
         }
     }
 
+    @Test
+    fun detectsShellBuiltApkInsideDeepNoProjectChatDirectory() {
+        val root = kotlin.io.path.createTempDirectory("cg_noproj_apk").toFile()
+        try {
+            val deepOut = File(root, "chats/thread-1/MyDemoApp/app/build/outputs/apk/debug").apply { mkdirs() }
+            val signed = File(deepOut, "app-debug.apk")
+            writeFakeZip(signed, includeManifest = true, includeV1Sig = true)
+            File(deepOut, "app-debug-unaligned.apk").also { writeFakeZip(it, true, true) }
+            File(deepOut, "app-debug.apk.idsig").writeBytes(ByteArray(32))
+
+            val found = AndroidBuildHelper.detectVerifiedSignedApks(root, "/root")
+            assertEquals(1, found.size)
+            assertEquals("app-debug.apk", found[0].fileName)
+            assertTrue(found[0].guestPath.endsWith("/chats/thread-1/MyDemoApp/app/build/outputs/apk/debug/app-debug.apk"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun writeFakeZip(target: File, includeManifest: Boolean, includeV1Sig: Boolean) {
         ZipOutputStream(target.outputStream()).use { zos ->
             if (includeManifest) {

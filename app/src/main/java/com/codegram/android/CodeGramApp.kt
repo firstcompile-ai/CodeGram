@@ -356,15 +356,29 @@ class CodeGramApp : Application() {
                         msgs.forEach { msg ->
                             msg.deliverables.filter { it.fileName.endsWith(".apk", ignoreCase = true) }
                                 .forEach { add(it.guestPath) }
+                            DeliverableDetectionLogic.extractCandidateGuestPaths(msg.content, taskGuestWorkspace)
+                                .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                                .forEach { add(it) }
                             msg.toolSteps.forEach { step ->
                                 DeliverableDetectionLogic.extractCandidateGuestPaths(
                                     "${step.command}\n${step.detail}\n${step.output}",
                                     taskGuestWorkspace
-                                ).filter { it.endsWith(".apk", ignoreCase = true) }.forEach { add(it) }
+                                ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                                    .forEach { add(it) }
+                            }
+                        }
+                        val trees = activeHandle?.executionTrees?.value.orEmpty().values
+                        trees.forEach { tree ->
+                            tree.entries.filterIsInstance<com.codegram.android.data.ExecutionTimelineEntry.Command>().forEach { cmd ->
+                                DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                    "${cmd.record.command}\n${cmd.record.stdout}\n${cmd.record.stderr}",
+                                    cmd.record.cwd.ifBlank { taskGuestWorkspace }
+                                ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                                    .forEach { add(it) }
                             }
                         }
                     }.distinct()
-                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths)
+                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths, extraGuestDirs = listOf("/root/chats/$chatId"))
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
@@ -939,13 +953,22 @@ class CodeGramApp : Application() {
 
     fun refreshDetectedApks(
         guestWorkspace: String = _activeWorkspacePath.value,
-        extraGuestApkPaths: List<String> = emptyList()
+        extraGuestApkPaths: List<String> = emptyList(),
+        extraGuestDirs: List<String> = emptyList()
     ) {
         appScope.launch(Dispatchers.IO) {
-            val hostDir = prootLauncher.resolveHostFile(guestWorkspace)
-            val fromWorkspace = if (hostDir != null && hostDir.isDirectory) {
-                AndroidBuildHelper.detectVerifiedSignedApks(hostDir, guestWorkspace)
-            } else emptyList()
+            val scanDirs = (listOf(guestWorkspace, "/root/workspace") + extraGuestDirs)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+            val fromWorkspace = buildList {
+                for (guestDir in scanDirs) {
+                    val hostDir = prootLauncher.resolveHostFile(guestDir) ?: continue
+                    if (hostDir.isDirectory) {
+                        addAll(AndroidBuildHelper.detectVerifiedSignedApks(hostDir, guestDir))
+                    }
+                }
+            }
 
             val fromExtras = extraGuestApkPaths.mapNotNull { guestPath ->
                 if (!guestPath.endsWith(".apk", ignoreCase = true)) return@mapNotNull null
@@ -1895,16 +1918,34 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.CommandOutput -> {
+                        val combinedCmdOut = "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}"
+                        DeliverableDetectionLogic.extractCandidateGuestPaths(combinedCmdOut, workspace)
+                            .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                            .forEach { successfulToolTargets.add(it) }
                         handleLiveRepoAndPushDetection(
                             handle,
                             sessionMode,
-                            "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}",
+                            combinedCmdOut,
                             workspace
                         )
                         onEvent(event)
                     }
                     is AgentEvent.CommandDone -> {
-                        handleLiveRepoAndPushDetection(handle, sessionMode, event.command, workspace)
+                        val cmdText = event.command
+                        val foundApks = DeliverableDetectionLogic.extractCandidateGuestPaths(cmdText, event.cwd.ifBlank { workspace })
+                            .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                        foundApks.forEach { successfulToolTargets.add(it) }
+                        if ((event.exitCode == null || event.exitCode == 0) &&
+                            (foundApks.isNotEmpty() || cmdText.contains("assemble", ignoreCase = true) ||
+                                cmdText.contains("apksigner", ignoreCase = true) || cmdText.contains("gradle", ignoreCase = true))
+                        ) {
+                            refreshDetectedApks(
+                                guestWorkspace = workspace,
+                                extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
+                                extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                            )
+                        }
+                        handleLiveRepoAndPushDetection(handle, sessionMode, cmdText, workspace)
                         onEvent(event)
                     }
                     is AgentEvent.ToolStart -> {
@@ -1913,13 +1954,28 @@ class CodeGramApp : Application() {
                     }
                     is AgentEvent.ToolEnd -> {
                         // Failed/cancelled tool calls NEVER contribute deliverable targets.
-                        if (DeliverableDetectionLogic.isSuccessfulToolResult(event.ok, event.status, event.exitCode) &&
-                            DeliverableDetectionLogic.isWriteOrImageTool(event.tool, event.kind, event.summary)
-                        ) {
-                            DeliverableDetectionLogic.extractCandidateGuestPaths(
-                                "${event.detail}\n${event.summary}",
-                                workspace
-                            ).forEach { successfulToolTargets.add(it) }
+                        if (DeliverableDetectionLogic.isSuccessfulToolResult(event.ok, event.status, event.exitCode)) {
+                            val combinedToolText = "${event.detail}\n${event.summary}\n${event.outputPreview}"
+                            if (DeliverableDetectionLogic.isWriteOrImageTool(event.tool, event.kind, event.summary)) {
+                                DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                    "${event.detail}\n${event.summary}",
+                                    workspace
+                                ).forEach { successfulToolTargets.add(it) }
+                            }
+                            val toolApks = DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                combinedToolText,
+                                event.cwd.ifBlank { workspace }
+                            ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                            toolApks.forEach { successfulToolTargets.add(it) }
+                            if (toolApks.isNotEmpty() || event.detail.contains("assemble", ignoreCase = true) ||
+                                event.detail.contains("apksigner", ignoreCase = true)
+                            ) {
+                                refreshDetectedApks(
+                                    guestWorkspace = workspace,
+                                    extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
+                                    extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                                )
+                            }
                         }
                         handleLiveRepoAndPushDetection(
                             handle,
