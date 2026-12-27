@@ -27,6 +27,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Arrangement
@@ -560,13 +561,10 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
-        splashScreen.setKeepOnScreenCondition { viewModel.uiState.value.isBootstrapping }
+        // Release the Android 12+ system splash immediately so the branded Compose splash
+        // renders on frame 1 with zero empty black launch gap and zero duplicate logo.
         splashScreen.setOnExitAnimationListener { splashViewProvider ->
-            splashViewProvider.view.animate()
-                .alpha(0f)
-                .setDuration(180L)
-                .withEndAction { runCatching { splashViewProvider.remove() } }
-                .start()
+            runCatching { splashViewProvider.remove() }
         }
         enableEdgeToEdge()
         biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
@@ -672,12 +670,15 @@ class MainActivity : FragmentActivity() {
                     return@CodeGramTheme
                 }
 
-                if (state.isBootstrapping) {
-                    // Single native Theme.SplashScreen stays visible via setKeepOnScreenCondition;
-                    // render only the matching OLED/Sapphire canvas underneath (zero second logo flash).
-                    AmbientGlowBackground(modifier = Modifier.fillMaxSize()) {}
-                    return@CodeGramTheme
+                var showSplashOverlay by remember { mutableStateOf(state.isBootstrapping) }
+                LaunchedEffect(state.isBootstrapping) {
+                    if (!state.isBootstrapping) {
+                        showSplashOverlay = false
+                    }
                 }
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                if (!state.isBootstrapping) {
 
                 // Priority 4 (lowest): Root screen Double-Back-to-Exit (2000ms window).
                 // Calls finish() cleanly (NEVER moveTaskToBack) so foreground build services keep running.
@@ -1671,6 +1672,54 @@ class MainActivity : FragmentActivity() {
                             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) }
                         )
+                    }
+                }
+                }
+                }
+
+                AnimatedVisibility(
+                    visible = showSplashOverlay,
+                    enter = androidx.compose.animation.EnterTransition.None,
+                    exit = fadeOut(animationSpec = tween(260))
+                ) {
+                    val splashBgBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0.0f to androidx.compose.ui.graphics.Color(0xFF000000),
+                        0.48f to androidx.compose.ui.graphics.Color(0xFF000000),
+                        0.78f to androidx.compose.ui.graphics.Color(0xFF0A163D).copy(alpha = 0.92f),
+                        1.0f to androidx.compose.ui.graphics.Color(0xFF0D1D52)
+                    )
+                    val splashGlowBrush = androidx.compose.ui.graphics.Brush.radialGradient(
+                        colors = listOf(
+                            androidx.compose.ui.graphics.Color(0xFF0D1D52).copy(alpha = 0.68f),
+                            androidx.compose.ui.graphics.Color.Transparent
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(x = 540f, y = 2100f),
+                        radius = 1200f
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(splashBgBrush)
+                            .background(splashGlowBrush),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_codegram_mark),
+                                contentDescription = "CodeGram",
+                                modifier = Modifier.size(92.dp)
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = "CodeGram",
+                                color = androidx.compose.ui.graphics.Color(0xFFF1F3F4),
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
                 }

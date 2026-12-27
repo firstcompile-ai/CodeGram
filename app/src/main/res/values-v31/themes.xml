@@ -2,12 +2,12 @@
 <resources>
     <style name="Theme.CodeGram.Splash" parent="Theme.SplashScreen">
         <item name="windowSplashScreenBackground">@color/codegram_oled_black</item>
-        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_codegram_splash_icon</item>
-        <item name="windowSplashScreenIconBackgroundColor">@color/codegram_oled_black</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_transparent</item>
+        <item name="windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
         <item name="postSplashScreenTheme">@style/Theme.CodeGram</item>
         <item name="android:windowSplashScreenBackground">@color/codegram_oled_black</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_codegram_splash_icon</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">@color/codegram_oled_black</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_transparent</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
         <item name="android:windowBackground">@drawable/bg_splash_screen</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
