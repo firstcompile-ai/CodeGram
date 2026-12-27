@@ -183,15 +183,13 @@ class CodeGramApp : Application() {
                     request: SessionTurnRequest,
                     onEvent: suspend (AgentEvent) -> Unit
                 ) {
-                    val effectiveWorkspace = if (request.repoSlug.isNotBlank()) {
-                        ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath(
-                            homeDir = "/root",
-                            chatId = request.chatId,
-                            repoSlug = request.repoSlug
-                        )
-                    } else {
-                        request.workspacePath
-                    }
+                    val effectiveWorkspace = ChatTaskIsolation.resolveWorkingDirectory(
+                        homeDir = "/root",
+                        mode = request.sessionMode,
+                        chatId = request.chatId,
+                        repoSlug = request.repoSlug.ifBlank { null },
+                        existingWorkspacePath = request.workspacePath
+                    )
                     var promptForCli = request.hiddenBackendPrompt?.takeIf { it.isNotBlank() } ?: request.promptText
                     // Automatically attach saved factual network-drop checkpoint (ZERO keyword checks).
                     val savedCheckpoint = runCatching { database.getInterruptedCheckpoint(request.chatId) }.getOrNull()
@@ -202,18 +200,37 @@ class CodeGramApp : Application() {
                     if (request.repoSlug.isNotBlank() && prootLauncher.isRootfsReady()) {
                         handle.ciStatusText.value = "Preparing workspace for ${request.repoSlug}..."
                         val cloneCmd = ChatWorkspaceAutomation.buildCloneOrPullCommand(effectiveWorkspace, request.repoSlug)
-                        runCatching {
+                        val pullRes = runCatching {
                             prootLauncher.runGuestCommand(cloneCmd, guestCwd = "/root", inactivityTimeoutMs = 120_000L)
+                        }.getOrNull()
+                        val pullWarned = pullRes == null ||
+                            pullRes.first != 0 ||
+                            pullRes.second.contains("CODEGRAM_PULL_WARNING:")
+                        if (pullWarned) {
+                            val warnMsg = "Warning: git pull --ff-only failed in $effectiveWorkspace (branch may have diverged or has uncommitted changes). Check `git status` and `git log` before editing."
+                            _runtimeToast.value = "Warning: git pull --ff-only failed — branch may have diverged."
+                            handle.ciStatusText.value = "Warning: git pull failed — inspect branch state"
+                            promptForCli = "[Workspace Sync Warning]\n$warnMsg\n\n$promptForCli"
                         }
                         val wantsRelease = ChatWorkspaceAutomation.isSignedReleaseRequested(promptForCli)
                         val ctxBlock = ChatWorkspaceAutomation.buildCloudCiContextBlock(
                             repoSlug = request.repoSlug,
                             guestWorkspacePath = effectiveWorkspace,
                             branch = request.branch,
-                            wantsSignedRelease = wantsRelease
+                            wantsSignedRelease = wantsRelease,
+                            isExistingLockedProject = request.isExistingLockedProject
                         )
                         promptForCli = "$ctxBlock\n\n$promptForCli"
                     } else {
+                        if (request.isExistingLockedProject && effectiveWorkspace.isNotBlank()) {
+                            val localLockBlock = buildString {
+                                appendLine("[Existing Locked Project — Surgical Follow-Up Mode]")
+                                appendLine("- This Task thread is strictly LOCKED to local workspace `$effectiveWorkspace`.")
+                                appendLine("- Explore, search, and read existing files first, then make minimal surgical edits to ONLY the relevant files for the requested feature or fix.")
+                                appendLine("- NEVER create a duplicate repository and NEVER re-scaffold or overwrite unrelated files from scratch.")
+                            }.trim()
+                            promptForCli = "$localLockBlock\n\n$promptForCli"
+                        }
                         if (prootLauncher.isRootfsReady() && effectiveWorkspace.startsWith("/root/chats/")) {
                             runCatching {
                                 java.io.File(prootLauncher.rootfsDir, effectiveWorkspace.trimStart('/')).mkdirs()
@@ -361,27 +378,33 @@ class CodeGramApp : Application() {
         if (extracted == null && !isPushOrCi) return
         val resolvedSlug = extracted?.takeIf { it.isNotBlank() }
             ?: handle.repoSlug.takeIf { it.isNotBlank() }
-            ?: settings.githubRepoSlug.trim().takeIf { it.isNotBlank() }
         if (resolvedSlug != null) {
-            if (!settings.githubRepoSlug.equals(resolvedSlug, ignoreCase = true)) {
-                settings.githubRepoSlug = resolvedSlug
-                appScope.launch(Dispatchers.IO) {
+            appScope.launch(Dispatchers.IO) {
+                val convRow = runCatching { database.getConversation(handle.chatId) }.getOrNull()
+                val alreadyLockedToOther = convRow != null &&
+                    (convRow.repoLocked || !convRow.repoFullName.isNullOrBlank()) &&
+                    !convRow.repoFullName.isNullOrBlank() &&
+                    !convRow.repoFullName.equals(resolvedSlug, ignoreCase = true)
+                if (alreadyLockedToOther) {
+                    return@launch
+                }
+                if (convRow == null || convRow.repoFullName.isNullOrBlank()) {
                     runCatching {
                         database.updateConversationRepoLock(
                             id = handle.chatId,
                             repoFullName = resolvedSlug,
-                            branch = settings.activeBranch.ifBlank { "main" },
+                            branch = convRow?.repoBranch?.ifBlank { "main" } ?: "main",
                             workspacePath = fallbackWorkspace,
                             locked = true
                         )
                     }
                 }
+                _detectedRepoSignal.value = DetectedRepoSignal(
+                    chatId = handle.chatId,
+                    repoSlug = resolvedSlug,
+                    isPushOrCi = isPushOrCi
+                )
             }
-            _detectedRepoSignal.value = DetectedRepoSignal(
-                chatId = handle.chatId,
-                repoSlug = resolvedSlug,
-                isPushOrCi = isPushOrCi
-            )
         } else if (isPushOrCi && prootLauncher.isRootfsReady()) {
             appScope.launch(Dispatchers.IO) {
                 discoverRemoteSlugAndEmit(handle, fallbackWorkspace, isPushOrCi = true)
@@ -394,9 +417,9 @@ class CodeGramApp : Application() {
         workspace: String,
         isPushOrCi: Boolean
     ) {
-        val currentSlug = handle.repoSlug.takeIf { it.isNotBlank() }
-            ?: settings.githubRepoSlug.trim().takeIf { it.isNotBlank() }
-        val discovered = currentSlug ?: runCatching {
+        // Always probe `git remote get-url origin` inside the thread's own workspace FIRST.
+        // Never fall back to global repo settings from another chat.
+        val remoteSlug = runCatching {
             val (code, out) = prootLauncher.runGuestCommand(
                 "git remote get-url origin 2>/dev/null || true",
                 guestCwd = workspace,
@@ -404,22 +427,29 @@ class CodeGramApp : Application() {
             )
             if (code == 0) com.codegram.android.data.LiveBuildRepoDetector.extractRepoSlug(out) else null
         }.getOrNull()
+        val lockedConv = runCatching { database.getConversation(handle.chatId) }.getOrNull()
+        val lockedRepo = lockedConv?.repoFullName?.trim()?.takeIf { it.isNotBlank() }
+        val discovered = remoteSlug?.takeIf { it.isNotBlank() }
+            ?: lockedRepo
+            ?: handle.repoSlug.takeIf { it.isNotBlank() }
         if (!discovered.isNullOrBlank()) {
-            if (!settings.githubRepoSlug.equals(discovered, ignoreCase = true)) {
-                settings.githubRepoSlug = discovered
+            // Never overwrite an already-locked conversation's saved repo in SQLite.
+            val canPersistLock = lockedConv == null || (!lockedConv.repoLocked && lockedRepo == null)
+            if (canPersistLock) {
                 runCatching {
                     database.updateConversationRepoLock(
                         id = handle.chatId,
                         repoFullName = discovered,
-                        branch = settings.activeBranch.ifBlank { "main" },
+                        branch = lockedConv?.repoBranch?.ifBlank { "main" } ?: "main",
                         workspacePath = workspace,
                         locked = true
                     )
                 }
             }
+            val emitSlug = lockedRepo ?: discovered
             _detectedRepoSignal.value = DetectedRepoSignal(
                 chatId = handle.chatId,
-                repoSlug = discovered,
+                repoSlug = emitSlug,
                 isPushOrCi = isPushOrCi
             )
         }
@@ -1981,32 +2011,9 @@ class CodeGramApp : Application() {
         val effectiveMode = SessionModeLogic.resolveModeForPrompt(_activeSessionMode.value, combinedPrompt)
         val promotedToTask = effectiveMode == SessionMode.TASK && _activeSessionMode.value == SessionMode.CHAT
         _activeSessionMode.value = effectiveMode
-        // Strict Chat vs Task isolation: Chat mode NEVER inherits repo/branch from Task mode!
-        val repoSlug = ChatTaskIsolation.resolveRepoForMode(effectiveMode, settings.githubRepoSlug).orEmpty()
-        val activeBranch = ChatTaskIsolation.resolveBranchForMode(effectiveMode, settings.activeBranch).orEmpty()
         // Reuse the exact activeConversationId across Turn 1, Turn 2, ... Turn N.
         val convId = currentId ?: UUID.randomUUID().toString()
         sessionManager.clearAutoFixSuppression(convId)
-        val workspace = ChatTaskIsolation.resolveWorkingDirectory(
-            homeDir = "/root",
-            mode = effectiveMode,
-            chatId = convId,
-            repoSlug = repoSlug.ifBlank { null }
-        )
-        // Lock the selected repo / local app workspace on the Task thread once real work starts.
-        if (com.codegram.android.data.TaskRepoLockPolicy.shouldLockOnPromptDispatch(effectiveMode, repoSlug, workspace)) {
-            appScope.launch {
-                runCatching {
-                    database.updateConversationRepoLock(
-                        id = convId,
-                        repoFullName = repoSlug.ifBlank { null },
-                        branch = activeBranch.ifBlank { "main" },
-                        workspacePath = workspace,
-                        locked = true
-                    )
-                }
-            }
-        }
         val existingMessagesSnap = _activeMessages.value.filter { it.conversationId == convId }
         _activeConversationId.value = convId
         settings.lastActiveChatId = convId
@@ -2036,6 +2043,20 @@ class CodeGramApp : Application() {
 
         appScope.launch {
             val existing = database.getConversation(convId)
+            // Strict per-conversation isolation: resolve repo/branch/workspace from SQLite row FIRST
+            // whenever the thread is locked or has a saved repo/custom local workspace.
+            val binding = ChatTaskIsolation.resolveTaskBindingForTurn(
+                mode = effectiveMode,
+                chatId = convId,
+                existingConv = existing,
+                selectedGlobalRepo = settings.githubRepoSlug,
+                selectedGlobalBranch = settings.activeBranch,
+                homeDir = "/root"
+            )
+            val repoSlug = binding.repoSlug
+            val activeBranch = binding.branch
+            val workspace = binding.workspacePath
+            val isExistingLockedProject = binding.isExistingLockedProject
             val convTitle = existing?.title ?: (trimmed.ifBlank { pastedBlocks.firstOrNull()?.previewSnippet(1)?.take(42) ?: attachments.firstOrNull()?.displayName ?: "Attachment" }).take(42)
             if (existing == null) {
                 database.upsertConversation(
@@ -2057,6 +2078,20 @@ class CodeGramApp : Application() {
                 database.touchConversation(id = convId, agentId = agentId, updatedAt = now)
                 if (promotedToTask || existing.sessionMode != effectiveMode) {
                     database.updateConversationMode(convId, effectiveMode)
+                }
+            }
+            // Lock only when not already locked so we never overwrite an existing locked conversation's repo.
+            if (!isExistingLockedProject &&
+                com.codegram.android.data.TaskRepoLockPolicy.shouldLockOnPromptDispatch(effectiveMode, repoSlug, workspace)
+            ) {
+                runCatching {
+                    database.updateConversationRepoLock(
+                        id = convId,
+                        repoFullName = repoSlug.ifBlank { null },
+                        branch = activeBranch.ifBlank { "main" },
+                        workspacePath = workspace,
+                        locked = true
+                    )
                 }
             }
             val resumeCliSessionId = if (existing?.agentId == agentId) existing.cliSessionId else ""
@@ -2103,6 +2138,7 @@ class CodeGramApp : Application() {
                 existingMessages = existingMessagesSnap,
                 cliSessionId = resumeCliSessionId,
                 createdAt = now,
+                isExistingLockedProject = isExistingLockedProject,
                 onUserMessagePersisted = onUserMessagePersisted
             )
             if (bypassInterviewGate) {

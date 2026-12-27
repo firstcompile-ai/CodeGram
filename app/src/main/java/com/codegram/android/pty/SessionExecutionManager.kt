@@ -56,6 +56,7 @@ data class SessionTurnRequest(
     val existingMessages: List<ChatMessage> = emptyList(),
     val cliSessionId: String = "",
     val createdAt: Long = System.currentTimeMillis(),
+    val isExistingLockedProject: Boolean = false,
     val onUserMessagePersisted: (() -> Unit)? = null
 )
 

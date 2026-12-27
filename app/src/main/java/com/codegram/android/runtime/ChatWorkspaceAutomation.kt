@@ -58,7 +58,10 @@ object ChatWorkspaceAutomation {
         val cloneUrl = "https://github.com/$cleanSlug.git"
         return "mkdir -p \"$parent\" && " +
             "if [ -d \"$safePath/.git\" ]; then " +
-            "git -C \"$safePath\" fetch --all --prune && git -C \"$safePath\" pull --ff-only || true; " +
+            "git -C \"$safePath\" fetch --all --prune && " +
+            "if ! git -C \"$safePath\" pull --ff-only; then " +
+            "echo \"CODEGRAM_PULL_WARNING: Fast-forward pull failed (branch may have diverged or has uncommitted changes).\"; " +
+            "fi; " +
             "else git clone \"$cloneUrl\" \"$safePath\"; fi"
     }
 
@@ -105,7 +108,8 @@ object ChatWorkspaceAutomation {
         repoSlug: String,
         guestWorkspacePath: String,
         branch: String = "main",
-        wantsSignedRelease: Boolean = false
+        wantsSignedRelease: Boolean = false,
+        isExistingLockedProject: Boolean = false
     ): String {
         val cleanSlug = repoSlug.trim().trim('/')
         val cleanBranch = branch.trim().ifBlank { "main" }
@@ -123,6 +127,14 @@ object ChatWorkspaceAutomation {
             appendLine("- $buildMode")
             appendLine("- After you push, CodeGram automatically polls GitHub Actions, feeds any failed job logs back into this chat to auto-fix until GREEN, and renders an in-chat APK Artifact Card (`Download` -> `Install` -> `Open App` / `Update`).")
             appendLine("- Engineering Milestones: emit crisp, plain-text checkpoint updates whenever tests/builds run, a fix is applied, a commit SHA is pushed, or GitHub Actions CI is running (real values only, zero fabricated stats).")
+            if (isExistingLockedProject) {
+                appendLine()
+                appendLine("[Existing Locked Project — Surgical Follow-Up Mode]")
+                appendLine("- This Task thread is strictly LOCKED to `$cleanSlug` (branch: `$cleanBranch`, workspace: `$guestWorkspacePath`).")
+                appendLine("- Explore, search, and read existing files first, then make minimal surgical edits to ONLY the relevant files for the requested feature or fix.")
+                appendLine("- NEVER run `gh repo create`, NEVER create a duplicate repository, and NEVER re-scaffold or overwrite unrelated files from scratch.")
+                appendLine("- Commit and push to `$cleanSlug` (`$cleanBranch`), then monitor and verify the updated APK build (`Run #2+`) on GitHub Actions until `success`.")
+            }
             appendLine()
             appendLine(buildAndroidProductionStandardsBlock())
         }.trim()

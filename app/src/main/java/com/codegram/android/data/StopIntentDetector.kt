@@ -110,8 +110,16 @@ object StopIntentDetector {
     }
 }
 
+data class ResolvedTaskBinding(
+    val repoSlug: String,
+    val branch: String,
+    val workspacePath: String,
+    val isExistingLockedProject: Boolean
+)
+
 /**
- * Pure JVM-testable helper enforcing strict `Chat` vs `Task` GitHub repository isolation.
+ * Pure JVM-testable helper enforcing strict `Chat` vs `Task` GitHub repository isolation
+ * and guaranteeing follow-up turns stay locked to the conversation's own SQLite repo/workspace.
  */
 object ChatTaskIsolation {
     fun resolveRepoForMode(mode: SessionMode, selectedTaskRepo: String?): String? {
@@ -124,16 +132,82 @@ object ChatTaskIsolation {
         return selectedTaskBranch?.trim()?.ifBlank { "main" }
     }
 
+    /**
+     * Resolves `(repoSlug, branch, workspacePath)` strictly from the conversation's own SQLite row
+     * whenever the thread is locked or already has a saved repo/custom local workspace
+     * (including `/root/projects/<slug>`), never falling back to global `settings.*` from another chat.
+     */
+    fun resolveTaskBindingForTurn(
+        mode: SessionMode,
+        chatId: String,
+        existingConv: Conversation?,
+        selectedGlobalRepo: String?,
+        selectedGlobalBranch: String?,
+        homeDir: String = "/root"
+    ): ResolvedTaskBinding {
+        val baseHome = homeDir.trimEnd('/').ifBlank { "/root" }
+        if (mode != SessionMode.TASK) {
+            return ResolvedTaskBinding(
+                repoSlug = "",
+                branch = "",
+                workspacePath = resolveWorkingDirectory(baseHome, mode, chatId, null),
+                isExistingLockedProject = false
+            )
+        }
+        val savedRepo = existingConv?.repoFullName?.trim().orEmpty()
+        val savedBranch = existingConv?.repoBranch?.trim().orEmpty()
+        val savedWorkspace = existingConv?.workspacePath?.trim().orEmpty()
+        val hasCustomSavedWorkspace = savedWorkspace.isNotBlank() &&
+            savedWorkspace != "$baseHome/workspace" &&
+            !savedWorkspace.startsWith("$baseHome/chats/")
+        val isLocked = existingConv != null && (
+            existingConv.repoLocked || savedRepo.isNotBlank() || hasCustomSavedWorkspace
+            )
+        if (isLocked) {
+            return ResolvedTaskBinding(
+                repoSlug = savedRepo,
+                branch = savedBranch.ifBlank { "main" },
+                workspacePath = resolveWorkingDirectory(
+                    homeDir = baseHome,
+                    mode = mode,
+                    chatId = chatId,
+                    repoSlug = savedRepo.ifBlank { null },
+                    existingWorkspacePath = savedWorkspace.ifBlank { null }
+                ),
+                isExistingLockedProject = true
+            )
+        }
+        val globalRepo = resolveRepoForMode(mode, selectedGlobalRepo).orEmpty()
+        val globalBranch = resolveBranchForMode(mode, selectedGlobalBranch).orEmpty()
+        return ResolvedTaskBinding(
+            repoSlug = globalRepo,
+            branch = globalBranch,
+            workspacePath = resolveWorkingDirectory(
+                homeDir = baseHome,
+                mode = mode,
+                chatId = chatId,
+                repoSlug = globalRepo.ifBlank { null },
+                existingWorkspacePath = savedWorkspace.ifBlank { null }
+            ),
+            isExistingLockedProject = false
+        )
+    }
+
     fun resolveWorkingDirectory(
         homeDir: String = "/root",
         mode: SessionMode,
         chatId: String,
-        repoSlug: String?
+        repoSlug: String?,
+        existingWorkspacePath: String? = null
     ): String {
         val baseHome = homeDir.trimEnd('/').ifBlank { "/root" }
         val safeChat = ChatWorkspaceAutomation.sanitizeSegment(chatId, "chat")
         if (mode == SessionMode.CHAT) {
             return "$baseHome/chats/$safeChat"
+        }
+        val saved = existingWorkspacePath?.trim().orEmpty()
+        if (saved.isNotBlank() && saved != "$baseHome/workspace" && !saved.startsWith("$baseHome/chats/")) {
+            return saved
         }
         val cleanRepo = repoSlug?.trim().orEmpty()
         return if (cleanRepo.isNotBlank()) {
