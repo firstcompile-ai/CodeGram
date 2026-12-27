@@ -24,8 +24,10 @@ import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.ChatCompactor
 import com.codegram.android.data.ChatModeClutterFilter
 import com.codegram.android.data.DeliverableCardTransitionLogic
+import com.codegram.android.data.DeliverableDetectionLogic
 import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.NativePdfExportDetector
+import com.codegram.android.data.PermissionPolicyClassifier
 import com.codegram.android.runtime.NativeHtmlToPdfConverter
 import com.codegram.android.data.SmartBrainContextBuilder
 import com.codegram.android.data.FileDiff
@@ -86,6 +88,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -243,9 +246,8 @@ class CodeGramApp : Application() {
                     } else if (InterviewParser.shouldInjectInterviewGuidance(promptForCli)) {
                         promptForCli = "${InterviewParser.buildInterviewGuidanceBlock(promptForCli, request.sessionMode)}\n\n$promptForCli"
                     }
-                    if (request.sessionMode == SessionMode.CHAT &&
-                        (request.bypassInterviewGate || DeliverableCardTransitionLogic.detectCreatingIntent(promptForCli, emptyList()) != null)
-                    ) {
+                    if (request.sessionMode == SessionMode.CHAT) {
+                        // Non-heuristic Chat output contract: exact requested deliverable only, never fake/substitute files.
                         promptForCli = "${ChatModeClutterFilter.buildChatModeDeliverableDirective()}\n\n$promptForCli"
                     }
                     if (settings.brainEnabled) {
@@ -1427,12 +1429,28 @@ class CodeGramApp : Application() {
     ) {
         val bridge = StdioAgentBridge(prootLauncher)
         perChatBridges[handle.chatId] = bridge
+        // Real deliverable detection: snapshot the project workspace before the turn and diff on success.
+        val hostWorkspaceDir = DeliverableDetectionLogic.resolveHostWorkspaceDir(
+            guestWorkspace = workspace,
+            rootfsDir = prootLauncher.rootfsDir,
+            workspaceDir = prootLauncher.workspaceDir
+        )
+        val beforeWorkspaceSnapshot = withContext(Dispatchers.IO) {
+            DeliverableDetectionLogic.snapshotDirectory(hostWorkspaceDir)
+        }
+        val successfulToolTargets = java.util.Collections.synchronizedSet(linkedSetOf<String>())
+        val generatedImageTargets = java.util.Collections.synchronizedSet(linkedSetOf<String>())
         val turnDone = kotlinx.coroutines.CompletableDeferred<Boolean>()
         val collectorJob = appScope.launch {
             bridge.events.collect { event ->
                 when (event) {
                     is AgentEvent.Ready -> Unit
                     is AgentEvent.GeneratedImage -> {
+                        if (DeliverableDetectionLogic.isSupportedDeliverableName(event.localPath) &&
+                            !DeliverableDetectionLogic.isIgnoredPath(event.localPath)
+                        ) {
+                            generatedImageTargets.add(event.localPath)
+                        }
                         appendGeneratedImageToHandle(handle, event.localPath, event.alt)
                     }
                     is AgentEvent.Token -> {
@@ -1513,130 +1531,155 @@ class CodeGramApp : Application() {
 
                                 onEvent(event)
 
-                                // 2. Persist Canvas artifacts (1:1) & auto-save real deliverables into Downloads/CodeGram/{apks,prompts,docs}/
-                                // + Fast native on-device HTML-to-PDF conversion (< 1.5s) whenever PDF-intent HTML is produced.
-                                val toolPathsText = updatedRaw.toolSteps.joinToString("\n") { "${it.label} ${it.command}" }
-                                val rawDelivPaths = (DeliverableManager.extractDeliverablePaths(updatedRaw.content) +
-                                    DeliverableManager.extractDeliverablePaths(toolPathsText)).distinct()
-                                val turnStartedAtMillis = raw.createdAt
-                                val delivPaths = ChatModeClutterFilter.filterDeliverableCandidates(rawDelivPaths, sessionMode)
-                                val userIntentPrompt = handle.messages.value
-                                    .lastOrNull { it.role == "user" }?.content.orEmpty().ifBlank { rawUserPrompt }
-                                if (delivPaths.isNotEmpty()) {
-                                    val realDeliverableExistsOnDisk = delivPaths.any { gp ->
-                                        val hf = prootLauncher.resolveHostFile(gp)
-                                        hf != null && hf.isFile && hf.length() > 0L &&
-                                            TurnReplayDedupLogic.isFileFromCurrentTurn(hf.lastModified(), turnStartedAtMillis)
+                                // 2. Real deliverable detection ONLY from successful write/image tool calls + workspace
+                                // before/after diff. Never guess deliverables from prompt keywords or assistant prose.
+                                // Persist 1:1 Canvas artifacts, auto-save into Downloads/CodeGram,
+                                // and convert marked HTML-to-PDF sources natively (< 1.5s).
+                                appScope.launch(Dispatchers.IO) {
+                                    val snapshotRoot = hostWorkspaceDir
+                                    val diffGuestPaths = if (snapshotRoot != null) {
+                                        DeliverableDetectionLogic.detectChangedFiles(beforeWorkspaceSnapshot, snapshotRoot)
+                                            .mapNotNull { file ->
+                                                val rel = runCatching {
+                                                    file.relativeTo(snapshotRoot).invariantSeparatorsPath
+                                                }.getOrNull()
+                                                if (rel.isNullOrBlank()) null
+                                                else DeliverableDetectionLogic.guestPathForRelative(workspace, rel)
+                                            }
+                                    } else {
+                                        emptyList()
                                     }
-                                    // NEVER auto-cancel an interview opened on this very turn, and only cancel
-                                    // older pending interviews when a REAL non-empty deliverable exists on disk.
-                                    if (!openedInterviewThisTurn && realDeliverableExistsOnDisk &&
-                                        interviewDispatchGuard.shouldAutoCancelPendingInterview(
-                                            hasPendingInterview = _activeInterview.value != null || _pendingInterviewConfirmation.value != null,
-                                            hasDirectUserReply = false,
-                                            hasDeliverableCreated = true
+                                    val orderedGuestPaths = (
+                                        successfulToolTargets.toList() +
+                                            generatedImageTargets.toList() +
+                                            diffGuestPaths
+                                        ).distinct()
+                                    val builtArtifacts = mutableListOf<com.codegram.android.data.CanvasArtifact>()
+                                    val convertedPdfGuestPaths = mutableListOf<String>()
+                                    val seenHostPaths = mutableSetOf<String>()
+                                    orderedGuestPaths.forEach { guestPath ->
+                                        if (!DeliverableDetectionLogic.isSupportedDeliverableName(guestPath)) return@forEach
+                                        if (DeliverableDetectionLogic.isIgnoredPath(guestPath)) return@forEach
+                                        val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@forEach
+                                        if (!hostFile.isFile || hostFile.length() <= 0L) return@forEach
+                                        val hostKey = runCatching { hostFile.canonicalPath }.getOrDefault(hostFile.absolutePath)
+                                        if (!seenHostPaths.add(hostKey.lowercase())) return@forEach
+                                        val isHtml = hostFile.name.endsWith(".html", ignoreCase = true) ||
+                                            hostFile.name.endsWith(".htm", ignoreCase = true)
+                                        val htmlSnippet = if (isHtml) {
+                                            runCatching { hostFile.readText(Charsets.UTF_8) }.getOrDefault("")
+                                        } else ""
+                                        val shouldConvertToPdf = NativePdfExportDetector.isHtmlPdfExportSource(
+                                            fileName = hostFile.name,
+                                            htmlContent = htmlSnippet,
+                                            userPrompt = ""
                                         )
-                                    ) {
-                                        _activeInterview.value = null
-                                        _pendingInterviewConfirmation.value = null
-                                        interviewDispatchGuard.reset()
-                                    }
-                                    appScope.launch {
-                                        val convertedPdfGuestPaths = mutableListOf<String>()
-                                        delivPaths.forEach { guestPath ->
-                                            val hostFile = prootLauncher.resolveHostFile(guestPath) ?: return@forEach
-                                            if (hostFile.isFile && hostFile.length() > 0L &&
-                                                TurnReplayDedupLogic.isFileFromCurrentTurn(hostFile.lastModified(), turnStartedAtMillis)
-                                            ) {
-                                                val htmlSnippet = if (hostFile.name.endsWith(".html", ignoreCase = true) ||
-                                                    hostFile.name.endsWith(".htm", ignoreCase = true)
-                                                ) {
-                                                    runCatching { hostFile.readText(Charsets.UTF_8) }.getOrDefault("")
-                                                } else ""
-                                                val shouldConvertToPdf = NativePdfExportDetector.isHtmlPdfExportSource(
-                                                    fileName = hostFile.name,
-                                                    htmlContent = htmlSnippet,
-                                                    userPrompt = userIntentPrompt
-                                                )
-                                                if (shouldConvertToPdf && htmlSnippet.isNotBlank()) {
-                                                    val targetPdfName = NativePdfExportDetector.targetPdfFileName(hostFile.name)
-                                                    val targetPdfHost = File(hostFile.parentFile, targetPdfName)
-                                                    val targetPdfGuest = "${guestPath.substringBeforeLast('/')}/$targetPdfName"
-                                                    val convResult = NativeHtmlToPdfConverter.convertHtmlToPdf(
-                                                        context = this@CodeGramApp,
-                                                        htmlContent = htmlSnippet,
-                                                        outputPdfFile = targetPdfHost
-                                                    )
-                                                    val pdfFile = convResult.getOrNull()
-                                                    if (pdfFile != null && pdfFile.isFile && pdfFile.length() > 0L) {
-                                                        CanvasArtifactLogic.buildArtifact(
-                                                            messageId = updatedRaw.id,
-                                                            guestPath = targetPdfGuest,
-                                                            hostFile = pdfFile,
-                                                            hintText = updatedRaw.content
-                                                        )?.let { artifact ->
-                                                            handle.recordTurnArtifact(artifact)
-                                                            runCatching { database.upsertCanvasArtifact(artifact) }
-                                                        }
-                                                        runCatching {
-                                                            DeliverableManager.saveFileToDownloads(
-                                                                context = this@CodeGramApp,
-                                                                sourceFile = pdfFile,
-                                                                category = com.codegram.android.data.DeliverableCategory.DOCS
-                                                            )
-                                                        }
-                                                        convertedPdfGuestPaths += targetPdfGuest
-                                                        return@forEach
-                                                    }
-                                                }
+                                        if (shouldConvertToPdf && htmlSnippet.isNotBlank()) {
+                                            val targetPdfName = NativePdfExportDetector.targetPdfFileName(hostFile.name)
+                                            val targetPdfHost = File(hostFile.parentFile, targetPdfName)
+                                            val targetPdfGuest = "${guestPath.substringBeforeLast('/')}/$targetPdfName"
+                                            val convResult = NativeHtmlToPdfConverter.convertHtmlToPdf(
+                                                context = this@CodeGramApp,
+                                                htmlContent = htmlSnippet,
+                                                outputPdfFile = targetPdfHost
+                                            )
+                                            val pdfFile = convResult.getOrNull()
+                                            if (pdfFile != null && pdfFile.isFile && pdfFile.length() > 0L) {
                                                 CanvasArtifactLogic.buildArtifact(
                                                     messageId = updatedRaw.id,
-                                                    guestPath = guestPath,
-                                                    hostFile = hostFile,
+                                                    guestPath = targetPdfGuest,
+                                                    hostFile = pdfFile,
                                                     hintText = updatedRaw.content
                                                 )?.let { artifact ->
                                                     handle.recordTurnArtifact(artifact)
                                                     runCatching { database.upsertCanvasArtifact(artifact) }
+                                                    builtArtifacts += artifact
                                                 }
-                                                val cat = DeliverableManager.classifyCategory(hostFile.name, updatedRaw.content)
                                                 runCatching {
                                                     DeliverableManager.saveFileToDownloads(
                                                         context = this@CodeGramApp,
-                                                        sourceFile = hostFile,
-                                                        category = cat
+                                                        sourceFile = pdfFile,
+                                                        category = com.codegram.android.data.DeliverableCategory.DOCS
                                                     )
                                                 }
+                                                convertedPdfGuestPaths += targetPdfGuest
+                                                return@forEach
                                             }
                                         }
-                                        if (convertedPdfGuestPaths.isNotEmpty()) {
-                                            val pdfStepLines = convertedPdfGuestPaths.mapIndexed { idx, p ->
-                                                ToolStep(
-                                                    id = "native-pdf-$idx-${updatedRaw.id.take(6)}",
-                                                    label = "Created ${p.substringAfterLast('/')}",
-                                                    status = StepStatus.DONE,
-                                                    kind = "pdf_export",
-                                                    command = p
+                                        CanvasArtifactLogic.buildArtifact(
+                                            messageId = updatedRaw.id,
+                                            guestPath = guestPath,
+                                            hostFile = hostFile,
+                                            hintText = updatedRaw.content
+                                        )?.let { artifact ->
+                                            handle.recordTurnArtifact(artifact)
+                                            runCatching { database.upsertCanvasArtifact(artifact) }
+                                            builtArtifacts += artifact
+                                            val cat = DeliverableManager.classifyCategory(hostFile.name, updatedRaw.content)
+                                            runCatching {
+                                                DeliverableManager.saveFileToDownloads(
+                                                    context = this@CodeGramApp,
+                                                    sourceFile = hostFile,
+                                                    category = cat
                                                 )
                                             }
-                                            handle.messages.update { list ->
-                                                list.map { msg ->
-                                                    if (msg.id == updatedRaw.id) {
-                                                        val mergedSteps = (msg.toolSteps + pdfStepLines).distinctBy { it.id }
-                                                        val updated = msg.copy(toolSteps = mergedSteps)
-                                                        runCatching { database.upsertMessage(updated) }
-                                                        updated
-                                                    } else msg
-                                                }
+                                        }
+                                    }
+                                    val persistedArtifacts = CanvasArtifactLogic.deduplicateArtifacts(builtArtifacts)
+                                    val pdfStepLines = convertedPdfGuestPaths.mapIndexed { idx, p ->
+                                        ToolStep(
+                                            id = "native-pdf-$idx-${updatedRaw.id.take(6)}",
+                                            label = "Created ${p.substringAfterLast('/')}",
+                                            status = StepStatus.DONE,
+                                            kind = "pdf_export",
+                                            command = p
+                                        )
+                                    }
+                                    if (persistedArtifacts.isNotEmpty() || pdfStepLines.isNotEmpty()) {
+                                        // NEVER auto-cancel an interview opened on this very turn, and only cancel
+                                        // older pending interviews when a REAL non-empty deliverable exists on disk.
+                                        if (persistedArtifacts.isNotEmpty() && !openedInterviewThisTurn &&
+                                            interviewDispatchGuard.shouldAutoCancelPendingInterview(
+                                                hasPendingInterview = _activeInterview.value != null || _pendingInterviewConfirmation.value != null,
+                                                hasDirectUserReply = false,
+                                                hasDeliverableCreated = true
+                                            )
+                                        ) {
+                                            _activeInterview.value = null
+                                            _pendingInterviewConfirmation.value = null
+                                            interviewDispatchGuard.reset()
+                                        }
+                                        handle.messages.update { list ->
+                                            list.map { msg ->
+                                                if (msg.id == updatedRaw.id) {
+                                                    val mergedSteps = (msg.toolSteps + pdfStepLines).distinctBy { it.id }
+                                                    val updated = msg.copy(
+                                                        toolSteps = mergedSteps,
+                                                        deliverables = persistedArtifacts
+                                                    )
+                                                    runCatching { database.upsertMessage(updated) }
+                                                    updated
+                                                } else msg
                                             }
                                         }
                                     }
                                 }
 
-                                // 3. Repair & deduplicate any generated image references
+                                // 3. Repair & deduplicate any generated image references (never clobber deliverables)
                                 val repaired = repairAssistantImageRefs(updatedRaw)
                                 if (repaired != raw) {
-                                    handle.messages.update { list -> list.map { if (it.id == id) repaired else it } }
-                                    runCatching { database.upsertMessage(repaired) }
+                                    handle.messages.update { list ->
+                                        list.map { msg ->
+                                            if (msg.id == id) {
+                                                val updated = msg.copy(
+                                                    content = repaired.content,
+                                                    attachments = repaired.attachments
+                                                )
+                                                runCatching { database.upsertMessage(updated) }
+                                                updated
+                                            } else msg
+                                        }
+                                    }
                                 }
 
                                 // 4. Silent background AI Brain extraction, auto-compaction & overflow maintenance
@@ -1708,6 +1751,15 @@ class CodeGramApp : Application() {
                         onEvent(event)
                     }
                     is AgentEvent.ToolEnd -> {
+                        // Failed/cancelled tool calls NEVER contribute deliverable targets.
+                        if (DeliverableDetectionLogic.isSuccessfulToolResult(event.ok, event.status, event.exitCode) &&
+                            DeliverableDetectionLogic.isWriteOrImageTool(event.tool, event.kind, event.summary)
+                        ) {
+                            DeliverableDetectionLogic.extractCandidateGuestPaths(
+                                "${event.detail}\n${event.summary}",
+                                workspace
+                            ).forEach { successfulToolTargets.add(it) }
+                        }
                         handleLiveRepoAndPushDetection(
                             handle,
                             sessionMode,

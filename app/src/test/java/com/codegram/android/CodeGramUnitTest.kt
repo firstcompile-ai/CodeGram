@@ -2531,9 +2531,9 @@ class CodeGramUnitTest {
         )
         assertEquals("Thought for 12s · 3 tools", TurnActivityFormatter.unifiedCollapsedTitle(doneMsg))
 
-        // 4. SQLite DB_VERSION = 5 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
+        // 4. SQLite DB_VERSION = 6 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
         val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
-        assertTrue(dbSrc.contains("const val DB_VERSION = 5"))
+        assertTrue(dbSrc.contains("const val DB_VERSION = 6"))
         assertTrue(dbSrc.contains("thoughts_text"))
         assertTrue(dbSrc.contains("thought_heading"))
         assertTrue(dbSrc.contains("thinking_duration_ms"))
@@ -5449,18 +5449,46 @@ class CodeGramUnitTest {
         val logic = com.codegram.android.data.DeliverableCardTransitionLogic
         val chat = com.codegram.android.data.SessionMode.CHAT
 
-        // While streaming PDF intent in Chat mode -> CreatingDocument card
-        val creating = logic.resolveCardState(
+        // Prompt keywords alone NEVER create a fake card (even while streaming)
+        val noFake = logic.resolveCardState(
             sessionMode = chat,
             isStreaming = true,
             userPrompt = "ek pdf file bana coding guide par",
             toolSteps = emptyList(),
             readyArtifact = null
         )
+        assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, noFake)
+
+        // Real active write tool step -> CreatingDocument card derived from actual tool target
+        val writingStep = com.codegram.android.data.ToolStep(
+            id = "t1",
+            label = "Writing coding-guide.pdf",
+            status = com.codegram.android.data.StepStatus.RUNNING,
+            kind = "edit",
+            command = "/root/workspace/coding-guide.pdf"
+        )
+        val creating = logic.resolveCardState(
+            sessionMode = chat,
+            isStreaming = true,
+            userPrompt = "user prompt ignored by card logic",
+            toolSteps = listOf(writingStep),
+            readyArtifact = null
+        )
         assertTrue(creating is com.codegram.android.data.DeliverableCardState.CreatingDocument)
         val cDoc = creating as com.codegram.android.data.DeliverableCardState.CreatingDocument
         assertEquals("PDF", cDoc.badgeText)
         assertEquals("Generating PDF...", cDoc.statusText)
+
+        // Failed/stopped tool step -> NO card
+        val failedStep = writingStep.copy(id = "t2", status = com.codegram.android.data.StepStatus.ERROR)
+        val afterFail = logic.resolveCardState(
+            sessionMode = chat,
+            isStreaming = true,
+            userPrompt = "ek pdf file bana",
+            toolSteps = listOf(failedStep),
+            readyArtifact = null
+        )
+        assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, afterFail)
 
         // Real file written on disk -> transitions in-place to Ready with timestamp · size
         val artifact = com.codegram.android.data.CanvasArtifact(
@@ -5491,6 +5519,89 @@ class CodeGramUnitTest {
         // Idle with no artifact -> Hidden
         val hidden = logic.resolveCardState(chat, isStreaming = false, userPrompt = "hi", toolSteps = emptyList(), readyArtifact = null)
         assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, hidden)
+    }
+
+    @Test
+    fun deliverableDetection_realDiskDiffIgnoredNoiseAndExactMimeBadges() {
+        val det = com.codegram.android.data.DeliverableDetectionLogic
+
+        // Ignored VCS/build/cache/dependency/temp paths are strictly excluded
+        assertTrue(det.isIgnoredPath("/root/workspace/.git/config"))
+        assertTrue(det.isIgnoredPath("/root/workspace/build/out.pdf"))
+        assertTrue(det.isIgnoredPath("/root/workspace/.gradle/tmp.md"))
+        assertTrue(det.isIgnoredPath("/root/workspace/node_modules/pkg/readme.md"))
+        assertTrue(det.isIgnoredPath("/root/workspace/.cache/page.html"))
+        assertTrue(det.isIgnoredPath("/root/workspace/tmp/output.png"))
+        assertTrue(det.isIgnoredPath("/root/workspace/debug.log"))
+        assertTrue(det.isIgnoredPath("/root/workspace/.hidden.md"))
+        assertFalse(det.isIgnoredPath("/root/workspace/index.html"))
+        assertFalse(det.isIgnoredPath("/root/workspace/docs/report.pdf"))
+        assertFalse(det.isIgnoredPath("/root/.codegram_generated_images/abc.png"))
+
+        // Snapshot + before/after diff detects ONLY real non-empty supported files
+        val root = java.io.File(System.getProperty("java.io.tmpdir") ?: "/tmp", "cg-deliv-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val before = det.snapshotDirectory(root)
+            java.io.File(root, ".git").apply { mkdirs() }.let { g ->
+                java.io.File(g, "config").writeText("secret")
+            }
+            java.io.File(root, "build").apply { mkdirs() }.let { b ->
+                java.io.File(b, "junk.txt").writeText("junk")
+            }
+            java.io.File(root, "index.html").writeText("<!doctype html><html><title>Real Page</title></html>")
+            java.io.File(root, "report.pdf").writeBytes("%PDF-1.4\n%real-pdf".toByteArray())
+            java.io.File(root, "pic.png").writeBytes(
+                byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3)
+            )
+            java.io.File(root, "empty.md").writeText("")
+            val changed = det.detectChangedFiles(before, root)
+            val rels = changed.map { it.name }.toSet()
+            assertTrue("index.html" in rels)
+            assertTrue("report.pdf" in rels)
+            assertTrue("pic.png" in rels)
+            assertFalse("junk.txt" in rels)
+            assertFalse("config" in rels)
+            assertFalse("empty.md" in rels)
+
+            // Second diff with no changes yields nothing
+            val after = det.snapshotDirectory(root)
+            assertTrue(det.detectChangedFiles(after, root).isEmpty())
+
+            // Disk MIME sniffing + exact badge mapping
+            assertEquals("application/pdf", det.probeMimeType(java.io.File(root, "report.pdf")))
+            assertEquals("image/png", det.probeMimeType(java.io.File(root, "pic.png")))
+            assertEquals("IMG", det.badgeForFileName("pic.png", "image/png"))
+            assertEquals("PDF", det.badgeForFileName("report.pdf", "application/pdf"))
+            assertEquals("HTML", det.badgeForFileName("index.html", "text/html"))
+            assertEquals("MD", det.badgeForFileName("notes.md", "text/markdown"))
+            assertEquals("TXT", det.badgeForFileName("notes.txt", "text/plain"))
+            assertEquals("IMG", det.badgeForFile(java.io.File(root, "pic.png")))
+        } finally {
+            root.deleteRecursively()
+        }
+
+        // Failed / stopped / cancelled tool calls never count as successful deliverables
+        assertTrue(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.DONE, 0))
+        assertTrue(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.DONE, null))
+        assertFalse(det.isSuccessfulToolResult(false, com.codegram.android.data.StepStatus.ERROR, 1))
+        assertFalse(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.STOPPED, null))
+        assertFalse(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.ERROR, null))
+
+        // Native PDF export detector never guesses from user prompt keywords
+        val pdfDet = com.codegram.android.data.NativePdfExportDetector
+        assertFalse(pdfDet.isHtmlPdfExportSource("index.html", "<html><body>Site</body></html>", "make a pdf report"))
+        assertTrue(pdfDet.isHtmlPdfExportSource("report-pdf.html", "<html></html>", ""))
+        assertTrue(pdfDet.isHtmlPdfExportSource("page.html", "<!-- codegram-pdf-export --><html></html>", ""))
+
+        // Prompt engine strict delivery + honest image unavailability rules
+        val sysPrompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = com.codegram.android.data.AgentId.AGY,
+            workspacePath = "/root/workspace"
+        )
+        assertTrue(sysPrompt.contains("Exact Requested Deliverable Only"))
+        assertTrue(sysPrompt.contains("NEVER substitute Markdown"))
+        assertTrue(sysPrompt.contains("image generation tool is unavailable"))
+        assertTrue(com.codegram.android.agents.CodingAgentSystemPromptEngine.PROMPT_VERSION == "3.1")
     }
 
     @Test

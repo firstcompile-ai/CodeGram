@@ -2,6 +2,7 @@ package com.codegram.android.ui.chat
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
@@ -208,7 +209,8 @@ fun CanvasCreatingCardView(
 }
 
 /**
- * 1:1 Gemini-style compact In-Chat Artifact CardView for `.html`, `.pdf`, `.md`, and `.txt` files.
+ * 1:1 Gemini-style compact In-Chat Artifact CardView for real deliverables
+ * (`.html`, `.pdf`, `.md`, `.txt`, and real image files) with disk-derived type badge.
  */
 @Composable
 fun CanvasArtifactCardView(
@@ -223,7 +225,9 @@ fun CanvasArtifactCardView(
         CanvasArtifactType.PDF -> R.drawable.ic_file_code
         CanvasArtifactType.MARKDOWN -> R.drawable.ic_file_code
         CanvasArtifactType.TEXT -> R.drawable.ic_file_code
+        CanvasArtifactType.IMAGE -> R.drawable.ic_photo
     }
+    val badgeText = CanvasArtifactLogic.badgeFor(artifact)
     val cardBg = if (c.isDark) Color(0xFF0E1526) else c.card
     val cardBorder = if (c.isDark) Color(0xFF212D4A) else c.borderStrong
 
@@ -263,14 +267,31 @@ fun CanvasArtifactCardView(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!subtitleOverride.isNullOrBlank()) {
-                    Text(
-                        text = subtitleOverride,
-                        color = c.textMuted,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f)
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = c.accent,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                    if (!subtitleOverride.isNullOrBlank()) {
+                        Text(
+                            text = subtitleOverride,
+                            color = c.textMuted,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
             Surface(
@@ -443,6 +464,37 @@ fun CanvasViewerFullScreen(
                                     text = sourceText,
                                     isStreaming = false,
                                     onOpenFile = onOpenFileLink
+                                )
+                            }
+                        }
+                    }
+                }
+                CanvasArtifactType.IMAGE -> {
+                    val decoded = remember(artifact.hostPath, reloadTick) {
+                        runCatching { BitmapFactory.decodeFile(artifact.hostPath) }.getOrNull()
+                    }
+                    CanvasZoomableViewport(
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (decoded != null) {
+                            Image(
+                                bitmap = decoded.asImageBitmap(),
+                                contentDescription = artifact.title,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .padding(top = 58.dp, bottom = 82.dp)
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Image could not be loaded.",
+                                    color = c.textMuted,
+                                    fontSize = 13.sp
                                 )
                             }
                         }

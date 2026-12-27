@@ -25,7 +25,9 @@ data class DeliverableFile(
     val category: DeliverableCategory,
     val extension: String,
     val savedRelativePath: String,
-    val isHtmlPreviewable: Boolean = false
+    val isHtmlPreviewable: Boolean = false,
+    val mimeType: String = "",
+    val badgeText: String = ""
 )
 
 /**
@@ -35,10 +37,10 @@ data class DeliverableFile(
 object DeliverableManager {
     const val ROOT_FOLDER = "CodeGram"
 
-    private val SUPPORTED_EXTS = setOf("pdf", "md", "txt", "html", "htm", "json", "csv", "zip", "apk")
+    private val SUPPORTED_EXTS = DeliverableDetectionLogic.SUPPORTED_EXTENSIONS
 
     private val DELIVERABLE_PATH_RE = Regex(
-        "(?:file://)?(/(?:root|tmp|sdcard|storage|home|var)/[^\\s'\"<>()\\[\\]#?`]+\\.(?:pdf|md|txt|html|htm|json|csv|zip|apk))",
+        "(?:file://)?(/(?:root|tmp|sdcard|storage|home|var)/[^\\s'\"<>()\\[\\]#?`]+\\.(?:pdf|md|txt|html|htm|json|csv|zip|apk|png|jpg|jpeg|webp|gif))",
         RegexOption.IGNORE_CASE
     )
 
@@ -59,17 +61,8 @@ object DeliverableManager {
     fun resolveDownloadsDisplayPath(fileName: String, category: DeliverableCategory): String =
         "Downloads/$ROOT_FOLDER/${category.subdir}/${fileName.trim()}"
 
-    fun mimeTypeForExtension(extension: String): String = when (extension.lowercase(Locale.US)) {
-        "pdf" -> "application/pdf"
-        "md" -> "text/markdown"
-        "txt" -> "text/plain"
-        "html", "htm" -> "text/html"
-        "json" -> "application/json"
-        "csv" -> "text/csv"
-        "zip" -> "application/zip"
-        "apk" -> "application/vnd.android.package-archive"
-        else -> "application/octet-stream"
-    }
+    fun mimeTypeForExtension(extension: String): String =
+        DeliverableDetectionLogic.mimeTypeForExtension(extension)
 
     fun isHtmlFile(fileName: String): Boolean {
         val ext = fileName.lowercase(Locale.US).substringAfterLast('.', "")
@@ -86,11 +79,8 @@ object DeliverableManager {
         val seen = linkedSetOf<String>()
         for (m in DELIVERABLE_PATH_RE.findAll(text)) {
             val raw = m.groupValues[1].trim().trimEnd('.', ',', ';', ':')
-            // Ignore hidden internal/shadow files and Gradle intermediate noise
-            val lower = raw.lowercase(Locale.US)
-            if (lower.contains("/.codegram_shadow/") || lower.contains("/.git/") || lower.contains("/node_modules/")) {
-                continue
-            }
+            // Ignore hidden internal/shadow files, build output and cache/temp noise
+            if (DeliverableDetectionLogic.isIgnoredPath(raw)) continue
             if (isSupportedDeliverable(raw)) {
                 seen += raw
             }
@@ -123,8 +113,9 @@ object DeliverableManager {
         hintText: String = ""
     ): DeliverableFile {
         val name = hostFile.name
-        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        val ext = DeliverableDetectionLogic.extensionOf(name)
         val cat = classifyCategory(name, hintText)
+        val mime = DeliverableDetectionLogic.probeMimeType(hostFile)
         return DeliverableFile(
             id = id,
             fileName = name,
@@ -134,7 +125,9 @@ object DeliverableManager {
             category = cat,
             extension = ext,
             savedRelativePath = resolveDownloadsDisplayPath(name, cat),
-            isHtmlPreviewable = isHtmlFile(name)
+            isHtmlPreviewable = isHtmlFile(name),
+            mimeType = mime,
+            badgeText = DeliverableDetectionLogic.badgeForFileName(name, mime)
         )
     }
 
@@ -149,7 +142,8 @@ object DeliverableManager {
     ): Result<String> = runCatching {
         require(sourceFile.isFile && sourceFile.length() > 0L) { "File not found or empty." }
         val ext = targetFileName.substringAfterLast('.', "").lowercase(Locale.US)
-        val mime = mimeTypeForExtension(ext)
+        val mime = runCatching { DeliverableDetectionLogic.probeMimeType(sourceFile) }
+            .getOrElse { mimeTypeForExtension(ext) }
         val relDir = resolveDownloadsRelativePath(category)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

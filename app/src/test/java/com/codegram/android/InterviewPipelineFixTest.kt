@@ -106,7 +106,8 @@ class InterviewPipelineFixTest {
             File("app/src/main/java/com/codegram/android/CodeGramApp.kt")
         ).first { it.exists() }.readText()
         assertTrue(appSrc.contains("openedInterviewThisTurn"))
-        assertTrue(appSrc.contains("!openedInterviewThisTurn && realDeliverableExistsOnDisk"))
+        assertTrue(appSrc.contains("!openedInterviewThisTurn &&"))
+        assertTrue(appSrc.contains("hasDeliverableCreated = true"))
     }
 
     @Test

@@ -11,13 +11,15 @@ enum class CanvasArtifactType(
     HTML("html", "HTML Website", true),
     PDF("pdf", "PDF Document", false),
     MARKDOWN("md", "Markdown", true),
-    TEXT("txt", "Plain Text", true);
+    TEXT("txt", "Plain Text", true),
+    IMAGE("img", "Image", false);
 
     companion object {
         fun fromValue(raw: String?): CanvasArtifactType = when (raw?.trim()?.lowercase(Locale.US)) {
             "html", "htm" -> HTML
             "pdf" -> PDF
             "md", "markdown" -> MARKDOWN
+            "img", "image", "png", "jpg", "jpeg", "webp", "gif" -> IMAGE
             else -> TEXT
         }
     }
@@ -39,7 +41,9 @@ data class CanvasArtifact(
     val sizeBytes: Long,
     val category: DeliverableCategory,
     val savedDisplayPath: String,
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val extension: String = "",
+    val mimeType: String = ""
 )
 
 /**
@@ -47,7 +51,10 @@ data class CanvasArtifact(
  * Full-Screen In-App Canvas Viewer (`Code | Preview`).
  */
 object CanvasArtifactLogic {
-    private val CANVAS_EXTS = setOf("html", "htm", "pdf", "md", "txt")
+    private val CANVAS_EXTS = setOf(
+        "html", "htm", "pdf", "md", "txt",
+        "png", "jpg", "jpeg", "webp", "gif"
+    )
     private val HTML_TITLE_RE = Regex("(?is)<title[^>]*>(.*?)</title>")
     private val MD_H1_RE = Regex("(?m)^#\\s+(.+?)\\s*$")
 
@@ -63,8 +70,24 @@ object CanvasArtifactLogic {
             "pdf" -> CanvasArtifactType.PDF
             "md" -> CanvasArtifactType.MARKDOWN
             "txt" -> CanvasArtifactType.TEXT
+            "png", "jpg", "jpeg", "webp", "gif" -> CanvasArtifactType.IMAGE
             else -> null
         }
+    }
+
+    fun badgeFor(artifact: CanvasArtifact): String {
+        val diskFile = File(artifact.hostPath)
+        val name = artifact.fileName.ifBlank { diskFile.name }
+        val mime = artifact.mimeType.ifBlank {
+            if (diskFile.isFile && diskFile.length() > 0L) {
+                DeliverableDetectionLogic.probeMimeType(diskFile)
+            } else {
+                DeliverableDetectionLogic.mimeTypeForExtension(
+                    artifact.extension.ifBlank { DeliverableDetectionLogic.extensionOf(name) }
+                )
+            }
+        }
+        return DeliverableDetectionLogic.badgeForFileName(name, mime)
     }
 
     /** Always default to Preview tab cleanly for every Canvas file type. */
@@ -142,6 +165,8 @@ object CanvasArtifactLogic {
         } else ""
         val cat = downloadCategoryFor(hostFile.name, hintText)
         val canonicalKey = "${messageId}:${hostFile.absolutePath.lowercase(Locale.US)}"
+        val ext = DeliverableDetectionLogic.extensionOf(hostFile.name)
+        val mime = DeliverableDetectionLogic.probeMimeType(hostFile)
         return CanvasArtifact(
             id = canonicalKey.hashCode().toUInt().toString(16),
             messageId = messageId,
@@ -153,7 +178,9 @@ object CanvasArtifactLogic {
             sizeBytes = hostFile.length(),
             category = cat,
             savedDisplayPath = DeliverableManager.resolveDownloadsDisplayPath(hostFile.name, cat),
-            updatedAt = hostFile.lastModified()
+            updatedAt = hostFile.lastModified(),
+            extension = ext,
+            mimeType = mime
         )
     }
 
@@ -180,7 +207,9 @@ object CanvasArtifactLogic {
             sizeBytes = deliverable.sizeBytes,
             category = cat,
             savedDisplayPath = DeliverableManager.resolveDownloadsDisplayPath(deliverable.fileName, cat),
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            extension = deliverable.extension.ifBlank { DeliverableDetectionLogic.extensionOf(deliverable.fileName) },
+            mimeType = deliverable.mimeType
         )
     }
 
