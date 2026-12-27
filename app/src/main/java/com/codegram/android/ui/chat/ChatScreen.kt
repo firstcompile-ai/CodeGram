@@ -427,21 +427,6 @@ fun ChatScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
                             )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = c.chip,
-                            border = BorderStroke(1.dp, c.border)
-                        ) {
-                            Text(
-                                text = activeAgentId.shortHeader,
-                                color = c.textMuted,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
                         }
                         // Context-aware Pencil icon: strictly HIDDEN on Home (activeChatId == null)
                     }

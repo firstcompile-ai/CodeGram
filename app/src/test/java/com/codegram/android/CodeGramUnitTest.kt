@@ -554,10 +554,10 @@ class CodeGramUnitTest {
 
     @Test
     fun masterUpgrade17_headerBackSendEnginePromptAttachmentsUsageMcpAndGithub() {
-        // #1 Home header shows Antigravity badge without multi-provider switcher dropdown & #2 Back arrow navigates to Home/New Chat (not Drawer)
+        // #1 Home header shows clean CodeGram wordmark without Antigravity badge pill or multi-provider switcher dropdown & #2 Back arrow navigates to Home/New Chat (not Drawer)
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertFalse("Multi-provider switcher dropdown must be removed", chatSrc.contains("Switch provider"))
-        assertTrue(chatSrc.contains("activeAgentId.shortHeader"))
+        assertFalse("Antigravity badge pill must be removed from Home top header", chatSrc.contains("activeAgentId.shortHeader"))
         assertTrue(chatSrc.contains("IconButton(onClick = onNewChat)"))
         assertFalse("Active chat back arrow must not open Drawer", chatSrc.contains("IconButton(onClick = onOpenDrawer) {\n                            CodeGramSvgIcon(R.drawable.ic_back"))
 
