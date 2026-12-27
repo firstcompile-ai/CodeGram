@@ -36,8 +36,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -557,6 +557,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
@@ -677,8 +678,6 @@ class MainActivity : FragmentActivity() {
                             )
                             Spacer(modifier = Modifier.height(16.dp))
                             Text("CodeGram", color = c.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                            Spacer(modifier = Modifier.height(20.dp))
-                            CircularProgressIndicator(modifier = Modifier.size(22.dp), color = c.accent, strokeWidth = 2.dp)
                         }
                     }
                     return@CodeGramTheme

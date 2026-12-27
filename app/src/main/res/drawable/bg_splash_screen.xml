@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Matching OLED-Black to Deep Midnight Sapphire gradient for zero cold-start black gap -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="@color/codegram_oled_black"
+                android:centerColor="@color/codegram_glow_mid"
+                android:endColor="@color/codegram_glow_bottom"
+                android:type="linear" />
+        </shape>
+    </item>
+    <item
+        android:width="92dp"
+        android:height="92dp"
+        android:gravity="center"
+        android:drawable="@drawable/ic_codegram_mark" />
+</layer-list>
