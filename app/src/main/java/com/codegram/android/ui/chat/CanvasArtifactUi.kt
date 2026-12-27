@@ -1,6 +1,14 @@
 package com.codegram.android.ui.chat
 
+import android.app.Activity
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
@@ -401,6 +409,33 @@ fun CanvasViewerFullScreen(
     var aiEditExpanded by remember { mutableStateOf(false) }
     var aiEditDraft by remember { mutableStateOf("") }
     var chromeVisible by remember(artifact.id) { mutableStateOf(true) }
+    var isFullScreen by remember(artifact.id) { mutableStateOf(false) }
+
+    val view = LocalView.current
+    BackHandler(enabled = isFullScreen) {
+        isFullScreen = false
+        chromeVisible = true
+    }
+    DisposableEffect(isFullScreen, view) {
+        val window = generateSequence<Context>(view.context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()?.window
+        val controller = if (window != null) WindowCompat.getInsetsController(window, view) else null
+        if (controller != null) {
+            if (isFullScreen) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose {
+            if (isFullScreen && controller != null) {
+                runCatching { controller.show(WindowInsetsCompat.Type.systemBars()) }
+            }
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(exportBannerMessage) {
@@ -451,6 +486,7 @@ fun CanvasViewerFullScreen(
                         artifactHostPath = artifact.hostPath,
                         loadKey = htmlLoadKey,
                         reloadTick = reloadTick,
+                        isFullScreen = isFullScreen,
                         onPageStarted = { key ->
                             if (key !in finishedHtmlKeys) {
                                 webPageLoading = true
@@ -461,7 +497,7 @@ fun CanvasViewerFullScreen(
                             webPageLoading = false
                         },
                         onScrollChanged = { scrollY, oldScrollY ->
-                            if (!aiEditExpanded) {
+                            if (!aiEditExpanded && !isFullScreen) {
                                 if (scrollY - oldScrollY > 18) chromeVisible = false
                                 else if (oldScrollY - scrollY > 14 || scrollY <= 12) chromeVisible = true
                             }
@@ -578,8 +614,29 @@ fun CanvasViewerFullScreen(
             }
         }
 
+        // Subtle floating exit pill/button when in full-screen mode (plus top tap strip & Back exit)
+        if (isFullScreen && !showSourceOverlay) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 14.dp, end = 14.dp)
+            ) {
+                CanvasCircleIconButton(
+                    iconRes = R.drawable.ic_fullscreen_exit,
+                    contentDescription = "Exit full screen",
+                    bg = barBg.copy(alpha = 0.85f),
+                    border = iconBtnBorder,
+                    tint = c.textPrimary,
+                    onClick = {
+                        isFullScreen = false
+                        chromeVisible = true
+                    }
+                )
+            }
+        }
+
         // Invisible top tap strip to reveal auto-hidden app bar cleanly
-        if (!chromeVisible && !showSourceOverlay) {
+        if (!chromeVisible && !showSourceOverlay && !isFullScreen) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -595,7 +652,7 @@ fun CanvasViewerFullScreen(
 
         // Auto-hiding Top App Bar
         AnimatedVisibility(
-            visible = chromeVisible && !showSourceOverlay,
+            visible = chromeVisible && !showSourceOverlay && !isFullScreen,
             modifier = Modifier.align(Alignment.TopCenter),
             enter = fadeIn(tween(160)) + expandVertically(tween(180)),
             exit = fadeOut(tween(150)) + shrinkVertically(tween(160))
@@ -649,12 +706,12 @@ fun CanvasViewerFullScreen(
                         }
 
                         CanvasCircleIconButton(
-                            iconRes = R.drawable.ic_refresh,
-                            contentDescription = "Reload",
+                            iconRes = if (isFullScreen) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen,
+                            contentDescription = if (isFullScreen) "Exit full screen" else "Full screen",
                             bg = iconBtnBg,
                             border = iconBtnBorder,
                             tint = c.textPrimary,
-                            onClick = onReload
+                            onClick = { isFullScreen = !isFullScreen }
                         )
                         Box {
                             CanvasCircleIconButton(
@@ -670,6 +727,14 @@ fun CanvasViewerFullScreen(
                                 onDismissRequest = { showOverflowMenu = false },
                                 modifier = Modifier.background(menuBg)
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text("Refresh", color = c.textPrimary, fontSize = 13.5.sp) },
+                                    leadingIcon = { CodeGramSvgIcon(R.drawable.ic_refresh, null, size = 16.dp, tint = c.textPrimary) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onReload()
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Download", color = c.textPrimary, fontSize = 13.5.sp) },
                                     leadingIcon = { CodeGramSvgIcon(R.drawable.ic_download, null, size = 16.dp, tint = c.textPrimary) },
@@ -769,7 +834,7 @@ fun CanvasViewerFullScreen(
 
         // Bottom-Center Floating Sparkle FAB (tucks smoothly when scrolling down) + Inline AI Edit Bar
         AnimatedVisibility(
-            visible = (chromeVisible || aiEditExpanded) && !showSourceOverlay,
+            visible = (chromeVisible || aiEditExpanded) && !showSourceOverlay && !isFullScreen,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -1192,6 +1257,7 @@ private fun CanvasHtmlWebView(
     artifactHostPath: String,
     loadKey: String,
     reloadTick: Int,
+    isFullScreen: Boolean,
     onPageStarted: (String) -> Unit,
     onPageFinished: (String) -> Unit,
     onScrollChanged: (scrollY: Int, oldScrollY: Int) -> Unit = { _, _ -> }
@@ -1249,7 +1315,9 @@ private fun CanvasHtmlWebView(
         },
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
+            .then(
+                if (isFullScreen) Modifier else Modifier.statusBarsPadding().padding(top = 57.dp)
+            )
     )
 }
 
