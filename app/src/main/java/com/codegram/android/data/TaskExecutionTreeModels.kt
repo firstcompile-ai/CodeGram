@@ -36,6 +36,105 @@ enum class PlanStepStatus(val wireValue: String) {
     }
 }
 
+/**
+ * Pure Kotlin helper that extracts a clean 1-line thought preview starting from the
+ * latest sentence boundary (`.`, `?`, `!`, or `\n`) or a safe word boundary.
+ * Never slices mid-word or leaves dangling fragments like `turely...` or `(me. Planning...`.
+ */
+object ThoughtPreviewFormatter {
+    private val SENTENCE_SPLIT_RE = Regex("(?<=[.!?])\\s+")
+    private val LEADING_NOISE_RE = Regex("^[\\s.,;:!?\\-\\u2013\\u2014)\"'>\\]}]+")
+    private val HEADING_PREFIX_RE = Regex("^#{1,6}\\s*")
+    private val BULLET_PREFIX_RE = Regex("^\\s*(?:[-*+]|\\d+[.)])\\s+")
+    private val MD_INLINE_RE = Regex("[*`~]+|__+")
+
+    fun latestCleanPreview(rawText: String, heading: String = "", maxChars: Int = 140): String {
+        val cleanLines = rawText
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .lines()
+            .map { line ->
+                line.replace(HEADING_PREFIX_RE, "")
+                    .replace(BULLET_PREFIX_RE, "")
+                    .replace(MD_INLINE_RE, "")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            }
+            .filter { it.isNotEmpty() }
+
+        val latestLine = cleanLines.lastOrNull().orEmpty()
+        if (latestLine.isEmpty()) return heading.trim()
+
+        val sentences = latestLine
+            .split(SENTENCE_SPLIT_RE)
+            .map { sanitizeFragment(it) }
+            .filter { it.isNotEmpty() }
+
+        val candidate = when {
+            sentences.isEmpty() -> sanitizeFragment(latestLine)
+            sentences.size == 1 -> sentences.last()
+            else -> {
+                val tail = sentences.last()
+                if (tail.length >= 10 || sentences.size < 2) {
+                    tail
+                } else {
+                    val prev = sentences[sentences.size - 2]
+                    val combined = "$prev $tail".trim()
+                    if (combined.length <= maxChars) combined else prev
+                }
+            }
+        }
+
+        val bounded = truncateAtSafeWordBoundaryFromTail(candidate, maxChars)
+        return sanitizeFragment(bounded).ifBlank { heading.trim() }
+    }
+
+    fun truncatePrefixAtWordBoundary(text: String, maxChars: Int = 96): String {
+        val clean = text.trim().replace(Regex("\\s+"), " ")
+        if (clean.length <= maxChars) return clean
+        val budget = (maxChars - 3).coerceAtLeast(1)
+        val cut = clean.lastIndexOf(' ', startIndex = budget)
+        return if (cut > 0) {
+            clean.substring(0, cut).trimEnd() + "..."
+        } else {
+            clean.take(budget) + "..."
+        }
+    }
+
+    private fun truncateAtSafeWordBoundaryFromTail(text: String, maxChars: Int): String {
+        val clean = text.trim()
+        if (clean.length <= maxChars) return clean
+        val startMin = clean.length - maxChars
+        // Walk forward from startMin to the first whitespace boundary so the leading word is intact.
+        val spaceIdx = clean.indexOf(' ', startIndex = startMin)
+        if (spaceIdx in startMin until clean.lastIndex) {
+            val tail = clean.substring(spaceIdx + 1).trimStart()
+            if (tail.isNotEmpty()) return tail
+        }
+        // Fallback: no space inside the tail window — cut on the last word boundary within maxChars from start.
+        val headSpace = clean.lastIndexOf(' ', startIndex = maxChars)
+        if (headSpace > 0) {
+            return clean.substring(0, headSpace).trimEnd()
+        }
+        return clean.take(maxChars)
+    }
+
+    private fun sanitizeFragment(raw: String): String {
+        var s = raw.trim().replace(LEADING_NOISE_RE, "")
+        // Drop an unbalanced leading opening paren/bracket left over from a mid-clause split (e.g. "(me").
+        while (s.isNotEmpty() && (s.first() == '(' || s.first() == '[')) {
+            val open = s.first()
+            val close = if (open == '(') ')' else ']'
+            if (!s.contains(close)) {
+                s = s.substring(1).replace(LEADING_NOISE_RE, "")
+            } else {
+                break
+            }
+        }
+        return s.trim()
+    }
+}
+
 data class ThoughtRecord(
     val text: String = "",
     val heading: String = "",
@@ -49,24 +148,12 @@ data class ThoughtRecord(
             .ifBlank { heading }
 
     /**
-     * Latest real streamed thought line (updates on every agent_thought_chunk).
-     * Used by the live Task HUD header + active Thought row so they never freeze on the first line.
+     * Latest real streamed thought line starting cleanly at a sentence or word boundary.
+     * Used by the live Task HUD header + active Thought row so they never freeze on the first line
+     * and never slice mid-word.
      */
     val latestLinePreview: String
-        get() {
-            val cleanLines = text.lines()
-                .map {
-                    it.replace(Regex("^#+\\s*"), "")
-                        .replace(Regex("^\\s*[-*+]\\s+"), "")
-                        .replace("**", "")
-                        .replace("`", "")
-                        .trim()
-                }
-                .filter { it.isNotEmpty() }
-            val latest = cleanLines.lastOrNull().orEmpty()
-            val bounded = if (latest.length > 160) latest.takeLast(160).trimStart() else latest
-            return bounded.ifBlank { heading }
-        }
+        get() = ThoughtPreviewFormatter.latestCleanPreview(text, heading, maxChars = 140)
 }
 
 data class ExploredFileRecord(
@@ -196,7 +283,7 @@ data class TaskExecutionTreeState(
             if (activeCmd != null) {
                 val clean = activeCmd.command.trim().replace(Regex("\\s+"), " ")
                 if (clean.isNotEmpty()) {
-                    return if (clean.length <= 96) clean else clean.take(93) + "..."
+                    return ThoughtPreviewFormatter.truncatePrefixAtWordBoundary(clean, maxChars = 96)
                 }
             }
             val activeStep = planSteps.firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }
