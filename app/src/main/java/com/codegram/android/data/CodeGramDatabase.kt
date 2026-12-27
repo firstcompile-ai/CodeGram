@@ -15,7 +15,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 ), BrainStore {
     companion object {
         const val DB_NAME = "codegram.db"
-        const val DB_VERSION = 5
+        const val DB_VERSION = 6
 
         private const val TABLE_CONVERSATIONS = "conversations"
         private const val TABLE_MESSAGES = "messages"
@@ -110,6 +110,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 pasted_blocks_json TEXT NOT NULL DEFAULT '[]',
                 build_milestones_json TEXT NOT NULL DEFAULT '[]',
+                deliverables_json TEXT NOT NULL DEFAULT '[]',
                 thoughts_text TEXT NOT NULL DEFAULT '',
                 thought_heading TEXT NOT NULL DEFAULT '',
                 thinking_duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -184,6 +185,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
         }
         runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN deliverables_json TEXT NOT NULL DEFAULT '[]'")
+        }
+        runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'chat'")
             db.execSQL("UPDATE $TABLE_CONVERSATIONS SET session_mode = 'task' WHERE workspace_path LIKE '%/workspaces/%' OR workspace_path != '/root/workspace'")
         }
@@ -220,6 +224,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         }
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN thinking_duration_ms INTEGER NOT NULL DEFAULT 0")
+        }
+        runCatching {
+            db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN deliverables_json TEXT NOT NULL DEFAULT '[]'")
         }
         runCatching {
             db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'chat'")
@@ -868,10 +875,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     category TEXT NOT NULL DEFAULT 'docs',
                     saved_display_path TEXT NOT NULL DEFAULT '',
-                    updated_at INTEGER NOT NULL DEFAULT 0
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    extension TEXT NOT NULL DEFAULT '',
+                    mime_type TEXT NOT NULL DEFAULT ''
                 )
                 """.trimIndent()
             )
+            runCatching { db.execSQL("ALTER TABLE canvas_artifacts ADD COLUMN extension TEXT NOT NULL DEFAULT ''") }
+            runCatching { db.execSQL("ALTER TABLE canvas_artifacts ADD COLUMN mime_type TEXT NOT NULL DEFAULT ''") }
             db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_canvas_msg_path ON canvas_artifacts(message_id, host_path)")
         }
     }
@@ -891,6 +902,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("category", artifact.category.subdir)
             put("saved_display_path", artifact.savedDisplayPath)
             put("updated_at", artifact.updatedAt)
+            put("extension", artifact.extension)
+            put("mime_type", artifact.mimeType)
         }
         db.insertWithOnConflict("canvas_artifacts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -901,7 +914,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val out = mutableListOf<CanvasArtifact>()
         runCatching {
             db.rawQuery(
-                "SELECT id, message_id, title, file_name, guest_path, host_path, artifact_type, size_bytes, category, saved_display_path, updated_at FROM canvas_artifacts ORDER BY updated_at DESC LIMIT 200",
+                "SELECT id, message_id, title, file_name, guest_path, host_path, artifact_type, size_bytes, category, saved_display_path, updated_at, extension, mime_type FROM canvas_artifacts ORDER BY updated_at DESC LIMIT 200",
                 null
             ).use { c ->
                 while (c.moveToNext()) {
@@ -920,7 +933,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                         sizeBytes = c.getLong(7),
                         category = cat,
                         savedDisplayPath = c.getString(9) ?: "",
-                        updatedAt = c.getLong(10)
+                        updatedAt = c.getLong(10),
+                        extension = c.getString(11) ?: "",
+                        mimeType = c.getString(12) ?: ""
                     )
                 }
             }
@@ -1283,7 +1298,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessagesPage(conversationId: String, limit: Int = 60, offset: Int = 0): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, thoughts_text, thought_heading, thinking_duration_ms, pasted_blocks_json, build_milestones_json " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, thoughts_text, thought_heading, thinking_duration_ms, pasted_blocks_json, build_milestones_json, deliverables_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             arrayOf(conversationId, limit.toString(), offset.toString())
         ).use { c ->
@@ -1302,7 +1317,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     currentThoughtHeading = c.getString(10) ?: "",
                     thinkingDurationMs = c.getLong(11),
                     pastedBlocks = PastedBlocksJson.decode(c.getString(12)),
-                    buildMilestones = BuildMilestoneJson.decode(c.getString(13))
+                    buildMilestones = BuildMilestoneJson.decode(c.getString(13)),
+                    deliverables = decodeDeliverables(c.getString(14))
                 )
             }
         }
@@ -1420,6 +1436,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("attachments_json", encodeAttachments(msg.attachments))
             put("pasted_blocks_json", PastedBlocksJson.encode(msg.pastedBlocks))
             put("build_milestones_json", BuildMilestoneJson.encode(msg.buildMilestones))
+            put("deliverables_json", encodeDeliverables(msg.deliverables))
             put("thoughts_text", msg.thoughtsText)
             put("thought_heading", msg.currentThoughtHeading)
             put("thinking_duration_ms", msg.thinkingDurationMs)
@@ -1435,7 +1452,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessages(conversationId: String): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, pasted_blocks_json, build_milestones_json " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, pasted_blocks_json, build_milestones_json, deliverables_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
             arrayOf(conversationId)
         ).use { c ->
@@ -1451,7 +1468,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     createdAt = c.getLong(7),
                     attachments = decodeAttachments(c.getString(8)),
                     pastedBlocks = PastedBlocksJson.decode(c.getString(9)),
-                    buildMilestones = BuildMilestoneJson.decode(c.getString(10))
+                    buildMilestones = BuildMilestoneJson.decode(c.getString(10)),
+                    deliverables = decodeDeliverables(c.getString(11))
                 )
             }
         }
@@ -1591,6 +1609,60 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             )
         }
         return arr.toString()
+    }
+
+    private fun encodeDeliverables(list: List<CanvasArtifact>): String {
+        val arr = JSONArray()
+        for (a in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", a.id)
+                    put("message_id", a.messageId)
+                    put("title", a.title)
+                    put("file_name", a.fileName)
+                    put("guest_path", a.guestPath)
+                    put("host_path", a.hostPath)
+                    put("artifact_type", a.type.value)
+                    put("size_bytes", a.sizeBytes)
+                    put("category", a.category.subdir)
+                    put("saved_display_path", a.savedDisplayPath)
+                    put("updated_at", a.updatedAt)
+                    put("extension", a.extension)
+                    put("mime_type", a.mimeType)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeDeliverables(json: String): List<CanvasArtifact> {
+        if (json.isBlank() || json == "[]") return emptyList()
+        return try {
+            val arr = JSONArray(json)
+            List(arr.length()) { idx ->
+                val obj = arr.getJSONObject(idx)
+                val catSub = obj.optString("category", "docs")
+                CanvasArtifact(
+                    id = obj.optString("id"),
+                    messageId = obj.optString("message_id"),
+                    title = obj.optString("title"),
+                    fileName = obj.optString("file_name"),
+                    guestPath = obj.optString("guest_path"),
+                    hostPath = obj.optString("host_path"),
+                    type = CanvasArtifactType.fromValue(obj.optString("artifact_type")),
+                    sizeBytes = obj.optLong("size_bytes", 0L),
+                    category = if (catSub == DeliverableCategory.PROMPTS.subdir) {
+                        DeliverableCategory.PROMPTS
+                    } else DeliverableCategory.DOCS,
+                    savedDisplayPath = obj.optString("saved_display_path"),
+                    updatedAt = obj.optLong("updated_at", 0L),
+                    extension = obj.optString("extension", ""),
+                    mimeType = obj.optString("mime_type", "")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun decodeToolSteps(json: String): List<ToolStep> {

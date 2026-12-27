@@ -77,6 +77,42 @@ object PermissionPolicyClassifier {
         }
     }
 
+    fun isReadTool(toolName: String, kind: String): Boolean {
+        val name = toolName.lowercase().trim()
+        val k = kind.lowercase().trim()
+        return k in listOf("read", "search") || name in READ_TOOLS
+    }
+
+    fun isEditTool(toolName: String, kind: String): Boolean {
+        val name = toolName.lowercase().trim()
+        val k = kind.lowercase().trim()
+        return k in listOf("edit", "write") || name in EDIT_TOOLS
+    }
+
+    fun isCommandTool(toolName: String, kind: String): Boolean {
+        val name = toolName.lowercase().trim()
+        val k = kind.lowercase().trim()
+        return k == "execute" || name in listOf("run_command", "run_shell_command", "bash", "shell", "execute")
+    }
+
+    /** Pure lexical containment guard (Python ACP client also verifies os.path.realpath). */
+    fun isPathInsideWorkspace(targetPath: String, workspace: String): Boolean {
+        val raw = targetPath.trim().trim('"', '\'')
+        if (raw.isEmpty()) return false
+        if (workspace.isBlank()) return raw.startsWith("/") || (!raw.startsWith("..") && !raw.contains("/../"))
+        return try {
+            val ws = java.nio.file.Paths.get(workspace).toAbsolutePath().normalize()
+            val candidate = when {
+                raw.startsWith("~/") || raw == "~" -> java.nio.file.Paths.get("/root").resolve(raw.removePrefix("~").trimStart('/')).normalize()
+                raw.startsWith("/") -> java.nio.file.Paths.get(raw).toAbsolutePath().normalize()
+                else -> ws.resolve(raw).normalize()
+            }
+            candidate.startsWith(ws)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun classifyTitle(toolName: String, commandOrPath: String): Pair<String, Boolean> {
         val sensitive = isSensitiveAction(toolName, commandOrPath)
         val name = toolName.lowercase()
@@ -95,26 +131,79 @@ object PermissionPolicyClassifier {
         policy: ApprovalPolicy,
         toolName: String,
         kind: String,
-        targetOrCommand: String
+        targetOrCommand: String,
+        workspacePath: String = ""
     ): PermissionDecision {
         if (policy == ApprovalPolicy.AUTO) return PermissionDecision.ALLOW
         val name = toolName.lowercase().trim()
-        val k = kind.lowercase().trim()
-        val isRead = k in listOf("read", "search") || name in READ_TOOLS
-        val isEdit = k in listOf("edit", "write") || name in EDIT_TOOLS
-        val isCmd = k == "execute" || name in listOf("run_command", "run_shell_command", "bash", "shell", "execute")
+        val isRead = isReadTool(name, kind)
+        val isEdit = isEditTool(name, kind)
+        val isCmd = isCommandTool(name, kind)
 
         if (isSensitiveAction(name, targetOrCommand)) return PermissionDecision.ASK
 
+        val pathAllowed = if (isRead || isEdit) {
+            targetOrCommand.isNotBlank() && isPathInsideWorkspace(targetOrCommand, workspacePath)
+        } else {
+            true
+        }
         return when (policy) {
-            ApprovalPolicy.ASK -> if (isRead) PermissionDecision.ALLOW else PermissionDecision.ASK
+            ApprovalPolicy.ASK -> if (isRead && pathAllowed) PermissionDecision.ALLOW else PermissionDecision.ASK
             ApprovalPolicy.AUTO_EDIT -> when {
-                isRead || isEdit -> PermissionDecision.ALLOW
+                (isRead || isEdit) && pathAllowed -> PermissionDecision.ALLOW
                 isCmd && isRoutineDevCommand(targetOrCommand) -> PermissionDecision.ALLOW
                 else -> PermissionDecision.ASK
             }
             ApprovalPolicy.AUTO -> PermissionDecision.ALLOW
         }
+    }
+}
+
+/**
+ * Maps UI approval decisions to real server-provided option ids.
+ * Any unknown, blank, denied, or cancelled decision resolves to a non-allow outcome
+ * so an unanswered/unrecognized action can NEVER be executed.
+ */
+object ApprovalDecisionResolver {
+    const val CANCEL = "__cancelled__"
+
+    fun allowOptionId(options: List<ApprovalOption>): String? {
+        if (options.isEmpty()) return null
+        return options.firstOrNull {
+            it.kind.equals("allow_always", true) || it.optionId.equals("allow_always", true)
+        }?.optionId ?: options.firstOrNull {
+            it.kind.equals("allow_once", true) || it.optionId.equals("allow_once", true)
+        }?.optionId ?: options.firstOrNull {
+            it.kind.startsWith("allow", true) || it.optionId.equals("allow", true)
+        }?.optionId
+    }
+
+    fun rejectOptionId(options: List<ApprovalOption>): String? {
+        if (options.isEmpty()) return null
+        return options.firstOrNull {
+            it.kind.startsWith("reject", true) || it.kind.startsWith("deny", true) ||
+                it.optionId.equals("deny", true) || it.optionId.equals("reject", true)
+        }?.optionId
+    }
+
+    fun resolve(options: List<ApprovalOption>, decision: String): String {
+        val raw = decision.trim()
+        if (raw.isEmpty()) {
+            return rejectOptionId(options) ?: if (options.isEmpty()) "deny" else CANCEL
+        }
+        // Direct server option ids are passed through (including reject ids).
+        if (options.any { it.optionId == raw }) return raw
+
+        val lower = raw.lowercase()
+        val wantsAllow = lower in setOf("allow", "allow_once", "allow_session", "allow_always")
+        if (wantsAllow) {
+            return allowOptionId(options) ?: if (options.isEmpty()) raw else CANCEL
+        }
+        if (lower in setOf("deny", "reject", "cancel", "__cancelled__")) {
+            return rejectOptionId(options) ?: if (options.isEmpty()) "deny" else CANCEL
+        }
+        // Unknown decision must NEVER allow execution.
+        return rejectOptionId(options) ?: CANCEL
     }
 }
 
@@ -1072,7 +1161,8 @@ data class ChatMessage(
     val currentThoughtHeading: String = "",
     val thinkingDurationMs: Long = 0L,
     val pastedBlocks: List<PastedPromptBlock> = emptyList(),
-    val buildMilestones: List<BuildMilestone> = emptyList()
+    val buildMilestones: List<BuildMilestone> = emptyList(),
+    val deliverables: List<CanvasArtifact> = emptyList()
 ) {
     val hasFileChanges: Boolean get() = diffs.isNotEmpty()
     val changedFileCount: Int get() = diffs.size
@@ -1090,6 +1180,7 @@ data class ApprovalRequest(
     val cwd: String,
     val agentName: String,
     val toolName: String = "",
+    val kind: String = "",
     val options: List<ApprovalOption> = emptyList()
 )
 
@@ -1194,6 +1285,7 @@ enum class AppScreen {
     ONBOARDING_AGENT_PICKER,
     ONBOARDING_SIGN_IN,
     MAIN_CHAT,
+    AGY_SIGN_IN,
     FILES,
     TERMINAL,
     GIT,

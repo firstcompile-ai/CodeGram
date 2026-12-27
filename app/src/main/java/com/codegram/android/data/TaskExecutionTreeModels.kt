@@ -47,6 +47,26 @@ data class ThoughtRecord(
             .firstOrNull { it.isNotEmpty() }
             .orEmpty()
             .ifBlank { heading }
+
+    /**
+     * Latest real streamed thought line (updates on every agent_thought_chunk).
+     * Used by the live Task HUD header + active Thought row so they never freeze on the first line.
+     */
+    val latestLinePreview: String
+        get() {
+            val cleanLines = text.lines()
+                .map {
+                    it.replace(Regex("^#+\\s*"), "")
+                        .replace(Regex("^\\s*[-*+]\\s+"), "")
+                        .replace("**", "")
+                        .replace("`", "")
+                        .trim()
+                }
+                .filter { it.isNotEmpty() }
+            val latest = cleanLines.lastOrNull().orEmpty()
+            val bounded = if (latest.length > 160) latest.takeLast(160).trimStart() else latest
+            return bounded.ifBlank { heading }
+        }
 }
 
 data class ExploredFileRecord(
@@ -168,14 +188,30 @@ data class TaskExecutionTreeState(
         return (end - startedAtMs).coerceAtLeast(0L)
     }
 
-    val livePreviewText: String
+    /** Active real tool step preview (running command or in-progress plan step). */
+    val activeToolStepPreview: String
         get() {
             val activeCmd = entries.filterIsInstance<ExecutionTimelineEntry.Command>()
                 .lastOrNull { it.record.isRunning }?.record
-            if (activeCmd != null) return activeCmd.command
+            if (activeCmd != null) {
+                val clean = activeCmd.command.trim().replace(Regex("\\s+"), " ")
+                if (clean.isNotEmpty()) {
+                    return if (clean.length <= 96) clean else clean.take(93) + "..."
+                }
+            }
             val activeStep = planSteps.firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }
-            if (activeStep != null) return activeStep.title
-            if (thought.firstLinePreview.isNotBlank()) return thought.firstLinePreview
+            if (activeStep != null && activeStep.title.isNotBlank()) return activeStep.title.trim()
+            return ""
+        }
+
+    /**
+     * Continuously updating live activity line: active tool step first, then latest real thought
+     * line (never frozen on the first thought line), then last explored/edited file.
+     */
+    val livePreviewText: String
+        get() {
+            activeToolStepPreview.takeIf { it.isNotBlank() }?.let { return it }
+            thought.latestLinePreview.takeIf { it.isNotBlank() }?.let { return it }
             val lastExplore = entries.filterIsInstance<ExecutionTimelineEntry.Explore>().lastOrNull()?.record
             if (lastExplore != null) return "Exploring ${lastExplore.displayName}"
             val lastEdit = entries.filterIsInstance<ExecutionTimelineEntry.Edit>().lastOrNull()?.record

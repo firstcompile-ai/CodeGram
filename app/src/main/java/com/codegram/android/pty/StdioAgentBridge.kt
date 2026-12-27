@@ -3,11 +3,14 @@ package com.codegram.android.pty
 import com.codegram.android.agents.CodingAgentSystemPromptEngine
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentModelDiscoveryParser
+import com.codegram.android.data.ApprovalDecisionResolver
 import com.codegram.android.data.ApprovalOption
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.ModelOption
+import com.codegram.android.data.PermissionDecision
+import com.codegram.android.data.PermissionPolicyClassifier
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.ToolStep
 import com.codegram.android.runtime.PRootLauncher
@@ -100,7 +103,9 @@ sealed interface AgentEvent {
         val command: String,
         val cwd: String,
         val toolName: String = "",
-        val options: List<ApprovalOption> = emptyList()
+        val options: List<ApprovalOption> = emptyList(),
+        val kind: String = "",
+        val sessionId: String = ""
     ) : AgentEvent
     data class Diagnostics(val requestId: String, val text: String) : AgentEvent
     data class PlanUpdate(
@@ -164,6 +169,11 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     @Volatile
     private var running = false
 
+    // Per-session policy snapshots + pending approvals so Kotlin independently enforces modes.
+    private val sessionPolicies = java.util.concurrent.ConcurrentHashMap<String, ApprovalPolicy>()
+    private val sessionWorkspaces = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val pendingApprovalEvents = java.util.concurrent.ConcurrentHashMap<String, AgentEvent.Approval>()
+
     fun ensureStarted(extraEnv: Map<String, String> = emptyMap()) {
         val myGen: Long
         synchronized(bridgeLock) {
@@ -213,6 +223,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                         running = false
                         process = null
                         writer = null
+                        pendingApprovalEvents.clear()
                     }
                 }
             }
@@ -228,6 +239,36 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
 
     private suspend fun parseEvent(line: String) {
         val event = parseEventLine(line) ?: return
+        if (event is AgentEvent.Approval) {
+            val policy = sessionPolicies[event.sessionId] ?: sessionPolicies.values.lastOrNull()
+            val workspace = sessionWorkspaces[event.sessionId].orEmpty()
+            val autoAllow = policy != null && (
+                policy == ApprovalPolicy.AUTO || (
+                    policy == ApprovalPolicy.AUTO_EDIT &&
+                        PermissionPolicyClassifier.decide(
+                            policy = policy,
+                            toolName = event.toolName,
+                            kind = event.kind,
+                            targetOrCommand = event.command,
+                            workspacePath = workspace
+                        ) == PermissionDecision.ALLOW
+                    )
+                )
+            if (autoAllow) {
+                val allowId = ApprovalDecisionResolver.allowOptionId(event.options)
+                    ?: if (event.options.isEmpty()) "allow_once" else ApprovalDecisionResolver.CANCEL
+                writeJsonSync(
+                    JSONObject()
+                        .put("type", "approval_decision")
+                        .put("request_id", event.requestId)
+                        .put("decision", allowId)
+                )
+                return
+            }
+            if (event.requestId.isNotBlank()) {
+                pendingApprovalEvents[event.requestId] = event
+            }
+        }
         _events.emit(event)
     }
 
@@ -414,7 +455,9 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                         command = obj.optString("command"),
                         cwd = obj.optString("cwd"),
                         toolName = obj.optString("tool_name", ""),
-                        options = parsedOpts
+                        options = parsedOpts,
+                        kind = obj.optString("tool_kind", obj.optString("kind", "")),
+                        sessionId = obj.optString("session_id", "")
                     )
                 }
                 "diagnostics" -> AgentEvent.Diagnostics(
@@ -555,6 +598,8 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         cliSessionId: String = "",
         extraEnv: Map<String, String> = emptyMap()
     ) {
+        sessionPolicies[sessionId] = policy
+        sessionWorkspaces[sessionId] = workspace
         val mergedEnv = extraEnv.toMutableMap().apply { put("PYTHONUNBUFFERED", "1") }
         ensureStarted(mergedEnv)
         val attArr = org.json.JSONArray()
@@ -618,13 +663,17 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         )
     }
 
-    fun sendApprovalDecision(requestId: String, decision: String) {
+    fun sendApprovalDecision(requestId: String, decision: String): Boolean {
+        // Stale / cancelled / duplicate approvals MUST be ignored (never forwarded as allow).
+        val pending = pendingApprovalEvents.remove(requestId) ?: return false
+        val resolved = ApprovalDecisionResolver.resolve(pending.options, decision)
         writeJson(
             JSONObject()
                 .put("type", "approval_decision")
                 .put("request_id", requestId)
-                .put("decision", decision)
+                .put("decision", resolved)
         )
+        return true
     }
 
     fun requestDiagnostics(requestId: String, agentId: AgentId = AgentId.AGY, extraEnv: Map<String, String> = emptyMap()) {
@@ -638,6 +687,11 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
     }
 
     fun stop(sessionId: String) {
+        // Drop stale approval waiters for this session so late UI taps can never execute anything.
+        pendingApprovalEvents.keys.filter { key ->
+            val ev = pendingApprovalEvents[key]
+            sessionId.isBlank() || ev == null || ev.sessionId.isBlank() || ev.sessionId == sessionId
+        }.forEach { pendingApprovalEvents.remove(it) }
         writeJson(
             JSONObject()
                 .put("type", "stop")
@@ -674,6 +728,21 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         }
         runCatching { oldWriter?.close() }
         runCatching { oldProc?.destroy() }
+    }
+
+    private fun writeJsonSync(obj: JSONObject) {
+        val w = writer
+        if (w == null) {
+            writeJson(obj)
+            return
+        }
+        runCatching {
+            synchronized(this@StdioAgentBridge) {
+                w.write(obj.toString())
+                w.newLine()
+                w.flush()
+            }
+        }
     }
 
     private fun writeJson(obj: JSONObject) {

@@ -2,6 +2,7 @@ package com.codegram.android.ui.chat
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
@@ -115,6 +116,7 @@ import com.codegram.android.data.CanvasArtifactType
 import com.codegram.android.data.CanvasTab
 import com.codegram.android.data.DeliverableCardState
 import com.codegram.android.data.DeliverableCardTransitionLogic
+import com.codegram.android.data.HtmlPreviewLogic
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
@@ -208,7 +210,8 @@ fun CanvasCreatingCardView(
 }
 
 /**
- * 1:1 Gemini-style compact In-Chat Artifact CardView for `.html`, `.pdf`, `.md`, and `.txt` files.
+ * 1:1 Gemini-style compact In-Chat Artifact CardView for real deliverables
+ * (`.html`, `.pdf`, `.md`, `.txt`, and real image files) with disk-derived type badge.
  */
 @Composable
 fun CanvasArtifactCardView(
@@ -223,7 +226,11 @@ fun CanvasArtifactCardView(
         CanvasArtifactType.PDF -> R.drawable.ic_file_code
         CanvasArtifactType.MARKDOWN -> R.drawable.ic_file_code
         CanvasArtifactType.TEXT -> R.drawable.ic_file_code
+        CanvasArtifactType.IMAGE -> R.drawable.ic_photo
     }
+    val badgeText = CanvasArtifactLogic.badgeFor(artifact)
+    val isHtmlPreview = HtmlPreviewLogic.isHtmlArtifact(artifact)
+    val actionLabel = HtmlPreviewLogic.cardActionLabel(artifact)
     val cardBg = if (c.isDark) Color(0xFF0E1526) else c.card
     val cardBorder = if (c.isDark) Color(0xFF212D4A) else c.borderStrong
 
@@ -237,58 +244,87 @@ fun CanvasArtifactCardView(
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onOpen)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(c.accent.copy(alpha = if (c.isDark) 0.16f else 0.11f)),
-                contentAlignment = Alignment.Center
-            ) {
-                CodeGramSvgIcon(iconRes, artifact.type.label, size = 18.dp, tint = c.accent)
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = artifact.title,
-                    color = c.textPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (isHtmlPreview) {
+                // Miniature sandboxed snapshot thumbnail from disk/memory cache (never a live WebView in the list).
+                HtmlPreviewThumbnail(
+                    artifact = artifact,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, top = 12.dp)
+                        .height(152.dp)
                 )
-                if (!subtitleOverride.isNullOrBlank()) {
+            }
+            Row(
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.accent.copy(alpha = if (c.isDark) 0.16f else 0.11f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CodeGramSvgIcon(iconRes, artifact.type.label, size = 18.dp, tint = c.accent)
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
-                        text = subtitleOverride,
-                        color = c.textMuted,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
+                        text = artifact.title,
+                        color = c.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f)
+                        ) {
+                            Text(
+                                text = badgeText,
+                                color = c.accent,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                        if (!subtitleOverride.isNullOrBlank()) {
+                            Text(
+                                text = subtitleOverride,
+                                color = c.textMuted,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
-            }
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (c.isDark) Color(0xFF1E3A8A) else c.accent,
-                border = if (c.isDark) BorderStroke(1.dp, Color(0xFF60A5FA).copy(alpha = 0.42f)) else null,
-                modifier = Modifier
-                    .pressScaleAnimation(pressedScale = 0.95f)
-                    .clip(RoundedCornerShape(999.dp))
-                    .clickable(onClick = onOpen)
-            ) {
-                Text(
-                    text = "Open",
-                    color = Color.White,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (c.isDark) Color(0xFF1E3A8A) else c.accent,
+                    border = if (c.isDark) BorderStroke(1.dp, Color(0xFF60A5FA).copy(alpha = 0.42f)) else null,
+                    modifier = Modifier
+                        .pressScaleAnimation(pressedScale = 0.95f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpen)
+                ) {
+                    Text(
+                        text = actionLabel,
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                    )
+                }
             }
         }
     }
@@ -310,6 +346,7 @@ fun CanvasViewerFullScreen(
     isLoading: Boolean,
     isAiEditing: Boolean,
     reloadTick: Int,
+    initialTab: CanvasTab = CanvasTab.PREVIEW,
     canUndo: Boolean = false,
     canRedo: Boolean = false,
     exportBannerMessage: String? = null,
@@ -328,7 +365,9 @@ fun CanvasViewerFullScreen(
     val c = CodeGramThemeTokens.colors
     val showsCodeOptions = CanvasArtifactLogic.canShowCodeTab(artifact.type)
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var showSourceOverlay by remember(artifact.id) { mutableStateOf(false) }
+    var showSourceOverlay by remember(artifact.id, initialTab) {
+        mutableStateOf(initialTab == CanvasTab.CODE && showsCodeOptions)
+    }
     var webPageLoading by remember(artifact.id, reloadTick) {
         mutableStateOf(artifact.type == CanvasArtifactType.HTML)
     }
@@ -443,6 +482,37 @@ fun CanvasViewerFullScreen(
                                     text = sourceText,
                                     isStreaming = false,
                                     onOpenFile = onOpenFileLink
+                                )
+                            }
+                        }
+                    }
+                }
+                CanvasArtifactType.IMAGE -> {
+                    val decoded = remember(artifact.hostPath, reloadTick) {
+                        runCatching { BitmapFactory.decodeFile(artifact.hostPath) }.getOrNull()
+                    }
+                    CanvasZoomableViewport(
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (decoded != null) {
+                            Image(
+                                bitmap = decoded.asImageBitmap(),
+                                contentDescription = artifact.title,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .padding(top = 58.dp, bottom = 82.dp)
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Image could not be loaded.",
+                                    color = c.textMuted,
+                                    fontSize = 13.sp
                                 )
                             }
                         }
@@ -1078,7 +1148,7 @@ private fun CanvasZoomableViewport(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+@SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun CanvasHtmlWebView(
     html: String,
@@ -1089,29 +1159,24 @@ private fun CanvasHtmlWebView(
     onScrollChanged: (scrollY: Int, oldScrollY: Int) -> Unit = { _, _ -> }
 ) {
     val safeHtml = html.ifBlank { "<html><body style='background:#080d18;color:#cbd5e1;font-family:sans-serif;padding:24px;'>Loading\u2026</body></html>" }
-    val baseDirUrl = remember(artifactHostPath) {
-        val parent = File(artifactHostPath).parentFile
-        if (parent != null && parent.isDirectory) "file://${parent.absolutePath}/" else null
+    val hostFile = remember(artifactHostPath) { File(artifactHostPath) }
+    val rootDir = remember(artifactHostPath) {
+        hostFile.parentFile?.takeIf { it.isDirectory } ?: File("/nonexistent-codegram-preview-root")
+    }
+    val loadKey = remember(artifactHostPath, reloadTick, safeHtml, hostFile.lastModified(), hostFile.length()) {
+        val fileStamp = if (hostFile.isFile && hostFile.length() > 0L) {
+            "${hostFile.lastModified()}:${hostFile.length()}"
+        } else {
+            "inline:${safeHtml.hashCode()}"
+        }
+        "$fileStamp|$reloadTick"
     }
     AndroidView(
         factory = { context ->
             WebView(context).apply {
                 var baseScale = 0f
                 var currentScale = 0f
-                setBackgroundColor(AndroidColor.TRANSPARENT)
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    allowFileAccess = baseDirUrl != null
-                    allowContentAccess = false
-                    allowUniversalAccessFromFileURLs = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    setSupportZoom(true)
-                    builtInZoomControls = true
-                    displayZoomControls = false
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                }
+                HtmlPreviewSandbox.configureSandboxWebView(this, allowZoom = true)
                 setOnTouchListener { v, event ->
                     val isMultiTouch = event.pointerCount >= 2
                     val isZoomedIn = baseScale > 0f && currentScale > baseScale * 1.02f
@@ -1125,31 +1190,25 @@ private fun CanvasHtmlWebView(
                 setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                     onScrollChanged(scrollY, oldScrollY)
                 }
-                webViewClient = object : WebViewClient() {
-                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                        onPageStarted()
-                    }
-                    override fun onPageCommitVisible(view: WebView?, url: String?) {
-                        onPageFinished()
-                    }
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        onPageFinished()
-                    }
-                    override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+                webViewClient = HtmlPreviewSandbox.buildWebViewClient(
+                    rootDir = rootDir,
+                    onPageStarted = onPageStarted,
+                    onPageCommitVisible = onPageFinished,
+                    onPageFinished = onPageFinished,
+                    onScaleChanged = { oldScale, newScale ->
                         if (baseScale <= 0f) baseScale = oldScale.coerceAtLeast(0.1f)
                         currentScale = newScale
                     }
-                }
-                tag = Pair(safeHtml.hashCode(), reloadTick)
-                loadDataWithBaseURL(baseDirUrl, safeHtml, "text/html", "UTF-8", null)
+                )
+                tag = loadKey
+                loadSandboxedHtmlPreview(this, hostFile, safeHtml, reloadTick)
             }
         },
         update = { webView ->
-            val key = Pair(safeHtml.hashCode(), reloadTick)
-            if (webView.tag != key) {
-                webView.tag = key
+            if (webView.tag != loadKey) {
+                webView.tag = loadKey
                 onPageStarted()
-                webView.loadDataWithBaseURL(baseDirUrl, safeHtml, "text/html", "UTF-8", null)
+                loadSandboxedHtmlPreview(webView, hostFile, safeHtml, reloadTick)
             }
         },
         onRelease = { webView ->
@@ -1162,6 +1221,29 @@ private fun CanvasHtmlWebView(
             .fillMaxSize()
             .statusBarsPadding()
     )
+}
+
+/**
+ * Loads the local HTML deliverable from disk through the ephemeral asset-loader URL so
+ * relative CSS/JS/images are resolved strictly by [HtmlPreviewSandbox]. Falls back to
+ * in-memory HTML on the same ephemeral origin only when the disk file is unavailable.
+ */
+private fun loadSandboxedHtmlPreview(
+    webView: WebView,
+    hostFile: File,
+    fallbackHtml: String,
+    reloadTick: Int
+) {
+    if (hostFile.isFile && hostFile.length() > 0L) {
+        webView.loadUrl(
+            HtmlPreviewLogic.previewUrl(
+                hostFile.absolutePath,
+                hostFile.lastModified() xor reloadTick.toLong()
+            )
+        )
+    } else {
+        webView.loadDataWithBaseURL(HtmlPreviewLogic.ORIGIN_BASE_URL, fallbackHtml, "text/html", "UTF-8", null)
+    }
 }
 
 /**

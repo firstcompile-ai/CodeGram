@@ -100,7 +100,12 @@ class PdfPaginationAndViewerTest {
         assertTrue(src.contains("onPageCommitVisible"))
         assertTrue(src.contains("onFirstPageReady"))
         assertTrue(src.contains("requestDisallowInterceptTouchEvent(true)"))
-        assertTrue(src.contains("setSupportZoom(true)"))
+        assertTrue(src.contains("HtmlPreviewSandbox.configureSandboxWebView(this, allowZoom = true)"))
+        val sandboxSrc = listOf(
+            File("src/main/java/com/codegram/android/ui/chat/HtmlPreviewSandbox.kt"),
+            File("app/src/main/java/com/codegram/android/ui/chat/HtmlPreviewSandbox.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(sandboxSrc.contains("setSupportZoom(allowZoom)"))
     }
 
     @Test

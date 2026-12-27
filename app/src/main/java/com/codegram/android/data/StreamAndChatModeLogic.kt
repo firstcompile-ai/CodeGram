@@ -151,16 +151,15 @@ sealed interface DeliverableCardState {
 }
 
 object DeliverableCardTransitionLogic {
-    private val PDF_INTENT_RE = Regex("(?i)\\b(pdf|resume|cv|handbook|guide|report|ebook|brochure|invoice)\\b")
-    private val HTML_INTENT_RE = Regex("(?i)\\b(html|website|landing\\s*page|portfolio|web\\s*page|dashboard)\\b")
-    private val MD_INTENT_RE = Regex("(?i)\\b(master\\s*prompt|markdown|\\.md|guide\\s+doc)\\b")
-    private val CREATE_DOC_VERB_RE = Regex("(?i)\\b(create|generate|make|build|write|bana|banao|bana\\s*do|bana\\s*de|likho|export|pdf|html|document)\\b")
-    private val FILE_EXT_RE = Regex("(?i)\\.(pdf|html|htm|md|txt)\\b")
-
+    /**
+     * Resolves the in-chat deliverable card strictly from real persisted artifacts and
+     * currently running real write/image-generation tool steps. The user prompt is never
+     * inspected for document/extension keywords.
+     */
     fun resolveCardState(
         sessionMode: SessionMode,
         isStreaming: Boolean,
-        userPrompt: String,
+        @Suppress("UNUSED_PARAMETER") userPrompt: String,
         toolSteps: List<ToolStep>,
         readyArtifact: CanvasArtifact?
     ): DeliverableCardState {
@@ -178,39 +177,59 @@ object DeliverableCardTransitionLogic {
     }
 
     fun detectCreatingIntent(
-        userPrompt: String,
+        @Suppress("UNUSED_PARAMETER") userPrompt: String,
         toolSteps: List<ToolStep>
     ): DeliverableCardState.CreatingDocument? {
-        // Prefer real active tool target file when present
-        val activeFileStep = toolSteps.lastOrNull { step ->
-            val target = "${step.label} ${step.command}"
-            FILE_EXT_RE.containsMatchIn(target) &&
-                !target.contains(".py", ignoreCase = true) &&
-                !target.contains(".sh", ignoreCase = true)
+        // Only an actually running real tool call can show an in-progress card.
+        val active = toolSteps.lastOrNull { it.status == StepStatus.RUNNING } ?: return null
+        if (isImageGenerationToolStep(active)) {
+            val fileName = DeliverableDetectionLogic
+                .extractDeliverableFileNames("${active.command}\n${active.label}")
+                .lastOrNull { DeliverableDetectionLogic.isImageFileName(it) }
+            val title = fileName?.let { CanvasArtifactLogic.deriveHumanTitle(it) } ?: "Image"
+            return DeliverableCardState.CreatingDocument(
+                typeLabel = "Image",
+                badgeText = "IMG",
+                title = title,
+                statusText = "Generating image..."
+            )
         }
-        if (activeFileStep != null) {
-            val ext = FILE_EXT_RE.find("${activeFileStep.label} ${activeFileStep.command}")
-                ?.groupValues?.get(1)?.lowercase(Locale.US).orEmpty()
-            val fileName = Regex("([A-Za-z0-9._-]+\\.(?:pdf|html|htm|md|txt))", RegexOption.IGNORE_CASE)
-                .find("${activeFileStep.label} ${activeFileStep.command}")?.groupValues?.get(1).orEmpty()
-            val title = if (fileName.isNotBlank()) CanvasArtifactLogic.deriveHumanTitle(fileName) else defaultTitleForExt(ext)
-            return buildCreatingForExt(ext, title)
-        }
-
-        val prompt = userPrompt.trim()
-        if (prompt.isEmpty() || !CREATE_DOC_VERB_RE.containsMatchIn(prompt)) return null
-        return when {
-            PDF_INTENT_RE.containsMatchIn(prompt) && (prompt.contains("pdf", ignoreCase = true) || CREATE_DOC_VERB_RE.containsMatchIn(prompt)) ->
-                buildCreatingForExt("pdf", "PDF Document")
-            HTML_INTENT_RE.containsMatchIn(prompt) ->
-                buildCreatingForExt("html", "HTML Preview")
-            MD_INTENT_RE.containsMatchIn(prompt) ->
-                buildCreatingForExt("md", "Markdown Document")
-            else -> null
-        }
+        if (!isRealFileWriteToolStep(active)) return null
+        val fileName = DeliverableDetectionLogic
+            .extractDeliverableFileNames("${active.command}\n${active.label}")
+            .lastOrNull { !DeliverableDetectionLogic.isIgnoredPath(it) }
+            ?: return null
+        return buildCreatingForFileName(fileName)
     }
 
-    private fun buildCreatingForExt(ext: String, title: String): DeliverableCardState.CreatingDocument {
+    private fun isRealFileWriteToolStep(step: ToolStep): Boolean {
+        val kind = step.kind.trim().lowercase(Locale.US)
+        if (kind == "edit" || kind == "write") return true
+        val label = step.label.trim().lowercase(Locale.US)
+        if (label.startsWith("writing ") || label.startsWith("editing ")) return true
+        val text = "${step.label} ${step.command}".lowercase(Locale.US)
+        return text.contains("write_file") ||
+            text.contains("write_to_file") ||
+            text.contains("edit_file") ||
+            text.contains("replace_file_content") ||
+            text.contains("multi_replace_file_content")
+    }
+
+    private fun isImageGenerationToolStep(step: ToolStep): Boolean {
+        val text = "${step.label} ${step.command}".lowercase(Locale.US)
+        return text.contains("generate_image") ||
+            text.contains("create_image") ||
+            text.contains("image_gen") ||
+            text.contains("imagen") ||
+            text.contains("draw_image") ||
+            text.contains("render_image") ||
+            text.contains("generate image") ||
+            text.contains("generating image")
+    }
+
+    private fun buildCreatingForFileName(fileName: String): DeliverableCardState.CreatingDocument? {
+        val ext = DeliverableDetectionLogic.extensionOf(fileName)
+        val title = CanvasArtifactLogic.deriveHumanTitle(fileName)
         return when (ext) {
             "pdf" -> DeliverableCardState.CreatingDocument(
                 typeLabel = "PDF Document",
@@ -222,7 +241,7 @@ object DeliverableCardTransitionLogic {
                 typeLabel = "HTML Website",
                 badgeText = "HTML",
                 title = title,
-                statusText = "Creating document..."
+                statusText = "Creating webpage..."
             )
             "md" -> DeliverableCardState.CreatingDocument(
                 typeLabel = "Markdown",
@@ -230,20 +249,38 @@ object DeliverableCardTransitionLogic {
                 title = title,
                 statusText = "Creating document..."
             )
-            else -> DeliverableCardState.CreatingDocument(
-                typeLabel = "Document",
+            "txt" -> DeliverableCardState.CreatingDocument(
+                typeLabel = "Plain Text",
                 badgeText = "TXT",
                 title = title,
                 statusText = "Creating document..."
             )
+            "png", "jpg", "jpeg", "webp", "gif" -> DeliverableCardState.CreatingDocument(
+                typeLabel = "Image",
+                badgeText = "IMG",
+                title = title,
+                statusText = "Generating image..."
+            )
+            "json" -> DeliverableCardState.CreatingDocument(
+                typeLabel = "JSON",
+                badgeText = "JSON",
+                title = title,
+                statusText = "Creating file..."
+            )
+            "csv" -> DeliverableCardState.CreatingDocument(
+                typeLabel = "CSV",
+                badgeText = "CSV",
+                title = title,
+                statusText = "Creating file..."
+            )
+            "zip" -> DeliverableCardState.CreatingDocument(
+                typeLabel = "ZIP Archive",
+                badgeText = "ZIP",
+                title = title,
+                statusText = "Creating archive..."
+            )
+            else -> null
         }
-    }
-
-    private fun defaultTitleForExt(ext: String): String = when (ext) {
-        "pdf" -> "PDF Document"
-        "html", "htm" -> "Web Page"
-        "md" -> "Markdown Document"
-        else -> "Document"
     }
 
     fun formatTimestampAndSize(updatedAtMs: Long, sizeBytes: Long): String {
@@ -320,9 +357,12 @@ object ChatModeClutterFilter {
     fun buildChatModeDeliverableDirective(): String {
         return buildString {
             appendLine("[CodeGram Chat Mode Output Contract]")
+            appendLine("- Create EXACTLY the deliverable the user asked for, with the exact requested extension/format. NEVER substitute Markdown, HTML, TXT, or an unrequested file for another requested format.")
             appendLine("- For PDF requests (`.pdf`): DO NOT install/run WeasyPrint, ReportLab, raw Python PDF byte encoders, or render PNG verification loops.")
-            appendLine("- Instead, write ONE clean, self-contained, print-styled HTML + CSS document (`@page { size: A4; margin: 14mm; }`, clean typography, tables, metric cards, full Unicode/Hindi/Hinglish font support) with `<!-- codegram-pdf-export -->` at the top and filename `<slug>-pdf.html` in ONE single turn. CodeGram converts it natively on-device into a crisp vector `.pdf` in < 1.5s.")
-            appendLine("- For HTML websites, `.md`, `.txt`, `.json`, `.csv`: write the REAL non-empty file cleanly in your current working directory (self-contained responsive HTML/CSS/JS, zero localhost server required).")
+            appendLine("- For PDF requests ONLY, write ONE clean, self-contained, print-styled HTML + CSS source (`@page { size: A4; margin: 14mm; }`, clean typography, tables, metric cards, full Unicode/Hindi/Hinglish font support) with `<!-- codegram-pdf-export -->` at the top and filename `<slug>-pdf.html` in ONE single turn. CodeGram converts that marked source natively on-device into the real requested `.pdf` in < 1.5s.")
+            appendLine("- For image requests: use the real native `generate_image` tool if available. If image generation is unavailable or fails, say so honestly in one line and NEVER write a fake placeholder image, renamed document, or unrelated file.")
+            appendLine("- For HTML websites, `.md`, `.txt`, `.json`, `.csv`: write only the REAL non-empty requested file cleanly in your current working directory (self-contained responsive HTML/CSS/JS, zero localhost server required).")
+            appendLine("- NEVER create extra unrequested deliverable files (for example, do not also create a README.md or summary.md when only an image or HTML page was requested).")
             appendLine("- STRICTLY keep your chat reply to a warm, concise 1 to 2 line summary in the user's language (for example, that the document is ready and asking if they want edits or extra sections).")
             appendLine("- DO NOT output a 4-section engineering report (`What Was Built`, `Exact Files Created`, `Build/CI Status`, `Test Checklist`).")
             appendLine("- DO NOT mention helper scripts (`generate_*.py`), `%PDF-1.4` / `xref` logs, or dump raw directory listings or `(file:///)` links in your chat reply.")
@@ -370,15 +410,17 @@ object RealThoughtHoldTracker {
 object NativePdfExportDetector {
     const val PDF_EXPORT_MARKER = "<!-- codegram-pdf-export -->"
 
-    fun isHtmlPdfExportSource(fileName: String, htmlContent: String, userPrompt: String = ""): Boolean {
+    fun isHtmlPdfExportSource(
+        fileName: String,
+        htmlContent: String,
+        @Suppress("UNUSED_PARAMETER") userPrompt: String = ""
+    ): Boolean {
         val lower = fileName.lowercase(Locale.US)
         if (!lower.endsWith(".html") && !lower.endsWith(".htm")) return false
-        if (lower.endsWith("-pdf.html") || lower.endsWith("_pdf.html")) return true
-        if (htmlContent.contains(PDF_EXPORT_MARKER, ignoreCase = true)) return true
-        if (userPrompt.contains("pdf", ignoreCase = true) && !userPrompt.contains("website", ignoreCase = true)) {
-            return true
-        }
-        return false
+        // Strictly filename marker or explicit export marker ONLY — never prompt keyword guessing.
+        return lower.endsWith("-pdf.html") ||
+            lower.endsWith("_pdf.html") ||
+            htmlContent.contains(PDF_EXPORT_MARKER, ignoreCase = true)
     }
 
     fun targetPdfFileName(htmlFileName: String): String {

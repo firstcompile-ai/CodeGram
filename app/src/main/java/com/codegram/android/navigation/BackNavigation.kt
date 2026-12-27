@@ -67,6 +67,7 @@ object BackNavigationResolver {
 
         AppScreen.AGENT_ACCOUNT_AUTH -> AppScreen.AGENTS_MANAGER
 
+        AppScreen.AGY_SIGN_IN,
         AppScreen.FILES,
         AppScreen.TERMINAL,
         AppScreen.GIT,

@@ -50,6 +50,7 @@ class InterviewPipelineFixTest {
         assertFalse(cleaned1.contains("codegram_interview"))
         assertFalse(InterviewBlockSanitizer.containsUnparsedInterviewBlock(underscoreRaw))
 
+        // Normal ```json blocks (even with questions/options keys) are left untouched
         val plainJsonRaw = """
             ```json
             {
@@ -59,10 +60,24 @@ class InterviewPipelineFixTest {
             }
             ```
         """.trimIndent()
-        val (spec2, _) = InterviewBlockSanitizer.extractInterviewSpecFallback(plainJsonRaw)
-        assertNotNull(spec2)
-        assertEquals(1, spec2!!.questions.size)
-        assertEquals("Preferred stack?", spec2.questions[0].text)
+        val (spec2, cleaned2) = InterviewBlockSanitizer.extractInterviewSpecFallback(plainJsonRaw)
+        assertNull(spec2)
+        assertEquals(plainJsonRaw, cleaned2)
+        assertFalse(InterviewBlockSanitizer.containsAnyInterviewSchema(plainJsonRaw))
+        assertFalse(InterviewBlockSanitizer.containsUnparsedInterviewBlock(plainJsonRaw))
+        assertEquals(plainJsonRaw, InterviewBlockSanitizer.sanitizeForDisplay(plainJsonRaw))
+
+        // Case-insensitive hyphenated fence, mid-stream before closing fence
+        val uppercaseStreaming = """
+            Preparing questions...
+            ```CODEGRAM-INTERVIEW
+            {"project_type":"pdf","title":"Guide","questions":[{"id":"q1","text":"Topics?
+        """.trimIndent()
+        assertTrue(InterviewBlockSanitizer.containsInProgressInterviewBlock(uppercaseStreaming))
+        assertEquals("Preparing questions...", InterviewBlockSanitizer.sanitizeForDisplay(uppercaseStreaming))
+        val (upperSpec, cleanedUpper) = InterviewBlockSanitizer.extractInterviewSpecFallback(uppercaseStreaming)
+        assertNull(upperSpec)
+        assertFalse(cleanedUpper.contains("project_type"))
     }
 
     @Test
@@ -106,7 +121,8 @@ class InterviewPipelineFixTest {
             File("app/src/main/java/com/codegram/android/CodeGramApp.kt")
         ).first { it.exists() }.readText()
         assertTrue(appSrc.contains("openedInterviewThisTurn"))
-        assertTrue(appSrc.contains("!openedInterviewThisTurn && realDeliverableExistsOnDisk"))
+        assertTrue(appSrc.contains("!openedInterviewThisTurn &&"))
+        assertTrue(appSrc.contains("hasDeliverableCreated = true"))
     }
 
     @Test

@@ -379,45 +379,48 @@ fun AdaptiveInterviewBottomSheet(
 }
 
 /**
- * Strict anti-swallow fallback card rendered inline whenever a completed assistant message
- * contains an interview payload that failed to parse or had 0 valid questions.
+ * Short inline error rendered when a completed assistant message contained an invalid
+ * `codegram-interview` JSON block (raw JSON stays hidden from the chat bubble) with a
+ * working Retry button that regenerates the questions, plus a safe skip action.
  */
 @Composable
 fun InterviewFallbackActionCard(
-    onOpenQuestions: () -> Unit,
+    onRetry: () -> Unit,
     onSkipAndBuild: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
+    val errorTint = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626)
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         color = if (c.isDark) Color(0xFF0E1528) else c.card,
-        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.38f)),
+        border = BorderStroke(1.dp, errorTint.copy(alpha = 0.35f)),
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 CodeGramSvgIcon(
-                    resId = R.drawable.ic_sparkle,
+                    resId = R.drawable.ic_error_circle,
                     contentDescription = null,
                     size = 16.dp,
-                    tint = c.accent
+                    tint = errorTint
                 )
                 Text(
-                    text = "Quick requirements ready",
+                    text = "Questions could not be loaded",
                     color = c.textPrimary,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
                 )
             }
             Text(
-                text = "Could not open the question sheet automatically. Open quick questions or skip and start building right away.",
+                text = "The interview data was invalid. Retry to generate the questions again.",
                 color = c.textMuted,
                 fontSize = 12.sp,
                 lineHeight = 16.5.sp
@@ -433,14 +436,14 @@ fun InterviewFallbackActionCard(
                         .weight(1f)
                         .pressScaleAnimation(pressedScale = 0.96f)
                         .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onOpenQuestions)
+                        .clickable(onClick = onRetry)
                 ) {
                     Box(
                         modifier = Modifier.padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Open Questions",
+                            text = "Retry",
                             color = Color.White,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,

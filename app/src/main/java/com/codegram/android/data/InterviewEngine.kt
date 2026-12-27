@@ -231,7 +231,7 @@ object InterviewParser {
         "[CodeGram Execution Directive] Interview is already finalized/skipped. Produce the real requested deliverable file now. Do NOT output any codegram-interview JSON or ask more questions."
 
     private val INTERVIEW_FENCE_RE = Regex(
-        "```\\s*codegram[-_]interview[^\\n]*\\r?\\n([\\s\\S]*?)```",
+        "```[ \\t]*codegram[-_]interview(?![A-Za-z0-9_-])[^\\n]*\\r?\\n([\\s\\S]*?)```",
         RegexOption.IGNORE_CASE
     )
 

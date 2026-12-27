@@ -523,7 +523,8 @@ class ShadowGit:
 
 
 def request_approval(command: str, cwd: str, session_id: str, policy: str) -> str:
-    if policy == "auto":
+    policy_norm = str(policy or "ask").lower().strip()
+    if policy_norm in ("full_access", "auto", "turbo", "yolo"):
         return "allow_once"
     sig = f"{session_id}::{command.strip().split(' ')[0] if command.strip() else command}"
     if sig in SESSION_ALLOWED or command.strip() in SESSION_ALLOWED:
@@ -537,20 +538,33 @@ def request_approval(command: str, cwd: str, session_id: str, policy: str) -> st
     emit({
         "type": "approval_request",
         "request_id": req_id,
+        "session_id": session_id,
         "command": mask_secrets(command),
         "cwd": cwd,
+        "tool_name": "run_command",
+        "tool_kind": "execute",
+        "options": [
+            {"option_id": "deny", "name": "Deny", "kind": "reject_once"},
+            {"option_id": "allow_once", "name": "Allow once", "kind": "allow_once"},
+            {"option_id": "allow_session", "name": "Always allow", "kind": "allow_always"},
+        ],
     })
     try:
-        decision = q.get(timeout=300)
+        raw_decision = q.get(timeout=300)
     except queue.Empty:
-        decision = "deny"
+        raw_decision = "deny"
     finally:
         with APPROVAL_LOCK:
             APPROVAL_WAITERS.pop(req_id, None)
 
-    if decision == "allow_session":
+    decision = str(raw_decision or "").lower().strip()
+    if decision in ("allow_session", "allow_always", "allow_session_always"):
         SESSION_ALLOWED.add(command.strip())
-    return decision
+        return "allow_session"
+    if decision in ("allow_once", "allow", "allow_once_selected"):
+        return "allow_once"
+    # Deny / reject / cancelled / timeout / unknown decision NEVER executes.
+    return "deny"
 
 
 def kill_process_group(session_id: str) -> bool:
@@ -874,9 +888,10 @@ class AgyAdapter(BaseAdapter):
             cmd += ["--model", model_id]
         if effort and not minimal and cli_supports_flag(binary, "--effort"):
             cmd += ["--effort", effort]
-        if approval_policy in ("auto", "full_access", "turbo", "yolo") and cli_supports_flag(binary, "--dangerously-skip-permissions"):
+        policy_norm = str(approval_policy or "ask").lower().strip()
+        if policy_norm in ("auto", "full_access", "turbo", "yolo") and cli_supports_flag(binary, "--dangerously-skip-permissions"):
             cmd += ["--dangerously-skip-permissions"]
-        elif not minimal and cli_supports_flag(binary, "--mode"):
+        elif policy_norm in ("auto_edit", "auto-edit", "autoedit", "balanced") and not minimal and cli_supports_flag(binary, "--mode"):
             cmd += ["--mode", "accept-edits"]
         if not minimal and add_dirs and cli_supports_flag(binary, "--add-dir"):
             for d in add_dirs:
@@ -1254,9 +1269,10 @@ def execute_chat(msg: dict) -> None:
         return
 
     risky = is_risky_prompt_command(prompt)
-    if risky and approval_policy == "ask":
+    policy_norm = str(approval_policy or "ask").lower().strip()
+    if risky and policy_norm not in ("full_access", "auto", "turbo", "yolo"):
         decision = request_approval(risky, workspace, session_id, approval_policy)
-        if decision == "deny":
+        if decision not in ("allow_once", "allow_session"):
             emit({"type": "error", "message": "Command execution denied by user."})
             return
 

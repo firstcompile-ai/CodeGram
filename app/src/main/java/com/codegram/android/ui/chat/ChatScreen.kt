@@ -265,6 +265,7 @@ fun ChatScreen(
     hasPendingInterviewConfirmation: Boolean = false,
     onConfirmPendingInterview: () -> Unit = {},
     onOpenInterviewFallback: (String, String) -> Unit = { _, _ -> },
+    onRetryInterviewFallback: (String) -> Unit = {},
     onSkipInterviewFallback: (String) -> Unit = {},
     onOpenFilesSheet: () -> Unit = {},
     onOpenSubagentsSheet: () -> Unit = {},
@@ -806,6 +807,7 @@ fun ChatScreen(
                                             allowApkCard = msg.id in apkCardOwners,
                                             allowCiChip = msg.id in ciChipOwners,
                                             onOpenInterviewFallback = { rawContent -> onOpenInterviewFallback(rawContent, userPrompt) },
+                                            onRetryInterviewFallback = { onRetryInterviewFallback(userPrompt) },
                                             onSkipInterviewFallback = { onSkipInterviewFallback(userPrompt) },
                                             onLongPress = { onMessageLongPress(msg) }
                                         )
@@ -2539,6 +2541,7 @@ private fun AssistantTurnBlock(
     allowApkCard: Boolean = true,
     allowCiChip: Boolean = true,
     onOpenInterviewFallback: (String) -> Unit = {},
+    onRetryInterviewFallback: () -> Unit = {},
     onSkipInterviewFallback: () -> Unit = {},
     onLongPress: () -> Unit
 ) {
@@ -2560,13 +2563,10 @@ private fun AssistantTurnBlock(
     val hasUnparsedInterview = remember(message.content, isStreaming) {
         !isStreaming && com.codegram.android.data.InterviewBlockSanitizer.containsUnparsedInterviewBlock(message.content)
     }
-    val sanitizedContentForExtraction = remember(message.content, hasUnparsedInterview) {
+    // Raw codegram-interview JSON must NEVER be rendered in a chat bubble, even when invalid.
+    val sanitizedContentForExtraction = remember(message.content) {
         val strippedImages = GeneratedImageExtractor.stripImageLinks(message.content)
-        if (hasUnparsedInterview) {
-            strippedImages
-        } else {
-            com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
-        }
+        com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
     }
     val cleanDisplayContent = remember(sanitizedContentForExtraction, sessionMode) {
         LinkSanitizer.stripBrokenFileLinks(
@@ -2616,37 +2616,10 @@ private fun AssistantTurnBlock(
             }
         }
     }
-    val deliverableCandidates = remember(message.id, sanitizedContentForExtraction, message.toolSteps, sessionMode, isStreaming) {
-        if (isStreaming && sessionMode != SessionMode.CHAT) {
-            emptyList()
-        } else {
-            val toolPathsText = message.toolSteps.joinToString("\n") { "${it.label} ${it.command}" }
-            val rawPaths = (DeliverableManager.extractDeliverablePaths(sanitizedContentForExtraction) +
-                DeliverableManager.extractDeliverablePaths(toolPathsText)).distinct()
-            val filtered = ChatModeClutterFilter.filterDeliverableCandidates(rawPaths, sessionMode)
-            val built = filtered.mapNotNull { guestPath ->
-                val hostFile = resolveHostFile(guestPath) ?: return@mapNotNull null
-                if (!hostFile.isFile || hostFile.length() <= 0L) return@mapNotNull null
-                // Strictly scope deliverable cards to files created/modified during this turn
-                if (!TurnReplayDedupLogic.isFileFromCurrentTurn(hostFile.lastModified(), message.createdAt)) {
-                    return@mapNotNull null
-                }
-                DeliverableManager.buildDeliverable(
-                    id = "${message.id}-${guestPath.hashCode()}",
-                    guestPath = guestPath,
-                    hostFile = hostFile,
-                    hintText = sanitizedContentForExtraction
-                )
-            }
-            DeliverableManager.deduplicateDeliverables(built)
-        }
-    }
-    val canvasArtifacts = remember(deliverableCandidates, sanitizedContentForExtraction) {
-        CanvasArtifactLogic.deduplicateArtifacts(
-            deliverableCandidates.mapNotNull { item ->
-                CanvasArtifactLogic.fromDeliverable(message.id, item, sanitizedContentForExtraction)
-            }
-        )
+    // Real persisted deliverables ONLY (persisted from real successful tool calls / workspace diff).
+    // Never regex-extract card candidates from assistant prose or tool text.
+    val canvasArtifacts = remember(message.deliverables) {
+        CanvasArtifactLogic.deduplicateArtifacts(message.deliverables)
     }
     val primaryDeliverableCardState = remember(
         sessionMode,
@@ -2827,7 +2800,7 @@ private fun AssistantTurnBlock(
 
         if (hasUnparsedInterview) {
             InterviewFallbackActionCard(
-                onOpenQuestions = { onOpenInterviewFallback(message.content) },
+                onRetry = onRetryInterviewFallback,
                 onSkipAndBuild = onSkipInterviewFallback
             )
         }
@@ -2975,21 +2948,12 @@ private fun AssistantTurnBlock(
             )
         }
 
-        // Additional deduplicated In-Chat Canvas Artifact CardViews + non-canvas deliverables
-        if (!isStreaming && deliverableCandidates.isNotEmpty()) {
+        // Additional deduplicated In-Chat Canvas Artifact CardViews from real persisted deliverables
+        if (!isStreaming && canvasArtifacts.isNotEmpty()) {
             val extraCanvasArtifacts = if (primaryDeliverableCardState is DeliverableCardState.Ready) {
                 canvasArtifacts.drop(1)
             } else {
                 canvasArtifacts
-            }
-            val canvasHostKeys = remember(canvasArtifacts) {
-                canvasArtifacts.map { it.hostPath.lowercase() }.toSet()
-            }
-            val otherDeliverables = remember(deliverableCandidates, canvasHostKeys) {
-                deliverableCandidates.filterNot { item ->
-                    CanvasArtifactLogic.isCanvasFile(item.fileName) &&
-                        item.hostPath.lowercase() in canvasHostKeys
-                }
             }
             if (extraCanvasArtifacts.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2997,20 +2961,6 @@ private fun AssistantTurnBlock(
                         CanvasArtifactCardView(
                             artifact = artifact,
                             onOpen = { onOpenCanvasArtifact(artifact) }
-                        )
-                    }
-                }
-            }
-            if (otherDeliverables.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    otherDeliverables.forEach { item ->
-                        DeliverableFileCardView(
-                            deliverable = item,
-                            onOpen = { onOpenDeliverable(item) },
-                            onDownload = { onDownloadDeliverable(item) },
-                            onOpenLivePreview = if (item.isHtmlPreviewable) {
-                                { onOpenHtmlPreview(item.guestPath) }
-                            } else null
                         )
                     }
                 }

@@ -2531,9 +2531,9 @@ class CodeGramUnitTest {
         )
         assertEquals("Thought for 12s · 3 tools", TurnActivityFormatter.unifiedCollapsedTitle(doneMsg))
 
-        // 4. SQLite DB_VERSION = 5 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
+        // 4. SQLite DB_VERSION = 6 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
         val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
-        assertTrue(dbSrc.contains("const val DB_VERSION = 5"))
+        assertTrue(dbSrc.contains("const val DB_VERSION = 6"))
         assertTrue(dbSrc.contains("thoughts_text"))
         assertTrue(dbSrc.contains("thought_heading"))
         assertTrue(dbSrc.contains("thinking_duration_ms"))
@@ -4451,13 +4451,20 @@ class CodeGramUnitTest {
         assertTrue(editPdf.contains("/root/workspace/report.pdf"))
         assertTrue(editPdf.contains("ReportLab/WeasyPrint"))
 
-        // 7. Source contracts: sandboxed WebView, native PdfRenderer, 3-item menu, SQLite persistence, ViewModel AI edit
+        // 7. Source contracts: sandboxed WebViewAssetLoader, native PdfRenderer, menu, SQLite persistence, AI edit
         val uiSrc = resolveSource("com/codegram/android/ui/chat/CanvasArtifactUi.kt").readText()
         assertTrue(uiSrc.contains("fun CanvasArtifactCardView("))
         assertTrue(uiSrc.contains("fun CanvasViewerFullScreen("))
-        assertTrue(uiSrc.contains("allowFileAccess = baseDirUrl != null"))
-        assertTrue(uiSrc.contains("allowUniversalAccessFromFileURLs = false"))
-        assertTrue(uiSrc.contains("loadDataWithBaseURL("))
+        assertTrue(uiSrc.contains("HtmlPreviewThumbnail("))
+        assertTrue(uiSrc.contains("HtmlPreviewSandbox.configureSandboxWebView"))
+        assertTrue(uiSrc.contains("loadDataWithBaseURL(HtmlPreviewLogic.ORIGIN_BASE_URL"))
+        assertFalse(uiSrc.contains("allowFileAccess = baseDirUrl != null"))
+        assertFalse(uiSrc.contains("file://\${parent.absolutePath}"))
+        val sandboxSrc = resolveSource("com/codegram/android/ui/chat/HtmlPreviewSandbox.kt").readText()
+        assertTrue(sandboxSrc.contains("allowFileAccess = false"))
+        assertTrue(sandboxSrc.contains("allowUniversalAccessFromFileURLs = false"))
+        assertTrue(sandboxSrc.contains("blockNetworkLoads = true"))
+        assertTrue(sandboxSrc.contains("WebViewAssetLoader.Builder()"))
         assertTrue(uiSrc.contains("PdfRenderer("))
         assertTrue(uiSrc.contains("statusBarsPadding()"))
         assertTrue(uiSrc.contains("navigationBarsPadding()"))
@@ -5258,23 +5265,34 @@ class CodeGramUnitTest {
         assertEquals("Quick questions first:\n\nLet me know!", cleanedFenced)
         assertFalse(cleanedFenced.contains("allow_custom"))
 
-        // 3. Raw unfenced JSON object with interview schema keys
+        // 3. Raw unfenced JSON is NOT matched: only codegram-interview/codegram_interview fences match
         val rawUnfenced = """
             Before generating:
             {"project_type":"master_prompt","title":"Notes App","questions":[{"id":"q1","text":"Theme?","allow_custom":true}]}
         """.trimIndent()
         val (fallbackSpec, cleanedRaw) = san.extractInterviewSpecFallback(rawUnfenced)
-        assertNotNull(fallbackSpec)
-        assertEquals("master_prompt", fallbackSpec!!.projectType)
-        assertEquals("Before generating:", cleanedRaw)
-        assertFalse(cleanedRaw.contains("questions"))
+        assertNull(fallbackSpec)
+        assertEquals(rawUnfenced, cleanedRaw)
+        assertFalse(san.containsAnyInterviewSchema(rawUnfenced))
+        assertFalse(san.containsInProgressInterviewBlock(rawUnfenced))
 
-        // 4. Partial raw streaming JSON without fence
+        // 4. Partial raw streaming JSON without fence stays untouched
         val partialRaw = """{"project_type":"pdf","questions":[{"id":"q1","text":"Style?","allow_custom":true"""
-        assertTrue(san.containsInProgressInterviewBlock(partialRaw))
-        assertEquals("", san.sanitizeForDisplay(partialRaw))
+        assertFalse(san.containsInProgressInterviewBlock(partialRaw))
+        assertEquals(partialRaw, san.sanitizeForDisplay(partialRaw))
 
-        // 5. Normal kotlin, python, and unrelated json code blocks remain 100% untouched
+        // 4b. Case-insensitive codegram fences incl. mid-stream before closing fence
+        val upperPartial = "Working...\n```CODEGRAM_INTERVIEW\n{\"project_type\":\"pdf\",\"questions\":[{\"text\":\"Theme?\""
+        assertTrue(san.containsInProgressInterviewBlock(upperPartial))
+        assertEquals("Working...", san.sanitizeForDisplay(upperPartial))
+        val upperComplete = "Intro\n```CodeGram-Interview\n{\"project_type\":\"pdf\",\"title\":\"X\",\"questions\":[{\"id\":\"q1\",\"text\":\"Theme?\",\"options\":[\"Dark\"]}]}\n```\nDone"
+        val (upperSpec, upperCleaned) = san.extractInterviewSpecFallback(upperComplete)
+        assertNotNull(upperSpec)
+        assertEquals("Theme?", upperSpec!!.questions[0].text)
+        assertEquals("Intro\n\nDone", upperCleaned)
+        assertFalse(san.containsUnparsedInterviewBlock(upperComplete))
+
+        // 5. Normal kotlin, python, and JSON blocks (even with questions schema keys) remain 100% untouched
         val normalCode = """
             ```kotlin
             fun hello() = "world"
@@ -5283,17 +5301,36 @@ class CodeGramUnitTest {
             print({"status": "ok"})
             ```
             ```json
-            {"name": "CodeGram", "version": "1.0", "private": true}
+            {"name": "CodeGram", "version": "1.0", "private": true, "questions": [{"text": "Q?", "options": ["A"]}]}
             ```
+            {"project_type":"pdf","questions":[{"id":"q1","text":"Theme?","allow_custom":true}]}
         """.trimIndent()
         assertFalse(san.containsInProgressInterviewBlock(normalCode))
         assertFalse(san.containsAnyInterviewSchema(normalCode))
         assertEquals(normalCode, san.sanitizeForDisplay(normalCode))
+        val (normalSpec, _) = san.extractInterviewSpecFallback(normalCode)
+        assertNull(normalSpec)
 
-        // ChatScreen uses InterviewBlockSanitizer and shows Preparing questions...
+        // 6. Invalid codegram-interview JSON is sanitized (hidden) and flagged for inline Retry error
+        val invalidBlock = "Intro\n```codegram-interview\n{ \"questions\": [ ] }\n```"
+        assertTrue(san.containsUnparsedInterviewBlock(invalidBlock))
+        assertEquals("Intro", san.sanitizeForDisplay(invalidBlock))
+
+        // ChatScreen uses InterviewBlockSanitizer (always sanitized, never raw JSON), shows Preparing questions...
+        // and inline Retry error card wired to retryInvalidInterview.
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("InterviewBlockSanitizer.sanitizeForDisplay"))
         assertTrue(chatSrc.contains("PREPARING_QUESTIONS_LABEL"))
+        assertFalse(chatSrc.contains("if (hasUnparsedInterview) {\n            strippedImages"))
+        assertTrue(chatSrc.contains("onRetryInterviewFallback"))
+        val interviewUiSrc = resolveSource("com/codegram/android/ui/chat/InterviewAndDeliverableUi.kt").readText()
+        assertTrue(interviewUiSrc.contains("text = \"Retry\""))
+        assertTrue(interviewUiSrc.contains("Questions could not be loaded"))
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertTrue(appSrc.contains("fun retryInvalidInterview("))
+        assertTrue(appSrc.contains("Interview JSON Retry"))
+        val vmSrc = resolveSource("com/codegram/android/CodeGramViewModel.kt").readText()
+        assertTrue(vmSrc.contains("fun retryInvalidInterview("))
     }
 
     @Test
@@ -5449,18 +5486,46 @@ class CodeGramUnitTest {
         val logic = com.codegram.android.data.DeliverableCardTransitionLogic
         val chat = com.codegram.android.data.SessionMode.CHAT
 
-        // While streaming PDF intent in Chat mode -> CreatingDocument card
-        val creating = logic.resolveCardState(
+        // Prompt keywords alone NEVER create a fake card (even while streaming)
+        val noFake = logic.resolveCardState(
             sessionMode = chat,
             isStreaming = true,
             userPrompt = "ek pdf file bana coding guide par",
             toolSteps = emptyList(),
             readyArtifact = null
         )
+        assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, noFake)
+
+        // Real active write tool step -> CreatingDocument card derived from actual tool target
+        val writingStep = com.codegram.android.data.ToolStep(
+            id = "t1",
+            label = "Writing coding-guide.pdf",
+            status = com.codegram.android.data.StepStatus.RUNNING,
+            kind = "edit",
+            command = "/root/workspace/coding-guide.pdf"
+        )
+        val creating = logic.resolveCardState(
+            sessionMode = chat,
+            isStreaming = true,
+            userPrompt = "user prompt ignored by card logic",
+            toolSteps = listOf(writingStep),
+            readyArtifact = null
+        )
         assertTrue(creating is com.codegram.android.data.DeliverableCardState.CreatingDocument)
         val cDoc = creating as com.codegram.android.data.DeliverableCardState.CreatingDocument
         assertEquals("PDF", cDoc.badgeText)
         assertEquals("Generating PDF...", cDoc.statusText)
+
+        // Failed/stopped tool step -> NO card
+        val failedStep = writingStep.copy(id = "t2", status = com.codegram.android.data.StepStatus.ERROR)
+        val afterFail = logic.resolveCardState(
+            sessionMode = chat,
+            isStreaming = true,
+            userPrompt = "ek pdf file bana",
+            toolSteps = listOf(failedStep),
+            readyArtifact = null
+        )
+        assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, afterFail)
 
         // Real file written on disk -> transitions in-place to Ready with timestamp · size
         val artifact = com.codegram.android.data.CanvasArtifact(
@@ -5491,6 +5556,89 @@ class CodeGramUnitTest {
         // Idle with no artifact -> Hidden
         val hidden = logic.resolveCardState(chat, isStreaming = false, userPrompt = "hi", toolSteps = emptyList(), readyArtifact = null)
         assertEquals(com.codegram.android.data.DeliverableCardState.Hidden, hidden)
+    }
+
+    @Test
+    fun deliverableDetection_realDiskDiffIgnoredNoiseAndExactMimeBadges() {
+        val det = com.codegram.android.data.DeliverableDetectionLogic
+
+        // Ignored VCS/build/cache/dependency/temp paths are strictly excluded
+        assertTrue(det.isIgnoredPath("/root/workspace/.git/config"))
+        assertTrue(det.isIgnoredPath("/root/workspace/build/out.pdf"))
+        assertTrue(det.isIgnoredPath("/root/workspace/.gradle/tmp.md"))
+        assertTrue(det.isIgnoredPath("/root/workspace/node_modules/pkg/readme.md"))
+        assertTrue(det.isIgnoredPath("/root/workspace/.cache/page.html"))
+        assertTrue(det.isIgnoredPath("/root/workspace/tmp/output.png"))
+        assertTrue(det.isIgnoredPath("/root/workspace/debug.log"))
+        assertTrue(det.isIgnoredPath("/root/workspace/.hidden.md"))
+        assertFalse(det.isIgnoredPath("/root/workspace/index.html"))
+        assertFalse(det.isIgnoredPath("/root/workspace/docs/report.pdf"))
+        assertFalse(det.isIgnoredPath("/root/.codegram_generated_images/abc.png"))
+
+        // Snapshot + before/after diff detects ONLY real non-empty supported files
+        val root = java.io.File(System.getProperty("java.io.tmpdir") ?: "/tmp", "cg-deliv-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val before = det.snapshotDirectory(root)
+            java.io.File(root, ".git").apply { mkdirs() }.let { g ->
+                java.io.File(g, "config").writeText("secret")
+            }
+            java.io.File(root, "build").apply { mkdirs() }.let { b ->
+                java.io.File(b, "junk.txt").writeText("junk")
+            }
+            java.io.File(root, "index.html").writeText("<!doctype html><html><title>Real Page</title></html>")
+            java.io.File(root, "report.pdf").writeBytes("%PDF-1.4\n%real-pdf".toByteArray())
+            java.io.File(root, "pic.png").writeBytes(
+                byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3)
+            )
+            java.io.File(root, "empty.md").writeText("")
+            val changed = det.detectChangedFiles(before, root)
+            val rels = changed.map { it.name }.toSet()
+            assertTrue("index.html" in rels)
+            assertTrue("report.pdf" in rels)
+            assertTrue("pic.png" in rels)
+            assertFalse("junk.txt" in rels)
+            assertFalse("config" in rels)
+            assertFalse("empty.md" in rels)
+
+            // Second diff with no changes yields nothing
+            val after = det.snapshotDirectory(root)
+            assertTrue(det.detectChangedFiles(after, root).isEmpty())
+
+            // Disk MIME sniffing + exact badge mapping
+            assertEquals("application/pdf", det.probeMimeType(java.io.File(root, "report.pdf")))
+            assertEquals("image/png", det.probeMimeType(java.io.File(root, "pic.png")))
+            assertEquals("IMG", det.badgeForFileName("pic.png", "image/png"))
+            assertEquals("PDF", det.badgeForFileName("report.pdf", "application/pdf"))
+            assertEquals("HTML", det.badgeForFileName("index.html", "text/html"))
+            assertEquals("MD", det.badgeForFileName("notes.md", "text/markdown"))
+            assertEquals("TXT", det.badgeForFileName("notes.txt", "text/plain"))
+            assertEquals("IMG", det.badgeForFile(java.io.File(root, "pic.png")))
+        } finally {
+            root.deleteRecursively()
+        }
+
+        // Failed / stopped / cancelled tool calls never count as successful deliverables
+        assertTrue(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.DONE, 0))
+        assertTrue(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.DONE, null))
+        assertFalse(det.isSuccessfulToolResult(false, com.codegram.android.data.StepStatus.ERROR, 1))
+        assertFalse(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.STOPPED, null))
+        assertFalse(det.isSuccessfulToolResult(true, com.codegram.android.data.StepStatus.ERROR, null))
+
+        // Native PDF export detector never guesses from user prompt keywords
+        val pdfDet = com.codegram.android.data.NativePdfExportDetector
+        assertFalse(pdfDet.isHtmlPdfExportSource("index.html", "<html><body>Site</body></html>", "make a pdf report"))
+        assertTrue(pdfDet.isHtmlPdfExportSource("report-pdf.html", "<html></html>", ""))
+        assertTrue(pdfDet.isHtmlPdfExportSource("page.html", "<!-- codegram-pdf-export --><html></html>", ""))
+
+        // Prompt engine strict delivery + honest image unavailability rules
+        val sysPrompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = com.codegram.android.data.AgentId.AGY,
+            workspacePath = "/root/workspace"
+        )
+        assertTrue(sysPrompt.contains("Exact Requested Deliverable Only"))
+        assertTrue(sysPrompt.contains("NEVER substitute Markdown"))
+        assertTrue(sysPrompt.contains("image generation tool is unavailable"))
+        assertTrue(com.codegram.android.agents.CodingAgentSystemPromptEngine.PROMPT_VERSION == "3.1")
     }
 
     @Test
@@ -5639,6 +5787,132 @@ class CodeGramUnitTest {
         val drawerSrc = resolveSource("com/codegram/android/ui/drawer/NavigationDrawerContent.kt").readText()
         assertTrue(drawerSrc.contains("draftChatIds: Set<String>"))
         assertTrue(drawerSrc.contains("text = \"Draft\""))
+    }
+
+    @Test
+    fun htmlDeliverableLivePreviewCard_cachedSandboxSnapshotAndPreviewNavigation() {
+        val logic = com.codegram.android.data.HtmlPreviewLogic
+        val htmlArt = com.codegram.android.data.CanvasArtifact(
+            id = "h1", messageId = "m1", title = "Landing Page", fileName = "index.html",
+            guestPath = "/root/workspace/index.html", hostPath = "/files/workspace/index.html",
+            type = com.codegram.android.data.CanvasArtifactType.HTML, sizeBytes = 2048L,
+            category = com.codegram.android.data.DeliverableCategory.DOCS,
+            savedDisplayPath = "Downloads/CodeGram/docs/index.html"
+        )
+        val htmArt = htmlArt.copy(
+            id = "h2", fileName = "landing.htm", type = com.codegram.android.data.CanvasArtifactType.TEXT,
+            guestPath = "/root/workspace/landing.htm", hostPath = "/files/workspace/landing.htm"
+        )
+        val pdfArt = htmlArt.copy(
+            id = "h3", fileName = "guide.pdf", type = com.codegram.android.data.CanvasArtifactType.PDF,
+            guestPath = "/root/workspace/guide.pdf", hostPath = "/files/workspace/guide.pdf"
+        )
+
+        // Any .html/.htm/index.html deliverable gets HTML preview card; others keep Open
+        assertTrue(logic.isHtmlArtifact(htmlArt))
+        assertTrue(logic.isHtmlArtifact(htmArt))
+        assertFalse(logic.isHtmlArtifact(pdfArt))
+        assertEquals("Preview", logic.cardActionLabel(htmlArt))
+        assertEquals("Open", logic.cardActionLabel(pdfArt))
+        assertEquals(com.codegram.android.data.CanvasTab.PREVIEW, com.codegram.android.data.CanvasArtifactLogic.defaultTabFor(htmlArt.type))
+
+        // Ephemeral asset-loader origin only (no file://, no external hosts, https only)
+        assertEquals(
+            "https://appassets.androidplatform.net/codegram-preview/index.html",
+            logic.previewUrl("/root/workspace/index.html")
+        )
+        assertTrue(logic.isAllowedPreviewUrl("https://appassets.androidplatform.net/codegram-preview/index.html?v=3"))
+        assertTrue(logic.isAllowedPreviewUrl("https://appassets.androidplatform.net/codegram-preview/css/site.css"))
+        assertFalse(logic.isAllowedPreviewUrl("http://appassets.androidplatform.net/codegram-preview/index.html"))
+        assertFalse(logic.isAllowedPreviewUrl("file:///etc/passwd"))
+        assertFalse(logic.isAllowedPreviewUrl("https://example.com/codegram-preview/index.html"))
+        assertFalse(logic.isAllowedPreviewUrl("https://appassets.androidplatform.net/other/index.html"))
+
+        // Strict on-disk containment for local CSS/JS/images via PathHandler
+        val dir = Files.createTempDirectory("cg-html-preview").toFile()
+        val htmlFile = File(dir, "index.html").apply { writeText("<!doctype html><html><body>Hello</body></html>") }
+        val cssDir = File(dir, "css").apply { mkdirs() }
+        val cssFile = File(cssDir, "site.css").apply { writeText("body{color:#000}") }
+        assertEquals(htmlFile.canonicalFile, logic.resolveAllowedFile(dir, "index.html"))
+        assertEquals(cssFile.canonicalFile, logic.resolveAllowedFile(dir, "css/site.css"))
+        assertEquals(htmlFile.canonicalFile, logic.resolveAllowedFile(dir, "/codegram-preview/index.html"))
+        assertNull(logic.resolveAllowedFile(dir, "../outside.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "..%2Foutside.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "css/../../outside.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "missing.css"))
+        val outside = Files.createTempDirectory("cg-html-outside").toFile()
+        val secret = File(outside, "secret.txt").apply { writeText("nope") }
+        runCatching { Files.createSymbolicLink(File(dir, "escape.txt").toPath(), secret.toPath()) }
+        assertNull(logic.resolveAllowedFile(dir, "escape.txt"))
+        assertNull(logic.resolveAllowedFile(dir, "index\u0000.html"))
+
+        // Local asset MIME types
+        assertEquals("text/html", logic.mimeTypeForFile(File("index.html")))
+        assertEquals("text/css", logic.mimeTypeForFile(File("site.css")))
+        assertEquals("application/javascript", logic.mimeTypeForFile(File("app.js")))
+        assertEquals("image/svg+xml", logic.mimeTypeForFile(File("logo.svg")))
+        assertEquals("image/png", logic.mimeTypeForFile(File("hero.png")))
+
+        // Snapshot cache key/state is derived from real disk metadata and stored as PNG cache files
+        val k1 = logic.snapshotCacheKey("/files/index.html", 100L, 500L)
+        val k2 = logic.snapshotCacheKey("/files/index.html", 101L, 500L)
+        val k3 = logic.snapshotCacheKey("/files/index.html", 100L, 501L)
+        assertNotEquals(k1, k2)
+        assertNotEquals(k1, k3)
+        val cacheFile = logic.snapshotCacheFile(File("/cache"), "/files/index.html", 100L, 500L)
+        assertEquals("html_preview_snapshots", cacheFile.parentFile.name)
+        assertTrue(cacheFile.name.endsWith(".png"))
+
+        // Security + architecture source contracts
+        val gradleFile = File("build.gradle.kts").takeIf { it.exists() } ?: File("app/build.gradle.kts")
+        assertTrue(gradleFile.readText().contains("androidx.webkit:webkit:"))
+        val sandboxSrc = resolveSource("com/codegram/android/ui/chat/HtmlPreviewSandbox.kt").readText()
+        assertTrue(sandboxSrc.contains("WebViewAssetLoader.Builder()"))
+        assertTrue(sandboxSrc.contains("addPathHandler(HtmlPreviewLogic.PREVIEW_PATH_PREFIX"))
+        assertTrue(sandboxSrc.contains("blockNetworkLoads = true"))
+        assertTrue(sandboxSrc.contains("allowFileAccess = false"))
+        assertTrue(sandboxSrc.contains("allowContentAccess = false"))
+        assertTrue(sandboxSrc.contains("allowUniversalAccessFromFileURLs = false"))
+        assertTrue(sandboxSrc.contains("override fun shouldInterceptRequest("))
+        assertTrue(sandboxSrc.contains("shouldOverrideUrlLoading"))
+        assertTrue(sandboxSrc.contains("blockedResponse()"))
+        assertFalse(sandboxSrc.contains("addJavascriptInterface"))
+        assertFalse(sandboxSrc.contains("file://"))
+        assertFalse(sandboxSrc.contains("loadUrl(\"http"))
+
+        val snapSrc = resolveSource("com/codegram/android/ui/chat/HtmlPreviewSnapshot.kt").readText()
+        assertTrue(snapSrc.contains("LruCache"))
+        assertTrue(snapSrc.contains("HtmlPreviewSnapshotRenderer"))
+        assertTrue(snapSrc.contains("HtmlPreviewLogic.snapshotCacheFile("))
+        assertTrue(snapSrc.contains("renderMutex"))
+        assertTrue(snapSrc.contains("webView?.destroy()"))
+        assertTrue(snapSrc.contains("Image("))
+        assertFalse(snapSrc.contains("AndroidView("))
+        assertFalse(snapSrc.contains("addJavascriptInterface"))
+        val thumbStart = snapSrc.indexOf("fun HtmlPreviewThumbnail(")
+        assertTrue(thumbStart >= 0)
+        val thumbSrc = snapSrc.substring(thumbStart)
+        assertFalse(thumbSrc.contains("AndroidView("))
+        assertFalse(thumbSrc.contains("WebView("))
+
+        val uiSrc = resolveSource("com/codegram/android/ui/chat/CanvasArtifactUi.kt").readText()
+        assertTrue(uiSrc.contains("initialTab: CanvasTab = CanvasTab.PREVIEW"))
+        assertTrue(uiSrc.contains("HtmlPreviewLogic.cardActionLabel(artifact)"))
+        assertTrue(uiSrc.contains("HtmlPreviewLogic.previewUrl("))
+        assertTrue(uiSrc.contains("HtmlPreviewLogic.ORIGIN_BASE_URL"))
+        assertFalse(uiSrc.contains("addJavascriptInterface"))
+        assertFalse(uiSrc.contains("allowFileAccess = baseDirUrl != null"))
+        val cardStart = uiSrc.indexOf("fun CanvasArtifactCardView(")
+        val cardEnd = uiSrc.indexOf("fun CanvasViewerFullScreen(")
+        assertTrue(cardStart >= 0 && cardEnd > cardStart)
+        val cardSrc = uiSrc.substring(cardStart, cardEnd)
+        assertTrue(cardSrc.contains("HtmlPreviewThumbnail("))
+        assertFalse(cardSrc.contains("AndroidView("))
+        assertFalse(cardSrc.contains("WebView("))
+
+        val logicSrc = resolveSource("com/codegram/android/data/HtmlPreviewLogic.kt").readText()
+        assertTrue(logicSrc.contains("\"Preview\""))
+        assertTrue(logicSrc.contains("\"Open\""))
     }
 
     private fun resolveSource(relJavaPath: String): File {
