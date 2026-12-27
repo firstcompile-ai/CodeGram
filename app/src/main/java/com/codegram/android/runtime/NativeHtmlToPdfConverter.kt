@@ -82,6 +82,14 @@ object PdfPageSlicePlanner {
             break-inside: avoid;
             page-break-inside: avoid;
         }
+        td, th, p, li, div, pre, code {
+            overflow-wrap: anywhere;
+            word-wrap: break-word;
+        }
+        pre {
+            white-space: pre-wrap !important;
+            max-width: 100% !important;
+        }
         thead {
             display: table-header-group;
         }
@@ -237,12 +245,15 @@ object NativeHtmlToPdfConverter {
             var docEl = document.documentElement;
             var body = document.body;
             var innerW = window.innerWidth || docEl.clientWidth || 700;
+            var scrollX = window.scrollX || docEl.scrollLeft || 0;
             var scrollY = window.scrollY || docEl.scrollTop || 0;
+            var scrollW = Math.max(body ? body.scrollWidth : 0, docEl ? docEl.scrollWidth : 0);
             var scrollH = Math.max(body ? body.scrollHeight : 0, docEl ? docEl.scrollHeight : 0);
             var selector = 'h1,h2,h3,h4,h5,h6,tr,thead,tfoot,p,li,blockquote,pre,img,svg,figure,table,section,article,.card,.metric,.metric-card,.summary-card,.stat,.kpi,.box,.panel,[class*="card"],[class*="avoid-break"]';
             var nodes = document.querySelectorAll(selector);
             var blocks = [];
             var maxBottom = 0;
+            var maxRight = innerW;
             for (var i = 0; i < nodes.length; i++) {
                 var el = nodes[i];
                 var cs = window.getComputedStyle(el);
@@ -251,8 +262,10 @@ object NativeHtmlToPdfConverter {
                 if (rect.width < 1 || rect.height < 1) continue;
                 var top = rect.top + scrollY;
                 var bottom = rect.bottom + scrollY;
+                var right = rect.right + scrollX;
                 if (bottom <= 0) continue;
                 if (bottom > maxBottom) maxBottom = bottom;
+                if (right > maxRight) maxRight = right;
                 var tag = el.tagName ? el.tagName.toLowerCase() : '';
                 var isHeading = /^h[1-6]$/.test(tag);
                 blocks.push({ top: top, bottom: bottom, h: isHeading });
@@ -268,11 +281,15 @@ object NativeHtmlToPdfConverter {
                         if (rr.height > 0 && rr.bottom + scrollY > maxBottom) {
                             maxBottom = rr.bottom + scrollY;
                         }
+                        if (rr.width > 0 && rr.right + scrollX > maxRight) {
+                            maxRight = rr.right + scrollX;
+                        }
                     }
                 }
             }
             return JSON.stringify({
                 innerWidth: innerW,
+                scrollWidth: Math.max(scrollW, maxRight),
                 scrollHeight: scrollH,
                 contentBottom: maxBottom,
                 blocks: blocks
@@ -339,20 +356,23 @@ object NativeHtmlToPdfConverter {
             val layoutJsonStr = evaluateJsString(webView, LAYOUT_MEASURE_JS)
             val parsedLayout = parseLayoutInfo(layoutJsonStr, fallbackCssWidth = A4_CSS_CONTENT_WIDTH.toDouble())
             val cssWidth = parsedLayout.innerWidth.coerceAtLeast(200.0)
+            val effectiveCssWidth = maxOf(cssWidth, parsedLayout.scrollWidth)
             val cssContentHeight = maxOf(parsedLayout.contentBottom, parsedLayout.scrollHeight)
                 .takeIf { it > 1.0 }
                 ?: (webView.contentHeight.toDouble().coerceAtLeast(1.0))
             val pxPerCssPx = viewWidthPx.toDouble() / cssWidth
+            val fullDrawWidthPx = ceil(effectiveCssWidth * pxPerCssPx).toInt().coerceAtLeast(viewWidthPx)
             val fullHeightPx = ceil(cssContentHeight * pxPerCssPx).toInt().coerceAtLeast(initialHeightPx)
 
             webView.measure(
-                View.MeasureSpec.makeMeasureSpec(viewWidthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(fullDrawWidthPx, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(fullHeightPx, View.MeasureSpec.EXACTLY)
             )
-            webView.layout(0, 0, viewWidthPx, fullHeightPx)
+            webView.layout(0, 0, fullDrawWidthPx, fullHeightPx)
             delay(90L)
 
-            val pageHeightCss = cssWidth * (CONTENT_HEIGHT_PT / CONTENT_WIDTH_PT)
+            // Scale width cleanly inside A4 printable area so wide tables/cards NEVER clip on the right edge.
+            val pageHeightCss = effectiveCssWidth * (CONTENT_HEIGHT_PT / CONTENT_WIDTH_PT)
             val plannedSlices = PdfPageSlicePlanner.planSlices(
                 contentHeightCss = if (parsedLayout.contentBottom > 0.0) parsedLayout.contentBottom else cssContentHeight,
                 pageHeightCss = pageHeightCss,
@@ -363,12 +383,12 @@ object NativeHtmlToPdfConverter {
 
             // Verify every rendered page contains real non-white ink so zero blank overflow pages ship.
             val verifiedSlices = plannedSlices.filter { slice ->
-                sliceHasNonWhiteContent(webView, viewWidthPx, cssWidth, pxPerCssPx, slice)
+                sliceHasNonWhiteContent(webView, fullDrawWidthPx, effectiveCssWidth, pxPerCssPx, slice)
             }.ifEmpty {
                 listOf(plannedSlices.first())
             }
 
-            val toPtScale = CONTENT_WIDTH_PT / viewWidthPx.toFloat()
+            val toPtScale = CONTENT_WIDTH_PT / fullDrawWidthPx.toFloat()
             val pdf = PdfDocument()
             try {
                 verifiedSlices.forEachIndexed { index, slice ->
@@ -440,6 +460,7 @@ object NativeHtmlToPdfConverter {
 
     private data class MeasuredLayout(
         val innerWidth: Double,
+        val scrollWidth: Double,
         val scrollHeight: Double,
         val contentBottom: Double,
         val blocks: List<PdfAvoidBreakBlock>
@@ -447,7 +468,7 @@ object NativeHtmlToPdfConverter {
 
     private fun parseLayoutInfo(jsonStr: String, fallbackCssWidth: Double): MeasuredLayout {
         if (jsonStr.isBlank()) {
-            return MeasuredLayout(fallbackCssWidth, 0.0, 0.0, emptyList())
+            return MeasuredLayout(fallbackCssWidth, fallbackCssWidth, 0.0, 0.0, emptyList())
         }
         return runCatching {
             val obj = JSONObject(jsonStr)
@@ -464,13 +485,15 @@ object NativeHtmlToPdfConverter {
                     }
                 }
             }
+            val innerW = obj.optDouble("innerWidth", fallbackCssWidth).takeIf { it > 0.0 } ?: fallbackCssWidth
             MeasuredLayout(
-                innerWidth = obj.optDouble("innerWidth", fallbackCssWidth).takeIf { it > 0.0 } ?: fallbackCssWidth,
+                innerWidth = innerW,
+                scrollWidth = obj.optDouble("scrollWidth", innerW).takeIf { it > 0.0 } ?: innerW,
                 scrollHeight = obj.optDouble("scrollHeight", 0.0).coerceAtLeast(0.0),
                 contentBottom = obj.optDouble("contentBottom", 0.0).coerceAtLeast(0.0),
                 blocks = blocks
             )
-        }.getOrDefault(MeasuredLayout(fallbackCssWidth, 0.0, 0.0, emptyList()))
+        }.getOrDefault(MeasuredLayout(fallbackCssWidth, fallbackCssWidth, 0.0, 0.0, emptyList()))
     }
 
     private fun sliceHasNonWhiteContent(

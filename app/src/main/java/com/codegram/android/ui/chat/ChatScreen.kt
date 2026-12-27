@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalDensity
 import coil.compose.AsyncImage
@@ -66,6 +67,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -846,11 +848,17 @@ fun ChatScreen(
                                     .clip(CircleShape)
                                     .clickable {
                                         autoFollowEnabled = true
-                                        val bottomIdx = SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+                                        val lastIndex = (listState.layoutInfo.totalItemsCount - 1)
+                                            .coerceAtLeast(SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
                                         scrollScope.launch {
                                             isProgrammaticScroll = true
                                             try {
-                                                listState.animateScrollToItem(index = bottomIdx)
+                                                listState.animateScrollToItem(index = lastIndex)
+                                                if (listState.canScrollForward) {
+                                                    val fallbackPx = (listState.layoutInfo.viewportSize.height * 2)
+                                                        .coerceAtLeast(1000)
+                                                    listState.scrollBy(fallbackPx.toFloat())
+                                                }
                                             } finally {
                                                 isProgrammaticScroll = false
                                             }

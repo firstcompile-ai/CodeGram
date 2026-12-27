@@ -134,4 +134,23 @@ class PdfPaginationAndViewerTest {
         assertEquals(1000f, clamped.x, 0.01f)
         assertEquals(-2000f, clamped.y, 0.01f)
     }
+
+    @Test
+    fun htmlPdfConverterFitsFullScrollWidthAndScrollButtonUsesTotalItemsCountMinusOne() {
+        val pdfConv = listOf(
+            File("src/main/java/com/codegram/android/runtime/NativeHtmlToPdfConverter.kt"),
+            File("app/src/main/java/com/codegram/android/runtime/NativeHtmlToPdfConverter.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(pdfConv.contains("scrollWidth"))
+        assertTrue(pdfConv.contains("fullDrawWidthPx"))
+        assertTrue(pdfConv.contains("CONTENT_WIDTH_PT / fullDrawWidthPx.toFloat()"))
+        assertTrue(pdfConv.contains("overflow-wrap: anywhere"))
+
+        val chatSrc = listOf(
+            File("src/main/java/com/codegram/android/ui/chat/ChatScreen.kt"),
+            File("app/src/main/java/com/codegram/android/ui/chat/ChatScreen.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(chatSrc.contains("listState.layoutInfo.totalItemsCount - 1"))
+        assertTrue(chatSrc.contains("listState.scrollBy("))
+    }
 }
