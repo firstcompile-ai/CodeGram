@@ -174,7 +174,6 @@ import com.codegram.android.ui.theme.CodeGramThemeTokens
 import com.codegram.android.ui.theme.LocalCodeGramReduceMotion
 import com.codegram.android.ui.theme.bouncyPressScale
 import com.codegram.android.ui.theme.sapphireCardShimmer
-import com.codegram.android.ui.theme.sapphireComposerPulseBorder
 import com.codegram.android.ui.theme.sapphireTextShimmer
 import kotlinx.coroutines.launch
 import java.util.Calendar
@@ -1127,14 +1126,12 @@ fun ChatScreen(
                 } else {
                 Surface(
                     shape = RoundedCornerShape(24.dp),
-                    color = if (c.isDark) Color(0xFF161820) else c.composer,
-                    border = BorderStroke(1.dp, if (c.isDark) Color(0xFF242A3A) else c.border),
+                    color = if (c.isDark) Color(0xFF090E1C) else c.composer,
+                    border = BorderStroke(1.dp, if (c.isDark) Color(0xFF1B2D63) else c.border),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp)
                         .padding(bottom = 12.dp)
-                        .sapphireCardShimmer(cornerRadius = 24.dp, borderHighlight = false)
-                        .sapphireComposerPulseBorder(isStreaming = isGenerating, cornerRadius = 24.dp)
                 ) {
                     Column(
                         modifier = Modifier
