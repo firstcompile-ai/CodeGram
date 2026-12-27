@@ -4471,7 +4471,10 @@ class CodeGramUnitTest {
         assertTrue(vmSrc.contains("fun submitCanvasAiEdit("))
 
         val interviewSrc = resolveSource("com/codegram/android/data/InterviewEngine.kt").readText()
-        assertTrue(interviewSrc.contains("ReportLab or WeasyPrint"))
+        assertTrue(interviewSrc.contains("codegram-pdf-export"))
+        assertTrue(interviewSrc.contains("DO NOT install/run WeasyPrint, ReportLab"))
+        val pdfConvSrc = resolveSource("com/codegram/android/runtime/NativeHtmlToPdfConverter.kt").readText()
+        assertTrue(pdfConvSrc.contains("PdfDocument()"))
     }
 
     @Test
