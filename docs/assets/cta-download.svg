@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="356" height="58" viewBox="0 0 356 58" role="img" aria-label="Download Latest APK v2.0.0">
+  <defs>
+    <linearGradient id="ctaFill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A163D" />
+      <stop offset="48%" stop-color="#1E3A8A" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <linearGradient id="ctaRim" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#47E6F5" stop-opacity="0.9" />
+      <stop offset="50%" stop-color="#60A5FA" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.85" />
+    </linearGradient>
+    <linearGradient id="ctaSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16" />
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.02" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.18" />
+    </linearGradient>
+    <filter id="glow" x="-10%" y="-30%" width="120%" height="160%">
+      <feGaussianBlur stdDeviation="3.5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Subtle outer glow frame -->
+  <rect x="6" y="6" width="344" height="46" rx="23" fill="#2563EB" fill-opacity="0.22" filter="url(#glow)" />
+
+  <!-- Button body -->
+  <rect x="5" y="5" width="346" height="48" rx="24" fill="url(#ctaFill)" />
+  <rect x="5" y="5" width="346" height="48" rx="24" fill="url(#ctaSheen)" />
+  <rect x="5.5" y="5.5" width="345" height="47" rx="23.5" fill="none" stroke="url(#ctaRim)" stroke-width="1.4" />
+
+  <!-- Download vector icon circle -->
+  <circle cx="33" cy="29" r="14" fill="#061231" fill-opacity="0.72" stroke="#47E6F5" stroke-opacity="0.45" stroke-width="1" />
+  <path d="M33,21.5 V31.5 M28.5,27.5 L33,32 L37.5,27.5 M27,35 H39" fill="none" stroke="#E0F2FE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Label -->
+  <text x="60" y="34" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="0.2">Download Latest APK</text>
+
+  <!-- Version pill -->
+  <rect x="258" y="17" width="74" height="24" rx="12" fill="#050C21" fill-opacity="0.75" stroke="#60A5FA" stroke-opacity="0.6" stroke-width="1" />
+  <text x="295" y="33" text-anchor="middle" fill="#93C5FD" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="12" font-weight="700">v2.0.0</text>
+</svg>

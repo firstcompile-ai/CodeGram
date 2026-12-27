@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="28" viewBox="0 0 132 28" role="img" aria-label="Kotlin 2.0.21">
+  <defs>
+    <linearGradient id="bgK" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1E1B4B" />
+      <stop offset="100%" stop-color="#4C1D95" />
+    </linearGradient>
+    <clipPath id="cK"><rect x="0.5" y="0.5" width="131" height="27" rx="6" /></clipPath>
+  </defs>
+  <g clip-path="url(#cK)">
+    <rect x="0" y="0" width="66" height="28" fill="#060B1A" />
+    <rect x="66" y="0" width="66" height="28" fill="url(#bgK)" />
+    <line x1="66" y1="0" x2="66" y2="28" stroke="#3B2F6E" stroke-width="1" />
+    <polygon points="10,9 18,9 14,14 18,19 10,19" fill="#8B5CF6" />
+    <text x="41" y="18" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500">Kotlin</text>
+    <text x="99" y="18" text-anchor="middle" fill="#F5F3FF" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5" font-weight="700">2.0.21</text>
+  </g>
+  <rect x="0.5" y="0.5" width="131" height="27" rx="6" fill="none" stroke="#7F52FF" stroke-opacity="0.55" stroke-width="1" />
+</svg>

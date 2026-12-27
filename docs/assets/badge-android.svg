@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="176" height="28" viewBox="0 0 176 28" role="img" aria-label="Android API 26+ arm64">
+  <defs>
+    <linearGradient id="bgA" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06281E" />
+      <stop offset="100%" stop-color="#14532D" />
+    </linearGradient>
+    <clipPath id="cA"><rect x="0.5" y="0.5" width="175" height="27" rx="6" /></clipPath>
+  </defs>
+  <g clip-path="url(#cA)">
+    <rect x="0" y="0" width="66" height="28" fill="#060B1A" />
+    <rect x="66" y="0" width="110" height="28" fill="url(#bgA)" />
+    <line x1="66" y1="0" x2="66" y2="28" stroke="#1E4D3B" stroke-width="1" />
+    <circle cx="14" cy="14" r="3.2" fill="#34A853" />
+    <text x="41" y="18" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500">Android</text>
+    <text x="121" y="18" text-anchor="middle" fill="#DCFCE7" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11" font-weight="700">API 26+ arm64</text>
+  </g>
+  <rect x="0.5" y="0.5" width="175" height="27" rx="6" fill="none" stroke="#34A853" stroke-opacity="0.5" stroke-width="1" />
+</svg>

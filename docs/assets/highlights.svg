@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-label="CodeGram Key Capabilities">
+  <defs>
+    <linearGradient id="hBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#000000" />
+      <stop offset="55%" stop-color="#06102B" />
+      <stop offset="100%" stop-color="#0D1D52" />
+    </linearGradient>
+    <linearGradient id="hCard" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A1228" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#070B17" stop-opacity="0.98" />
+    </linearGradient>
+    <linearGradient id="hBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#1E3A8A" stop-opacity="0.45" />
+    </linearGradient>
+    <linearGradient id="cyanIcon" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#47E6F5" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    <linearGradient id="greenIcon" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5EEAD4" />
+      <stop offset="100%" stop-color="#34A853" />
+    </linearGradient>
+  </defs>
+
+  <!-- Outer OLED + Midnight Sapphire frame -->
+  <rect x="1" y="1" width="958" height="358" rx="24" fill="url(#hBg)" stroke="url(#hBorder)" stroke-width="1.4" />
+
+  <!-- Kicker header -->
+  <text x="34" y="34" fill="#60A5FA" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="12" font-weight="700" letter-spacing="1.6">KEY CAPABILITIES</text>
+  <text x="926" y="34" text-anchor="end" fill="#64748B" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5">v2.0.0  ARM64</text>
+
+  <!-- Card 1: Dual Chat & Task Modes -->
+  <g transform="translate(28, 52)">
+    <rect x="0" y="0" width="442" height="136" rx="16" fill="url(#hCard)" stroke="#243B73" stroke-width="1.2" />
+    <rect x="20" y="20" width="40" height="40" rx="11" fill="#0D2254" stroke="#3B82F6" stroke-opacity="0.55" stroke-width="1" />
+    <!-- Split dual-mode icon -->
+    <rect x="29" y="30" width="9" height="20" rx="2.5" fill="none" stroke="url(#cyanIcon)" stroke-width="1.8" />
+    <rect x="42" y="30" width="9" height="20" rx="2.5" fill="#3B82F6" fill-opacity="0.35" stroke="#60A5FA" stroke-width="1.8" />
+    <text x="76" y="37" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">Dual Chat &amp; Task Modes</text>
+    <text x="76" y="57" fill="#60A5FA" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5" font-weight="600">ANTIGRAVITY CLI (agy) ONLY</text>
+    <text x="20" y="92" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14">Clean repo-free Chat alongside repo-locked Task runs.</text>
+    <text x="20" y="114" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Borderless X/Y steps tree, live thoughts &amp; spec interviews.</text>
+  </g>
+
+  <!-- Card 2: Autonomous CI/CD Loop -->
+  <g transform="translate(490, 52)">
+    <rect x="0" y="0" width="442" height="136" rx="16" fill="url(#hCard)" stroke="#243B73" stroke-width="1.2" />
+    <rect x="20" y="20" width="40" height="40" rx="11" fill="#0B2E26" stroke="#34A853" stroke-opacity="0.55" stroke-width="1" />
+    <!-- CI check + loop icon -->
+    <circle cx="40" cy="40" r="10.5" fill="none" stroke="url(#greenIcon)" stroke-width="1.8" />
+    <path d="M35.5,40.3 L38.7,43.5 L45,36.8" fill="none" stroke="#81C995" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="76" y="37" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">Autonomous CI/CD Loop</text>
+    <text x="76" y="57" fill="#5EEAD4" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5" font-weight="600">GITHUB ACTIONS + APK DELIVERY</text>
+    <text x="20" y="92" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14">3s Build Status polling, Re-run All &amp; full job logs.</text>
+    <text x="20" y="114" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Fix with agy loop + 1-tap signed APK install cards.</text>
+  </g>
+
+  <!-- Card 3: PRoot Linux & Canvas Studio -->
+  <g transform="translate(28, 204)">
+    <rect x="0" y="0" width="442" height="136" rx="16" fill="url(#hCard)" stroke="#243B73" stroke-width="1.2" />
+    <rect x="20" y="20" width="40" height="40" rx="11" fill="#0D2254" stroke="#47E6F5" stroke-opacity="0.5" stroke-width="1" />
+    <!-- Terminal >_ icon -->
+    <path d="M31,34 L38,40 L31,46 M41,46 H49" fill="none" stroke="url(#cyanIcon)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="76" y="37" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">PRoot Linux &amp; Canvas</text>
+    <text x="76" y="57" fill="#7DD3FC" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5" font-weight="600">UBUNTU 24.04 + TERMUX PTY</text>
+    <text x="20" y="92" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14">Multi-tab terminal, Files editor, Git &amp; ARM64 Gradle SDK.</text>
+    <text x="20" y="114" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">HTML/PDF/MD/TXT Canvas Viewer with 1x-5x pinch zoom.</text>
+  </g>
+
+  <!-- Card 4: Private & Offline-First -->
+  <g transform="translate(490, 204)">
+    <rect x="0" y="0" width="442" height="136" rx="16" fill="url(#hCard)" stroke="#243B73" stroke-width="1.2" />
+    <rect x="20" y="20" width="40" height="40" rx="11" fill="#181742" stroke="#7F52FF" stroke-opacity="0.55" stroke-width="1" />
+    <!-- Shield lock icon -->
+    <path d="M40,29 L49,33 V39.5 C49,44.8 45.2,48.5 40,50.5 C34.8,48.5 31,44.8 31,39.5 V33 Z" fill="none" stroke="#A78BFA" stroke-width="1.8" stroke-linejoin="round" />
+    <path d="M36.8,39.8 L39.2,42.2 L43.6,37.2" fill="none" stroke="#C4B5FD" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="76" y="37" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700">Private &amp; Offline-First</text>
+    <text x="76" y="57" fill="#C4B5FD" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5" font-weight="600">$0/MO  |  ZERO CLOUD BACKEND</text>
+    <text x="20" y="92" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14">On-device Vosk STT (EN/HI) &amp; SQLite WAL + FTS5 Brain.</text>
+    <text x="20" y="114" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Biometric Guard, Keystore AES-256-GCM &amp; scoped vault.</text>
+  </g>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="126" height="28" viewBox="0 0 126 28" role="img" aria-label="Compose M3">
+  <defs>
+    <linearGradient id="bgC" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0A163D" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    <clipPath id="cC"><rect x="0.5" y="0.5" width="125" height="27" rx="6" /></clipPath>
+  </defs>
+  <g clip-path="url(#cC)">
+    <rect x="0" y="0" width="84" height="28" fill="#060B1A" />
+    <rect x="84" y="0" width="42" height="28" fill="url(#bgC)" />
+    <line x1="84" y1="0" x2="84" y2="28" stroke="#2B4170" stroke-width="1" />
+    <rect x="10" y="10" width="8" height="8" rx="2" fill="none" stroke="#4285F4" stroke-width="1.6" />
+    <text x="51" y="18" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500">Compose</text>
+    <text x="105" y="18" text-anchor="middle" fill="#FFFFFF" font-family="'JetBrains Mono', 'Fira Code', Menlo, monospace" font-size="11.5" font-weight="700">M3</text>
+  </g>
+  <rect x="0.5" y="0.5" width="125" height="27" rx="6" fill="none" stroke="#3B82F6" stroke-opacity="0.55" stroke-width="1" />
+</svg>
