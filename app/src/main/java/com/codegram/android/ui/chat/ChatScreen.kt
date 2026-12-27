@@ -21,9 +21,12 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalDensity
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -184,6 +187,7 @@ import java.util.Calendar
 @Composable
 fun ChatScreen(
     activeAgentId: AgentId,
+    activeConversationId: String? = null,
     activeConversationTitle: String?,
     sessionMode: SessionMode = SessionMode.CHAT,
     onSelectSessionMode: (SessionMode) -> Unit = {},
@@ -292,7 +296,20 @@ fun ChatScreen(
     val c = CodeGramThemeTokens.colors
     val haptics = LocalHapticFeedback.current
     val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
-    val listState = rememberLazyListState()
+    val uniqueMessages = remember(messages) { messages.distinctBy { it.id } }
+    val scrollSessionKey = activeConversationId ?: uniqueMessages.firstOrNull()?.conversationId
+    // Initialize LazyListState directly at the bottom item on frame 1 so opening any long thread
+    // has ZERO slow animation and ZERO top-to-bottom flash.
+    val listState = remember(scrollSessionKey) {
+        val initialBottom = if (uniqueMessages.isNotEmpty()) {
+            SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+        } else 0
+        LazyListState(firstVisibleItemIndex = initialBottom)
+    }
+    var autoFollowEnabled by remember(scrollSessionKey) { mutableStateOf(true) }
+    var hasDoneInitialJump by remember(scrollSessionKey) { mutableStateOf(false) }
+    var isProgrammaticScroll by remember(scrollSessionKey) { mutableStateOf(false) }
+    var lastUserMessageIdSeen by remember(scrollSessionKey) { mutableStateOf<String?>(null) }
 
     var showPlusPopup by remember { mutableStateOf(false) }
     var showBrowserDialog by remember { mutableStateOf(false) }
@@ -307,7 +324,6 @@ fun ChatScreen(
         mutableStateOf(TextFieldValue(text = draftText, selection = TextRange(draftText.length)))
     }
     var overflowExpanded by remember { mutableStateOf(false) }
-    var userScrolledUp by remember { mutableStateOf(false) }
     val animatedMessageIds = remember { mutableSetOf<String>() }
     val reduceMotion = LocalCodeGramReduceMotion.current
     val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -383,16 +399,89 @@ fun ChatScreen(
         GreetingFormatter.format(hour, profileDisplayName)
     }
 
-    LaunchedEffect(listState.firstVisibleItemIndex, listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, messages.size) {
-        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-        userScrolledUp = !SmartScrollLogic.shouldAutoScroll(lastVisible, messages.size)
+    // 1. Instant jump to bottom whenever an existing chat/task thread opens or finishes loading messages.
+    LaunchedEffect(scrollSessionKey, uniqueMessages.isNotEmpty()) {
+        if (uniqueMessages.isNotEmpty() && !hasDoneInitialJump) {
+            listState.scrollToItem(index = SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
+            autoFollowEnabled = true
+            hasDoneInitialJump = true
+            lastUserMessageIdSeen = uniqueMessages.lastOrNull { it.role == "user" }?.id
+        }
     }
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
-        if (messages.isNotEmpty() && !userScrolledUp) {
-            val lastIdx = (messages.distinctBy { it.id }.size + 1).coerceAtLeast(0)
-            listState.animateScrollToItem(index = lastIdx)
+    // 2. Pause live auto-follow cleanly when the user manually scrolls up; resume when back near bottom.
+    LaunchedEffect(listState, scrollSessionKey) {
+        snapshotFlow {
+            Triple(
+                listState.isScrollInProgress,
+                listState.canScrollForward,
+                listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            ) to listState.layoutInfo.totalItemsCount
+        }.collect { (scrollState, totalLayoutItems) ->
+            val (scrolling, canScrollFwd, lastVisibleIdx) = scrollState
+            val nearBottom = SmartScrollLogic.isNearBottom(
+                lastVisibleIndex = lastVisibleIdx,
+                totalLayoutItems = totalLayoutItems,
+                canScrollForward = canScrollFwd
+            )
+            if (nearBottom) {
+                autoFollowEnabled = true
+            } else if (scrolling && !isProgrammaticScroll) {
+                autoFollowEnabled = false
+            }
         }
+    }
+
+    // 3. Follow live streaming tokens, new messages, thoughts, and Task execution steps only when near bottom;
+    //    always re-anchor when the user sends a new message.
+    val lastMsg = uniqueMessages.lastOrNull()
+    val lastTree = if (sessionMode == SessionMode.TASK && lastMsg != null) taskExecutionTrees[lastMsg.id] else null
+    val liveTailKey = Triple(
+        uniqueMessages.size,
+        (lastMsg?.content?.length ?: 0) + (lastMsg?.thoughtsText?.length ?: 0) + (lastMsg?.toolSteps?.size ?: 0),
+        (lastTree?.entries?.size ?: 0) + (lastTree?.planSteps?.size ?: 0) + (lastTree?.thought?.text?.length ?: 0)
+    )
+    LaunchedEffect(liveTailKey, scrollSessionKey) {
+        if (uniqueMessages.isEmpty()) return@LaunchedEffect
+        val bottomIdx = SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+        if (lastMsg != null && lastMsg.role == "user" && lastMsg.id != lastUserMessageIdSeen) {
+            lastUserMessageIdSeen = lastMsg.id
+            autoFollowEnabled = true
+            isProgrammaticScroll = true
+            try {
+                listState.animateScrollToItem(index = bottomIdx)
+            } finally {
+                isProgrammaticScroll = false
+            }
+            return@LaunchedEffect
+        }
+        if (hasDoneInitialJump && autoFollowEnabled && !listState.isScrollInProgress) {
+            if (isGenerating) {
+                listState.scrollToItem(index = bottomIdx)
+            } else {
+                isProgrammaticScroll = true
+                try {
+                    listState.animateScrollToItem(index = bottomIdx)
+                } finally {
+                    isProgrammaticScroll = false
+                }
+            }
+        }
+    }
+
+    // 4. Smoothly re-anchor to the bottom when the soft keyboard opens while user is near the bottom.
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+    var prevImeBottomPx by remember(scrollSessionKey) { mutableStateOf(imeBottomPx) }
+    LaunchedEffect(imeBottomPx) {
+        if (imeBottomPx > prevImeBottomPx && imeBottomPx > 0 && autoFollowEnabled && uniqueMessages.isNotEmpty()) {
+            isProgrammaticScroll = true
+            try {
+                listState.animateScrollToItem(index = SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
+            } finally {
+                isProgrammaticScroll = false
+            }
+        }
+        prevImeBottomPx = imeBottomPx
     }
 
     AmbientGlowBackground {
@@ -629,7 +718,6 @@ fun ChatScreen(
                         ) {
                             item { Spacer(modifier = Modifier.height(4.dp)) }
                             // Layer 3 single-source-of-truth: strictly deduplicate by unique message.id
-                            val uniqueMessages = messages.distinctBy { it.id }
                             items(uniqueMessages, key = { it.id }) { msg ->
                                 val shouldAnimate = remember(msg.id) {
                                     !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
@@ -726,29 +814,57 @@ fun ChatScreen(
                             item { Spacer(modifier = Modifier.height(16.dp)) }
                         }
 
-                        // Floating "Jump to bottom" circular down-arrow button when scrolled up
+                        // Floating circular scroll-to-bottom button right above the composer when scrolled up
+                        val showJumpToBottom by remember(uniqueMessages.size) {
+                            derivedStateOf {
+                                SmartScrollLogic.shouldShowJumpToBottom(
+                                    userScrolledUp = !autoFollowEnabled,
+                                    canScrollForward = listState.canScrollForward,
+                                    messageCount = uniqueMessages.size
+                                )
+                            }
+                        }
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = userScrolledUp && messages.size > 2,
+                            visible = showJumpToBottom,
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(end = 16.dp, bottom = 10.dp),
-                            enter = fadeIn(tween(150)),
-                            exit = fadeOut(tween(150))
+                                .padding(end = 16.dp, bottom = 12.dp),
+                            enter = fadeIn(tween(160)),
+                            exit = fadeOut(tween(140))
                         ) {
-                            Box(
+                            Surface(
+                                shape = CircleShape,
+                                color = if (c.isDark) Color(0xFF0E162B) else Color.White,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (c.isDark) Color(0xFF2B4A8B) else c.borderStrong
+                                ),
+                                shadowElevation = if (c.isDark) 6.dp else 4.dp,
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .pressScaleAnimation(pressedScale = 0.9f)
+                                    .size(40.dp)
+                                    .pressScaleAnimation(pressedScale = 0.90f)
                                     .clip(CircleShape)
-                                    .background(if (c.isDark) Color(0xFF1A2136) else c.card)
-                                    .border(1.dp, c.accent.copy(alpha = 0.6f), CircleShape)
                                     .clickable {
-                                        userScrolledUp = false
-                                        scrollScope.launch { listState.animateScrollToItem(messages.lastIndex) }
-                                    },
-                                contentAlignment = Alignment.Center
+                                        autoFollowEnabled = true
+                                        val bottomIdx = SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+                                        scrollScope.launch {
+                                            isProgrammaticScroll = true
+                                            try {
+                                                listState.animateScrollToItem(index = bottomIdx)
+                                            } finally {
+                                                isProgrammaticScroll = false
+                                            }
+                                        }
+                                    }
                             ) {
-                                CodeGramSvgIcon(R.drawable.ic_arrow_down, "Jump to bottom", size = 18.dp, tint = c.textPrimary)
+                                Box(contentAlignment = Alignment.Center) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_arrow_down,
+                                        contentDescription = "Scroll to bottom",
+                                        size = 18.dp,
+                                        tint = if (c.isDark) Color(0xFFE2E8F0) else c.textPrimary
+                                    )
+                                }
                             }
                         }
                     }

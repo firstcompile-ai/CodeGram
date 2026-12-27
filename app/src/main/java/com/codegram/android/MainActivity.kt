@@ -857,6 +857,7 @@ class MainActivity : FragmentActivity() {
                             mainContent = {
                                 ChatScreen(
                                 activeAgentId = state.activeAgentId,
+                                activeConversationId = state.activeConversationId,
                                 activeConversationTitle = activeConv?.title,
                                 sessionMode = state.sessionMode,
                                 onSelectSessionMode = { viewModel.setSessionMode(it) },

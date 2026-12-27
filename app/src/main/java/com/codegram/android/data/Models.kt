@@ -1023,6 +1023,32 @@ object SmartScrollLogic {
         if (totalItems <= 1) return true
         return lastVisibleIndex >= totalItems - 2
     }
+
+    /**
+     * Exact check against Compose LazyColumn layoutInfo (including top/bottom spacer items).
+     * True when the user is already near or at the bottom so live updates may follow smoothly.
+     */
+    fun isNearBottom(
+        lastVisibleIndex: Int,
+        totalLayoutItems: Int,
+        canScrollForward: Boolean
+    ): Boolean {
+        if (totalLayoutItems <= 0 || !canScrollForward) return true
+        return lastVisibleIndex >= totalLayoutItems - 2
+    }
+
+    fun shouldShowJumpToBottom(
+        userScrolledUp: Boolean,
+        canScrollForward: Boolean,
+        messageCount: Int
+    ): Boolean = messageCount > 0 && userScrolledUp && canScrollForward
+
+    /**
+     * Returns the bottom trailing spacer index in ChatScreen's LazyColumn:
+     * index 0 = top spacer, 1..messageCount = messages, messageCount + 1 = bottom spacer.
+     */
+    fun bottomItemIndex(uniqueMessageCount: Int): Int =
+        if (uniqueMessageCount <= 0) 0 else uniqueMessageCount + 1
 }
 
 data class FileDiff(
