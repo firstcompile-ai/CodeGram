@@ -7,13 +7,16 @@ import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import android.view.MotionEvent
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -30,8 +33,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +65,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -89,6 +96,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -111,6 +120,7 @@ import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -322,6 +332,20 @@ fun CanvasViewerFullScreen(
     var webPageLoading by remember(artifact.id, reloadTick) {
         mutableStateOf(artifact.type == CanvasArtifactType.HTML)
     }
+    var pdfFirstPageReady by remember(artifact.id, reloadTick) {
+        mutableStateOf(false)
+    }
+    var loadingTimedOut by remember(artifact.id, reloadTick) {
+        mutableStateOf(false)
+    }
+    // Safe fallback timeout so the loading skeleton overlay can NEVER remain stuck forever
+    LaunchedEffect(artifact.id, reloadTick, webPageLoading, isLoading) {
+        if (webPageLoading || isLoading) {
+            delay(2_800L)
+            webPageLoading = false
+            loadingTimedOut = true
+        }
+    }
     var pdfPageCount by remember(artifact.id, reloadTick) { mutableIntStateOf(0) }
     var pdfCurrentPage by remember(artifact.id, reloadTick) { mutableIntStateOf(1) }
     var aiEditExpanded by remember { mutableStateOf(false) }
@@ -395,6 +419,7 @@ fun CanvasViewerFullScreen(
                             pdfCurrentPage = current
                             pdfPageCount = total
                         },
+                        onFirstPageReady = { pdfFirstPageReady = true },
                         onScrollDelta = { scrollingDown ->
                             if (!aiEditExpanded && artifact.type != CanvasArtifactType.PDF) {
                                 chromeVisible = !scrollingDown
@@ -403,38 +428,55 @@ fun CanvasViewerFullScreen(
                     )
                 }
                 CanvasArtifactType.MARKDOWN -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(docScrollState)
-                            .statusBarsPadding()
-                            .padding(start = 18.dp, end = 18.dp, top = 66.dp, bottom = 104.dp)
-                    ) {
-                        RichMarkdownView(
-                            text = sourceText,
-                            isStreaming = false,
-                            onOpenFile = onOpenFileLink
-                        )
+                    CanvasZoomableViewport(
+                        modifier = Modifier.fillMaxSize()
+                    ) { isZoomed ->
+                        SelectionContainer {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(docScrollState, enabled = !isZoomed)
+                                    .statusBarsPadding()
+                                    .padding(start = 18.dp, end = 18.dp, top = 66.dp, bottom = 104.dp)
+                            ) {
+                                RichMarkdownView(
+                                    text = sourceText,
+                                    isStreaming = false,
+                                    onOpenFile = onOpenFileLink
+                                )
+                            }
+                        }
                     }
                 }
                 else -> {
-                    Text(
-                        text = sourceText.ifBlank { "File is empty." },
-                        color = c.textPrimary,
-                        fontSize = 14.5.sp,
-                        lineHeight = 23.sp,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(docScrollState)
-                            .statusBarsPadding()
-                            .padding(start = 18.dp, end = 18.dp, top = 66.dp, bottom = 104.dp)
-                    )
+                    CanvasZoomableViewport(
+                        modifier = Modifier.fillMaxSize()
+                    ) { isZoomed ->
+                        SelectionContainer {
+                            Text(
+                                text = sourceText.ifBlank { "File is empty." },
+                                color = c.textPrimary,
+                                fontSize = 14.5.sp,
+                                lineHeight = 23.sp,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(docScrollState, enabled = !isZoomed)
+                                    .statusBarsPadding()
+                                    .padding(start = 18.dp, end = 18.dp, top = 66.dp, bottom = 104.dp)
+                            )
+                        }
+                    }
                 }
             }
 
-            // Smooth Loading / AI-Edit Shimmer Overlay
-            val showShimmer = isLoading || isAiEditing ||
-                (artifact.type == CanvasArtifactType.HTML && webPageLoading)
+            // Smooth Loading / AI-Edit Shimmer Overlay (clears immediately on real render completion or timeout)
+            val showShimmer = isAiEditing || (
+                !loadingTimedOut && when (artifact.type) {
+                    CanvasArtifactType.HTML -> isLoading || webPageLoading
+                    CanvasArtifactType.PDF -> isLoading && !pdfFirstPageReady
+                    else -> isLoading
+                }
+            )
             AnimatedVisibility(
                 visible = showShimmer,
                 enter = fadeIn(tween(180)),
@@ -916,7 +958,127 @@ private fun CanvasCodePreviewPill(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+/**
+ * Pure JVM-testable zoom and pan math shared across PDF, Markdown, and Text Canvas previews.
+ */
+object CanvasZoomLogic {
+    const val MIN_SCALE = 1f
+    const val DOUBLE_TAP_SCALE = 2.5f
+    const val MAX_SCALE = 5f
+
+    fun clampScale(scale: Float): Float = scale.coerceIn(MIN_SCALE, MAX_SCALE)
+
+    fun toggleDoubleTapScale(currentScale: Float): Float =
+        if (currentScale > 1.15f) MIN_SCALE else DOUBLE_TAP_SCALE
+
+    fun clampPanOffset(
+        offset: Offset,
+        scale: Float,
+        viewportWidthPx: Float,
+        viewportHeightPx: Float
+    ): Offset {
+        if (scale <= 1.01f) return Offset.Zero
+        val maxX = ((viewportWidthPx * (scale - 1f)) / 2f).coerceAtLeast(0f)
+        val maxY = ((viewportHeightPx * (scale - 1f)) / 2f).coerceAtLeast(0f)
+        return Offset(
+            x = offset.x.coerceIn(-maxX, maxX),
+            y = offset.y.coerceIn(-maxY, maxY)
+        )
+    }
+}
+
+/**
+ * Smooth pinch-to-zoom (1f..5f), double-tap zoom/reset (1f <-> 2.5f), and clamped 4-way pan viewport.
+ * At 1f scale, single-finger drags pass through untouched so vertical scrolling and text selection
+ * work effortlessly; when zoomed in or pinching with 2+ fingers, gestures are handled cleanly here.
+ */
+@Composable
+private fun CanvasZoomableViewport(
+    modifier: Modifier = Modifier,
+    content: @Composable (isZoomed: Boolean) -> Unit
+) {
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    val scaleAnim = remember { Animatable(CanvasZoomLogic.MIN_SCALE) }
+    val offsetAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val isZoomed by remember { derivedStateOf { scaleAnim.value > 1.02f } }
+
+    Box(
+        modifier = modifier
+            .onSizeChanged { viewportSize = it }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        val nextScale = CanvasZoomLogic.toggleDoubleTapScale(scaleAnim.value)
+                        scope.launch {
+                            launch { scaleAnim.animateTo(nextScale, tween(220)) }
+                            if (nextScale <= 1.01f) {
+                                launch { offsetAnim.animateTo(Offset.Zero, tween(220)) }
+                            } else {
+                                val clamped = CanvasZoomLogic.clampPanOffset(
+                                    offsetAnim.value,
+                                    nextScale,
+                                    viewportSize.width.toFloat(),
+                                    viewportSize.height.toFloat()
+                                )
+                                launch { offsetAnim.animateTo(clamped, tween(220)) }
+                            }
+                        }
+                    }
+                )
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pointerCount = event.changes.count { it.pressed }
+                        val zoomingNow = pointerCount >= 2
+                        val panningWhileZoomed = scaleAnim.value > 1.02f && pointerCount >= 1
+                        if (zoomingNow || panningWhileZoomed) {
+                            val zoomChange = if (zoomingNow) event.calculateZoom() else 1f
+                            val panChange = event.calculatePan()
+                            val nextScale = CanvasZoomLogic.clampScale(scaleAnim.value * zoomChange)
+                            val rawOffset = offsetAnim.value + panChange
+                            val nextOffset = CanvasZoomLogic.clampPanOffset(
+                                rawOffset,
+                                nextScale,
+                                viewportSize.width.toFloat(),
+                                viewportSize.height.toFloat()
+                            )
+                            if (zoomChange != 1f || panChange != Offset.Zero) {
+                                scope.launch {
+                                    scaleAnim.snapTo(nextScale)
+                                    offsetAnim.snapTo(nextOffset)
+                                }
+                                event.changes.forEach { ch ->
+                                    if (zoomingNow || ch.pressed) {
+                                        ch.consume()
+                                    }
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            .clip(RoundedCornerShape(0.dp))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scaleAnim.value
+                    scaleY = scaleAnim.value
+                    translationX = offsetAnim.value.x
+                    translationY = offsetAnim.value.y
+                }
+        ) {
+            content(isZoomed)
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 private fun CanvasHtmlWebView(
     html: String,
@@ -934,6 +1096,8 @@ private fun CanvasHtmlWebView(
     AndroidView(
         factory = { context ->
             WebView(context).apply {
+                var baseScale = 0f
+                var currentScale = 0f
                 setBackgroundColor(AndroidColor.TRANSPARENT)
                 settings.apply {
                     javaScriptEnabled = true
@@ -942,10 +1106,21 @@ private fun CanvasHtmlWebView(
                     allowContentAccess = false
                     allowUniversalAccessFromFileURLs = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    loadWithOverviewMode = true
-                    useWideViewPort = true
+                    setSupportZoom(true)
                     builtInZoomControls = true
                     displayZoomControls = false
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                }
+                setOnTouchListener { v, event ->
+                    val isMultiTouch = event.pointerCount >= 2
+                    val isZoomedIn = baseScale > 0f && currentScale > baseScale * 1.02f
+                    if (isMultiTouch || isZoomedIn) {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                    false
                 }
                 setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                     onScrollChanged(scrollY, oldScrollY)
@@ -954,8 +1129,15 @@ private fun CanvasHtmlWebView(
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         onPageStarted()
                     }
+                    override fun onPageCommitVisible(view: WebView?, url: String?) {
+                        onPageFinished()
+                    }
                     override fun onPageFinished(view: WebView?, url: String?) {
                         onPageFinished()
+                    }
+                    override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+                        if (baseScale <= 0f) baseScale = oldScale.coerceAtLeast(0.1f)
+                        currentScale = newScale
                     }
                 }
                 tag = Pair(safeHtml.hashCode(), reloadTick)
@@ -976,7 +1158,9 @@ private fun CanvasHtmlWebView(
                 webView.destroy()
             }
         },
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
     )
 }
 
@@ -1074,14 +1258,13 @@ private fun CanvasPdfRendererView(
     reloadTick: Int,
     isDark: Boolean,
     onPageState: (current: Int, total: Int) -> Unit,
+    onFirstPageReady: () -> Unit = {},
     onScrollDelta: (scrollingDown: Boolean) -> Unit = {}
 ) {
     var session by remember(hostPath, reloadTick) { mutableStateOf<PdfDocumentSession?>(null) }
     var isInitialLoading by remember(hostPath, reloadTick) { mutableStateOf(true) }
     var loadError by remember(hostPath, reloadTick) { mutableStateOf<String?>(null) }
     var bitmapVersion by remember(hostPath, reloadTick) { mutableIntStateOf(0) }
-    var zoomScale by remember { mutableFloatStateOf(1f) }
-    var panOffset by remember { mutableStateOf(Offset.Zero) }
     val listState = rememberLazyListState()
     var prevIndex by remember { mutableIntStateOf(0) }
     var prevOffset by remember { mutableIntStateOf(0) }
@@ -1168,6 +1351,7 @@ private fun CanvasPdfRendererView(
                 bitmapVersion++
                 onPageState(1, doc.pageCount)
                 isInitialLoading = false
+                onFirstPageReady()
                 if (doc.pageCount > 1) {
                     doc.renderPage(1, targetWidthPx)
                     bitmapVersion++
@@ -1176,11 +1360,13 @@ private fun CanvasPdfRendererView(
                 onPageState(0, 0)
                 loadError = "PDF has no renderable pages."
                 isInitialLoading = false
+                onFirstPageReady()
             }
         }.onFailure { err ->
             loadError = err.message ?: "Unable to render PDF."
             onPageState(0, 0)
             isInitialLoading = false
+            onFirstPageReady()
         }
     }
 
@@ -1239,79 +1425,53 @@ private fun CanvasPdfRendererView(
             }
             else -> {
                 val doc = session!!
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 74.dp, bottom = 104.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onDoubleTap = {
-                                    if (zoomScale > 1.15f) {
-                                        zoomScale = 1f
-                                        panOffset = Offset.Zero
-                                    } else {
-                                        zoomScale = 2.2f
+                CanvasZoomableViewport(
+                    modifier = Modifier.fillMaxSize()
+                ) { isZoomed ->
+                    LazyColumn(
+                        state = listState,
+                        userScrollEnabled = !isZoomed,
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 74.dp, bottom = 104.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(count = doc.pageCount, key = { it }) { pageIndex ->
+                            val ratio = doc.aspectRatios.getOrElse(pageIndex) { defaultA4Ratio }
+                            val cacheKey = PdfBitmapPageCache.key(doc.hostPath, doc.lastModifiedMs, pageIndex, targetWidthPx)
+                            val cachedBmp = remember(cacheKey, bitmapVersion) { PdfBitmapPageCache.get(cacheKey) }
+                            var pageBmp by remember(cacheKey) { mutableStateOf(cachedBmp) }
+
+                            LaunchedEffect(cacheKey, bitmapVersion) {
+                                val hit = PdfBitmapPageCache.get(cacheKey)
+                                if (hit != null) {
+                                    pageBmp = hit
+                                } else {
+                                    doc.renderPage(pageIndex, targetWidthPx)?.let { bmp ->
+                                        pageBmp = bmp
                                     }
                                 }
-                            )
-                        }
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                val nextZoom = (zoomScale * zoom).coerceIn(1f, 3.2f)
-                                zoomScale = nextZoom
-                                panOffset = if (nextZoom > 1.02f) {
-                                    Offset(
-                                        (panOffset.x + pan.x).coerceIn(-700f, 700f),
-                                        (panOffset.y + pan.y).coerceIn(-500f, 500f)
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color.White,
+                                shadowElevation = if (isDark) 6.dp else 4.dp,
+                                border = BorderStroke(1.dp, pageBorderColor),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(ratio)
+                            ) {
+                                val bmp = pageBmp
+                                if (bmp != null && !bmp.isRecycled) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "PDF page ${pageIndex + 1} of ${doc.pageCount}",
+                                        contentScale = ContentScale.FillWidth,
+                                        modifier = Modifier.fillMaxSize()
                                     )
-                                } else Offset.Zero
-                            }
-                        }
-                        .graphicsLayer {
-                            scaleX = zoomScale
-                            scaleY = zoomScale
-                            translationX = panOffset.x
-                            translationY = panOffset.y
-                        }
-                ) {
-                    items(count = doc.pageCount, key = { it }) { pageIndex ->
-                        val ratio = doc.aspectRatios.getOrElse(pageIndex) { defaultA4Ratio }
-                        val cacheKey = PdfBitmapPageCache.key(doc.hostPath, doc.lastModifiedMs, pageIndex, targetWidthPx)
-                        val cachedBmp = remember(cacheKey, bitmapVersion) { PdfBitmapPageCache.get(cacheKey) }
-                        var pageBmp by remember(cacheKey) { mutableStateOf(cachedBmp) }
-
-                        LaunchedEffect(cacheKey, bitmapVersion) {
-                            val hit = PdfBitmapPageCache.get(cacheKey)
-                            if (hit != null) {
-                                pageBmp = hit
-                            } else {
-                                doc.renderPage(pageIndex, targetWidthPx)?.let { bmp ->
-                                    pageBmp = bmp
+                                } else {
+                                    PdfSinglePageSkeleton(isDark = isDark)
                                 }
-                            }
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = Color.White,
-                            shadowElevation = if (isDark) 6.dp else 4.dp,
-                            border = BorderStroke(1.dp, pageBorderColor),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(ratio)
-                        ) {
-                            val bmp = pageBmp
-                            if (bmp != null && !bmp.isRecycled) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = "PDF page ${pageIndex + 1} of ${doc.pageCount}",
-                                    contentScale = ContentScale.FillWidth,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                PdfSinglePageSkeleton(isDark = isDark)
                             }
                         }
                     }
@@ -1477,7 +1637,8 @@ private fun CanvasLoadingShimmer(
         modifier = Modifier
             .fillMaxSize()
             .background(bg.copy(alpha = 0.94f))
-            .padding(20.dp),
+            .statusBarsPadding()
+            .padding(start = 20.dp, end = 20.dp, top = 74.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(

@@ -97,5 +97,41 @@ class PdfPaginationAndViewerTest {
         assertTrue(src.contains("top = 74.dp"))
         assertTrue(src.contains(".statusBarsPadding()"))
         assertTrue(src.contains("artifact.type != CanvasArtifactType.PDF"))
+        assertTrue(src.contains("onPageCommitVisible"))
+        assertTrue(src.contains("onFirstPageReady"))
+        assertTrue(src.contains("requestDisallowInterceptTouchEvent(true)"))
+        assertTrue(src.contains("setSupportZoom(true)"))
+    }
+
+    @Test
+    fun canvasZoomLogicClampsScaleAndProportionalPanBoundsAndDoubleTap() {
+        val zoom = com.codegram.android.ui.chat.CanvasZoomLogic
+        assertEquals(1f, zoom.clampScale(0.3f), 0.001f)
+        assertEquals(2.5f, zoom.clampScale(2.5f), 0.001f)
+        assertEquals(5f, zoom.clampScale(9f), 0.001f)
+
+        assertEquals(2.5f, zoom.toggleDoubleTapScale(1f), 0.001f)
+        assertEquals(1f, zoom.toggleDoubleTapScale(2.5f), 0.001f)
+
+        // At 1f scale, offset always resets cleanly to (0, 0)
+        assertEquals(
+            androidx.compose.ui.geometry.Offset.Zero,
+            zoom.clampPanOffset(
+                androidx.compose.ui.geometry.Offset(400f, -300f),
+                scale = 1f,
+                viewportWidthPx = 1000f,
+                viewportHeightPx = 2000f
+            )
+        )
+
+        // At 3f scale on 1000x2000 viewport -> maxX = 1000, maxY = 2000
+        val clamped = zoom.clampPanOffset(
+            androidx.compose.ui.geometry.Offset(1800f, -2600f),
+            scale = 3f,
+            viewportWidthPx = 1000f,
+            viewportHeightPx = 2000f
+        )
+        assertEquals(1000f, clamped.x, 0.01f)
+        assertEquals(-2000f, clamped.y, 0.01f)
     }
 }
