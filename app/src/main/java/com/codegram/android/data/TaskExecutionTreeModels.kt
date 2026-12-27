@@ -258,13 +258,17 @@ data class TaskExecutionTreeState(
     val errorMessage: String = "",
     val thought: ThoughtRecord = ThoughtRecord(),
     val entries: List<ExecutionTimelineEntry> = emptyList(),
-    val planSteps: List<PlanStepRecord> = emptyList()
+    val planSteps: List<PlanStepRecord> = emptyList(),
+    val liveStatusText: String = "",
+    val interimUpdates: List<String> = emptyList()
 ) {
     val hasAnyRealData: Boolean
         get() = thought.text.isNotBlank() ||
             thought.heading.isNotBlank() ||
             entries.isNotEmpty() ||
             planSteps.isNotEmpty() ||
+            liveStatusText.isNotBlank() ||
+            interimUpdates.isNotEmpty() ||
             errorMessage.isNotBlank()
 
     val completedSteps: Int get() = planSteps.count { it.status == PlanStepStatus.COMPLETED }
@@ -298,6 +302,7 @@ data class TaskExecutionTreeState(
     val livePreviewText: String
         get() {
             activeToolStepPreview.takeIf { it.isNotBlank() }?.let { return it }
+            liveStatusText.takeIf { it.isNotBlank() }?.let { return ThoughtPreviewFormatter.latestCleanPreview(it, maxChars = 140) }
             thought.latestLinePreview.takeIf { it.isNotBlank() }?.let { return it }
             val lastExplore = entries.filterIsInstance<ExecutionTimelineEntry.Explore>().lastOrNull()?.record
             if (lastExplore != null) return "Exploring ${lastExplore.displayName}"
@@ -426,6 +431,29 @@ object TaskExecutionTreeReducer {
                 durationMs = maxOf(state.thought.durationMs, durationMs)
             )
         )
+    }
+
+    fun recordInterimProgress(
+        state: TaskExecutionTreeState,
+        rawText: String,
+        maxEntries: Int = 24
+    ): TaskExecutionTreeState {
+        val clean = AnsiParser.stripAnsi(rawText).trim()
+        if (clean.isEmpty()) return state
+        val summary = ThoughtPreviewFormatter.latestCleanPreview(clean, maxChars = 140)
+        val nextUpdates = if (state.interimUpdates.lastOrNull() == clean) {
+            state.interimUpdates
+        } else {
+            (state.interimUpdates + clean).takeLast(maxEntries)
+        }
+        return state.copy(
+            liveStatusText = summary.ifBlank { state.liveStatusText },
+            interimUpdates = nextUpdates
+        )
+    }
+
+    fun clearLiveStatusText(state: TaskExecutionTreeState): TaskExecutionTreeState {
+        return if (state.liveStatusText.isEmpty()) state else state.copy(liveStatusText = "")
     }
 
     fun upsertExplore(state: TaskExecutionTreeState, record: ExploredFileRecord): TaskExecutionTreeState {
@@ -714,6 +742,10 @@ object TaskExecutionTreeJson {
             )
         }
         root.put("planSteps", planArr)
+        root.put("liveStatusText", state.liveStatusText)
+        val interimArr = JSONArray()
+        state.interimUpdates.forEach { interimArr.put(it) }
+        root.put("interimUpdates", interimArr)
         return root.toString()
     }
 
@@ -777,6 +809,14 @@ object TaskExecutionTreeJson {
                     )
                 }
             }
+            val interimList = mutableListOf<String>()
+            val interimArr = root.optJSONArray("interimUpdates")
+            if (interimArr != null) {
+                for (i in 0 until interimArr.length()) {
+                    val s = interimArr.optString(i).trim()
+                    if (s.isNotEmpty()) interimList += s
+                }
+            }
             TaskExecutionTreeState(
                 chatId = root.optString("chatId"),
                 messageId = root.optString("messageId"),
@@ -786,7 +826,9 @@ object TaskExecutionTreeJson {
                 errorMessage = root.optString("errorMessage"),
                 thought = thought,
                 entries = entries,
-                planSteps = plans
+                planSteps = plans,
+                liveStatusText = root.optString("liveStatusText", ""),
+                interimUpdates = interimList
             )
         }.getOrNull()
     }

@@ -135,8 +135,12 @@ class ActiveSessionHandle(
     val turnBuffer: StringBuilder = StringBuilder()
     val turnArtifacts: LinkedHashMap<String, CanvasArtifact> = LinkedHashMap()
 
+    @Volatile
+    var lastInterimText: String = ""
+
     fun resetTurnState(turnId: String = UUID.randomUUID().toString()) {
         activeTurnId = turnId
+        lastInterimText = ""
         synchronized(turnBuffer) { turnBuffer.setLength(0) }
         synchronized(turnArtifacts) { turnArtifacts.clear() }
     }
@@ -338,6 +342,7 @@ class SessionExecutionManager(
                             flushAssistantNow(handle)
                         }
                         is AgentEvent.FileExplore -> {
+                            routeInterimTextToExecutionTree(handle)
                             updateTaskTree(handle, flushNow = false) { tree ->
                                 TaskExecutionTreeReducer.upsertExplore(
                                     tree,
@@ -346,6 +351,7 @@ class SessionExecutionManager(
                             }
                         }
                         is AgentEvent.CommandStart -> {
+                            routeInterimTextToExecutionTree(handle)
                             updateTaskTree(handle, flushNow = false) { tree ->
                                 TaskExecutionTreeReducer.upsertCommandStart(tree, event.id, event.command, event.cwd)
                             }
@@ -375,6 +381,7 @@ class SessionExecutionManager(
                             persistStepCheckpointAsync(handle, request)
                         }
                         is AgentEvent.FileEdit -> {
+                            routeInterimTextToExecutionTree(handle)
                             updateTaskTree(handle, flushNow = true) { tree ->
                                 TaskExecutionTreeReducer.upsertFileEdit(
                                     tree,
@@ -414,6 +421,7 @@ class SessionExecutionManager(
                             }
                         }
                         is AgentEvent.ToolStart -> {
+                            routeInterimTextToExecutionTree(handle)
                             val step = ToolStep(
                                 id = event.callId,
                                 label = event.summary,
@@ -588,8 +596,18 @@ class SessionExecutionManager(
                                 val source = if (handle.turnBuffer.isNotEmpty()) handle.turnBuffer.toString() else ""
                                 source
                             }
+                            val fallbackInterim = handle.lastInterimText
+                            handle.lastInterimText = ""
+                            updateTaskTree(handle, flushNow = false) { tree ->
+                                TaskExecutionTreeReducer.clearLiveStatusText(tree)
+                            }
                             updateAssistant(handle) { msg ->
-                                val base = if (finalized.isNotBlank()) finalized else msg.content
+                                val base = when {
+                                    finalized.isNotBlank() -> finalized
+                                    msg.content.isNotBlank() -> msg.content
+                                    fallbackInterim.isNotBlank() -> fallbackInterim
+                                    else -> ""
+                                }
                                 msg.copy(
                                     content = AssistantStreamAccumulator.deduplicateRepeatedBlocks(base),
                                     shadowGitRef = event.shadowGitRef
@@ -895,6 +913,34 @@ class SessionExecutionManager(
         val nextCount = handle.messages.value.firstOrNull { it.id == handle.currentAssistantMsgId }?.buildMilestones?.size ?: 0
         if (nextCount > prevCount) {
             scheduleDebouncedPersist(handle)
+        }
+    }
+
+    /**
+     * Routes mid-turn progress prose emitted BEFORE a subsequent tool call out of the visible
+     * main chat bubble and into the collapsible Execution Tree / single replaceable live status
+     * header. Never discards `codegram-interview` JSON blocks. Preserves `lastInterimText` so
+     * a turn ending right after a tool call with zero trailing prose never finishes blank.
+     */
+    private fun routeInterimTextToExecutionTree(handle: ActiveSessionHandle) {
+        val interim = synchronized(handle.turnBuffer) {
+            val current = handle.turnBuffer.toString()
+            if (current.isBlank()) return
+            if (current.contains("codegram-interview", ignoreCase = true) ||
+                current.contains("codegram_interview", ignoreCase = true)
+            ) {
+                return
+            }
+            handle.turnBuffer.setLength(0)
+            current.trim()
+        }
+        if (interim.isEmpty()) return
+        handle.lastInterimText = interim
+        updateAssistant(handle) { msg -> msg.copy(content = "") }
+        if (handle.sessionMode == SessionMode.TASK) {
+            updateTaskTree(handle, flushNow = false) { tree ->
+                TaskExecutionTreeReducer.recordInterimProgress(tree, interim)
+            }
         }
     }
 
