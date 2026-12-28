@@ -320,7 +320,9 @@ class LiveVoiceTranscriber(
     @Volatile
     private var activeUsesDeviceSpeech = false
     @Volatile
-    private var latestDevicePartial = ""
+    private var activeDeviceFlow: DeviceSpeechSessionFlow? = null
+    @Volatile
+    private var micTestFlow: DeviceSpeechSessionFlow? = null
     @Volatile
     private var activeDeviceFallbackUsed = false
     @Volatile
@@ -396,7 +398,7 @@ class LiveVoiceTranscriber(
         val langMode = settings.voiceLanguageMode
         activePartialCallback = onPartialCombined
         pendingDeviceComplete = onAutoComplete
-        latestDevicePartial = ""
+        activeDeviceFlow = null
         activeDeviceFallbackUsed = resolved.usedMissingKeyFallback
 
         startedAtMs = System.currentTimeMillis()
@@ -520,6 +522,8 @@ class LiveVoiceTranscriber(
         } else {
             "Android SpeechRecognizer"
         }
+        val flow = DeviceSpeechSessionFlow(initialDraft = initialDraft)
+        activeDeviceFlow = flow
         speechClient.start(
             languageTag = langMode.speechRecognizerLocale,
             callbacks = object : DeviceSpeechCallbacks {
@@ -532,23 +536,45 @@ class LiveVoiceTranscriber(
 
                 override fun onPartialResult(text: String) {
                     if (generation != controller.currentGeneration) return
-                    val clean = text.trim()
-                    if (clean.isEmpty()) return
-                    latestDevicePartial = clean
+                    val clean = flow.onPartialText(text) ?: return
                     controller.updatePartial(generation, clean)
-                    val combined = LiveVoiceTranscriptMerger.combineFullTranscript(initialDraft, "", clean)
-                    activePartialCallback?.invoke(combined)
+                    activePartialCallback?.invoke(flow.combinePartial(clean))
                 }
 
                 override fun onFinalResult(text: String) {
                     if (generation != controller.currentGeneration) return
-                    val spoken = text.trim().ifBlank { latestDevicePartial }
-                    finalizeDeviceSpeechSession(generation, initialDraft, spoken, badge, null)
+                    val outcome = flow.onFinalText(text)
+                    if (outcome.isDuplicate) return
+                    if (!outcome.errorMessage.isNullOrBlank()) {
+                        finalizeDeviceSpeechSession(
+                            generation,
+                            initialDraft,
+                            "",
+                            badge,
+                            outcome.errorMessage
+                        )
+                    } else {
+                        finalizeDeviceSpeechSession(
+                            generation,
+                            initialDraft,
+                            outcome.spokenText,
+                            badge,
+                            null
+                        )
+                    }
                 }
 
                 override fun onError(errorCode: Int, message: String) {
                     if (generation != controller.currentGeneration) return
-                    finalizeDeviceSpeechSession(generation, initialDraft, "", badge, message)
+                    val outcome = flow.onError(errorCode, message)
+                    if (outcome.isDuplicate) return
+                    finalizeDeviceSpeechSession(
+                        generation,
+                        initialDraft,
+                        "",
+                        badge,
+                        outcome.errorMessage ?: message
+                    )
                 }
             }
         )
@@ -567,6 +593,8 @@ class LiveVoiceTranscriber(
         timerJob?.cancel()
         timerJob = null
         activeUsesDeviceSpeech = false
+        activeDeviceFlow = null
+        runCatching { speechClient.destroy() }
         val onComplete = pendingDeviceComplete
         val onPartial = activePartialCallback
         pendingDeviceComplete = null
@@ -600,7 +628,6 @@ class LiveVoiceTranscriber(
             languageMode = langMode,
             transcript = spokenText
         )
-        latestDevicePartial = ""
         ioScope.launch(Dispatchers.Main) {
             if (onComplete != null) {
                 onComplete(combined, engineBadge)
@@ -640,6 +667,8 @@ class LiveVoiceTranscriber(
         if (activeUsesDeviceSpeech) {
             pendingDeviceComplete = onComplete
             controller.setTranscribing(generation, "Finalizing speech...")
+            val flow = activeDeviceFlow
+            flow?.onStopRequested()
             speechClient.stop()
             val badge = if (activeDeviceFallbackUsed) {
                 "Android SpeechRecognizer (fallback)"
@@ -648,14 +677,30 @@ class LiveVoiceTranscriber(
             }
             deviceFinalizeJob?.cancel()
             deviceFinalizeJob = ioScope.launch {
-                delay(1_200L)
-                if (generation == controller.currentGeneration && activeUsesDeviceSpeech) {
-                    val partial = latestDevicePartial
-                    speechClient.destroy()
-                    if (partial.isNotBlank()) {
-                        finalizeDeviceSpeechSession(generation, snap.preVoiceDraft, partial, badge, null)
-                    } else {
-                        finalizeDeviceSpeechSession(generation, snap.preVoiceDraft, "", badge, "No speech heard before timeout.")
+                delay(DEVICE_SPEECH_STOP_GRACE_MS)
+                withContext(Dispatchers.Main) {
+                    if (generation == controller.currentGeneration && activeUsesDeviceSpeech) {
+                        val outcome = flow?.onGraceTimeout()
+                        if (outcome != null && !outcome.isDuplicate &&
+                            outcome.errorMessage.isNullOrBlank() &&
+                            outcome.spokenText.isNotBlank()
+                        ) {
+                            finalizeDeviceSpeechSession(
+                                generation,
+                                snap.preVoiceDraft,
+                                outcome.spokenText,
+                                badge,
+                                null
+                            )
+                        } else {
+                            finalizeDeviceSpeechSession(
+                                generation,
+                                snap.preVoiceDraft,
+                                "",
+                                badge,
+                                outcome?.errorMessage ?: "No speech heard before timeout."
+                            )
+                        }
                     }
                 }
             }
@@ -877,21 +922,50 @@ class LiveVoiceTranscriber(
         } else {
             "Android SpeechRecognizer"
         }
-        var lastPartial = ""
+        val flow = DeviceSpeechSessionFlow("")
+        micTestFlow = flow
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
         _micTestState.value = VoiceMicTestState(isRunning = true, phaseLabel = "Listening (3s)...")
+
+        fun finishSuccess(spoken: String) {
+            if (!finished.compareAndSet(false, true)) return
+            micTestUsesDeviceSpeech = false
+            micTestFlow = null
+            micTestJob?.cancel()
+            micTestJob = null
+            speechClient.destroy()
+            _micTestState.value = VoiceMicTestState(
+                isRunning = false,
+                transcript = spoken.trim().ifBlank { "(No speech detected)" },
+                engineUsed = engineLabel,
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            )
+        }
+
+        fun finishError(message: String) {
+            if (!finished.compareAndSet(false, true)) return
+            micTestUsesDeviceSpeech = false
+            micTestFlow = null
+            micTestJob?.cancel()
+            micTestJob = null
+            speechClient.destroy()
+            _micTestState.value = VoiceMicTestState(
+                isRunning = false,
+                errorMessage = message.ifBlank { "Speech recognition failed." }
+            )
+        }
 
         speechClient.start(
             languageTag = langMode.speechRecognizerLocale,
             callbacks = object : DeviceSpeechCallbacks {
                 override fun onReady() {
-                    if (!finished.get()) {
+                    if (!finished.get() && micTestFlow === flow) {
                         _micTestState.update { it.copy(phaseLabel = "Listening (3s)...") }
                     }
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {
-                    if (!finished.get()) {
+                    if (!finished.get() && micTestFlow === flow) {
                         val elapsed = ((System.currentTimeMillis() - startMs) / 1000L).toInt().coerceAtLeast(0)
                         _micTestState.update {
                             it.copy(
@@ -903,58 +977,48 @@ class LiveVoiceTranscriber(
                 }
 
                 override fun onPartialResult(text: String) {
-                    if (!finished.get() && text.isNotBlank()) {
-                        lastPartial = text.trim()
-                        _micTestState.update { it.copy(transcript = lastPartial) }
-                    }
+                    if (finished.get() || micTestFlow !== flow) return
+                    val clean = flow.onPartialText(text) ?: return
+                    _micTestState.update { it.copy(transcript = clean) }
                 }
 
                 override fun onFinalResult(text: String) {
-                    if (!finished.compareAndSet(false, true)) return
-                    micTestUsesDeviceSpeech = false
-                    micTestJob?.cancel()
-                    val finalText = text.trim().ifBlank { lastPartial }
-                    _micTestState.value = VoiceMicTestState(
-                        isRunning = false,
-                        transcript = finalText.ifBlank { "(No speech detected)" },
-                        engineUsed = engineLabel,
-                        latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                    )
+                    if (finished.get() || micTestFlow !== flow) return
+                    val outcome = flow.onFinalText(text)
+                    if (outcome.isDuplicate) return
+                    val err = outcome.errorMessage
+                    if (err != null) {
+                        finishError(err)
+                    } else {
+                        finishSuccess(outcome.spokenText)
+                    }
                 }
 
                 override fun onError(errorCode: Int, message: String) {
-                    if (!finished.compareAndSet(false, true)) return
-                    micTestUsesDeviceSpeech = false
-                    micTestJob?.cancel()
-                    _micTestState.value = VoiceMicTestState(
-                        isRunning = false,
-                        errorMessage = message
-                    )
+                    if (finished.get() || micTestFlow !== flow) return
+                    val outcome = flow.onError(errorCode, message)
+                    if (outcome.isDuplicate) return
+                    finishError(outcome.errorMessage ?: message)
                 }
             }
         )
 
         micTestJob = ioScope.launch {
             delay(durationMs)
-            if (!finished.get()) {
+            if (!finished.get() && micTestFlow === flow) {
+                flow.onStopRequested()
                 _micTestState.update { it.copy(phaseLabel = "Finalizing...") }
                 speechClient.stop()
-                delay(1_500L)
-                if (finished.compareAndSet(false, true)) {
-                    micTestUsesDeviceSpeech = false
-                    speechClient.destroy()
-                    if (lastPartial.isNotBlank()) {
-                        _micTestState.value = VoiceMicTestState(
-                            isRunning = false,
-                            transcript = lastPartial,
-                            engineUsed = engineLabel,
-                            latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                        )
-                    } else {
-                        _micTestState.value = VoiceMicTestState(
-                            isRunning = false,
-                            errorMessage = "No speech heard before timeout."
-                        )
+                delay(DEVICE_SPEECH_STOP_GRACE_MS)
+                if (!finished.get() && micTestFlow === flow) {
+                    val outcome = flow.onGraceTimeout()
+                    if (!outcome.isDuplicate) {
+                        val err = outcome.errorMessage
+                        if (err != null) {
+                            finishError(err)
+                        } else {
+                            finishSuccess(outcome.spokenText)
+                        }
                     }
                 }
             }
@@ -964,6 +1028,7 @@ class LiveVoiceTranscriber(
     fun stopMicTest() {
         val wasDevice = micTestUsesDeviceSpeech
         micTestUsesDeviceSpeech = false
+        micTestFlow = null
         micTestJob?.cancel()
         micTestJob = null
         if (wasDevice) {
@@ -1066,7 +1131,7 @@ class LiveVoiceTranscriber(
         }
         pendingDeviceComplete = null
         activePartialCallback = null
-        latestDevicePartial = ""
+        activeDeviceFlow = null
         val rec = activeRecorder
         activeRecorder = null
         if (rec != null) {
@@ -1085,6 +1150,9 @@ class LiveVoiceTranscriber(
     }
 
     companion object {
+        // Short grace period after stopListening() so Google Speech Services can
+        // deliver its asynchronous onResults()/onError() callback before cleanup.
+        const val DEVICE_SPEECH_STOP_GRACE_MS = 4_000L
         // 16,000 samples/s * 2 bytes/sample * 0.1s = 3,200 bytes (~100ms chunk cadence)
         const val PCM_CHUNK_BYTES_100MS = 3_200
         // Require at least ~0.4s of audio before submitting to cloud STT

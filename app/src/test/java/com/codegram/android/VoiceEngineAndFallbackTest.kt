@@ -3,10 +3,13 @@ package com.codegram.android
 import com.codegram.android.runtime.CloudTranscriptParsers
 import com.codegram.android.runtime.DeviceSpeechCallbacks
 import com.codegram.android.runtime.DeviceSpeechClient
+import com.codegram.android.runtime.DeviceSpeechSessionFlow
 import com.codegram.android.runtime.GeminiTranscribeModel
 import com.codegram.android.runtime.LiveVoiceSessionController
 import com.codegram.android.runtime.LiveVoiceTranscriptMerger
 import com.codegram.android.runtime.SpeechRecognizerErrorMapper
+import com.codegram.android.runtime.SpeechResultPayload
+import com.codegram.android.runtime.SpeechTranscriptExtractor
 import com.codegram.android.runtime.VoiceEngineSelector
 import com.codegram.android.runtime.VoiceEngineType
 import com.codegram.android.runtime.VoiceFallbackChain
@@ -14,6 +17,7 @@ import com.codegram.android.runtime.VoiceLanguageMode
 import com.codegram.android.runtime.WavEncoder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -236,5 +240,153 @@ class VoiceEngineAndFallbackTest {
         assertEquals("Fix login crash", combined)
         assertFalse(controller.state.value.isListening)
         assertFalse(controller.state.value.isTranscribing)
+    }
+
+    @Test
+    fun stopListeningWaitsForFinalOnResultsAndDeliversTranscriptInsteadOfDroppingIt() {
+        val flow = DeviceSpeechSessionFlow("")
+        flow.onStopRequested()
+        assertTrue(flow.stopRequested)
+        assertFalse(flow.finalized)
+
+        // A partial arriving around Stop stays non-final.
+        assertEquals("hello wor", flow.onPartialText("hello wor"))
+        assertFalse(flow.finalized)
+
+        // Delayed onResults() after stopListening() must still be accepted.
+        val outcome = flow.onFinal(
+            SpeechResultPayload(recognitionResults = listOf("hello world"))
+        )
+        assertFalse(outcome.isDuplicate)
+        assertNull(outcome.errorMessage)
+        assertEquals("hello world", outcome.spokenText)
+        assertTrue(flow.finalized)
+
+        // Duplicate late callbacks are ignored rather than overwriting final text.
+        val duplicate = flow.onFinal(
+            SpeechResultPayload(recognitionResults = listOf("stale text"))
+        )
+        assertTrue(duplicate.isDuplicate)
+        assertEquals("", duplicate.spokenText)
+    }
+
+    @Test
+    fun emptyFinalListFallsBackToUnstableTextAndLastPartial() {
+        assertEquals(
+            "unstable transcript",
+            SpeechTranscriptExtractor.extractTranscript(
+                SpeechResultPayload(
+                    recognitionResults = emptyList(),
+                    unstableText = "  unstable transcript  "
+                )
+            )
+        )
+        assertEquals(
+            "legacy result",
+            SpeechTranscriptExtractor.extractTranscript(
+                SpeechResultPayload(legacyResults = listOf("legacy result"))
+            )
+        )
+
+        val partialFallbackFlow = DeviceSpeechSessionFlow("")
+        assertEquals("partial words", partialFallbackFlow.onPartialText("partial words"))
+        val partialFallback = partialFallbackFlow.onFinal(
+            SpeechResultPayload(
+                recognitionResults = emptyList(),
+                unstableText = "",
+                legacyResults = listOf("", "   ")
+            )
+        )
+        assertNull(partialFallback.errorMessage)
+        assertEquals("partial words", partialFallback.spokenText)
+
+        val unstableFinalFlow = DeviceSpeechSessionFlow("")
+        assertEquals("partial prefix", unstableFinalFlow.onPartialText("partial prefix"))
+        val unstableFinal = unstableFinalFlow.onFinal(
+            SpeechResultPayload(unstableText = "final unstable")
+        )
+        assertNull(unstableFinal.errorMessage)
+        assertEquals("final unstable", unstableFinal.spokenText)
+
+        // Results arriving in UNSTABLE_TEXT while still listening update partials.
+        val liveFlow = DeviceSpeechSessionFlow("")
+        assertEquals(
+            "live partial",
+            liveFlow.onPartial(SpeechResultPayload(unstableText = " live partial "))
+        )
+        assertEquals("live partial", liveFlow.lastPartial)
+    }
+
+    @Test
+    fun errorNoMatchAndEmptyBundleReturnReadableErrorMessages() {
+        val noMatchFlow = DeviceSpeechSessionFlow("")
+        val noMatch = noMatchFlow.onError(
+            SpeechRecognizerErrorMapper.ERROR_NO_MATCH,
+            SpeechRecognizerErrorMapper.mapMessage(SpeechRecognizerErrorMapper.ERROR_NO_MATCH)
+        )
+        assertTrue(noMatch.spokenText.isBlank())
+        assertTrue(noMatch.errorMessage?.contains("recognize", ignoreCase = true) == true)
+        assertTrue(noMatchFlow.finalized)
+
+        val emptyBundleFlow = DeviceSpeechSessionFlow("")
+        val emptyOutcome = emptyBundleFlow.onFinal(SpeechResultPayload())
+        assertTrue(emptyOutcome.spokenText.isBlank())
+        assertTrue(emptyOutcome.errorMessage?.contains("recognize", ignoreCase = true) == true)
+        assertTrue(emptyOutcome.errorMessage?.isNotBlank() == true)
+
+        val timeoutFlow = DeviceSpeechSessionFlow("")
+        timeoutFlow.onStopRequested()
+        val timeout = timeoutFlow.onGraceTimeout()
+        assertTrue(timeout.errorMessage?.contains("timeout", ignoreCase = true) == true)
+
+        val partialTimeoutFlow = DeviceSpeechSessionFlow("")
+        partialTimeoutFlow.onPartialText("still here")
+        partialTimeoutFlow.onStopRequested()
+        val partialTimeout = partialTimeoutFlow.onGraceTimeout()
+        assertNull(partialTimeout.errorMessage)
+        assertEquals("still here", partialTimeout.spokenText)
+    }
+
+    @Test
+    fun existingTypedDraftIsPreservedWhilePartialAndFinalTextAppend() {
+        val flow = DeviceSpeechSessionFlow("Existing typed draft")
+        val partial = flow.onPartialText("make the button")!!
+        assertEquals(
+            "Existing typed draft make the button",
+            flow.combinePartial(partial)
+        )
+
+        val controller = LiveVoiceSessionController(VoiceEngineType.DEVICE_SPEECH, VoiceLanguageMode.AUTO)
+        val gen = controller.beginSession(
+            "Existing typed draft",
+            VoiceEngineType.DEVICE_SPEECH,
+            VoiceLanguageMode.AUTO
+        )
+        controller.updatePartial(gen, partial)
+        assertEquals(
+            "Existing typed draft make the button",
+            controller.state.value.combinedFullText
+        )
+
+        val outcome = flow.onFinal(
+            SpeechResultPayload(recognitionResults = listOf("make the button bigger"))
+        )
+        assertNull(outcome.errorMessage)
+        assertEquals(
+            "Existing typed draft make the button bigger",
+            flow.combineFinal(outcome.spokenText)
+        )
+        val completed = controller.completeWithTranscript(
+            gen,
+            VoiceEngineType.DEVICE_SPEECH,
+            VoiceLanguageMode.AUTO,
+            outcome.spokenText
+        )
+        assertEquals(
+            "Existing typed draft make the button bigger",
+            completed
+        )
+        assertEquals("", controller.state.value.preVoiceDraft)
+        assertFalse(controller.state.value.isListening)
     }
 }

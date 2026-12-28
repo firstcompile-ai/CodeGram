@@ -8,6 +8,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 interface DeviceSpeechCallbacks {
@@ -64,10 +65,172 @@ object SpeechRecognizerErrorMapper {
 }
 
 /**
+ * Raw transcript candidates extracted from a `SpeechRecognizer` results Bundle.
+ * Pure data holder so extraction rules remain testable on the JVM.
+ */
+data class SpeechResultPayload(
+    val recognitionResults: List<String> = emptyList(),
+    val unstableText: String = "",
+    val legacyResults: List<String> = emptyList()
+)
+
+/**
+ * Pure JVM-testable extraction of the best transcript from recognizer bundles.
+ * Handles `RESULTS_RECOGNITION`, `UNSTABLE_TEXT`, legacy `EXTRA_RESULTS`, and
+ * finally the last non-empty partial transcript when the final list is empty.
+ */
+object SpeechTranscriptExtractor {
+    const val KEY_RESULTS_RECOGNITION = "android.speech.extra.RESULTS_RECOGNITION"
+    const val KEY_UNSTABLE_TEXT = "android.speech.extra.UNSTABLE_TEXT"
+    const val KEY_RESULTS_LEGACY = "android.speech.extra.RESULTS"
+    const val EMPTY_TRANSCRIPT_MESSAGE = "Could not recognize speech. Try speaking clearly."
+
+    fun extractTranscript(
+        payload: SpeechResultPayload?,
+        lastPartial: String = ""
+    ): String {
+        if (payload != null) {
+            payload.recognitionResults
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+            payload.unstableText
+                .trim()
+                .takeIf { it.isNotEmpty() }
+                ?.let { return it }
+            payload.legacyResults
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+        }
+        return lastPartial.trim()
+    }
+}
+
+data class DeviceSpeechOutcome(
+    val spokenText: String,
+    val errorMessage: String? = null,
+    val isDuplicate: Boolean = false
+)
+
+/**
+ * Pure JVM-testable device speech session state machine.
+ *
+ * Critical invariant: calling [onStopRequested] never finalizes or invalidates
+ * the session. A delayed `onResults()` arriving after `stopListening()` must
+ * still be delivered; only [onFinal]/[onError]/[onGraceTimeout] finalize once.
+ */
+class DeviceSpeechSessionFlow(
+    val initialDraft: String = "",
+    private val emptyTranscriptMessage: String = SpeechTranscriptExtractor.EMPTY_TRANSCRIPT_MESSAGE,
+    private val timeoutErrorMessage: String = "No speech heard before timeout."
+) {
+    private var lastPartialInternal: String = ""
+    private var stopRequestedInternal: Boolean = false
+    private var finalizedInternal: Boolean = false
+
+    val lastPartial: String
+        get() = synchronized(this) { lastPartialInternal }
+
+    val stopRequested: Boolean
+        get() = synchronized(this) { stopRequestedInternal }
+
+    val finalized: Boolean
+        get() = synchronized(this) { finalizedInternal }
+
+    @Synchronized
+    fun onPartial(payload: SpeechResultPayload?): String? {
+        if (finalizedInternal) return null
+        val resolved = SpeechTranscriptExtractor.extractTranscript(payload, lastPartialInternal)
+        if (resolved.isBlank()) return null
+        lastPartialInternal = resolved
+        return resolved
+    }
+
+    @Synchronized
+    fun onPartialText(text: String): String? {
+        if (finalizedInternal) return null
+        val clean = text.trim()
+        if (clean.isEmpty()) return null
+        lastPartialInternal = clean
+        return clean
+    }
+
+    @Synchronized
+    fun combinePartial(partial: String): String =
+        LiveVoiceTranscriptMerger.combineFullTranscript(initialDraft, "", partial)
+
+    @Synchronized
+    fun combineFinal(spokenText: String): String =
+        LiveVoiceTranscriptMerger.combineFullTranscript(initialDraft, "", spokenText)
+
+    @Synchronized
+    fun onStopRequested() {
+        if (finalizedInternal) return
+        stopRequestedInternal = true
+    }
+
+    @Synchronized
+    fun onFinal(payload: SpeechResultPayload?): DeviceSpeechOutcome {
+        if (finalizedInternal) {
+            return DeviceSpeechOutcome("", timeoutErrorMessage, isDuplicate = true)
+        }
+        finalizedInternal = true
+        val text = SpeechTranscriptExtractor.extractTranscript(payload, lastPartialInternal)
+        return if (text.isBlank()) {
+            DeviceSpeechOutcome("", emptyTranscriptMessage)
+        } else {
+            DeviceSpeechOutcome(text, null)
+        }
+    }
+
+    @Synchronized
+    fun onFinalText(text: String): DeviceSpeechOutcome {
+        val clean = text.trim()
+        val payload = if (clean.isEmpty()) {
+            SpeechResultPayload()
+        } else {
+            SpeechResultPayload(recognitionResults = listOf(clean))
+        }
+        return onFinal(payload)
+    }
+
+    @Synchronized
+    fun onError(errorCode: Int, message: String?): DeviceSpeechOutcome {
+        if (finalizedInternal) {
+            return DeviceSpeechOutcome("", timeoutErrorMessage, isDuplicate = true)
+        }
+        finalizedInternal = true
+        val readable = message?.trim()?.takeIf { it.isNotEmpty() }
+            ?: SpeechRecognizerErrorMapper.mapMessage(errorCode)
+        return DeviceSpeechOutcome("", readable)
+    }
+
+    @Synchronized
+    fun onGraceTimeout(): DeviceSpeechOutcome {
+        if (finalizedInternal) {
+            return DeviceSpeechOutcome("", timeoutErrorMessage, isDuplicate = true)
+        }
+        finalizedInternal = true
+        val fallback = lastPartialInternal.trim()
+        return if (fallback.isNotBlank()) {
+            DeviceSpeechOutcome(fallback, null)
+        } else {
+            DeviceSpeechOutcome("", timeoutErrorMessage)
+        }
+    }
+}
+
+/**
  * Real Android `SpeechRecognizer` wrapper enforcing:
  * - Create / start / stop / destroy strictly on the main thread
  * - Strictly one active recognizer session at a time
- * - Clean destruction on final result, error, stop/cancel, and screen exit
+ * - `stop()` only calls `stopListening()`; it never cancels, destroys, or
+ *   invalidates the session so delayed `onResults()`/`onError()` callbacks
+ *   still reach the caller. Destruction happens only on terminal callbacks or
+ *   explicit `destroy()`
  * - Safe guards when recognition service is unavailable or throws on OEM builds
  */
 class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient {
@@ -75,103 +238,163 @@ class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sessionSeq = AtomicLong(0L)
     private var recognizer: SpeechRecognizer? = null
+    private var lastPartial = ""
 
     override fun isAvailable(): Boolean =
         runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
 
     override fun start(languageTag: String, callbacks: DeviceSpeechCallbacks) {
         runOnMain {
-            destroyInternal()
-            val mySession = sessionSeq.incrementAndGet()
-            if (!isAvailable()) {
-                callbacks.onError(-1, "Android SpeechRecognizer is unavailable on this device.")
-                return@runOnMain
+            destroyInternal(cancelActive = true)
+            val resolvedLanguage = sanitizeLanguageTag(languageTag)
+            startInternal(resolvedLanguage, callbacks, allowLocaleRetry = true)
+        }
+    }
+
+    private fun startInternal(
+        languageTag: String,
+        callbacks: DeviceSpeechCallbacks,
+        allowLocaleRetry: Boolean
+    ) {
+        lastPartial = ""
+        val mySession = sessionSeq.incrementAndGet()
+        if (!isAvailable()) {
+            callbacks.onError(-1, "Android SpeechRecognizer is unavailable on this device.")
+            return
+        }
+        val sr = try {
+            SpeechRecognizer.createSpeechRecognizer(appContext)
+        } catch (t: Throwable) {
+            callbacks.onError(-2, "Could not start phone speech service: ${t.message ?: t.javaClass.simpleName}")
+            return
+        }
+        recognizer = sr
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (mySession == sessionSeq.get()) callbacks.onReady()
             }
-            val sr = try {
-                SpeechRecognizer.createSpeechRecognizer(appContext)
-            } catch (t: Throwable) {
-                callbacks.onError(-2, "Could not start phone speech service: ${t.message ?: t.javaClass.simpleName}")
-                return@runOnMain
+
+            override fun onBeginningOfSpeech() = Unit
+
+            override fun onRmsChanged(rmsdB: Float) {
+                if (mySession == sessionSeq.get()) callbacks.onRmsChanged(rmsdB)
             }
-            recognizer = sr
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    if (mySession == sessionSeq.get()) callbacks.onReady()
+
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+            override fun onEndOfSpeech() = Unit
+
+            override fun onError(error: Int) {
+                if (mySession != sessionSeq.get()) return
+                if (allowLocaleRetry && isLanguageError(error)) {
+                    val deviceDefault = defaultLocaleTag()
+                    if (!deviceDefault.equals(languageTag, ignoreCase = true)) {
+                        destroyInternal(cancelActive = true)
+                        startInternal(deviceDefault, callbacks, allowLocaleRetry = false)
+                        return
+                    }
                 }
-
-                override fun onBeginningOfSpeech() = Unit
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    if (mySession == sessionSeq.get()) callbacks.onRmsChanged(rmsdB)
-                }
-
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-                override fun onEndOfSpeech() = Unit
-
-                override fun onError(error: Int) {
-                    if (mySession != sessionSeq.get()) return
-                    destroyInternal()
-                    callbacks.onError(error, SpeechRecognizerErrorMapper.mapMessage(error))
-                }
-
-                override fun onResults(results: Bundle?) {
-                    if (mySession != sessionSeq.get()) return
-                    val text = extractTopTranscript(results)
-                    destroyInternal()
-                    callbacks.onFinalResult(text)
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    if (mySession != sessionSeq.get()) return
-                    val text = extractTopTranscript(partialResults)
-                    if (text.isNotBlank()) callbacks.onPartialResult(text)
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) = Unit
-            })
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                destroyInternal(cancelActive = true)
+                callbacks.onError(error, SpeechRecognizerErrorMapper.mapMessage(error))
             }
-            try {
-                sr.startListening(intent)
-            } catch (t: Throwable) {
-                destroyInternal()
-                callbacks.onError(-3, "Could not start listening: ${t.message ?: t.javaClass.simpleName}")
+
+            override fun onResults(results: Bundle?) {
+                if (mySession != sessionSeq.get()) return
+                val payload = extractPayload(results)
+                val text = SpeechTranscriptExtractor.extractTranscript(payload, lastPartial)
+                destroyInternal(cancelActive = false)
+                callbacks.onFinalResult(text)
             }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (mySession != sessionSeq.get()) return
+                val payload = extractPayload(partialResults)
+                val text = SpeechTranscriptExtractor.extractTranscript(payload, lastPartial)
+                if (text.isNotBlank()) {
+                    lastPartial = text
+                    callbacks.onPartialResult(text)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+        }
+        try {
+            sr.startListening(intent)
+        } catch (t: Throwable) {
+            destroyInternal(cancelActive = true)
+            callbacks.onError(-3, "Could not start listening: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
     override fun stop() {
         runOnMain {
+            // Keep the session and recognizer alive: Google Speech Services
+            // delivers onResults() asynchronously after stopListening().
             runCatching { recognizer?.stopListening() }
         }
     }
 
     override fun destroy() {
         runOnMain {
-            destroyInternal()
+            destroyInternal(cancelActive = true)
         }
     }
 
-    private fun destroyInternal() {
+    private fun destroyInternal(cancelActive: Boolean) {
         sessionSeq.incrementAndGet()
+        lastPartial = ""
         val old = recognizer
         recognizer = null
         if (old != null) {
-            runCatching { old.cancel() }
+            if (cancelActive) runCatching { old.cancel() }
             runCatching { old.destroy() }
         }
     }
 
-    private fun extractTopTranscript(bundle: Bundle?): String {
-        val list = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-        return list.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+    private fun extractPayload(bundle: Bundle?): SpeechResultPayload {
+        if (bundle == null) return SpeechResultPayload()
+        val recognition = runCatching {
+            bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        }.getOrNull().orEmpty()
+        val legacy = runCatching {
+            bundle.getStringArrayList(SpeechTranscriptExtractor.KEY_RESULTS_LEGACY)
+        }.getOrNull().orEmpty()
+        val unstable = runCatching {
+            when (val raw = bundle.get(SpeechTranscriptExtractor.KEY_UNSTABLE_TEXT)) {
+                is String -> raw
+                is ArrayList<*> -> raw.filterIsInstance<String>().firstOrNull { it.isNotBlank() } ?: ""
+                is Array<*> -> raw.filterIsInstance<String>().firstOrNull { it.isNotBlank() } ?: ""
+                else -> ""
+            }
+        }.getOrDefault("")
+        return SpeechResultPayload(
+            recognitionResults = recognition,
+            unstableText = unstable,
+            legacyResults = legacy
+        )
     }
+
+    private fun isLanguageError(errorCode: Int): Boolean =
+        errorCode == SpeechRecognizerErrorMapper.ERROR_LANGUAGE_NOT_SUPPORTED ||
+            errorCode == SpeechRecognizerErrorMapper.ERROR_LANGUAGE_UNAVAILABLE
+
+    private fun sanitizeLanguageTag(raw: String): String {
+        val clean = raw.trim()
+        return if (clean.isNotEmpty()) clean else defaultLocaleTag()
+    }
+
+    private fun defaultLocaleTag(): String = runCatching {
+        val tag = Locale.getDefault().toLanguageTag()
+        if (tag.isNotBlank() && !tag.equals("und", ignoreCase = true)) tag else "en-IN"
+    }.getOrDefault("en-IN")
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
