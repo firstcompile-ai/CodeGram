@@ -256,26 +256,9 @@ class CodeGramApp : Application() {
                     if (request.isTurn1) {
                         promptForCli = "${CodingAgentSystemPromptEngine.buildTurn1TitleDirective()}\n\n$promptForCli"
                     }
-                    if (settings.brainEnabled) {
-                        val brainCtx = runCatching {
-                            SmartBrainContextBuilder.buildContextEnvelope(
-                                store = database,
-                                userQuery = request.visibleUserText.ifBlank { promptForCli },
-                                sessionMode = _activeSessionMode.value,
-                                repoSlug = request.repoSlug.ifBlank { null },
-                                currentChatId = request.chatId
-                            )
-                        }.getOrNull()
-                        if (brainCtx != null && brainCtx.envelope.isNotBlank()) {
-                            val existingSum = runCatching { database.getRollingSummary(request.chatId) }.getOrNull()
-                            val compactionPrefix = if (existingSum != null && request.existingMessages.size > ChatCompactor.COMPACT_MESSAGE_THRESHOLD) {
-                                "[Rolling Summary of earlier turns]\n${existingSum.summaryText}\n\n"
-                            } else ""
-                            promptForCli = "${brainCtx.envelope}\n\n$compactionPrefix$promptForCli"
-                            appScope.launch {
-                                runCatching { database.bumpMemoryAccess(brainCtx.retrievedMemoryIds) }
-                            }
-                        }
+                    val customInstr = settings.activeCustomInstructions()
+                    if (customInstr.isNotEmpty()) {
+                        promptForCli = "[Top-Priority User Custom Instructions]\n$customInstr\n\n$promptForCli"
                     }
                     runSingleBridgeTurn(
                         handle = handle,
@@ -1932,38 +1915,6 @@ class CodeGramApp : Application() {
                                                 runCatching { database.upsertMessage(updated) }
                                                 updated
                                             } else msg
-                                        }
-                                    }
-                                }
-
-                                // 4. Silent background AI Brain extraction, auto-compaction & overflow maintenance
-                                if (settings.brainEnabled) {
-                                    val userTurnText = handle.messages.value
-                                        .lastOrNull { it.role == "user" }?.content.orEmpty()
-                                    val assistantTurnText = repaired.content
-                                    val repoForBrain = handle.repoSlug.ifBlank { null }
-                                    val msgsSnapshot = handle.messages.value
-                                    appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                        runCatching {
-                                            val extracted = BrainExtractor.extractFromTurn(
-                                                userText = userTurnText,
-                                                assistantText = assistantTurnText,
-                                                chatId = handle.chatId,
-                                                repoSlug = repoForBrain
-                                            )
-                                            extracted.forEach { mem ->
-                                                BrainConflictResolver.applyAction(database, mem)
-                                            }
-                                            val existingSum = database.getRollingSummary(handle.chatId)
-                                            ChatCompactor.compact(
-                                                chatId = handle.chatId,
-                                                repoKey = repoForBrain,
-                                                messages = msgsSnapshot,
-                                                existingSummary = existingSum
-                                            )?.let { res ->
-                                                database.upsertRollingSummary(res.summary)
-                                            }
-                                            BrainMaintenanceWorker.runMaintenance(database)
                                         }
                                     }
                                 }

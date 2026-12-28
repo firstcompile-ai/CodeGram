@@ -231,11 +231,20 @@ class SettingsStore(context: Context) {
             }
         }
 
-    var brainEnabled: Boolean
-        get() = prefs.getBoolean("brain_enabled", true)
+    var customInstructionsEnabled: Boolean
+        get() = prefs.getBoolean("custom_instructions_enabled", false)
         set(value) {
-            prefs.edit().putBoolean("brain_enabled", value).apply()
+            prefs.edit().putBoolean("custom_instructions_enabled", value).apply()
         }
+
+    var customInstructionsText: String
+        get() = prefs.getString("custom_instructions_text", "") ?: ""
+        set(value) {
+            prefs.edit().putString("custom_instructions_text", value).apply()
+        }
+
+    fun activeCustomInstructions(): String =
+        if (customInstructionsEnabled) customInstructionsText.trim() else ""
 
     var voiceEngine: com.codegram.android.runtime.VoiceEngineType
         get() = com.codegram.android.runtime.VoiceEngineType.fromId(

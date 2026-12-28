@@ -254,12 +254,6 @@ class MainActivity : FragmentActivity() {
         if (uri != null) viewModel.importBackupFromUri(uri)
     }
 
-    private val importBrainLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) viewModel.importBrainBackupFromUri(uri)
-    }
-
     private fun queryDisplayName(uri: Uri): String? {
         return runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -1606,7 +1600,7 @@ class MainActivity : FragmentActivity() {
                         }
                     )
 
-                    AppScreen.SETTINGS_BRAIN -> RenderBrainScreen(state)
+                    AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS -> RenderCustomInstructionsScreen(state)
 
                     AppScreen.SETTINGS_VOICE -> RenderVoiceSettingsScreen()
 
@@ -1852,7 +1846,7 @@ class MainActivity : FragmentActivity() {
             onDownloadAgent = { viewModel.installAgent(it) },
             onSoftRepair = { viewModel.runSoftRepair() },
             onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
-            onOpenBrain = { viewModel.navigateTo(AppScreen.SETTINGS_BRAIN) },
+            onOpenCustomInstructions = { viewModel.navigateTo(AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) },
             onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
             onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
@@ -1991,24 +1985,11 @@ class MainActivity : FragmentActivity() {
     }
 
     @androidx.compose.runtime.Composable
-    private fun RenderBrainScreen(state: MainUiState) {
-        com.codegram.android.ui.settings.BrainMemoryScreen(
-            brainEnabled = state.brainEnabled,
-            memories = state.brainMemories,
-            stats = state.brainStats,
-            searchQuery = state.brainSearchQuery,
-            activeRepoSlug = state.githubRepoSlug,
-            onToggleEnabled = { viewModel.toggleBrainEnabled(it) },
-            onSearchChange = { viewModel.searchBrain(it) },
-            onAddMemory = { scope, repo, cat, title, content, pinned ->
-                viewModel.addBrainMemory(scope, repo, cat, title, content, pinned)
-            },
-            onUpdateMemory = { viewModel.updateBrainMemory(it) },
-            onTogglePin = { viewModel.togglePinBrainMemory(it) },
-            onRestoreMemory = { viewModel.restoreBrainMemory(it) },
-            onDeleteMemory = { viewModel.deleteBrainMemory(it) },
-            onExportJson = { viewModel.exportBrainBackup() },
-            onImportJson = { runCatching { importBrainLauncher.launch(arrayOf("application/json", "*/*")) } },
+    private fun RenderCustomInstructionsScreen(state: MainUiState) {
+        com.codegram.android.ui.settings.CustomInstructionsScreen(
+            initialEnabled = state.customInstructionsEnabled,
+            initialText = state.customInstructionsText,
+            onSave = { enabled, text -> viewModel.saveCustomInstructions(enabled, text) },
             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
         )
     }

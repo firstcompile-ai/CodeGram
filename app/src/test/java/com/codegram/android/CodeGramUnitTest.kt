@@ -4788,10 +4788,13 @@ class CodeGramUnitTest {
         assertTrue(dbSrc.contains("CREATE TABLE IF NOT EXISTS brain_memories"))
         assertTrue(dbSrc.contains("USING fts5("))
         assertTrue(dbSrc.contains("CREATE TABLE IF NOT EXISTS chat_rolling_summaries"))
-        val uiSrc = resolveSource("com/codegram/android/ui/settings/BrainMemoryScreen.kt").readText()
-        assertTrue(uiSrc.contains("AI Brain & Memory"))
-        assertTrue(uiSrc.contains("Export"))
-        assertTrue(uiSrc.contains("Import"))
+        val uiSrc = resolveSource("com/codegram/android/ui/settings/CustomInstructionsScreen.kt").readText()
+        assertTrue(uiSrc.contains("Enable Custom Instructions"))
+        assertTrue(uiSrc.contains("Save"))
+        assertFalse(uiSrc.contains("Hinglish"))
+        val settingsSrc = resolveSource("com/codegram/android/ui/settings/SettingsScreen.kt").readText()
+        assertTrue(settingsSrc.contains("Custom Instructions"))
+        assertFalse(settingsSrc.contains("AI Brain & Memory"))
     }
 
     @Test

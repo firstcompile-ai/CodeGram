@@ -250,10 +250,8 @@ data class MainUiState(
     val agyVaultHasCredentials: Boolean = false,
     val agyRuntimeCheck: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     val isLoadingUsage: Boolean = false,
-    val brainEnabled: Boolean = true,
-    val brainMemories: List<com.codegram.android.data.BrainMemory> = emptyList(),
-    val brainStats: com.codegram.android.data.BrainStats = com.codegram.android.data.BrainStats(),
-    val brainSearchQuery: String = "",
+    val customInstructionsEnabled: Boolean = false,
+    val customInstructionsText: String = "",
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
     val isLoadingPlugins: Boolean = false,
     // Unified Workspace: Files/Editor + rg Search + Git Control + Web Preview + Built APKs
@@ -928,7 +926,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             activeBranch = if (resumeChatId == null) "Default" else resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch,
                             repoLocked = resumeChatId != null && resumeConv?.repoLocked == true,
                             hasAllFilesAccess = hasAllFiles,
-                            brainEnabled = settings.brainEnabled,
+                            customInstructionsEnabled = settings.customInstructionsEnabled,
+                            customInstructionsText = settings.customInstructionsText,
                             isGitHubAuthorized = hasGhToken,
                             githubOAuthClientId = oauthClientId,
                             githubAuthState = initialGhAuthState
@@ -1057,8 +1056,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             refreshRuntimeSize()
             refreshBatteryOptAndCrashState()
         }
-        if (screen == AppScreen.SETTINGS_BRAIN) {
-            refreshBrain()
+        if (screen == AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) {
+            refreshCustomInstructions()
         }
         if (screen == AppScreen.SETTINGS_USAGE) {
             refreshUsageMetrics(fetchLiveQuota = true)
@@ -1068,137 +1067,31 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- CodeGram Local AI Brain & Long-Term Memory (SQLite + FTS5) ---
+    // --- Custom Instructions (empty by default, zero automatic extraction) ---
 
-    fun refreshBrain(query: String = _uiState.value.brainSearchQuery) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val list = if (query.isBlank()) {
-                db.listMemories(includeArchived = true)
-            } else {
-                db.searchMemories(query, includeArchived = true, limit = 100)
-            }
-            val stats = db.getBrainStats()
-            _uiState.update {
-                it.copy(
-                    brainEnabled = settings.brainEnabled,
-                    brainMemories = list,
-                    brainStats = stats,
-                    brainSearchQuery = query
-                )
-            }
-        }
-    }
-
-    fun toggleBrainEnabled(enabled: Boolean) {
-        settings.brainEnabled = enabled
+    fun refreshCustomInstructions() {
         _uiState.update {
             it.copy(
-                brainEnabled = enabled,
-                statusToast = if (enabled) "AI Brain enabled" else "AI Brain paused"
+                customInstructionsEnabled = settings.customInstructionsEnabled,
+                customInstructionsText = settings.customInstructionsText
             )
         }
     }
 
-    fun searchBrain(query: String) {
-        _uiState.update { it.copy(brainSearchQuery = query) }
-        refreshBrain(query)
-    }
-
-    fun addBrainMemory(
-        scope: com.codegram.android.data.BrainScope,
-        repoKey: String?,
-        category: com.codegram.android.data.BrainCategory,
-        title: String,
-        content: String,
-        isPinned: Boolean
-    ) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val mem = com.codegram.android.data.BrainMemory(
-                scope = scope,
-                repoKey = if (scope == com.codegram.android.data.BrainScope.REPO) com.codegram.android.data.BrainTextUtils.normalizeRepoKey(repoKey) else null,
-                category = category,
-                title = title,
-                content = content,
-                keywords = com.codegram.android.data.BrainTextUtils.extractKeywords("$title $content"),
-                importance = if (isPinned || category == com.codegram.android.data.BrainCategory.RULE_FIX) 0.92 else 0.72,
-                isPinned = isPinned
+    fun saveCustomInstructions(enabled: Boolean, text: String) {
+        val cleaned = text.trim()
+        settings.customInstructionsEnabled = enabled
+        settings.customInstructionsText = cleaned
+        _uiState.update {
+            it.copy(
+                customInstructionsEnabled = enabled,
+                customInstructionsText = cleaned,
+                statusToast = if (enabled && cleaned.isNotEmpty()) {
+                    "Custom instructions saved"
+                } else {
+                    "Custom instructions updated"
+                }
             )
-            com.codegram.android.data.BrainConflictResolver.applyAction(db, mem)
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory saved") }
-        }
-    }
-
-    fun updateBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            db.upsertMemory(
-                memory.copy(
-                    repoKey = if (memory.scope == com.codegram.android.data.BrainScope.REPO) com.codegram.android.data.BrainTextUtils.normalizeRepoKey(memory.repoKey) else null,
-                    keywords = com.codegram.android.data.BrainTextUtils.extractKeywords("${memory.title} ${memory.content}"),
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory updated") }
-        }
-    }
-
-    fun togglePinBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val nextPinned = !memory.isPinned
-            db.upsertMemory(memory.copy(isPinned = nextPinned, updatedAt = System.currentTimeMillis()))
-            refreshBrain()
-        }
-    }
-
-    fun restoreBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            db.upsertMemory(memory.copy(isArchived = false, updatedAt = System.currentTimeMillis()))
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory restored") }
-        }
-    }
-
-    fun deleteBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            db.deleteMemory(memory.id)
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory deleted") }
-        }
-    }
-
-    fun exportBrainBackup() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val json = com.codegram.android.data.BrainBackupCodec.exportJson(db)
-            val fileName = com.codegram.android.data.BrainBackupCodec.buildBackupFileName()
-            val res = com.codegram.android.data.BrainBackupCodec.saveBackupToDownloads(app, json, fileName)
-            _uiState.update {
-                it.copy(
-                    statusToast = res.fold(
-                        onSuccess = { saved -> "Exported $saved" },
-                        onFailure = { err -> err.message ?: "Export failed" }
-                    )
-                )
-            }
-        }
-    }
-
-    fun importBrainBackupFromUri(uri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val res = runCatching {
-                val json = app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    ?: error("Could not read selected file.")
-                com.codegram.android.data.BrainBackupCodec.importJson(db, json).getOrThrow()
-            }
-            refreshBrain()
-            _uiState.update {
-                it.copy(
-                    statusToast = res.fold(
-                        onSuccess = { r -> "Imported ${r.imported}, merged ${r.merged}" },
-                        onFailure = { err -> err.message ?: "Invalid brain backup JSON" }
-                    )
-                )
-            }
         }
     }
 
