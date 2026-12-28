@@ -15,7 +15,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 ), BrainStore {
     companion object {
         const val DB_NAME = "codegram.db"
-        const val DB_VERSION = 6
+        const val DB_VERSION = 7
 
         private const val TABLE_CONVERSATIONS = "conversations"
         private const val TABLE_MESSAGES = "messages"
@@ -464,32 +464,92 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         db.delete("task_execution_trees", "chat_id = ?", arrayOf(chatId))
     }
 
+    @Volatile
+    private var detectedFtsMode: BrainFtsMode = BrainFtsMode.LIKE
+
+    @Volatile
+    private var brainTablesInitialized: Boolean = false
+
+    override val ftsMode: BrainFtsMode
+        get() = detectedFtsMode
+
+    private val brainSelectColumns =
+        "id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, supersedes_id, is_manual, source_chat_id, source_turn_id, access_count, created_at, updated_at, last_accessed_at"
+
     private fun ensureBrainTables(db: SQLiteDatabase) {
-        runCatching {
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS brain_memories (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    scope TEXT NOT NULL,
-                    repo_key TEXT,
-                    category TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    keywords TEXT NOT NULL DEFAULT '',
-                    importance REAL NOT NULL DEFAULT 0.6,
-                    is_pinned INTEGER NOT NULL DEFAULT 0,
-                    is_archived INTEGER NOT NULL DEFAULT 0,
-                    source_chat_id TEXT,
-                    access_count INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    last_accessed_at INTEGER NOT NULL
+        if (brainTablesInitialized) return
+        synchronized(this) {
+            if (brainTablesInitialized) return
+            runCatching {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS brain_memories (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        scope TEXT NOT NULL,
+                        repo_key TEXT,
+                        category TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        keywords TEXT NOT NULL DEFAULT '',
+                        importance REAL NOT NULL DEFAULT 0.6,
+                        is_pinned INTEGER NOT NULL DEFAULT 0,
+                        is_archived INTEGER NOT NULL DEFAULT 0,
+                        supersedes_id TEXT,
+                        is_manual INTEGER NOT NULL DEFAULT 0,
+                        source_chat_id TEXT,
+                        source_turn_id TEXT,
+                        access_count INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        last_accessed_at INTEGER NOT NULL
+                    )
+                    """.trimIndent()
                 )
-                """.trimIndent()
-            )
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_brain_scope_cat ON brain_memories(scope, category, is_archived)")
+                runCatching { db.execSQL("ALTER TABLE brain_memories ADD COLUMN supersedes_id TEXT") }
+                runCatching { db.execSQL("ALTER TABLE brain_memories ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0") }
+                runCatching { db.execSQL("ALTER TABLE brain_memories ADD COLUMN source_turn_id TEXT") }
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_brain_scope_cat ON brain_memories(scope, category, is_archived)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_brain_turn_id ON brain_memories(source_turn_id)")
+            }
+            detectedFtsMode = detectAndEnsureBrainFts(db)
+            runCatching {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS chat_rolling_summaries (
+                        chat_id TEXT PRIMARY KEY NOT NULL,
+                        repo_key TEXT,
+                        summary_text TEXT NOT NULL,
+                        last_compacted_msg_id TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+            brainTablesInitialized = true
         }
-        runCatching {
+    }
+
+    private fun detectAndEnsureBrainFts(db: SQLiteDatabase): BrainFtsMode {
+        val existingSql = runCatching {
+            db.rawQuery(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='brain_memories_fts' LIMIT 1",
+                null
+            ).use { c -> if (c.moveToFirst()) c.getString(0).orEmpty() else "" }
+        }.getOrDefault("")
+        if (existingSql.isNotBlank()) {
+            val existingMode = when {
+                existingSql.contains("fts5", ignoreCase = true) -> BrainFtsMode.FTS5
+                existingSql.contains("fts4", ignoreCase = true) -> BrainFtsMode.FTS4
+                else -> BrainFtsMode.LIKE
+            }
+            val probeOk = existingMode != BrainFtsMode.LIKE && runCatching {
+                db.rawQuery("SELECT memory_id FROM brain_memories_fts LIMIT 0", null).use { }
+                true
+            }.getOrDefault(false)
+            if (probeOk) return existingMode
+            runCatching { db.execSQL("DROP TABLE IF EXISTS brain_memories_fts") }
+        }
+        val fts5Ok = runCatching {
             db.execSQL(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS brain_memories_fts USING fts5(
@@ -497,47 +557,116 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     title,
                     content,
                     keywords,
+                    repo_key,
+                    tokenize='unicode61'
+                )
+                """.trimIndent()
+            )
+            db.rawQuery("SELECT memory_id FROM brain_memories_fts LIMIT 0", null).use { }
+            true
+        }.getOrDefault(false)
+        if (fts5Ok) {
+            populateBrainFtsFromBase(db)
+            return BrainFtsMode.FTS5
+        }
+        val fts4UnicodeOk = runCatching {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS brain_memories_fts USING fts4(
+                    memory_id,
+                    title,
+                    content,
+                    keywords,
+                    repo_key,
+                    tokenize=unicode61
+                )
+                """.trimIndent()
+            )
+            db.rawQuery("SELECT memory_id FROM brain_memories_fts LIMIT 0", null).use { }
+            true
+        }.getOrDefault(false)
+        if (fts4UnicodeOk) {
+            populateBrainFtsFromBase(db)
+            return BrainFtsMode.FTS4
+        }
+        val fts4PlainOk = runCatching {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS brain_memories_fts USING fts4(
+                    memory_id,
+                    title,
+                    content,
+                    keywords,
                     repo_key
                 )
                 """.trimIndent()
             )
-        }.onFailure {
-            runCatching {
-                db.execSQL(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS brain_memories_fts USING fts4(
-                        memory_id,
-                        title,
-                        content,
-                        keywords,
-                        repo_key
-                    )
-                    """.trimIndent()
-                )
+            db.rawQuery("SELECT memory_id FROM brain_memories_fts LIMIT 0", null).use { }
+            true
+        }.getOrDefault(false)
+        if (fts4PlainOk) {
+            populateBrainFtsFromBase(db)
+            return BrainFtsMode.FTS4
+        }
+        return BrainFtsMode.LIKE
+    }
+
+    private fun populateBrainFtsFromBase(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL("DELETE FROM brain_memories_fts")
+            db.rawQuery("SELECT id, title, content, keywords, repo_key FROM brain_memories", null).use { c ->
+                while (c.moveToNext()) {
+                    val fts = ContentValues().apply {
+                        put("memory_id", c.getString(0))
+                        put("title", c.getString(1) ?: "")
+                        put("content", c.getString(2) ?: "")
+                        put("keywords", c.getString(3) ?: "")
+                        put("repo_key", c.getString(4) ?: "")
+                    }
+                    db.insert("brain_memories_fts", null, fts)
+                }
             }
         }
-        runCatching {
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS chat_rolling_summaries (
-                    chat_id TEXT PRIMARY KEY NOT NULL,
-                    repo_key TEXT,
-                    summary_text TEXT NOT NULL,
-                    last_compacted_msg_id TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
-                )
-                """.trimIndent()
-            )
+    }
+
+    override fun runInTransaction(block: () -> Unit) {
+        val db = writableDatabase
+        ensureBrainTables(db)
+        db.beginTransaction()
+        try {
+            block()
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
+    }
+
+    override fun hasSavedTurnId(turnId: String): Boolean {
+        if (turnId.isBlank()) return false
+        val db = readableDatabase
+        ensureBrainTables(db)
+        return runCatching {
+            db.rawQuery(
+                "SELECT 1 FROM brain_memories WHERE source_turn_id = ? LIMIT 1",
+                arrayOf(turnId)
+            ).use { it.moveToFirst() }
+        }.getOrDefault(false)
     }
 
     override fun upsertMemory(memory: BrainMemory) {
         val db = writableDatabase
         ensureBrainTables(db)
+        val normRepo = BrainTextUtils.normalizeRepoKey(memory.repoKey)
+        val resolvedScope = if (memory.scope == BrainScope.REPO && !normRepo.isNullOrBlank()) {
+            BrainScope.REPO
+        } else {
+            BrainScope.GLOBAL
+        }
+        val finalRepo = if (resolvedScope == BrainScope.REPO) normRepo else null
         val cv = ContentValues().apply {
             put("id", memory.id)
-            put("scope", memory.scope.value)
-            if (memory.repoKey.isNullOrBlank()) putNull("repo_key") else put("repo_key", BrainTextUtils.normalizeRepoKey(memory.repoKey))
+            put("scope", resolvedScope.value)
+            if (finalRepo.isNullOrBlank()) putNull("repo_key") else put("repo_key", finalRepo)
             put("category", memory.category.value)
             put("title", memory.title)
             put("content", memory.content)
@@ -545,23 +674,28 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("importance", memory.importance.coerceIn(0.1, 1.0))
             put("is_pinned", if (memory.isPinned) 1 else 0)
             put("is_archived", if (memory.isArchived) 1 else 0)
+            if (memory.supersedesId.isNullOrBlank()) putNull("supersedes_id") else put("supersedes_id", memory.supersedesId)
+            put("is_manual", if (memory.isManual) 1 else 0)
             if (memory.sourceChatId.isNullOrBlank()) putNull("source_chat_id") else put("source_chat_id", memory.sourceChatId)
+            if (memory.sourceTurnId.isNullOrBlank()) putNull("source_turn_id") else put("source_turn_id", memory.sourceTurnId)
             put("access_count", memory.accessCount.coerceAtLeast(0))
             put("created_at", memory.createdAt)
             put("updated_at", memory.updatedAt)
             put("last_accessed_at", memory.lastAccessedAt)
         }
         db.insertWithOnConflict("brain_memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        runCatching {
-            db.delete("brain_memories_fts", "memory_id = ?", arrayOf(memory.id))
-            val fts = ContentValues().apply {
-                put("memory_id", memory.id)
-                put("title", memory.title)
-                put("content", memory.content)
-                put("keywords", memory.keywords)
-                put("repo_key", BrainTextUtils.normalizeRepoKey(memory.repoKey) ?: "")
+        if (detectedFtsMode != BrainFtsMode.LIKE) {
+            runCatching {
+                db.delete("brain_memories_fts", "memory_id = ?", arrayOf(memory.id))
+                val fts = ContentValues().apply {
+                    put("memory_id", memory.id)
+                    put("title", memory.title)
+                    put("content", memory.content)
+                    put("keywords", memory.keywords)
+                    put("repo_key", finalRepo ?: "")
+                }
+                db.insert("brain_memories_fts", null, fts)
             }
-            db.insert("brain_memories_fts", null, fts)
         }
     }
 
@@ -570,7 +704,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureBrainTables(db)
         runCatching {
             db.rawQuery(
-                "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE id = ? LIMIT 1",
+                "SELECT $brainSelectColumns FROM brain_memories WHERE id = ? LIMIT 1",
                 arrayOf(id)
             ).use { c ->
                 if (c.moveToFirst()) return readBrainMemoryRow(c)
@@ -583,7 +717,9 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val db = writableDatabase
         ensureBrainTables(db)
         db.delete("brain_memories", "id = ?", arrayOf(id))
-        runCatching { db.delete("brain_memories_fts", "memory_id = ?", arrayOf(id)) }
+        if (detectedFtsMode != BrainFtsMode.LIKE) {
+            runCatching { db.delete("brain_memories_fts", "memory_id = ?", arrayOf(id)) }
+        }
     }
 
     override fun listMemories(includeArchived: Boolean): List<BrainMemory> {
@@ -591,12 +727,39 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         ensureBrainTables(db)
         val out = mutableListOf<BrainMemory>()
         val sql = if (includeArchived) {
-            "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories ORDER BY is_pinned DESC, updated_at DESC"
+            "SELECT $brainSelectColumns FROM brain_memories ORDER BY is_pinned DESC, updated_at DESC"
         } else {
-            "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE is_archived = 0 ORDER BY is_pinned DESC, updated_at DESC"
+            "SELECT $brainSelectColumns FROM brain_memories WHERE is_archived = 0 ORDER BY is_pinned DESC, updated_at DESC"
         }
         runCatching {
             db.rawQuery(sql, null).use { c ->
+                while (c.moveToNext()) out += readBrainMemoryRow(c)
+            }
+        }
+        return out
+    }
+
+    fun listMemoriesPaged(
+        category: BrainCategory?,
+        archivedOnly: Boolean,
+        offset: Int,
+        limit: Int
+    ): List<BrainMemory> {
+        val db = readableDatabase
+        ensureBrainTables(db)
+        val out = mutableListOf<BrainMemory>()
+        val (where, args) = if (archivedOnly) {
+            "WHERE is_archived = 1" to arrayOf(limit.toString(), offset.coerceAtLeast(0).toString())
+        } else if (category != null) {
+            "WHERE is_archived = 0 AND category = ?" to arrayOf(category.value, limit.toString(), offset.coerceAtLeast(0).toString())
+        } else {
+            "WHERE is_archived = 0" to arrayOf(limit.toString(), offset.coerceAtLeast(0).toString())
+        }
+        runCatching {
+            db.rawQuery(
+                "SELECT $brainSelectColumns FROM brain_memories $where ORDER BY is_pinned DESC, updated_at DESC LIMIT ? OFFSET ?",
+                args
+            ).use { c ->
                 while (c.moveToNext()) out += readBrainMemoryRow(c)
             }
         }
@@ -608,43 +771,55 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         if (clean.isEmpty()) return listMemories(includeArchived).take(limit)
         val db = readableDatabase
         ensureBrainTables(db)
-        val ftsQuery = BrainTextUtils.sanitizeFtsQuery(clean)
-        val matchedIds = linkedSetOf<String>()
-        if (ftsQuery.isNotBlank()) {
-            runCatching {
-                db.rawQuery(
-                    "SELECT memory_id FROM brain_memories_fts WHERE brain_memories_fts MATCH ? LIMIT ?",
-                    arrayOf(ftsQuery, limit.toString())
-                ).use { c ->
-                    while (c.moveToNext()) matchedIds += c.getString(0)
-                }
-            }
-        }
         val archClause = if (includeArchived) "" else "AND is_archived = 0"
-        if (matchedIds.isNotEmpty()) {
-            val placeholders = matchedIds.joinToString(",") { "?" }
-            val out = mutableListOf<BrainMemory>()
-            runCatching {
-                db.rawQuery(
-                    "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE id IN ($placeholders) $archClause ORDER BY is_pinned DESC, updated_at DESC",
-                    matchedIds.toTypedArray()
-                ).use { c ->
-                    while (c.moveToNext()) out += readBrainMemoryRow(c)
+        val results = linkedMapOf<String, BrainMemory>()
+
+        if (detectedFtsMode != BrainFtsMode.LIKE) {
+            val ftsQuery = BrainTextUtils.sanitizeFtsQuery(clean, detectedFtsMode)
+            if (ftsQuery.isNotBlank()) {
+                val matchedIds = linkedSetOf<String>()
+                runCatching {
+                    db.rawQuery(
+                        "SELECT memory_id FROM brain_memories_fts WHERE brain_memories_fts MATCH ? LIMIT ?",
+                        arrayOf(ftsQuery, limit.toString())
+                    ).use { c ->
+                        while (c.moveToNext()) matchedIds += c.getString(0)
+                    }
+                }
+                if (matchedIds.isNotEmpty()) {
+                    val placeholders = matchedIds.joinToString(",") { "?" }
+                    runCatching {
+                        db.rawQuery(
+                            "SELECT $brainSelectColumns FROM brain_memories WHERE id IN ($placeholders) $archClause ORDER BY is_pinned DESC, updated_at DESC",
+                            matchedIds.toTypedArray()
+                        ).use { c ->
+                            while (c.moveToNext()) {
+                                val row = readBrainMemoryRow(c)
+                                results[row.id] = row
+                            }
+                        }
+                    }
                 }
             }
-            if (out.isNotEmpty()) return out
         }
-        val like = "%$clean%"
-        val fallback = mutableListOf<BrainMemory>()
-        runCatching {
-            db.rawQuery(
-                "SELECT id, scope, repo_key, category, title, content, keywords, importance, is_pinned, is_archived, source_chat_id, access_count, created_at, updated_at, last_accessed_at FROM brain_memories WHERE (title LIKE ? OR content LIKE ? OR keywords LIKE ? OR COALESCE(repo_key,'') LIKE ?) $archClause ORDER BY is_pinned DESC, updated_at DESC LIMIT ?",
-                arrayOf(like, like, like, like, limit.toString())
-            ).use { c ->
-                while (c.moveToNext()) fallback += readBrainMemoryRow(c)
+
+        // Always fall back to (or supplement for non-ASCII/Hindi queries with) parameterized LIKE.
+        if (results.isEmpty() || (BrainTextUtils.containsNonAscii(clean) && results.size < limit)) {
+            val escaped = BrainTextUtils.escapeLikePattern(clean)
+            val like = "%$escaped%"
+            runCatching {
+                db.rawQuery(
+                    "SELECT $brainSelectColumns FROM brain_memories WHERE (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR keywords LIKE ? ESCAPE '\\' OR COALESCE(repo_key,'') LIKE ? ESCAPE '\\') $archClause ORDER BY is_pinned DESC, updated_at DESC LIMIT ?",
+                    arrayOf(like, like, like, like, limit.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val row = readBrainMemoryRow(c)
+                        results.putIfAbsent(row.id, row)
+                    }
+                }
             }
         }
-        return fallback
+        return results.values.take(limit)
     }
 
     override fun bumpMemoryAccess(ids: List<String>, accessedAtMs: Long) {
@@ -725,23 +900,13 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     override fun rebuildFtsIndex() {
         val db = writableDatabase
         ensureBrainTables(db)
-        runCatching {
-            db.execSQL("DELETE FROM brain_memories_fts")
-            val all = listMemories(includeArchived = true)
-            for (m in all) {
-                val fts = ContentValues().apply {
-                    put("memory_id", m.id)
-                    put("title", m.title)
-                    put("content", m.content)
-                    put("keywords", m.keywords)
-                    put("repo_key", BrainTextUtils.normalizeRepoKey(m.repoKey) ?: "")
-                }
-                db.insert("brain_memories_fts", null, fts)
-            }
-        }
+        if (detectedFtsMode == BrainFtsMode.LIKE) return
+        populateBrainFtsFromBase(db)
     }
 
     fun getBrainStats(): BrainStats {
+        val db = readableDatabase
+        ensureBrainTables(db)
         val all = listMemories(includeArchived = true)
         val active = all.count { !it.isArchived }
         val archived = all.count { it.isArchived }
@@ -761,11 +926,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         importance = c.getDouble(7),
         isPinned = c.getInt(8) == 1,
         isArchived = c.getInt(9) == 1,
-        sourceChatId = c.getString(10),
-        accessCount = c.getInt(11),
-        createdAt = c.getLong(12),
-        updatedAt = c.getLong(13),
-        lastAccessedAt = c.getLong(14)
+        supersedesId = c.getString(10),
+        isManual = c.getInt(11) == 1,
+        sourceChatId = c.getString(12),
+        sourceTurnId = c.getString(13),
+        accessCount = c.getInt(14),
+        createdAt = c.getLong(15),
+        updatedAt = c.getLong(16),
+        lastAccessedAt = c.getLong(17)
     )
 
     private fun ensureComposerDraftsTable(db: SQLiteDatabase) {

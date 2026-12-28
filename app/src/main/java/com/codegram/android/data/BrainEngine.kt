@@ -15,6 +15,93 @@ import kotlin.math.exp
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class BrainFtsMode(val id: String, val label: String) {
+    FTS5("fts5", "FTS5"),
+    FTS4("fts4", "FTS4"),
+    LIKE("like", "LIKE")
+}
+
+object BrainFtsSelector {
+    fun chooseMode(fts5Available: Boolean, fts4Available: Boolean): BrainFtsMode = when {
+        fts5Available -> BrainFtsMode.FTS5
+        fts4Available -> BrainFtsMode.FTS4
+        else -> BrainFtsMode.LIKE
+    }
+}
+
+object BrainSecretDetector {
+    private val SECRET_PATTERNS: List<Regex> = listOf(
+        Regex("sk-ant-[A-Za-z0-9_\\-]{12,}"),
+        Regex("sk-[A-Za-z0-9_\\-]{16,}"),
+        Regex("AIza[0-9A-Za-z_\\-]{20,}"),
+        Regex("gh[pousr]_[A-Za-z0-9]{20,}"),
+        Regex("github_pat_[A-Za-z0-9_]{20,}"),
+        Regex("xox[baprs]-[A-Za-z0-9\\-]{10,}"),
+        Regex("AKIA[0-9A-Z]{16}"),
+        Regex("eyJ[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}"),
+        Regex("(?i)Authorization\\s*:\\s*(Bearer|Basic|Token)\\s+\\S+"),
+        Regex("(?i)Bearer\\s+[A-Za-z0-9._\\-]{16,}"),
+        Regex("(?i)X-API-Key\\s*:\\s*\\S+"),
+        Regex("-----BEGIN\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE KEY-----"),
+        Regex("(?i)\\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token)\\s*[:=]\\s*['\"]?\\S{4,}"),
+        Regex("https?://[^/\\s:@]+:[^/\\s@]+@")
+    )
+
+    fun containsSecret(text: String): Boolean {
+        if (text.isBlank()) return false
+        return SECRET_PATTERNS.any { it.containsMatchIn(text) }
+    }
+
+    const val REJECTED_MESSAGE = "Blocked: memory appears to contain a secret or credential."
+}
+
+object BrainRepoKeyParser {
+    private val SCHEME_RE = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
+    private val SCP_RE = Regex("^(?:[^@\\s]+@)?([^:/\\s]+):(.+)$")
+    private val SAFE_SEGMENT_RE = Regex("^[A-Za-z0-9._-]+$")
+
+    /**
+     * Parses `owner/repo` strictly from a git remote URL (or bare `owner/repo`),
+     * stripping any embedded credentials/userinfo, ports, query strings, fragments, and `.git`.
+     * Returns null when empty, invalid, or unsafe.
+     */
+    fun fromGitRemote(remoteUrl: String?): String? {
+        val raw = remoteUrl?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val pathPart = when {
+            SCHEME_RE.containsMatchIn(raw) -> {
+                val withoutScheme = SCHEME_RE.replaceFirst(raw, "")
+                val authorityEnd = withoutScheme.indexOf('/')
+                if (authorityEnd < 0) return null
+                // Strip authority (including user:token@host:port) completely.
+                withoutScheme.substring(authorityEnd + 1)
+            }
+            raw.contains(':') && raw.contains('@') -> {
+                SCP_RE.find(raw)?.groupValues?.getOrNull(2) ?: return null
+            }
+            raw.contains(':') -> {
+                // Reject arbitrary host:port without path or non-SCP scheme strings.
+                val afterColon = SCP_RE.find(raw)?.groupValues?.getOrNull(2) ?: return null
+                afterColon
+            }
+            else -> raw
+        }
+        val cleaned = pathPart
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim()
+            .trim('/')
+            .removeSuffix(".git")
+            .trim('/')
+        if (cleaned.isEmpty() || cleaned.contains('@') || cleaned.contains(':')) return null
+        val segments = cleaned.split('/').filter { it.isNotBlank() }
+        if (segments.size < 2) return null
+        val owner = segments[segments.size - 2]
+        val repo = segments[segments.size - 1]
+        if (!SAFE_SEGMENT_RE.matches(owner) || !SAFE_SEGMENT_RE.matches(repo)) return null
+        return "${owner.lowercase(Locale.US)}/${repo.lowercase(Locale.US)}"
+    }
+}
+
 enum class BrainScope(val value: String, val label: String) {
     GLOBAL("GLOBAL", "Global"),
     REPO("REPO", "Repo");
@@ -32,8 +119,8 @@ enum class BrainCategory(val value: String, val label: String) {
 
     companion object {
         fun fromValue(v: String?): BrainCategory = when (v?.uppercase(Locale.US)) {
-            "PROJECT" -> PROJECT
-            "RULE_FIX" -> RULE_FIX
+            "PROJECT", "PROJECTS" -> PROJECT
+            "RULE_FIX", "RULES_FIXES", "RULES", "FIXES" -> RULE_FIX
             else -> PERSONAL
         }
     }
@@ -50,17 +137,27 @@ data class BrainMemory(
     val importance: Double = 0.6,
     val isPinned: Boolean = false,
     val isArchived: Boolean = false,
+    val supersedesId: String? = null,
+    val isManual: Boolean = false,
     val sourceChatId: String? = null,
+    val sourceTurnId: String? = null,
     val accessCount: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val lastAccessedAt: Long = System.currentTimeMillis()
 ) {
     val isProtected: Boolean
-        get() = isPinned || category == BrainCategory.RULE_FIX || importance >= 0.85
+        get() = isPinned || category == BrainCategory.RULE_FIX
+
+    val importanceLevel: Int
+        get() = Math.round((importance.coerceIn(0.2, 1.0) * 5.0)).toInt().coerceIn(1, 5)
 
     fun scopeBadge(): String =
         if (scope == BrainScope.REPO && !repoKey.isNullOrBlank()) repoKey else "Global"
+
+    companion object {
+        fun importanceFromLevel(level: Int): Double = level.coerceIn(1, 5) / 5.0
+    }
 }
 
 data class ChatRollingSummary(
@@ -76,6 +173,9 @@ data class BrainStats(
     val archivedCount: Int = 0,
     val approxBytes: Long = 0L
 ) {
+    fun formatCapSummary(cap: Int = BrainMaintenanceWorker.DEFAULT_SOFT_CAP): String =
+        "$activeCount active \u00b7 $archivedCount archived / $cap cap"
+
     fun formatCompact(): String {
         val sizeStr = when {
             approxBytes < 1024L -> "$approxBytes B"
@@ -89,16 +189,20 @@ data class BrainStats(
 data class BrainBackupResult(
     val imported: Int,
     val merged: Int,
-    val summariesImported: Int
+    val summariesImported: Int,
+    val skippedDuplicates: Int = 0
 )
 
 interface BrainStore {
+    val ftsMode: BrainFtsMode get() = BrainFtsMode.LIKE
     fun upsertMemory(memory: BrainMemory)
     fun getMemory(id: String): BrainMemory?
     fun deleteMemory(id: String)
     fun listMemories(includeArchived: Boolean = true): List<BrainMemory>
     fun searchMemories(query: String, includeArchived: Boolean = true, limit: Int = 50): List<BrainMemory>
     fun bumpMemoryAccess(ids: List<String>, accessedAtMs: Long = System.currentTimeMillis())
+    fun hasSavedTurnId(turnId: String): Boolean = false
+    fun runInTransaction(block: () -> Unit) = block()
     fun upsertRollingSummary(summary: ChatRollingSummary)
     fun getRollingSummary(chatId: String): ChatRollingSummary?
     fun listRollingSummaries(excludeChatId: String? = null, limit: Int = 25): List<ChatRollingSummary>
@@ -109,25 +213,42 @@ object BrainTextUtils {
     private val STOP_WORDS = setOf(
         "the", "and", "for", "with", "that", "this", "from", "have", "has", "was", "were",
         "are", "but", "not", "you", "your", "can", "will", "about", "into", "when", "what",
-        "use", "using", "used", "make", "made", "want", "please", "also", "just", "very"
+        "use", "using", "used", "make", "made", "want", "please", "also", "just", "very",
+        "near", "or"
     )
+    private val NON_UNICODE_TOKEN_RE = Regex("[^\\p{L}\\p{M}\\p{N}._-]+")
+    private val NON_UNICODE_SPACE_RE = Regex("[^\\p{L}\\p{M}\\p{N}\\s/_-]+")
+    private val NON_FTS_SAFE_RE = Regex("[^\\p{L}\\p{M}\\p{N}_\\s]+")
+    private val ASCII_WORD_RE = Regex("^[a-z0-9_]+$")
 
     fun normalizeRepoKey(repoSlug: String?): String? {
-        val clean = repoSlug?.trim()?.lowercase(Locale.US)?.trim('/')?.takeIf { it.isNotBlank() }
-        return clean
+        val raw = repoSlug?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return BrainRepoKeyParser.fromGitRemote(raw)
+            ?: raw.lowercase(Locale.US)
+                .takeIf { !it.contains('@') && !it.contains(':') && !it.contains(' ') }
+                ?.trim('/')
+                ?.takeIf { it.isNotBlank() }
     }
 
     fun normalizeTopicTitle(raw: String): String =
         raw.lowercase(Locale.US)
-            .replace(Regex("[^a-z0-9\\s/_-]+"), " ")
+            .replace(NON_UNICODE_SPACE_RE, " ")
             .replace(Regex("\\s+"), " ")
             .trim()
             .take(80)
 
+    fun normalizeContentForDedup(raw: String): String =
+        raw.lowercase(Locale.US)
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    fun containsNonAscii(text: String): Boolean = text.any { it.code > 127 }
+
     fun tokenize(text: String): Set<String> =
         text.lowercase(Locale.US)
-            .split(Regex("[^a-z0-9._-]+"))
-            .filter { it.length >= 3 && it !in STOP_WORDS }
+            .split(NON_UNICODE_TOKEN_RE)
+            .map { it.trim('.', '-', '_') }
+            .filter { it.length >= 2 && it !in STOP_WORDS && !(it.length == 2 && it.all { ch -> ch.code < 128 }) }
             .toSet()
 
     fun extractKeywords(text: String, maxCount: Int = 8): String =
@@ -142,16 +263,52 @@ object BrainTextUtils {
         return if (union == 0.0) 0.0 else inter / union
     }
 
-    fun sanitizeFtsQuery(raw: String): String {
-        val terms = raw.lowercase(Locale.US)
-            .replace(Regex("[^a-z0-9._\\s-]+"), " ")
+    fun escapeLikePattern(raw: String): String =
+        raw.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+
+    fun sanitizeFtsQuery(raw: String, ftsMode: BrainFtsMode = BrainFtsMode.FTS5): String {
+        val cleaned = raw
+            .replace(':', ' ')
+            .replace('"', ' ')
+            .replace('\'', ' ')
+            .replace('-', ' ')
+            .replace('*', ' ')
+            .replace('(', ' ')
+            .replace(')', ' ')
+            .replace('^', ' ')
+            .replace(NON_FTS_SAFE_RE, " ")
+        val terms = cleaned.lowercase(Locale.US)
             .split(Regex("\\s+"))
-            .filter { it.length >= 2 }
+            .map { it.trim('_') }
+            .filter { it.length >= 2 && it != "and" && it != "or" && it != "not" && it != "near" }
+            .distinct()
             .take(8)
-        return terms.joinToString(" OR ") { "\"$it\"*" }
+        if (terms.isEmpty()) return ""
+        return when (ftsMode) {
+            BrainFtsMode.FTS5 -> terms.joinToString(" OR ") { "\"$it\"*" }
+            BrainFtsMode.FTS4 -> terms.joinToString(" OR ") { term ->
+                if (ASCII_WORD_RE.matches(term)) "$term*" else "\"$term\""
+            }
+            BrainFtsMode.LIKE -> terms.joinToString(" ")
+        }
     }
 
-    fun estimateTokens(text: String): Int = if (text.isEmpty()) 0 else (text.length + 3) / 4
+    /**
+     * Conservative token estimate that accounts for Devanagari/Hindi and other non-ASCII scripts
+     * (which encode ~3 UTF-8 bytes per char and often tokenize near 1 token per 1-2 chars).
+     */
+    fun estimateTokens(text: String): Int {
+        if (text.isEmpty()) return 0
+        var asciiChars = 0
+        var nonAsciiChars = 0
+        for (ch in text) {
+            if (ch.code <= 127) asciiChars++ else nonAsciiChars++
+        }
+        val weighted = (asciiChars / 4.0) + (nonAsciiChars * 0.75)
+        return maxOf((text.length + 3) / 4, kotlin.math.ceil(weighted).toInt())
+    }
 }
 
 sealed interface BrainConflictAction {
@@ -525,61 +682,31 @@ object BrainMaintenanceWorker {
         softCap: Int = DEFAULT_SOFT_CAP,
         nowMs: Long = System.currentTimeMillis()
     ): Pair<Int, Int> {
-        var active = store.listMemories(includeArchived = false)
+        val active = store.listMemories(includeArchived = false)
         if (active.size <= softCap) return 0 to 0
 
-        var mergedCount = 0
-        // Step 1: Auto-Merge overlapping non-protected memories in same scope + repo + category
-        val groups = active.filterNot { it.isProtected }
-            .groupBy { Triple(it.scope, BrainTextUtils.normalizeRepoKey(it.repoKey), it.category) }
-        val deletedIds = mutableSetOf<String>()
-        for ((_, group) in groups) {
-            val sorted = group.sortedByDescending { it.updatedAt }
-            for (i in sorted.indices) {
-                val primary = sorted[i]
-                if (primary.id in deletedIds) continue
-                for (j in i + 1 until sorted.size) {
-                    val other = sorted[j]
-                    if (other.id in deletedIds) continue
-                    if (BrainTextUtils.tokenOverlap("${primary.title} ${primary.content}", "${other.title} ${other.content}") >= 0.55) {
-                        val merged = primary.copy(
-                            content = "${primary.content} | ${other.content}".take(420),
-                            importance = maxOf(primary.importance, other.importance),
-                            accessCount = primary.accessCount + other.accessCount,
-                            updatedAt = nowMs
-                        )
-                        store.upsertMemory(merged)
-                        store.deleteMemory(other.id)
-                        deletedIds += other.id
-                        mergedCount++
-                    }
-                }
-            }
-        }
-
-        // Step 2: Smart Archive oldest, lowest-importance, least-accessed NON-PROTECTED memories
-        active = store.listMemories(includeArchived = false)
+        // Archive only oldest, lowest-importance NON-PROTECTED entries (never archive or delete pinned or RULE_FIX).
+        val excess = active.size - softCap
+        val archivable = active
+            .filterNot { it.isProtected }
+            .sortedWith(
+                compareBy<BrainMemory> { it.importance }
+                    .thenBy { it.updatedAt }
+                    .thenBy { it.lastAccessedAt }
+            )
         var archivedCount = 0
-        if (active.size > softCap) {
-            val excess = active.size - softCap
-            val archivable = active
-                .filterNot { it.isProtected }
-                .sortedWith(
-                    compareBy<BrainMemory> { it.importance }
-                        .thenBy { it.accessCount }
-                        .thenBy { it.lastAccessedAt }
-                )
-            for (victim in archivable.take(excess)) {
-                store.upsertMemory(victim.copy(isArchived = true, updatedAt = nowMs))
-                archivedCount++
-            }
+        for (victim in archivable.take(excess)) {
+            store.upsertMemory(victim.copy(isArchived = true, updatedAt = nowMs))
+            archivedCount++
         }
-        return mergedCount to archivedCount
+        return 0 to archivedCount
     }
 }
 
 object BrainBackupCodec {
     const val FORMAT_VERSION = 1
+    const val MAX_BACKUP_BYTES = 2 * 1024 * 1024
+    const val MAX_BACKUP_ENTRIES = 2_000
 
     fun exportJson(store: BrainStore, exportedAtMs: Long = System.currentTimeMillis()): String {
         val root = JSONObject().apply {
@@ -597,9 +724,13 @@ object BrainBackupCodec {
                         put("content", m.content)
                         put("keywords", m.keywords)
                         put("importance", m.importance)
+                        put("importance_level", m.importanceLevel)
                         put("is_pinned", m.isPinned)
                         put("is_archived", m.isArchived)
+                        put("supersedes_id", m.supersedesId ?: JSONObject.NULL)
+                        put("is_manual", m.isManual)
                         put("source_chat_id", m.sourceChatId ?: JSONObject.NULL)
+                        put("source_turn_id", m.sourceTurnId ?: JSONObject.NULL)
                         put("access_count", m.accessCount)
                         put("created_at", m.createdAt)
                         put("updated_at", m.updatedAt)
@@ -627,69 +758,135 @@ object BrainBackupCodec {
     }
 
     fun importJson(store: BrainStore, json: String): Result<BrainBackupResult> = runCatching {
+        require(json.toByteArray(Charsets.UTF_8).size <= MAX_BACKUP_BYTES) {
+            "Backup file exceeds ${MAX_BACKUP_BYTES / (1024 * 1024)} MB limit."
+        }
         val root = JSONObject(json)
+        val version = root.optInt("version", FORMAT_VERSION)
+        require(version in 1..FORMAT_VERSION) { "Unsupported backup version: $version" }
         require(root.has("brain_memories")) { "Invalid backup: missing brain_memories" }
-        val memArr = root.getJSONArray("brain_memories")
-        val existingById = store.listMemories(includeArchived = true).associateBy { it.id }
-        var imported = 0
-        var merged = 0
+        val memArr = root.optJSONArray("brain_memories")
+            ?: error("Invalid backup: brain_memories must be an array")
+        require(memArr.length() <= MAX_BACKUP_ENTRIES) {
+            "Backup exceeds $MAX_BACKUP_ENTRIES memory entries limit."
+        }
 
+        // Validate EVERY record completely before starting the transaction so a bad file changes nothing.
+        val parsedMemories = ArrayList<BrainMemory>(memArr.length())
         for (i in 0 until memArr.length()) {
-            val o = memArr.getJSONObject(i)
-            val m = BrainMemory(
+            val o = memArr.optJSONObject(i) ?: error("Invalid memory entry at index $i")
+            val content = o.optString("content", "").trim()
+            val title = o.optString("title", "").trim()
+            if (title.isBlank() && content.isBlank()) continue
+            val keywords = o.optString("keywords", "")
+            require(!BrainSecretDetector.containsSecret(content) && !BrainSecretDetector.containsSecret(title) && !BrainSecretDetector.containsSecret(keywords)) {
+                "Blocked import: entry at index $i contains a secret or credential."
+            }
+            val scopeRaw = o.optString("scope", "GLOBAL")
+            val rawRepo = if (o.isNull("repo_key")) null else o.optString("repo_key").takeIf { it.isNotBlank() }
+            val normRepo = BrainTextUtils.normalizeRepoKey(rawRepo)
+            val resolvedScope = if (BrainScope.fromValue(scopeRaw) == BrainScope.REPO && normRepo != null) {
+                BrainScope.REPO
+            } else {
+                BrainScope.GLOBAL
+            }
+            val impDouble = when {
+                o.has("importance_level") && !o.isNull("importance_level") ->
+                    BrainMemory.importanceFromLevel(o.optInt("importance_level", 3))
+                else -> o.optDouble("importance", 0.6).coerceIn(0.1, 1.0)
+            }
+            parsedMemories += BrainMemory(
                 id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
-                scope = BrainScope.fromValue(o.optString("scope")),
-                repoKey = if (o.isNull("repo_key")) null else o.optString("repo_key").takeIf { it.isNotBlank() },
+                scope = resolvedScope,
+                repoKey = if (resolvedScope == BrainScope.REPO) normRepo else null,
                 category = BrainCategory.fromValue(o.optString("category")),
-                title = o.optString("title"),
-                content = o.optString("content"),
-                keywords = o.optString("keywords", ""),
-                importance = o.optDouble("importance", 0.6).coerceIn(0.1, 1.0),
+                title = title.ifBlank { content.take(48) },
+                content = content.ifBlank { title },
+                keywords = keywords,
+                importance = impDouble,
                 isPinned = o.optBoolean("is_pinned", false),
                 isArchived = o.optBoolean("is_archived", false),
+                supersedesId = if (o.isNull("supersedes_id")) null else o.optString("supersedes_id").takeIf { it.isNotBlank() },
+                isManual = o.optBoolean("is_manual", false),
                 sourceChatId = if (o.isNull("source_chat_id")) null else o.optString("source_chat_id").takeIf { it.isNotBlank() },
-                accessCount = o.optInt("access_count", 0),
+                sourceTurnId = if (o.isNull("source_turn_id")) null else o.optString("source_turn_id").takeIf { it.isNotBlank() },
+                accessCount = o.optInt("access_count", 0).coerceAtLeast(0),
                 createdAt = o.optLong("created_at", System.currentTimeMillis()),
                 updatedAt = o.optLong("updated_at", System.currentTimeMillis()),
                 lastAccessedAt = o.optLong("last_accessed_at", System.currentTimeMillis())
             )
-            if (m.title.isBlank() && m.content.isBlank()) continue
-            if (m.id in existingById) {
-                store.upsertMemory(m)
-                merged++
-            } else {
-                val res = BrainConflictResolver.resolve(m, store.listMemories(includeArchived = false))
-                if (res is BrainConflictAction.InsertNew || m.isArchived) {
-                    store.upsertMemory(m)
-                    imported++
-                } else {
-                    BrainConflictResolver.applyAction(store, m, m.updatedAt)
-                    merged++
-                }
+        }
+
+        val parsedSummaries = mutableListOf<ChatRollingSummary>()
+        if (root.has("chat_rolling_summaries")) {
+            val sumArr = root.optJSONArray("chat_rolling_summaries")
+                ?: error("Invalid backup: chat_rolling_summaries must be an array")
+            for (i in 0 until sumArr.length()) {
+                val o = sumArr.optJSONObject(i) ?: error("Invalid summary entry at index $i")
+                val cid = o.optString("chat_id")
+                if (cid.isBlank()) continue
+                parsedSummaries += ChatRollingSummary(
+                    chatId = cid,
+                    repoKey = if (o.isNull("repo_key")) null else BrainTextUtils.normalizeRepoKey(o.optString("repo_key")),
+                    summaryText = o.optString("summary_text"),
+                    lastCompactedMsgId = o.optString("last_compacted_msg_id"),
+                    updatedAt = o.optLong("updated_at", System.currentTimeMillis())
+                )
             }
         }
 
-        var sums = 0
-        if (root.has("chat_rolling_summaries")) {
-            val sumArr = root.getJSONArray("chat_rolling_summaries")
-            for (i in 0 until sumArr.length()) {
-                val o = sumArr.getJSONObject(i)
-                val cid = o.optString("chat_id")
-                if (cid.isBlank()) continue
-                store.upsertRollingSummary(
-                    ChatRollingSummary(
-                        chatId = cid,
-                        repoKey = if (o.isNull("repo_key")) null else o.optString("repo_key").takeIf { it.isNotBlank() },
-                        summaryText = o.optString("summary_text"),
-                        lastCompactedMsgId = o.optString("last_compacted_msg_id"),
-                        updatedAt = o.optLong("updated_at", System.currentTimeMillis())
-                    )
+        var imported = 0
+        var merged = 0
+        var skippedDuplicates = 0
+        store.runInTransaction {
+            val existingAll = store.listMemories(includeArchived = true)
+            val existingById = existingAll.associateBy { it.id }.toMutableMap()
+            val dedupKeys = existingAll.mapTo(HashSet(existingAll.size)) {
+                Triple(
+                    it.scope,
+                    BrainTextUtils.normalizeRepoKey(it.repoKey) ?: "",
+                    "${it.category.value}|${BrainTextUtils.normalizeContentForDedup(it.content)}"
                 )
-                sums++
             }
+
+            for (m in parsedMemories) {
+                val dedupKey = Triple(
+                    m.scope,
+                    BrainTextUtils.normalizeRepoKey(m.repoKey) ?: "",
+                    "${m.category.value}|${BrainTextUtils.normalizeContentForDedup(m.content)}"
+                )
+                val existing = existingById[m.id]
+                if (existing != null) {
+                    if (BrainTextUtils.normalizeContentForDedup(existing.content) == BrainTextUtils.normalizeContentForDedup(m.content) &&
+                        existing.isPinned == m.isPinned &&
+                        existing.isArchived == m.isArchived
+                    ) {
+                        skippedDuplicates++
+                    } else {
+                        store.upsertMemory(m)
+                        existingById[m.id] = m
+                        merged++
+                    }
+                } else if (dedupKey in dedupKeys) {
+                    skippedDuplicates++
+                } else {
+                    store.upsertMemory(m)
+                    existingById[m.id] = m
+                    dedupKeys.add(dedupKey)
+                    imported++
+                }
+            }
+            for (s in parsedSummaries) {
+                store.upsertRollingSummary(s)
+            }
+            store.rebuildFtsIndex()
         }
-        store.rebuildFtsIndex()
-        BrainBackupResult(imported = imported, merged = merged, summariesImported = sums)
+        BrainBackupResult(
+            imported = imported,
+            merged = merged,
+            summariesImported = parsedSummaries.size,
+            skippedDuplicates = skippedDuplicates
+        )
     }
 
     fun buildBackupFileName(nowMs: Long = System.currentTimeMillis()): String {
