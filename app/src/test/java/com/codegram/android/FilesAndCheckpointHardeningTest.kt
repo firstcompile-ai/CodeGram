@@ -101,7 +101,11 @@ class FilesAndCheckpointHardeningTest {
 
     @Test
     fun systemPromptIncludesAutonomousApkMonitorLoopWithoutForbiddenPatterns() {
-        val sys = CodingAgentSystemPromptEngine.buildSystemPrompt(AgentId.AGY, "/root/workspace")
+        val sys = CodingAgentSystemPromptEngine.buildSystemPrompt(
+            AgentId.AGY,
+            "/root/workspace",
+            sessionMode = com.codegram.android.data.SessionMode.TASK
+        )
         assertTrue(sys.contains("gh run watch"))
         assertTrue(sys.contains("--log-failed"))
         assertTrue(sys.contains("conclusion == \"success\""))

@@ -52,7 +52,9 @@ class DoubleBackExitController(
  */
 object BackNavigationResolver {
     fun resolveParentScreen(screen: AppScreen): AppScreen? = when (screen) {
-        AppScreen.SETTINGS_BRAIN,
+        AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS,
+        AppScreen.SETTINGS_SKILLS,
+        AppScreen.SETTINGS_REA,
         AppScreen.SETTINGS_USAGE,
         AppScreen.SETTINGS_PLUGINS,
         AppScreen.SETTINGS_APPEARANCE,

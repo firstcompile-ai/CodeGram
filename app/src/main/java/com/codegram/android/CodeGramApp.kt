@@ -251,31 +251,30 @@ class CodeGramApp : Application() {
                         promptForCli = "${ChatModeClutterFilter.buildChatModeDeliverableDirective()}\n\n$promptForCli"
                     } else {
                         // Task mode only: auto-emit real X/Y plan checklist via update_plan/update_steps/todo before editing.
+                        val reaSection = com.codegram.android.data.ReaLogic.buildTaskPromptSection(
+                            com.codegram.android.data.ReaLogic.decodeStatesJson(settings.reaStatusJson)
+                        )
+                        if (reaSection.isNotEmpty()) {
+                            promptForCli = "$reaSection\n\n$promptForCli"
+                        }
                         promptForCli = "${CodingAgentSystemPromptEngine.buildTaskPlanChecklistDirective()}\n\n$promptForCli"
                     }
                     if (request.isTurn1) {
                         promptForCli = "${CodingAgentSystemPromptEngine.buildTurn1TitleDirective()}\n\n$promptForCli"
                     }
-                    if (settings.brainEnabled) {
-                        val brainCtx = runCatching {
-                            SmartBrainContextBuilder.buildContextEnvelope(
-                                store = database,
-                                userQuery = request.visibleUserText.ifBlank { promptForCli },
-                                sessionMode = _activeSessionMode.value,
-                                repoSlug = request.repoSlug.ifBlank { null },
-                                currentChatId = request.chatId
-                            )
-                        }.getOrNull()
-                        if (brainCtx != null && brainCtx.envelope.isNotBlank()) {
-                            val existingSum = runCatching { database.getRollingSummary(request.chatId) }.getOrNull()
-                            val compactionPrefix = if (existingSum != null && request.existingMessages.size > ChatCompactor.COMPACT_MESSAGE_THRESHOLD) {
-                                "[Rolling Summary of earlier turns]\n${existingSum.summaryText}\n\n"
-                            } else ""
-                            promptForCli = "${brainCtx.envelope}\n\n$compactionPrefix$promptForCli"
-                            appScope.launch {
-                                runCatching { database.bumpMemoryAccess(brainCtx.retrievedMemoryIds) }
-                            }
-                        }
+                    val enabledSkills = runCatching { skillsDiskManager.listSkills().filter { it.enabled } }.getOrDefault(emptyList())
+                    val referencedSkills = com.codegram.android.data.SkillsLogic.detectReferencedSkills(request.visibleUserText, enabledSkills)
+                    val requestedSkillBlock = com.codegram.android.data.SkillsLogic.buildRequestedSkillDirective(referencedSkills)
+                    if (requestedSkillBlock.isNotEmpty()) {
+                        promptForCli = "$requestedSkillBlock\n\n$promptForCli"
+                    }
+                    val skillsIndex = com.codegram.android.data.SkillsLogic.buildProgressiveIndex(enabledSkills)
+                    if (skillsIndex.isNotEmpty()) {
+                        promptForCli = "$skillsIndex\n\n$promptForCli"
+                    }
+                    val customBlock = CodingAgentSystemPromptEngine.buildCustomInstructionsSection(settings.activeCustomInstructions())
+                    if (customBlock.isNotEmpty()) {
+                        promptForCli = "$customBlock\n\n$promptForCli"
                     }
                     runSingleBridgeTurn(
                         handle = handle,
@@ -349,10 +348,13 @@ class CodeGramApp : Application() {
                     val taskGuestWorkspace = activeHandle?.workspacePath
                         ?.trim()
                         ?.takeIf { it.isNotBlank() }
-                        ?: _activeWorkspacePath.value.trim().takeIf { it.isNotBlank() }
                         ?: "/root/workspace"
+                    val msgs = activeHandle?.messages?.value.orEmpty()
+                    val turnStartedAtMs = msgs.lastOrNull { it.role == "user" }?.createdAt
+                        ?: msgs.firstOrNull()?.createdAt
+                        ?: 0L
+                    var hasBuildActivity = false
                     val extraApkGuestPaths = buildList {
-                        val msgs = activeHandle?.messages?.value.orEmpty()
                         msgs.forEach { msg ->
                             msg.deliverables.filter { it.fileName.endsWith(".apk", ignoreCase = true) }
                                 .forEach { add(it.guestPath) }
@@ -360,25 +362,45 @@ class CodeGramApp : Application() {
                                 .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
                                 .forEach { add(it) }
                             msg.toolSteps.forEach { step ->
-                                DeliverableDetectionLogic.extractCandidateGuestPaths(
-                                    "${step.command}\n${step.detail}\n${step.output}",
-                                    taskGuestWorkspace
-                                ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
+                                val combined = "${step.command}\n${step.detail}\n${step.output}"
+                                if (combined.contains("assemble", ignoreCase = true) ||
+                                    combined.contains("apksigner", ignoreCase = true) ||
+                                    combined.contains("gradle", ignoreCase = true)
+                                ) {
+                                    hasBuildActivity = true
+                                }
+                                DeliverableDetectionLogic.extractCandidateGuestPaths(combined, taskGuestWorkspace)
+                                    .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
                                     .forEach { add(it) }
                             }
                         }
                         val trees = activeHandle?.executionTrees?.value.orEmpty().values
                         trees.forEach { tree ->
                             tree.entries.filterIsInstance<com.codegram.android.data.ExecutionTimelineEntry.Command>().forEach { cmd ->
+                                val combined = "${cmd.record.command}\n${cmd.record.stdout}\n${cmd.record.stderr}"
+                                if (combined.contains("assemble", ignoreCase = true) ||
+                                    combined.contains("apksigner", ignoreCase = true) ||
+                                    combined.contains("gradle", ignoreCase = true)
+                                ) {
+                                    hasBuildActivity = true
+                                }
                                 DeliverableDetectionLogic.extractCandidateGuestPaths(
-                                    "${cmd.record.command}\n${cmd.record.stdout}\n${cmd.record.stderr}",
+                                    combined,
                                     cmd.record.cwd.ifBlank { taskGuestWorkspace }
                                 ).filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
                                     .forEach { add(it) }
                             }
                         }
                     }.distinct()
-                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths, extraGuestDirs = listOf("/root/chats/$chatId"))
+                    if (extraApkGuestPaths.isNotEmpty()) hasBuildActivity = true
+                    refreshDetectedApks(
+                        guestWorkspace = taskGuestWorkspace,
+                        extraGuestApkPaths = extraApkGuestPaths,
+                        extraGuestDirs = listOf("/root/chats/$chatId"),
+                        ownerChatId = chatId,
+                        turnStartedAtMs = turnStartedAtMs,
+                        hasBuildActivity = hasBuildActivity
+                    )
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
@@ -905,6 +927,12 @@ class CodeGramApp : Application() {
     private val _activeTaskExecutionTrees = MutableStateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>>(emptyMap())
     val activeTaskExecutionTrees: StateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>> = _activeTaskExecutionTrees.asStateFlow()
 
+    private val _activeLiveStatusText = MutableStateFlow("")
+    val activeLiveStatusText: StateFlow<String> = _activeLiveStatusText.asStateFlow()
+
+    private val _activeTurnStartedAtMs = MutableStateFlow(0L)
+    val activeTurnStartedAtMs: StateFlow<Long> = _activeTurnStartedAtMs.asStateFlow()
+
     private val _pendingDeleteRepoSlug = MutableStateFlow<String?>(null)
     val pendingDeleteRepoSlug: StateFlow<String?> = _pendingDeleteRepoSlug.asStateFlow()
 
@@ -917,6 +945,34 @@ class CodeGramApp : Application() {
         if (clean.contains("/")) {
             _pendingDeleteRepoSlug.value = clean
         }
+    }
+
+    val skillsDiskManager: com.codegram.android.data.SkillsDiskManager by lazy {
+        com.codegram.android.data.SkillsDiskManager(prootLauncher.rootfsDir, settings)
+    }
+
+    val pluginsDiskManager: com.codegram.android.data.PluginsDiskManager by lazy {
+        com.codegram.android.data.PluginsDiskManager(prootLauncher.rootfsDir, settings, skillsDiskManager)
+    }
+
+    private val apkBannerRegistry = com.codegram.android.data.ThreadScopedApkRegistry()
+    @Volatile
+    private var apkBannerRegistryLoaded: Boolean = false
+
+    private fun ensureApkBannerRegistryLoaded() {
+        if (!apkBannerRegistryLoaded) {
+            synchronized(apkBannerRegistry) {
+                if (!apkBannerRegistryLoaded) {
+                    apkBannerRegistry.loadFromJson(settings.threadApkBannersJson)
+                    apkBannerRegistryLoaded = true
+                }
+            }
+        }
+    }
+
+    fun apksForConversation(chatId: String?): List<BuiltApkInfo> {
+        ensureApkBannerRegistryLoaded()
+        return apkBannerRegistry.apksForThread(chatId)
     }
 
     private val _detectedBuiltApks = MutableStateFlow<List<BuiltApkInfo>>(emptyList())
@@ -964,13 +1020,34 @@ class CodeGramApp : Application() {
     fun refreshDetectedApks(
         guestWorkspace: String = _activeWorkspacePath.value,
         extraGuestApkPaths: List<String> = emptyList(),
-        extraGuestDirs: List<String> = emptyList()
+        extraGuestDirs: List<String> = emptyList(),
+        ownerChatId: String? = _activeConversationId.value,
+        turnStartedAtMs: Long = 0L,
+        hasBuildActivity: Boolean = false
     ) {
+        ensureApkBannerRegistryLoaded()
+        val scopedChatId = ownerChatId?.trim()?.takeIf { it.isNotBlank() }
+        if (scopedChatId == null) {
+            _detectedBuiltApks.value = emptyList()
+            return
+        }
+        // Never scan shared /root/workspace for an unrelated or non-build thread (e.g. "What is 2 + 2?").
+        val privateChatDir = "/root/chats/$scopedChatId"
+        val scanDirs = (listOf(guestWorkspace) + extraGuestDirs)
+            .map { it.trim() }
+            .filter { dir ->
+                dir.isNotBlank() && (
+                    dir.startsWith(privateChatDir) ||
+                        (hasBuildActivity && turnStartedAtMs > 0L &&
+                            !com.codegram.android.data.ThreadScopedApkRegistry.isSharedRootWorkspace(dir)) ||
+                        (hasBuildActivity && turnStartedAtMs > 0L)
+                    )
+            }
+            .distinct()
+        if (scanDirs.isEmpty() && extraGuestApkPaths.isEmpty()) {
+            return
+        }
         appScope.launch(Dispatchers.IO) {
-            val scanDirs = (listOf(guestWorkspace, "/root/workspace") + extraGuestDirs)
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
             val fromWorkspace = buildList {
                 for (guestDir in scanDirs) {
                     val hostDir = prootLauncher.resolveHostFile(guestDir) ?: continue
@@ -995,17 +1072,37 @@ class CodeGramApp : Application() {
                 )
             }
 
-            val deduped = AndroidBuildHelper.deduplicateApks(fromWorkspace + fromExtras).take(8)
-            val copied = deduped.map { apk ->
+            val rawCandidates = AndroidBuildHelper.deduplicateApks(fromWorkspace + fromExtras)
+            val ownedCandidates = apkBannerRegistry.filterCandidatesForThread(
+                ownerChatId = scopedChatId,
+                candidates = rawCandidates,
+                turnStartedAtMs = turnStartedAtMs,
+                hasBuildActivity = hasBuildActivity,
+                explicitApkGuestPaths = extraGuestApkPaths.toSet()
+            ).take(8)
+            if (ownedCandidates.isEmpty()) return@launch
+            val copied = ownedCandidates.map { apk ->
                 AndroidBuildHelper.copyVerifiedApkToPhoneDownloads(this@CodeGramApp, apk)
                     .getOrDefault(apk)
             }
-            _detectedBuiltApks.value = copied
+            val merged = AndroidBuildHelper.deduplicateApks(
+                copied + apkBannerRegistry.apksForThread(scopedChatId)
+            ).take(8)
+            apkBannerRegistry.recordForThread(scopedChatId, merged)
+            settings.threadApkBannersJson = apkBannerRegistry.toJson()
+            if (apkBannerRegistry.shouldPublishToActiveView(scopedChatId, _activeConversationId.value)) {
+                _detectedBuiltApks.value = apkBannerRegistry.apksForThread(scopedChatId)
+            }
         }
     }
 
-    fun dismissDetectedApks() {
-        _detectedBuiltApks.value = emptyList()
+    fun dismissDetectedApks(chatId: String? = _activeConversationId.value, apk: BuiltApkInfo? = null) {
+        ensureApkBannerRegistryLoaded()
+        apkBannerRegistry.dismissForThread(chatId, apk)
+        settings.threadApkBannersJson = apkBannerRegistry.toJson()
+        if (chatId == null || chatId == _activeConversationId.value) {
+            _detectedBuiltApks.value = apkBannerRegistry.apksForThread(chatId)
+        }
     }
 
     @Volatile
@@ -1037,7 +1134,6 @@ class CodeGramApp : Application() {
         if (repoSlug != null) settings.githubRepoSlug = repoSlug.trim()
         if (branch != null) settings.activeBranch = branch.trim().ifBlank { "Default" }
         _activeWorkspacePath.value = clean
-        refreshDetectedApks(clean)
     }
 
     fun openTerminalInWorkspace(guestPath: String) {
@@ -1435,8 +1531,15 @@ class CodeGramApp : Application() {
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
         _activeTaskExecutionTrees.value = emptyMap()
+        _activeLiveStatusText.value = ""
+        _activeTurnStartedAtMs.value = 0L
         _activeCiStatus.value = ""
         _pendingInterviewConfirmation.value = null
+        _detectedBuiltApks.value = emptyList()
+        _activeWorkspacePath.value = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
+        settings.activeWorkspacePath = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
+        settings.githubRepoSlug = ""
+        settings.activeBranch = "Default"
     }
 
     fun openConversation(conv: Conversation) {
@@ -1444,6 +1547,16 @@ class CodeGramApp : Application() {
         _activeConversationId.value = targetId
         _activeSessionMode.value = conv.sessionMode
         _pendingInterviewConfirmation.value = null
+        val (scopedRepo, scopedWorkspace) = com.codegram.android.data.ThreadScopedApkRegistry.resolveScopedWorkspace(
+            activeChatId = targetId,
+            convRepoSlug = conv.repoFullName,
+            convWorkspacePath = conv.workspacePath
+        )
+        _activeWorkspacePath.value = scopedWorkspace
+        settings.activeWorkspacePath = scopedWorkspace
+        settings.githubRepoSlug = scopedRepo
+        settings.activeBranch = conv.repoBranch?.ifBlank { "Default" } ?: "Default"
+        _detectedBuiltApks.value = apksForConversation(targetId)
         settings.lastActiveChatId = targetId
         settings.lastActiveMode = conv.sessionMode
         settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
@@ -1456,6 +1569,7 @@ class CodeGramApp : Application() {
         if (chatId.isBlank()) return
         val existingHandle = sessionManager.getHandle(chatId)
         _activeConversationId.value = chatId
+        _detectedBuiltApks.value = apksForConversation(chatId)
         if (existingHandle != null) {
             _activeSessionMode.value = existingHandle.sessionMode
         }
@@ -1472,6 +1586,8 @@ class CodeGramApp : Application() {
             _pendingApproval.value = liveHandle.pendingApproval.value
             _activePlanItems.value = liveHandle.activePlanItems.value
             _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) liveHandle.executionTrees.value else emptyMap()
+            _activeLiveStatusText.value = liveHandle.liveStatusText.value
+            _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
             _activeCiStatus.value = liveHandle.ciStatusText.value
             activeViewObserverJob = appScope.launch {
                 launch {
@@ -1530,6 +1646,14 @@ class CodeGramApp : Application() {
                         }
                     }
                 }
+                launch {
+                    liveHandle.liveStatusText.collect { status ->
+                        if (_activeConversationId.value == chatId) {
+                            _activeLiveStatusText.value = status
+                            _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
+                        }
+                    }
+                }
             }
             return
         }
@@ -1540,6 +1664,8 @@ class CodeGramApp : Application() {
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
         _activeTaskExecutionTrees.value = emptyMap()
+        _activeLiveStatusText.value = ""
+        _activeTurnStartedAtMs.value = 0L
         _activeCiStatus.value = ""
         activeViewObserverJob = appScope.launch {
             val convMode = runCatching { database.getConversation(chatId)?.sessionMode }.getOrNull() ?: _activeSessionMode.value
@@ -1875,38 +2001,6 @@ class CodeGramApp : Application() {
                                         }
                                     }
                                 }
-
-                                // 4. Silent background AI Brain extraction, auto-compaction & overflow maintenance
-                                if (settings.brainEnabled) {
-                                    val userTurnText = handle.messages.value
-                                        .lastOrNull { it.role == "user" }?.content.orEmpty()
-                                    val assistantTurnText = repaired.content
-                                    val repoForBrain = handle.repoSlug.ifBlank { null }
-                                    val msgsSnapshot = handle.messages.value
-                                    appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                        runCatching {
-                                            val extracted = BrainExtractor.extractFromTurn(
-                                                userText = userTurnText,
-                                                assistantText = assistantTurnText,
-                                                chatId = handle.chatId,
-                                                repoSlug = repoForBrain
-                                            )
-                                            extracted.forEach { mem ->
-                                                BrainConflictResolver.applyAction(database, mem)
-                                            }
-                                            val existingSum = database.getRollingSummary(handle.chatId)
-                                            ChatCompactor.compact(
-                                                chatId = handle.chatId,
-                                                repoKey = repoForBrain,
-                                                messages = msgsSnapshot,
-                                                existingSummary = existingSum
-                                            )?.let { res ->
-                                                database.upsertRollingSummary(res.summary)
-                                            }
-                                            BrainMaintenanceWorker.runMaintenance(database)
-                                        }
-                                    }
-                                }
                             } else {
                                 onEvent(event)
                             }
@@ -1956,7 +2050,10 @@ class CodeGramApp : Application() {
                             refreshDetectedApks(
                                 guestWorkspace = workspace,
                                 extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
-                                extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                                extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}"),
+                                ownerChatId = handle.chatId,
+                                turnStartedAtMs = handle.messages.value.lastOrNull { it.role == "user" }?.createdAt ?: 0L,
+                                hasBuildActivity = true
                             )
                         }
                         handleLiveRepoAndPushDetection(handle, sessionMode, cmdText, workspace)
@@ -1987,7 +2084,10 @@ class CodeGramApp : Application() {
                                 refreshDetectedApks(
                                     guestWorkspace = workspace,
                                     extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
-                                    extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                                    extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}"),
+                                    ownerChatId = handle.chatId,
+                                    turnStartedAtMs = handle.messages.value.lastOrNull { it.role == "user" }?.createdAt ?: 0L,
+                                    hasBuildActivity = true
                                 )
                             }
                         }
@@ -2898,7 +2998,6 @@ class CodeGramApp : Application() {
         if (!isAnyDownloadRunning()) {
             ForegroundRuntimeService.releaseWakeLock(this)
         }
-        refreshDetectedApks(_activeWorkspacePath.value)
         CodeGramWorkspaceService.stopIfIdle(this)
     }
 

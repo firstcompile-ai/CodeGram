@@ -254,10 +254,19 @@ class MainActivity : FragmentActivity() {
         if (uri != null) viewModel.importBackupFromUri(uri)
     }
 
-    private val importBrainLauncher = registerForActivityResult(
+    private val importSkillZipLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) viewModel.importBrainBackupFromUri(uri)
+        if (uri != null) {
+            val name = queryDisplayName(uri) ?: "skill.zip"
+            viewModel.importSkillZipFromUri(uri, name)
+        }
+    }
+
+    private val importPluginZipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.installPluginZipFromUri(uri)
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -333,7 +342,46 @@ class MainActivity : FragmentActivity() {
     private fun startSpeechRecognition() {
         val currentDraft = viewModel.uiState.value.draftText
         viewModel.setVoiceListening(true)
-        liveVoiceTranscriber.start(currentDraft)
+        val resolved = liveVoiceTranscriber.resolveActiveEngine()
+        if (resolved.usedMissingKeyFallback && resolved.statusNotice.isNotBlank()) {
+            viewModel.showToast(resolved.statusNotice)
+        }
+        liveVoiceTranscriber.start(
+            initialDraft = currentDraft,
+            onPartialCombined = { combined ->
+                viewModel.updateDraft(combined, hydrateComposer = true)
+            },
+            onAutoComplete = { combined, engineUsed ->
+                viewModel.setVoiceListening(false)
+                viewModel.updateDraft(combined, hydrateComposer = true)
+                if (engineUsed.isNotBlank()) {
+                    viewModel.showToast("Transcribed via $engineUsed")
+                }
+            }
+        )
+    }
+
+    /**
+     * Ends dictation immediately (background / screen dispose / thread switch),
+     * keeps captured text in the original thread draft, and never auto-sends.
+     */
+    private fun endVoicePreservingDraft(): String? {
+        val preserved = liveVoiceTranscriber.endForBackground() ?: return null
+        viewModel.setVoiceListening(false)
+        viewModel.updateDraft(preserved, hydrateComposer = true)
+        return preserved
+    }
+
+    private fun endVoiceBeforeThreadChange() {
+        val preserved = endVoicePreservingDraft()
+        if (preserved != null) {
+            viewModel.flushCurrentDraftNow()
+        }
+    }
+
+    private fun navigateStoppingVoice(screen: AppScreen) {
+        endVoiceBeforeThreadChange()
+        viewModel.navigateTo(screen)
     }
 
     private fun requestBatteryOptimizationExemption() {
@@ -542,11 +590,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        if (liveVoiceTranscriber.state.value.isListening && !liveVoiceTranscriber.state.value.isTranscribing) {
-            val restored = liveVoiceTranscriber.cancel()
-            viewModel.setVoiceListening(false)
-            viewModel.updateDraft(restored, hydrateComposer = true)
-        }
+        endVoicePreservingDraft()
         viewModel.flushCurrentDraftNow()
         // Re-lock on background without interrupting foreground-service background builds.
         biometricGuardController.onAppBackgrounded()
@@ -576,6 +620,7 @@ class MainActivity : FragmentActivity() {
         }
         val chatId = incoming.getStringExtra(com.codegram.android.pty.CodeGramWorkspaceService.EXTRA_CHAT_ID)
         if (!chatId.isNullOrBlank()) {
+            endVoiceBeforeThreadChange()
             viewModel.openConversationById(chatId)
         }
     }
@@ -928,7 +973,10 @@ class MainActivity : FragmentActivity() {
                                 initialScrollOffset = state.initialScrollOffset,
                                 onScrollPositionChanged = { idx, off -> viewModel.onChatScrollPositionChanged(idx, off) },
                                 sessionMode = state.sessionMode,
-                                onSelectSessionMode = { viewModel.setSessionMode(it) },
+                                onSelectSessionMode = {
+                                    endVoiceBeforeThreadChange()
+                                    viewModel.setSessionMode(it)
+                                },
                                 messages = state.messages,
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
@@ -936,9 +984,12 @@ class MainActivity : FragmentActivity() {
                                 isListeningVoice = state.isListeningVoice,
                                 liveVoiceState = liveVoiceTranscriber.state.collectAsState().value,
                                 onCancelVoice = {
-                                    val restored = liveVoiceTranscriber.cancel()
-                                    viewModel.setVoiceListening(false)
-                                    viewModel.updateDraft(restored, hydrateComposer = true)
+                                    // Guard double-taps / stale taps after a Stop or Send already completed.
+                                    if (liveVoiceTranscriber.state.value.isListening) {
+                                        val restored = liveVoiceTranscriber.cancel()
+                                        viewModel.setVoiceListening(false)
+                                        viewModel.updateDraft(restored, hydrateComposer = true)
+                                    }
                                 },
                                 onStopVoice = {
                                     liveVoiceTranscriber.stopAndTranscribe { combined, engineUsed ->
@@ -950,7 +1001,7 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 onSendVoice = {
-                                    liveVoiceTranscriber.stopAndTranscribe { combined, engineUsed ->
+                                    liveVoiceTranscriber.sendAndTranscribe { combined, engineUsed ->
                                         viewModel.setVoiceListening(false)
                                         val clean = combined.trim()
                                         if (clean.isNotBlank() && engineUsed.isNotBlank()) {
@@ -961,6 +1012,7 @@ class MainActivity : FragmentActivity() {
                                         }
                                     }
                                 },
+                                onVoiceScreenDispose = { endVoiceBeforeThreadChange() },
                                 activeConversationPinned = activeConv?.pinned == true,
                                 activeConversationArchived = activeConv?.archived == true,
                                 statusToast = state.statusToast,
@@ -982,13 +1034,24 @@ class MainActivity : FragmentActivity() {
                                 isRefreshingModels = state.isRefreshingModels,
                                 modelDiscoveryError = state.modelDiscoveryError,
                                 workspaceFiles = state.workspaceFiles,
-                                onDraftChange = { viewModel.updateDraft(it) },
+                                onDraftChange = { editedText ->
+                                    if (liveVoiceTranscriber.state.value.isListening) {
+                                        val kept = liveVoiceTranscriber.endForManualEdit(editedText)
+                                        viewModel.setVoiceListening(false)
+                                        viewModel.updateDraft(kept, hydrateComposer = true)
+                                    } else {
+                                        viewModel.updateDraft(editedText)
+                                    }
+                                },
                                 onOpenDrawer = { if (biometricState.drawerGesturesEnabled) isMenuOpen = true },
-                                onNewChat = { viewModel.startNewChat() },
-                                onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
-                                onOpenFilesSection = { viewModel.navigateTo(AppScreen.FILES) },
-                                onOpenGitSection = { viewModel.navigateTo(AppScreen.GIT) },
-                                onOpenPreviewSection = { viewModel.navigateTo(AppScreen.PREVIEW) },
+                                onNewChat = {
+                                    endVoiceBeforeThreadChange()
+                                    viewModel.startNewChat()
+                                },
+                                onOpenTerminal = { navigateStoppingVoice(AppScreen.TERMINAL) },
+                                onOpenFilesSection = { navigateStoppingVoice(AppScreen.FILES) },
+                                onOpenGitSection = { navigateStoppingVoice(AppScreen.GIT) },
+                                onOpenPreviewSection = { navigateStoppingVoice(AppScreen.PREVIEW) },
                                 isCurrentProjectGitRepo = state.isCurrentProjectGitRepo,
                                 isPreviewReady = state.isPreviewReady,
                                 runningTerminalJobs = state.runningTerminalJobs,
@@ -1028,7 +1091,10 @@ class MainActivity : FragmentActivity() {
                                 onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
                                 livePlanItems = state.activePlanItems,
                                 taskExecutionTrees = state.taskExecutionTrees,
+                                liveStatusFlow = viewModel.liveStatusFlow,
+                                activeTurnStartedAtFlow = viewModel.turnStartedAtFlow,
                                 onOpenTaskFileInEditor = { path ->
+                                    endVoiceBeforeThreadChange()
                                     viewModel.openEditorFile(path, null)
                                     viewModel.navigateTo(AppScreen.FILES)
                                 },
@@ -1080,6 +1146,7 @@ class MainActivity : FragmentActivity() {
                                     viewModel.setApprovalPolicy(policy)
                                     viewModel.showToast("Mode: ${policy.label}")
                                 },
+                                enabledSkills = state.skills.filter { it.enabled },
                                 workspaceSwitcherSlot = {
                                     androidx.compose.animation.AnimatedVisibility(
                                         visible = state.showSectionTabs,
@@ -1089,7 +1156,10 @@ class MainActivity : FragmentActivity() {
                                         com.codegram.android.ui.components.WorkspaceTabBar(
                                             activeTab = com.codegram.android.ui.components.WorkspaceTab.CHAT,
                                             terminalTabCount = state.runningTerminalJobs,
-                                            onSelectTab = { tab -> viewModel.selectWorkspaceTab(tab) }
+                                            onSelectTab = { tab ->
+                                                endVoiceBeforeThreadChange()
+                                                viewModel.selectWorkspaceTab(tab)
+                                            }
                                         )
                                     }
                                 },
@@ -1105,11 +1175,11 @@ class MainActivity : FragmentActivity() {
                                             sessionMode = state.sessionMode,
                                             activeRepoFullName = state.githubRepoSlug,
                                             liveBuildSnapshot = state.liveBuildSnapshot,
-                                            onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
-                                            onOpenPreview = { viewModel.navigateTo(AppScreen.PREVIEW) },
+                                            onOpenTerminal = { navigateStoppingVoice(AppScreen.TERMINAL) },
+                                            onOpenPreview = { navigateStoppingVoice(AppScreen.PREVIEW) },
                                             onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
-                                            onOpenGit = { viewModel.navigateTo(AppScreen.GIT) },
-                                            onOpenFiles = { viewModel.navigateTo(AppScreen.FILES) }
+                                            onOpenGit = { navigateStoppingVoice(AppScreen.GIT) },
+                                            onOpenFiles = { navigateStoppingVoice(AppScreen.FILES) }
                                         )
                                     }
                                 },
@@ -1118,7 +1188,7 @@ class MainActivity : FragmentActivity() {
                                         BuiltApkInstallCard(
                                             apk = apk,
                                             onInstall = { viewModel.installBuiltApk(it) },
-                                            onDismiss = { viewModel.dismissBuiltApkCard() }
+                                            onDismiss = { viewModel.dismissBuiltApkCard(apk) }
                                         )
                                     }
                                 },
@@ -1152,10 +1222,12 @@ class MainActivity : FragmentActivity() {
                                     onFilterChange = { viewModel.setConversationFilter(it) },
                                     onNewChat = {
                                         isMenuOpen = false
+                                        endVoiceBeforeThreadChange()
                                         viewModel.startNewChat()
                                     },
                                     onOpenConversation = { conv ->
                                         isMenuOpen = false
+                                        endVoiceBeforeThreadChange()
                                         viewModel.openConversation(conv)
                                     },
                                     onConversationLongPress = { conv ->
@@ -1163,18 +1235,19 @@ class MainActivity : FragmentActivity() {
                                     },
                                     onOpenFiles = {
                                         isMenuOpen = false
-                                        viewModel.navigateTo(AppScreen.FILES)
+                                        navigateStoppingVoice(AppScreen.FILES)
                                     },
                                     onOpenGit = {
                                         isMenuOpen = false
-                                        viewModel.navigateTo(AppScreen.GIT)
+                                        navigateStoppingVoice(AppScreen.GIT)
                                     },
                                     onOpenPreview = {
                                         isMenuOpen = false
-                                        viewModel.navigateTo(AppScreen.PREVIEW)
+                                        navigateStoppingVoice(AppScreen.PREVIEW)
                                     },
                                     onNavigate = { target ->
                                         isMenuOpen = false
+                                        endVoiceBeforeThreadChange()
                                         when (target) {
                                             AppScreen.GITHUB_BUILDER -> viewModel.openGitCiSheet()
                                             AppScreen.MCP_PLUGINS -> viewModel.openMcpAgentsSheet()
@@ -1606,7 +1679,22 @@ class MainActivity : FragmentActivity() {
                         }
                     )
 
-                    AppScreen.SETTINGS_BRAIN -> RenderBrainScreen(state)
+                    AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS -> RenderCustomInstructionsScreen(state)
+
+                    AppScreen.SETTINGS_SKILLS -> RenderSkillsScreen(state)
+
+                    AppScreen.SETTINGS_REA -> {
+                        com.codegram.android.ui.settings.ReaSettingsScreen(
+                            states = state.reaGroupStates,
+                            isBusy = state.isReaBusy,
+                            onInstall = { viewModel.installReaGroup(it) },
+                            onVerify = { viewModel.verifyReaGroup(it) },
+                            onRemove = { viewModel.removeReaGroup(it) },
+                            onCancel = { viewModel.cancelReaGroup(it) },
+                            onRefreshAll = { viewModel.refreshReaStatus() },
+                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+                        )
+                    }
 
                     AppScreen.SETTINGS_VOICE -> RenderVoiceSettingsScreen()
 
@@ -1651,15 +1739,24 @@ class MainActivity : FragmentActivity() {
                     }
 
                     AppScreen.SETTINGS_PLUGINS -> {
-                        ManagePluginsScreen(
-                            tools = state.pluginTools,
-                            isLoading = state.isLoadingPlugins,
+                        com.codegram.android.ui.settings.PluginsManagerScreen(
+                            plugins = state.installedPlugins,
+                            cliTools = state.pluginTools,
+                            isBusy = state.isPluginsBusy || state.isLoadingPlugins,
+                            errorMessage = state.pluginsErrorMessage,
                             isGitHubConnected = state.isGitHubAuthorized,
+                            onInstallZip = { runCatching { importPluginZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) } },
+                            onToggleEnabled = { id, enabled -> viewModel.toggleInstalledPlugin(id, enabled) },
+                            onProbePlugin = { viewModel.probeInstalledPlugin(it) },
+                            onUninstallPlugin = { viewModel.uninstallInstalledPlugin(it) },
                             onConnectGitHub = {
                                 viewModel.navigateTo(AppScreen.MAIN_CHAT)
                                 viewModel.openProjectSheet()
                             },
-                            onRefresh = { viewModel.refreshPluginTools() },
+                            onRefresh = {
+                                viewModel.refreshInstalledPlugins()
+                                viewModel.refreshPluginTools()
+                            },
                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
@@ -1852,7 +1949,9 @@ class MainActivity : FragmentActivity() {
             onDownloadAgent = { viewModel.installAgent(it) },
             onSoftRepair = { viewModel.runSoftRepair() },
             onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
-            onOpenBrain = { viewModel.navigateTo(AppScreen.SETTINGS_BRAIN) },
+            onOpenCustomInstructions = { viewModel.navigateTo(AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) },
+            onOpenSkills = { viewModel.navigateTo(AppScreen.SETTINGS_SKILLS) },
+            onOpenRea = { viewModel.navigateTo(AppScreen.SETTINGS_REA) },
             onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
             onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
@@ -1860,7 +1959,12 @@ class MainActivity : FragmentActivity() {
             onOpenVoice = { viewModel.navigateTo(AppScreen.SETTINGS_VOICE) },
             voiceSummaryLabel = run {
                 val s = (application as CodeGramApp).settings
-                "${s.voiceEngine.displayName} · ${s.voiceLanguageMode.shortLabel}"
+                val resolved = com.codegram.android.runtime.VoiceEngineSelector.resolveActiveEngine(
+                    storedEngine = s.voiceEngine,
+                    hasGroqKey = s.groqApiKey.isNotBlank(),
+                    hasGeminiKey = s.geminiApiKey.isNotBlank()
+                )
+                "${resolved.engine.displayName} · ${s.voiceLanguageMode.shortLabel}"
             },
             onCopyAgentDiagnostics = {
                 viewModel.copyAgentDiagnostics { text ->
@@ -1895,34 +1999,45 @@ class MainActivity : FragmentActivity() {
     @androidx.compose.runtime.Composable
     private fun RenderVoiceSettingsScreen() {
         val settings = (application as CodeGramApp).settings
-        val modelStatuses by liveVoiceTranscriber.modelManager.statuses.collectAsState()
         val connResult by liveVoiceTranscriber.connectionTestResult.collectAsState()
         val isTestingConn by liveVoiceTranscriber.isTestingConnection.collectAsState()
         val micTestState by liveVoiceTranscriber.micTestState.collectAsState()
-        val scope = androidx.compose.runtime.rememberCoroutineScope()
 
         var activeEngine by remember { mutableStateOf(settings.voiceEngine) }
-        var activeVariant by remember { mutableStateOf(settings.whisperModelVariant) }
         var activeGeminiModel by remember { mutableStateOf(settings.geminiTranscribeModel) }
         var languageMode by remember { mutableStateOf(settings.voiceLanguageMode) }
         var autoFallback by remember { mutableStateOf(settings.voiceAutoFallback) }
         var groqKey by remember { mutableStateOf(settings.groqApiKey) }
         var geminiKey by remember { mutableStateOf(settings.geminiApiKey) }
+        val speechAvailable = remember { liveVoiceTranscriber.isDeviceSpeechAvailable() }
+
+        val resolved = com.codegram.android.runtime.VoiceEngineSelector.resolveActiveEngine(
+            storedEngine = activeEngine,
+            hasGroqKey = groqKey.isNotBlank(),
+            hasGeminiKey = geminiKey.isNotBlank()
+        )
 
         LaunchedEffect(Unit) {
             liveVoiceTranscriber.syncSettings()
         }
 
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose {
+                liveVoiceTranscriber.stopMicTest()
+            }
+        }
+
         com.codegram.android.ui.settings.VoiceSettingsScreen(
             uiState = com.codegram.android.runtime.VoiceSettingsUiState(
                 activeEngine = activeEngine,
-                activeWhisperVariant = activeVariant,
+                effectiveEngine = resolved.engine,
+                fallbackNotice = resolved.statusNotice,
+                speechServiceAvailable = speechAvailable,
                 activeGeminiModel = activeGeminiModel,
                 languageMode = languageMode,
                 autoFallbackEnabled = autoFallback,
                 groqKeyConfigured = groqKey.isNotBlank(),
                 geminiKeyConfigured = geminiKey.isNotBlank(),
-                modelStatuses = modelStatuses,
                 isTestingConnection = isTestingConn,
                 connectionTestResult = connResult,
                 micTestState = micTestState
@@ -1933,23 +2048,6 @@ class MainActivity : FragmentActivity() {
                 settings.voiceEngine = engine
                 activeEngine = engine
                 liveVoiceTranscriber.syncSettings()
-            },
-            onSelectWhisperVariant = { variant ->
-                settings.whisperModelVariant = variant
-                activeVariant = variant
-                liveVoiceTranscriber.syncSettings()
-            },
-            onDownloadModel = { variant -> liveVoiceTranscriber.modelManager.downloadModel(variant) },
-            onCancelDownload = { variant -> liveVoiceTranscriber.modelManager.cancelDownload(variant) },
-            onVerifyModel = { variant ->
-                scope.launch {
-                    val res = liveVoiceTranscriber.modelManager.verifyModel(variant)
-                    viewModel.showToast(res.getOrElse { it.message ?: "Verification failed" })
-                }
-            },
-            onDeleteModel = { variant ->
-                liveVoiceTranscriber.modelManager.deleteModel(variant)
-                viewModel.showToast("Deleted ${variant.displayName}")
             },
             onSelectGeminiModel = { gm ->
                 settings.geminiTranscribeModel = gm
@@ -1991,24 +2089,33 @@ class MainActivity : FragmentActivity() {
     }
 
     @androidx.compose.runtime.Composable
-    private fun RenderBrainScreen(state: MainUiState) {
-        com.codegram.android.ui.settings.BrainMemoryScreen(
-            brainEnabled = state.brainEnabled,
-            memories = state.brainMemories,
-            stats = state.brainStats,
-            searchQuery = state.brainSearchQuery,
-            activeRepoSlug = state.githubRepoSlug,
-            onToggleEnabled = { viewModel.toggleBrainEnabled(it) },
-            onSearchChange = { viewModel.searchBrain(it) },
-            onAddMemory = { scope, repo, cat, title, content, pinned ->
-                viewModel.addBrainMemory(scope, repo, cat, title, content, pinned)
-            },
-            onUpdateMemory = { viewModel.updateBrainMemory(it) },
-            onTogglePin = { viewModel.togglePinBrainMemory(it) },
-            onRestoreMemory = { viewModel.restoreBrainMemory(it) },
-            onDeleteMemory = { viewModel.deleteBrainMemory(it) },
-            onExportJson = { viewModel.exportBrainBackup() },
-            onImportJson = { runCatching { importBrainLauncher.launch(arrayOf("application/json", "*/*")) } },
+    private fun RenderCustomInstructionsScreen(state: MainUiState) {
+        com.codegram.android.ui.settings.CustomInstructionsScreen(
+            initialEnabled = state.customInstructionsEnabled,
+            initialText = state.customInstructionsText,
+            saveState = state.customInstructionsSaveState,
+            saveError = state.customInstructionsSaveError,
+            onDirty = { viewModel.markCustomInstructionsDirty() },
+            onSave = { enabled, text -> viewModel.saveCustomInstructions(enabled, text) },
+            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+        )
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderSkillsScreen(state: MainUiState) {
+        com.codegram.android.ui.settings.SkillsManagerScreen(
+            skills = state.skills,
+            isBusy = state.isSkillsBusy,
+            errorMessage = state.skillsErrorMessage,
+            previewTitle = state.skillPreviewTitle,
+            previewContent = state.skillPreviewContent,
+            onDismissPreview = { viewModel.dismissSkillPreview() },
+            onImportZip = { runCatching { importSkillZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) } },
+            onImportGitHub = { viewModel.importSkillFromGitHub(it) },
+            onToggleEnabled = { id, enabled -> viewModel.toggleSkillEnabled(id, enabled) },
+            onPreviewSkill = { viewModel.previewSkill(it) },
+            onDeleteSkill = { viewModel.deleteSkill(it) },
+            onRefresh = { viewModel.refreshSkills() },
             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
         )
     }

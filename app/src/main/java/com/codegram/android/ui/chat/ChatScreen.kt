@@ -107,6 +107,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -114,6 +115,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -204,6 +206,7 @@ fun ChatScreen(
     onCancelVoice: () -> Unit = {},
     onStopVoice: () -> Unit = {},
     onSendVoice: () -> Unit = {},
+    onVoiceScreenDispose: () -> Unit = {},
     activeConversationPinned: Boolean = false,
     activeConversationArchived: Boolean = false,
     statusToast: String?,
@@ -225,6 +228,7 @@ fun ChatScreen(
     isRefreshingModels: Boolean,
     modelDiscoveryError: String? = null,
     workspaceFiles: List<String>,
+    enabledSkills: List<com.codegram.android.data.SkillItem> = emptyList(),
     onDraftChange: (String) -> Unit,
     onOpenDrawer: () -> Unit,
     onNewChat: () -> Unit,
@@ -263,6 +267,8 @@ fun ChatScreen(
     onOpenBuildStatus: () -> Unit = {},
     livePlanItems: List<TaskChecklistItem> = emptyList(),
     taskExecutionTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState> = emptyMap(),
+    liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
+    activeTurnStartedAtFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
     onOpenTaskFileInEditor: (String) -> Unit = onOpenFilePreview,
     hasPendingInterviewConfirmation: Boolean = false,
     onConfirmPendingInterview: () -> Unit = {},
@@ -300,6 +306,12 @@ fun ChatScreen(
     val c = CodeGramThemeTokens.colors
     val haptics = LocalHapticFeedback.current
     val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
+    val latestOnVoiceScreenDispose by rememberUpdatedState(onVoiceScreenDispose)
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnVoiceScreenDispose()
+        }
+    }
     val uniqueMessages = remember(messages) { messages.distinctBy { it.id } }
     val scrollSessionKey = activeConversationId ?: uniqueMessages.firstOrNull()?.conversationId
     // Initialize LazyListState directly at the bottom item on frame 1 so opening any long thread
@@ -819,6 +831,8 @@ fun ChatScreen(
                                             buildTotalSteps = buildTotalSteps,
                                             onOpenBuildStatus = onOpenBuildStatus,
                                             taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
+                                            liveStatusFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusFlow else null,
+                                            turnStartedAtFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) activeTurnStartedAtFlow else null,
                                             onStopTask = onStop,
                                             onOpenTaskFile = onOpenTaskFileInEditor,
                                             allowApkCard = msg.id in apkCardOwners,
@@ -918,6 +932,58 @@ fun ChatScreen(
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
                     )
+                }
+
+                // Lightweight `/` Skill Picker popup (only when typing `/<query>` with enabled skills)
+                val slashSkillMatch = remember(composerFieldValue.text, enabledSkills) {
+                    com.codegram.android.data.SkillsLogic.matchSlashQuery(composerFieldValue.text, enabledSkills)
+                }
+                if (slashSkillMatch != null && slashSkillMatch.second.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = c.card,
+                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .heightIn(max = 180.dp)
+                    ) {
+                        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                            slashSkillMatch.second.take(8).forEachIndexed { idx, skill ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            val updated = com.codegram.android.data.SkillsLogic.applySlashPick(composerFieldValue.text, skill.id)
+                                            composerFieldValue = TextFieldValue(text = updated, selection = TextRange(updated.length))
+                                            onDraftChange(updated)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "/${skill.id}",
+                                        color = c.accent,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = skill.description,
+                                        color = c.textMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (idx < slashSkillMatch.second.take(8).lastIndex) {
+                                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.55f)))
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Unified Horizontal Scrollable Attachment & Pasted-Prompt Card Strip (directly above input bar)
@@ -1337,7 +1403,7 @@ fun ChatScreen(
                                 }
                             }
 
-                            // Mic button (silent continuous 16kHz AudioRecord + whisper.cpp / Groq / Gemini STT)
+                            // Mic button (Android SpeechRecognizer / Groq Whisper / Gemini Transcribe)
                             val pulseAlpha = if (isListeningVoice) {
                                 val inf = rememberInfiniteTransition(label = "micPulse")
                                 val a by inf.animateFloat(0.45f, 1f, infiniteRepeatable(tween(450), RepeatMode.Reverse), label = "micA")
@@ -2551,6 +2617,8 @@ private fun AssistantTurnBlock(
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
     taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
+    liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
+    turnStartedAtFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
     onStopTask: () -> Unit = {},
     onOpenTaskFile: (String) -> Unit = onOpenFile,
     allowApkCard: Boolean = true,
@@ -2671,7 +2739,8 @@ private fun AssistantTurnBlock(
                 state = taskExecutionTree,
                 onStop = onStopTask,
                 onOpenFile = onOpenTaskFile,
-                onNotify = onNotify
+                onNotify = onNotify,
+                liveStatusFlow = if (isStreaming) liveStatusFlow else null
             )
         }
 
@@ -2870,9 +2939,17 @@ private fun AssistantTurnBlock(
         if (indicatorState !is StreamingIndicatorState.Idle) {
             lastActiveIndicator = indicatorState
         }
+        val hasDeliverableCardNow = primaryDeliverableCardState !is DeliverableCardState.Hidden
+        val showMatrixThoughtRow = isStreaming &&
+            sessionMode == SessionMode.CHAT &&
+            (liveStatusFlow != null || cleanDisplayContent.isBlank()) &&
+            !hasDeliverableCardNow &&
+            !showImagePlaceholder &&
+            !hasInProgressInterview
         AnimatedVisibility(
             visible = indicatorState !is StreamingIndicatorState.Idle &&
-                (!showTaskHud || isBackgroundBuildActive),
+                (!showTaskHud || isBackgroundBuildActive) &&
+                !(showMatrixThoughtRow && liveStatusFlow != null),
             enter = fadeIn() + expandVertically(),
             exit = fadeOut(tween(180)) + shrinkVertically()
         ) {
@@ -2903,10 +2980,8 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Option 5: 3x3 Sapphire Dot Matrix + Neon Glint directly on 100% real `agy` thoughts
-        // Hold-Until-Next-Real-Thought rule: zero fake "Writing response..." / "Thinking..." fallbacks.
+        // Option 5: 3x3 Sapphire Dot Matrix + muted plain live status + elapsed timer (Chat mode)
         var heldRealThought by remember(message.id) { mutableStateOf("") }
-        val hasDeliverableCardNow = primaryDeliverableCardState !is DeliverableCardState.Hidden
         val activeRealThought = RealThoughtHoldTracker.resolveDisplayedThought(
             isStreaming = isStreaming,
             hasFinalAnswerContent = cleanDisplayContent.isNotBlank(),
@@ -2917,12 +2992,6 @@ private fun AssistantTurnBlock(
         if (activeRealThought.isNotBlank()) {
             heldRealThought = activeRealThought
         }
-        val showMatrixThoughtRow = isStreaming &&
-            sessionMode == SessionMode.CHAT &&
-            cleanDisplayContent.isBlank() &&
-            !hasDeliverableCardNow &&
-            !showImagePlaceholder &&
-            !hasInProgressInterview
         AnimatedVisibility(
             visible = showMatrixThoughtRow,
             enter = fadeIn(tween(150)) + expandVertically(tween(150)),
@@ -2930,6 +2999,9 @@ private fun AssistantTurnBlock(
         ) {
             MatrixNeonGlintThoughtRow(
                 realThoughtText = activeRealThought,
+                startedAtMs = if (message.createdAt > 0L) message.createdAt else liveStartedAtMs,
+                liveStatusFlow = liveStatusFlow,
+                startedAtMsFlow = turnStartedAtFlow,
                 modifier = Modifier.padding(top = 2.dp)
             )
         }

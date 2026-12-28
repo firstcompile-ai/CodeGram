@@ -231,12 +231,26 @@ object InterviewParser {
         "[CodeGram Execution Directive] Interview is already finalized/skipped. Produce the real requested deliverable file now. Do NOT output any codegram-interview JSON or ask more questions."
 
     private val INTERVIEW_FENCE_RE = Regex(
-        "```[ \\t]*codegram[-_]interview(?![A-Za-z0-9_-])[^\\n]*\\r?\\n([\\s\\S]*?)```",
+        "```[ \\t]*codegram[-_]interview(?![A-Za-z0-9_-])(?:[ \\t]+[^\\r\\n`{]*|[ \\t]*)(?:\\r?\\n|\\s*)([\\s\\S]*?)```",
         RegexOption.IGNORE_CASE
     )
 
-    private val TRAILING_COMMA_RE = Regex(",\\s*([}\\]])")
     private val INNER_JSON_FENCE_RE = Regex("^```(?:json)?\\s*\\r?\\n([\\s\\S]*?)\\r?\\n```$", RegexOption.IGNORE_CASE)
+
+    @Volatile
+    var lastParseFailureDiagnostic: String = ""
+        private set
+
+    private fun recordParseFailure(reason: String, rawSnippet: String) {
+        val flattened = rawSnippet
+            .replace(Regex("[\\r\\n\\t]+"), " ")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        val masked = runCatching { com.codegram.android.agents.SecretMasker.mask(flattened) }.getOrDefault(flattened)
+        val diag = "codegram-interview parse failed ($reason): ${masked.take(180)}"
+        lastParseFailureDiagnostic = diag
+        runCatching { android.util.Log.w("CodeGramInterview", diag) }
+    }
 
     fun normalizeJsonForParsing(rawJson: String): String {
         var cleaned = rawJson.trim()
@@ -254,21 +268,149 @@ object InterviewParser {
             .replace('\u201D', '"')
             .replace('\u2018', '\'')
             .replace('\u2019', '\'')
-        // Strip safe standalone // comments (never touching http:// or https:// inside strings)
-        cleaned = cleaned.replace(Regex("(?m)^\\s*//.*$"), "")
-        // Strip trailing commas iteratively (handles repeated ", , ]" or ", }")
-        var prev: String
-        do {
-            prev = cleaned
-            cleaned = TRAILING_COMMA_RE.replace(cleaned, "$1")
-        } while (cleaned != prev)
         // Extract balanced top-level {...} object if model added stray prose inside the fence.
         val firstBrace = cleaned.indexOf('{')
         val lastBrace = cleaned.lastIndexOf('}')
         if (firstBrace >= 0 && lastBrace > firstBrace) {
             cleaned = cleaned.substring(firstBrace, lastBrace + 1)
         }
-        return cleaned.trim()
+        return repairLowEffortJson(cleaned).trim()
+    }
+
+    /**
+     * State-machine JSON repair strictly for content already extracted from a `codegram-interview`
+     * fence: strips `//` & block comments outside strings, normalizes single-quoted delimiters
+     * and Python literals (`True`/`False`/`None`), escapes literal control chars & unescaped inner
+     * double quotes in string values, and drops trailing commas outside strings.
+     */
+    private fun repairLowEffortJson(input: String): String {
+        val out = StringBuilder(input.length + 16)
+        var i = 0
+        val n = input.length
+        var inString = false
+        var stringDelim = '"'
+
+        fun isJsonBoundaryAfterCloseQuote(pos: Int): Boolean {
+            var p = pos
+            while (p < n && (input[p] == ' ' || input[p] == '\t')) p++
+            if (p >= n) return true
+            val next = input[p]
+            if (next == ',' || next == '}' || next == ']' || next == ':') return true
+            if (next == '\n' || next == '\r') {
+                while (p < n && (input[p] == ' ' || input[p] == '\t' || input[p] == '\n' || input[p] == '\r')) p++
+                if (p >= n) return true
+                val afterNl = input[p]
+                return afterNl == '}' || afterNl == ']' || afterNl == '"' || afterNl == '\''
+            }
+            return false
+        }
+
+        while (i < n) {
+            val ch = input[i]
+            if (inString) {
+                when {
+                    ch == '\\' && i + 1 < n -> {
+                        val esc = input[i + 1]
+                        if (stringDelim == '\'' && esc == '\'') {
+                            out.append('\'')
+                        } else if (stringDelim == '"' && esc == '"') {
+                            out.append("\\\"")
+                        } else {
+                            out.append(ch).append(esc)
+                        }
+                        i += 2
+                    }
+                    ch == stringDelim -> {
+                        if (isJsonBoundaryAfterCloseQuote(i + 1)) {
+                            out.append('"')
+                            inString = false
+                        } else {
+                            // Unescaped inner quote inside label/value (common on low-effort models).
+                            out.append("\\\"")
+                        }
+                        i++
+                    }
+                    ch == '"' && stringDelim == '\'' -> {
+                        out.append("\\\"")
+                        i++
+                    }
+                    ch == '\n' -> {
+                        out.append("\\n")
+                        i++
+                    }
+                    ch == '\r' -> {
+                        i++
+                    }
+                    ch == '\t' -> {
+                        out.append("\\t")
+                        i++
+                    }
+                    else -> {
+                        out.append(ch)
+                        i++
+                    }
+                }
+            } else {
+                when {
+                    ch == '/' && i + 1 < n && input[i + 1] == '/' -> {
+                        i += 2
+                        while (i < n && input[i] != '\n') i++
+                    }
+                    ch == '/' && i + 1 < n && input[i + 1] == '*' -> {
+                        i += 2
+                        while (i + 1 < n && !(input[i] == '*' && input[i + 1] == '/')) i++
+                        i = (i + 2).coerceAtMost(n)
+                    }
+                    ch == '"' || ch == '\'' -> {
+                        inString = true
+                        stringDelim = ch
+                        out.append('"')
+                        i++
+                    }
+                    ch == ',' -> {
+                        var p = i + 1
+                        while (p < n && input[p].isWhitespace()) p++
+                        if (p < n && (input[p] == '}' || input[p] == ']')) {
+                            // Skip trailing comma outside string.
+                            i++
+                        } else {
+                            out.append(ch)
+                            i++
+                        }
+                    }
+                    ch.isLetter() -> {
+                        val start = i
+                        while (i < n && (input[i].isLetterOrDigit() || input[i] == '_')) i++
+                        val word = input.substring(start, i)
+                        when (word) {
+                            "True" -> out.append("true")
+                            "False" -> out.append("false")
+                            "None" -> out.append("null")
+                            else -> out.append(word)
+                        }
+                    }
+                    else -> {
+                        out.append(ch)
+                        i++
+                    }
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    private fun optFlexibleBool(o: JSONObject?, keys: List<String>, defaultValue: Boolean): Boolean {
+        if (o == null) return defaultValue
+        for (k in keys) {
+            if (!o.has(k) || o.isNull(k)) continue
+            val v = o.opt(k)
+            if (v is Boolean) return v
+            if (v is Number) return v.toInt() != 0
+            val s = v?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+            if (s in setOf("true", "1", "yes")) return true
+            if (s in setOf("false", "0", "no")) return false
+        }
+        return defaultValue
     }
 
     fun extractInterviewBlock(rawText: String): Pair<InterviewSpec?, String> {
@@ -280,69 +422,99 @@ object InterviewParser {
     }
 
     fun parseSpecJson(rawJson: String): InterviewSpec? {
-        if (rawJson.isBlank()) return null
+        if (rawJson.isBlank()) {
+            recordParseFailure("empty_body", rawJson)
+            return null
+        }
         val normalized = normalizeJsonForParsing(rawJson)
-        return runCatching {
-            val top = JSONObject(normalized)
-            val root = if (top.optJSONArray("questions") == null && top.optJSONObject("interview") != null) {
-                top.optJSONObject("interview")!!
-            } else {
-                top
-            }
-            val arr = root.optJSONArray("questions") ?: return@runCatching null
-            val seen = mutableSetOf<String>()
-            val questions = mutableListOf<InterviewQuestion>()
-            for (i in 0 until arr.length()) {
-                val rawItem = arr.opt(i) ?: continue
-                val o = rawItem as? JSONObject
-                val text = if (o != null) {
-                    o.optString("text", o.optString("question", o.optString("prompt", o.optString("label", "")))).trim()
+        val candidates = listOf(rawJson.trim(), normalized).distinct()
+        var lastError = "unknown"
+        for (candidate in candidates) {
+            val result = runCatching {
+                val top = JSONObject(candidate)
+                val root = if (top.optJSONArray("questions") == null) {
+                    listOf("interview", "spec", "data", "payload")
+                        .firstNotNullOfOrNull { top.optJSONObject(it) }
+                        ?: top
                 } else {
-                    (rawItem as? String)?.trim().orEmpty()
+                    top
                 }
-                if (text.isEmpty()) continue
-                val norm = text.lowercase(Locale.US).replace(Regex("[^a-z0-9\\u0900-\\u097f]+"), " ").trim()
-                if (!seen.add(norm)) continue
-                val optsArr = o?.optJSONArray("options")
-                    ?: o?.optJSONArray("choices")
-                    ?: o?.optJSONArray("answers")
-                val opts = if (optsArr != null) {
-                    buildList {
-                        for (j in 0 until optsArr.length()) {
-                            val optItem = optsArr.opt(j)
-                            val s = when (optItem) {
-                                is JSONObject -> optItem.optString(
-                                    "label",
-                                    optItem.optString("title", optItem.optString("text", optItem.optString("value", optItem.optString("name", ""))))
-                                ).trim()
-                                else -> optItem?.toString()?.trim().orEmpty()
-                            }
-                            if (s.isNotEmpty() && s !in this) add(s)
-                        }
+                val arr = root.optJSONArray("questions")
+                    ?: root.optJSONArray("items")
+                    ?: root.optJSONArray("prompts")
+                    ?: run {
+                        lastError = "missing_questions_array"
+                        return@runCatching null
                     }
-                } else emptyList()
-                val typeStr = o?.optString("type", "").orEmpty().lowercase(Locale.US)
-                val isMulti = o?.optBoolean(
-                    "multi_select",
-                    o.optBoolean("multiSelect", typeStr == "multi" || typeStr == "multiple" || typeStr == "checkbox")
-                ) ?: false
-                questions += InterviewQuestion(
-                    id = o?.optString("id", "q${i + 1}")?.ifBlank { "q${i + 1}" } ?: "q${i + 1}",
-                    text = text,
-                    options = opts,
-                    multiSelect = isMulti,
-                    allowCustom = o?.optBoolean("allow_custom", o.optBoolean("allowCustom", true)) ?: true,
-                    placeholder = o?.optString("placeholder", "Type custom answer...")?.ifBlank { "Type custom answer..." } ?: "Type custom answer..."
+                val seen = mutableSetOf<String>()
+                val questions = mutableListOf<InterviewQuestion>()
+                for (i in 0 until arr.length()) {
+                    val rawItem = arr.opt(i) ?: continue
+                    val o = rawItem as? JSONObject
+                    val text = if (o != null) {
+                        listOf("text", "question", "prompt", "label", "title")
+                            .firstNotNullOfOrNull { key -> o.optString(key, "").trim().takeIf { it.isNotEmpty() } }
+                            .orEmpty()
+                    } else {
+                        (rawItem as? String)?.trim().orEmpty()
+                    }
+                    if (text.isEmpty()) continue
+                    val norm = text.lowercase(Locale.US).replace(Regex("[^a-z0-9\\u0900-\\u097f]+"), " ").trim()
+                    if (!seen.add(norm)) continue
+                    val optsRaw = o?.let { obj ->
+                        listOf("options", "choices", "answers", "suggested_options", "suggestions")
+                            .firstNotNullOfOrNull { key -> if (obj.has(key) && !obj.isNull(key)) obj.opt(key) else null }
+                    }
+                    val opts = when (optsRaw) {
+                        is JSONArray -> buildList {
+                            for (j in 0 until optsRaw.length()) {
+                                val optItem = optsRaw.opt(j)
+                                val s = when (optItem) {
+                                    is JSONObject -> listOf("label", "title", "text", "value", "name")
+                                        .firstNotNullOfOrNull { k -> optItem.optString(k, "").trim().takeIf { it.isNotEmpty() } }
+                                        .orEmpty()
+                                    else -> optItem?.toString()?.trim().orEmpty()
+                                }
+                                if (s.isNotEmpty() && s !in this) add(s)
+                            }
+                        }
+                        is String -> optsRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                        else -> emptyList()
+                    }
+                    val typeStr = o?.optString("type", "").orEmpty().lowercase(Locale.US)
+                    val isMulti = optFlexibleBool(
+                        o,
+                        listOf("multi_select", "multiSelect", "multiple"),
+                        defaultValue = typeStr in setOf("multi", "multiple", "checkbox", "multi_select")
+                    )
+                    questions += InterviewQuestion(
+                        id = o?.optString("id", "q${i + 1}")?.ifBlank { "q${i + 1}" } ?: "q${i + 1}",
+                        text = text,
+                        options = opts,
+                        multiSelect = isMulti,
+                        allowCustom = optFlexibleBool(o, listOf("allow_custom", "allowCustom", "custom", "allow_other"), defaultValue = true),
+                        placeholder = o?.optString("placeholder", "Type custom answer...")?.ifBlank { "Type custom answer..." } ?: "Type custom answer..."
+                    )
+                }
+                if (questions.isEmpty()) {
+                    lastError = "zero_valid_questions"
+                    return@runCatching null
+                }
+                InterviewSpec(
+                    projectType = root.optString("project_type", root.optString("projectType", "project")).ifBlank { "project" },
+                    title = root.optString("title", "Quick Requirements").ifBlank { "Quick Requirements" },
+                    language = root.optString("language", "en").ifBlank { "en" },
+                    questions = questions.take(15)
                 )
             }
-            if (questions.isEmpty()) return@runCatching null
-            InterviewSpec(
-                projectType = root.optString("project_type", root.optString("projectType", "project")).ifBlank { "project" },
-                title = root.optString("title", "Quick Requirements").ifBlank { "Quick Requirements" },
-                language = root.optString("language", "en").ifBlank { "en" },
-                questions = questions.take(15)
-            )
-        }.getOrNull()
+            val parsed = result.getOrNull()
+            if (parsed != null) return parsed
+            result.exceptionOrNull()?.let { ex ->
+                lastError = "${ex::class.java.simpleName}: ${ex.message.orEmpty()}"
+            }
+        }
+        recordParseFailure(lastError, normalized)
+        return null
     }
 
     /** Safe fallback wizard when agy emitted an unparseable interview block so the user is never stuck. */

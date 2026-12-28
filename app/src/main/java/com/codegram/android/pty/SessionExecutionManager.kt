@@ -15,12 +15,14 @@ import com.codegram.android.data.ExploredFileRecord
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.FileEditRecord
 import com.codegram.android.data.InterruptedCheckpoint
+import com.codegram.android.data.LiveStatusTracker
 import com.codegram.android.data.NETWORK_DROP_WARNING_TEXT
 import com.codegram.android.data.NetworkErrorClassifier
 import com.codegram.android.data.PastedPromptBlock
 import com.codegram.android.data.PermissionDecision
 import com.codegram.android.data.PermissionPolicyClassifier
 import com.codegram.android.data.PlanStepStatus
+import com.codegram.android.data.RunningToolSnapshot
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.TaskChecklistItem
@@ -119,9 +121,14 @@ class ActiveSessionHandle(
     val executionTrees: MutableStateFlow<Map<String, TaskExecutionTreeState>> = MutableStateFlow(emptyMap())
     val liveContextPercent: MutableStateFlow<Int> = MutableStateFlow(0)
     val ciStatusText: MutableStateFlow<String> = MutableStateFlow("")
+    val liveStatusText: MutableStateFlow<String> = MutableStateFlow("")
+    val liveStatusTracker: LiveStatusTracker = LiveStatusTracker()
     val activeThoughtBuffer: MutableStateFlow<String> = MutableStateFlow("")
     val autoFixSuppressedForTurn: MutableStateFlow<Boolean> = MutableStateFlow(false)
     val queuedSteerPrompts: MutableList<String> = mutableListOf()
+
+    @Volatile
+    var turnStartedAtMs: Long = System.currentTimeMillis()
 
     @Volatile
     var ciWatchJob: Job? = null
@@ -142,7 +149,10 @@ class ActiveSessionHandle(
     fun resetTurnState(turnId: String = UUID.randomUUID().toString()) {
         activeTurnId = turnId
         lastInterimText = ""
+        turnStartedAtMs = System.currentTimeMillis()
         synchronized(turnBuffer) { turnBuffer.setLength(0) }
+        val nextStatus = liveStatusTracker.beginTurn(workspacePath)
+        if (nextStatus != null) liveStatusText.value = nextStatus
         synchronized(turnArtifacts) { turnArtifacts.clear() }
     }
 
@@ -264,6 +274,8 @@ class SessionExecutionManager(
             initialMessages = seeded
         ).also {
             it.currentAssistantMsgId = assistantMsg.id
+            it.turnStartedAtMs = request.createdAt
+            it.liveStatusText.value = it.liveStatusTracker.beginTurn(request.workspacePath).orEmpty()
             if (request.sessionMode == SessionMode.TASK) {
                 it.executionTrees.value = mapOf(
                     assistantMsg.id to TaskExecutionTreeState(
@@ -313,6 +325,9 @@ class SessionExecutionManager(
                             if (event.text.isNotBlank() && handle.activeThoughtBuffer.value.isNotEmpty()) {
                                 handle.activeThoughtBuffer.value = ""
                             }
+                            if (event.text.isNotEmpty()) {
+                                syncLiveStatus(handle, handle.liveStatusTracker.onToken())
+                            }
                             val merged = synchronized(handle.turnBuffer) {
                                 val next = AssistantStreamAccumulator.mergeToken(handle.turnBuffer.toString(), event.text)
                                 handle.turnBuffer.setLength(0)
@@ -323,6 +338,7 @@ class SessionExecutionManager(
                             scheduleDebouncedPersist(handle)
                         }
                         is AgentEvent.ThoughtDelta -> {
+                            syncLiveStatus(handle, handle.liveStatusTracker.onThought())
                             handle.activeThoughtBuffer.update { it + event.text }
                             updateAssistant(handle) { msg ->
                                 val nextThoughts = msg.thoughtsText + event.text
@@ -352,6 +368,23 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.FileExplore -> {
                             routeInterimTextToExecutionTree(handle)
+                            val mappedTool = when (event.action.lowercase()) {
+                                "list" -> "list_dir"
+                                "search" -> "grep_search"
+                                else -> "read_file"
+                            }
+                            syncLiveStatus(
+                                handle,
+                                handle.liveStatusTracker.onToolStart(
+                                    RunningToolSnapshot(
+                                        callId = event.id,
+                                        tool = mappedTool,
+                                        kind = event.action,
+                                        detail = event.path,
+                                        cwd = handle.workspacePath
+                                    )
+                                )
+                            )
                             updateTaskTree(handle, flushNow = false) { tree ->
                                 TaskExecutionTreeReducer.upsertExplore(
                                     tree,
@@ -361,6 +394,18 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.CommandStart -> {
                             routeInterimTextToExecutionTree(handle)
+                            syncLiveStatus(
+                                handle,
+                                handle.liveStatusTracker.onToolStart(
+                                    RunningToolSnapshot(
+                                        callId = event.id,
+                                        tool = "run_command",
+                                        kind = "execute",
+                                        detail = event.command,
+                                        cwd = event.cwd
+                                    )
+                                )
+                            )
                             updateTaskTree(handle, flushNow = false) { tree ->
                                 TaskExecutionTreeReducer.upsertCommandStart(tree, event.id, event.command, event.cwd)
                             }
@@ -377,6 +422,7 @@ class SessionExecutionManager(
                             }
                         }
                         is AgentEvent.CommandDone -> {
+                            syncLiveStatus(handle, handle.liveStatusTracker.onToolEnd(event.id))
                             updateTaskTree(handle, flushNow = true) { tree ->
                                 TaskExecutionTreeReducer.finishCommand(
                                     tree,
@@ -391,6 +437,7 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.FileEdit -> {
                             routeInterimTextToExecutionTree(handle)
+                            syncLiveStatus(handle, handle.liveStatusTracker.onToolEnd(event.id))
                             updateTaskTree(handle, flushNow = true) { tree ->
                                 TaskExecutionTreeReducer.upsertFileEdit(
                                     tree,
@@ -422,6 +469,7 @@ class SessionExecutionManager(
                                 if (mapped == TaskRunStatus.STOPPED) {
                                     wasStopped = true
                                 }
+                                syncLiveStatus(handle, handle.liveStatusTracker.clear())
                                 updateTaskTree(handle, flushNow = false) { tree ->
                                     TaskExecutionTreeReducer.applyRunStatus(tree, mapped, "")
                                 }
@@ -431,6 +479,22 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.ToolStart -> {
                             routeInterimTextToExecutionTree(handle)
+                            syncLiveStatus(
+                                handle,
+                                handle.liveStatusTracker.onToolStart(
+                                    RunningToolSnapshot(
+                                        callId = event.callId,
+                                        tool = event.tool,
+                                        kind = event.kind,
+                                        summary = event.summary,
+                                        detail = event.detail,
+                                        cwd = event.cwd,
+                                        isNewFile = event.tool.equals("create_file", ignoreCase = true) ||
+                                            event.tool.equals("new_file", ignoreCase = true) ||
+                                            event.kind.equals("create", ignoreCase = true)
+                                    )
+                                )
+                            )
                             val step = ToolStep(
                                 id = event.callId,
                                 label = event.summary,
@@ -458,6 +522,7 @@ class SessionExecutionManager(
                             }
                         }
                         is AgentEvent.ToolEnd -> {
+                            syncLiveStatus(handle, handle.liveStatusTracker.onToolEnd(event.callId))
                             val step = ToolStep(
                                 id = event.callId,
                                 label = event.summary,
@@ -564,6 +629,7 @@ class SessionExecutionManager(
                                 }
                             }
                             handle.pendingApproval.value = req
+                            syncLiveStatus(handle, handle.liveStatusTracker.onPendingApproval(true))
                             callbacks.onApprovalNeeded(handle.chatId, req)
                         }
                         is AgentEvent.PlanUpdate -> {
@@ -583,6 +649,7 @@ class SessionExecutionManager(
                             persistence.recordUsage(handle.chatId, event)
                         }
                         is AgentEvent.Error -> {
+                            syncLiveStatus(handle, handle.liveStatusTracker.clear())
                             if (NetworkErrorClassifier.isNetworkFailure(event.message)) {
                                 wasNetworkDrop = true
                                 finishError = NETWORK_DROP_WARNING_TEXT
@@ -596,6 +663,7 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.Stopped -> {
                             wasStopped = true
+                            syncLiveStatus(handle, handle.liveStatusTracker.clear())
                             markStoppedAndFlush(handle)
                         }
                         is AgentEvent.Done -> {
@@ -736,6 +804,7 @@ class SessionExecutionManager(
         handle.job?.cancel()
         handle.activeThoughtBuffer.value = ""
         handle.ciStatusText.value = ""
+        syncLiveStatus(handle, handle.liveStatusTracker.clear())
         handle.isGenerating.value = false
         handle.isStopping.value = false
     }
@@ -770,6 +839,7 @@ class SessionExecutionManager(
             handle.job?.cancel()
             handle.activeThoughtBuffer.value = ""
             handle.ciStatusText.value = ""
+            syncLiveStatus(handle, handle.liveStatusTracker.clear())
             handle.isGenerating.value = false
             handle.isStopping.value = false
         }
@@ -901,6 +971,7 @@ class SessionExecutionManager(
                     ?: if (pending.options.isEmpty()) "allow_once" else null
                 if (allowId != null && handle.pendingApproval.compareAndSet(pending, null)) {
                     turnRunner.sendApproval(handle.chatId, pending.requestId, allowId)
+                    syncLiveStatus(handle, handle.liveStatusTracker.onPendingApproval(false))
                     autoResolved += pending.requestId
                 }
             }
@@ -922,6 +993,7 @@ class SessionExecutionManager(
         }
         turnRunner.sendApproval(chatId, requestId, resolved)
         handle.pendingApproval.value = null
+        syncLiveStatus(handle, handle.liveStatusTracker.onPendingApproval(false))
         return true
     }
 
@@ -930,6 +1002,13 @@ class SessionExecutionManager(
         val resolved = ApprovalDecisionResolver.resolve(pending.options, ApprovalDecisionResolver.CANCEL)
         turnRunner.sendApproval(handle.chatId, pending.requestId, resolved)
         handle.pendingApproval.value = null
+        syncLiveStatus(handle, handle.liveStatusTracker.onPendingApproval(false))
+    }
+
+    private fun syncLiveStatus(handle: ActiveSessionHandle, nextLabel: String?) {
+        if (nextLabel != null && handle.liveStatusText.value != nextLabel) {
+            handle.liveStatusText.value = nextLabel
+        }
     }
 
     private fun refreshRunningIds(latestTitle: String) {
@@ -1103,6 +1182,7 @@ class SessionExecutionManager(
         handle.isGenerating.value = false
         handle.activeThoughtBuffer.value = ""
         handle.pendingApproval.value = null
+        syncLiveStatus(handle, handle.liveStatusTracker.clear())
         activeSessions.remove(handle.chatId)
         if (wasActive) {
             refreshRunningIds("")

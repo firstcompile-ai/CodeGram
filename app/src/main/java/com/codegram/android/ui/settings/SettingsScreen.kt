@@ -81,13 +81,15 @@ fun SettingsScreen(
     onDownloadAgent: (AgentId) -> Unit,
     onSoftRepair: () -> Unit,
     onOpenPermissions: () -> Unit,
-    onOpenBrain: () -> Unit = {},
+    onOpenCustomInstructions: () -> Unit = {},
+    onOpenSkills: () -> Unit = {},
+    onOpenRea: () -> Unit = {},
     onOpenUsage: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
     onOpenAppearance: () -> Unit = {},
     onOpenSecurity: () -> Unit = {},
     onOpenVoice: () -> Unit = {},
-    voiceSummaryLabel: String = "Offline whisper.cpp · Auto Mix",
+    voiceSummaryLabel: String = "Android SpeechRecognizer · Auto Mix",
     includePrereleaseUpdates: Boolean = false,
     onToggleIncludePrereleaseUpdates: (Boolean) -> Unit = {},
     updateStatusLabel: String = "Check for Updates",
@@ -158,11 +160,15 @@ fun SettingsScreen(
 
                 // Grouped Navigation Cards (Account card removed per user request)
                 SettingsSection(title = "WORKSPACE & PREFERENCES") {
-                    SettingsNavRow(R.drawable.ic_sparkle, "AI Brain & Memory", "Local SQLite + FTS5 memory, rules & backup", onClick = onOpenBrain)
+                    SettingsNavRow(R.drawable.ic_sparkle, "Custom Instructions", "User-defined rules applied on every turn", onClick = onOpenCustomInstructions)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_code, "Skills", "SKILL.md progressive prompts & / picker", onClick = onOpenSkills)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_usage_chart, "Usage", "Real local context, disk & token metrics", onClick = onOpenUsage)
                     SettingsDivider()
-                    SettingsNavRow(R.drawable.ic_plugin_puzzle, "Manage plugins", "CLI tools, GitHub CLI & local integrations", onClick = onOpenPlugins)
+                    SettingsNavRow(R.drawable.ic_plugin_puzzle, "Manage plugins", "Zero-port stdio MCP plugins & CLI tools", onClick = onOpenPlugins)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_wrench, "Reverse Engineering (REA)", "Optional APK, RN/Flutter & .so tool groups", onClick = onOpenRea)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_bot_agents, "Coding agent", "Install, verify, or update Antigravity CLI (agy)", onClick = onManageAgents)
                     SettingsDivider()

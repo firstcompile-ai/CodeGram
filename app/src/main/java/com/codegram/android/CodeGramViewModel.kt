@@ -250,10 +250,21 @@ data class MainUiState(
     val agyVaultHasCredentials: Boolean = false,
     val agyRuntimeCheck: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     val isLoadingUsage: Boolean = false,
-    val brainEnabled: Boolean = true,
-    val brainMemories: List<com.codegram.android.data.BrainMemory> = emptyList(),
-    val brainStats: com.codegram.android.data.BrainStats = com.codegram.android.data.BrainStats(),
-    val brainSearchQuery: String = "",
+    val customInstructionsEnabled: Boolean = false,
+    val customInstructionsText: String = "",
+    val customInstructionsSaveState: com.codegram.android.ui.settings.CustomInstructionsSaveState =
+        com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE,
+    val customInstructionsSaveError: String = "",
+    val skills: List<com.codegram.android.data.SkillItem> = emptyList(),
+    val isSkillsBusy: Boolean = false,
+    val skillsErrorMessage: String = "",
+    val skillPreviewTitle: String = "",
+    val skillPreviewContent: String = "",
+    val installedPlugins: List<com.codegram.android.data.InstalledPlugin> = emptyList(),
+    val isPluginsBusy: Boolean = false,
+    val pluginsErrorMessage: String = "",
+    val reaGroupStates: List<com.codegram.android.data.ReaGroupState> = com.codegram.android.data.ReaLogic.defaultStates(),
+    val isReaBusy: Boolean = false,
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
     val isLoadingPlugins: Boolean = false,
     // Unified Workspace: Files/Editor + rg Search + Git Control + Web Preview + Built APKs
@@ -351,6 +362,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+    val liveStatusFlow: StateFlow<String> = app.activeLiveStatusText
+    val turnStartedAtFlow: StateFlow<Long> = app.activeTurnStartedAtMs
 
     init {
         runSafeStartup()
@@ -657,7 +670,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(workspacePath = path) }
                 refreshContextualProjectSignals(path)
                 val syncedSlug = settings.githubRepoSlug.trim()
-                if (syncedSlug.isNotBlank() && _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK) {
+                if (syncedSlug.isNotBlank() &&
+                    _uiState.value.activeConversationId != null &&
+                    _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK
+                ) {
                     if (_uiState.value.githubRepoSlug != syncedSlug) {
                         _uiState.update { it.copy(githubRepoSlug = syncedSlug) }
                     }
@@ -910,7 +926,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             availableModels = cachedModels,
                             rawModels = rawCached,
                             approvalRules = rules,
-                            workspacePath = workspace,
+                            workspacePath = if (resumeChatId == null) com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE else resumeConv?.workspacePath?.ifBlank { workspace } ?: workspace,
                             conversations = convs,
                             activeConversationId = resumeChatId,
                             messages = emptyList(),
@@ -920,11 +936,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             pendingApproval = app.pendingApproval.value,
                             terminalTabs = app.terminalTabs.value,
                             activeTerminalTabId = app.activeTerminalTabId.value,
-                            githubRepoSlug = resumeConv?.repoFullName.orEmpty().ifBlank { repoSlug },
-                            activeBranch = resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch,
-                            repoLocked = resumeConv?.repoLocked == true,
+                            githubRepoSlug = if (resumeChatId == null) "" else resumeConv?.repoFullName.orEmpty().ifBlank { repoSlug },
+                            detectedBuiltApks = app.apksForConversation(resumeChatId),
+                            activeBranch = if (resumeChatId == null) "Default" else resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch,
+                            repoLocked = resumeChatId != null && resumeConv?.repoLocked == true,
                             hasAllFilesAccess = hasAllFiles,
-                            brainEnabled = settings.brainEnabled,
+                            customInstructionsEnabled = settings.customInstructionsEnabled,
+                            customInstructionsText = settings.customInstructionsText,
+                            skills = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList()),
                             isGitHubAuthorized = hasGhToken,
                             githubOAuthClientId = oauthClientId,
                             githubAuthState = initialGhAuthState
@@ -1053,149 +1072,597 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             refreshRuntimeSize()
             refreshBatteryOptAndCrashState()
         }
-        if (screen == AppScreen.SETTINGS_BRAIN) {
-            refreshBrain()
+        if (screen == AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) {
+            refreshCustomInstructions()
+        }
+        if (screen == AppScreen.SETTINGS_SKILLS) {
+            refreshSkills()
+        }
+        if (screen == AppScreen.SETTINGS_REA) {
+            refreshReaStatus()
         }
         if (screen == AppScreen.SETTINGS_USAGE) {
             refreshUsageMetrics(fetchLiveQuota = true)
         }
         if (screen == AppScreen.SETTINGS_PLUGINS) {
+            refreshInstalledPlugins()
             refreshPluginTools()
         }
     }
 
-    // --- CodeGram Local AI Brain & Long-Term Memory (SQLite + FTS5) ---
+    // --- Custom Instructions (empty by default, zero automatic extraction) ---
 
-    fun refreshBrain(query: String = _uiState.value.brainSearchQuery) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val list = if (query.isBlank()) {
-                db.listMemories(includeArchived = true)
-            } else {
-                db.searchMemories(query, includeArchived = true, limit = 100)
-            }
-            val stats = db.getBrainStats()
-            _uiState.update {
-                it.copy(
-                    brainEnabled = settings.brainEnabled,
-                    brainMemories = list,
-                    brainStats = stats,
-                    brainSearchQuery = query
-                )
-            }
-        }
-    }
-
-    fun toggleBrainEnabled(enabled: Boolean) {
-        settings.brainEnabled = enabled
+    fun refreshCustomInstructions() {
         _uiState.update {
             it.copy(
-                brainEnabled = enabled,
-                statusToast = if (enabled) "AI Brain enabled" else "AI Brain paused"
+                customInstructionsEnabled = settings.customInstructionsEnabled,
+                customInstructionsText = settings.customInstructionsText,
+                customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE,
+                customInstructionsSaveError = ""
             )
         }
     }
 
-    fun searchBrain(query: String) {
-        _uiState.update { it.copy(brainSearchQuery = query) }
-        refreshBrain(query)
-    }
-
-    fun addBrainMemory(
-        scope: com.codegram.android.data.BrainScope,
-        repoKey: String?,
-        category: com.codegram.android.data.BrainCategory,
-        title: String,
-        content: String,
-        isPinned: Boolean
-    ) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val mem = com.codegram.android.data.BrainMemory(
-                scope = scope,
-                repoKey = if (scope == com.codegram.android.data.BrainScope.REPO) com.codegram.android.data.BrainTextUtils.normalizeRepoKey(repoKey) else null,
-                category = category,
-                title = title,
-                content = content,
-                keywords = com.codegram.android.data.BrainTextUtils.extractKeywords("$title $content"),
-                importance = if (isPinned || category == com.codegram.android.data.BrainCategory.RULE_FIX) 0.92 else 0.72,
-                isPinned = isPinned
-            )
-            com.codegram.android.data.BrainConflictResolver.applyAction(db, mem)
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory saved") }
-        }
-    }
-
-    fun updateBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            db.upsertMemory(
-                memory.copy(
-                    repoKey = if (memory.scope == com.codegram.android.data.BrainScope.REPO) com.codegram.android.data.BrainTextUtils.normalizeRepoKey(memory.repoKey) else null,
-                    keywords = com.codegram.android.data.BrainTextUtils.extractKeywords("${memory.title} ${memory.content}"),
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory updated") }
-        }
-    }
-
-    fun togglePinBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val nextPinned = !memory.isPinned
-            db.upsertMemory(memory.copy(isPinned = nextPinned, updatedAt = System.currentTimeMillis()))
-            refreshBrain()
-        }
-    }
-
-    fun restoreBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            db.upsertMemory(memory.copy(isArchived = false, updatedAt = System.currentTimeMillis()))
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory restored") }
-        }
-    }
-
-    fun deleteBrainMemory(memory: com.codegram.android.data.BrainMemory) {
-        viewModelScope.launch(Dispatchers.IO) {
-            db.deleteMemory(memory.id)
-            refreshBrain()
-            _uiState.update { it.copy(statusToast = "Memory deleted") }
-        }
-    }
-
-    fun exportBrainBackup() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val json = com.codegram.android.data.BrainBackupCodec.exportJson(db)
-            val fileName = com.codegram.android.data.BrainBackupCodec.buildBackupFileName()
-            val res = com.codegram.android.data.BrainBackupCodec.saveBackupToDownloads(app, json, fileName)
+    fun markCustomInstructionsDirty() {
+        val current = _uiState.value.customInstructionsSaveState
+        if (current != com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE &&
+            current != com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVING
+        ) {
             _uiState.update {
                 it.copy(
-                    statusToast = res.fold(
-                        onSuccess = { saved -> "Exported $saved" },
-                        onFailure = { err -> err.message ?: "Export failed" }
-                    )
+                    customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE,
+                    customInstructionsSaveError = ""
                 )
             }
         }
     }
 
-    fun importBrainBackupFromUri(uri: Uri) {
+    fun saveCustomInstructions(enabled: Boolean, text: String) {
+        if (_uiState.value.customInstructionsSaveState == com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVING) {
+            return
+        }
+        val cleaned = text.trim()
+        _uiState.update {
+            it.copy(
+                customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVING,
+                customInstructionsSaveError = ""
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching { settings.saveCustomInstructionsCommit(enabled, cleaned) }
+            val committed = result.getOrNull() == true
+            if (committed) {
+                _uiState.update {
+                    it.copy(
+                        customInstructionsEnabled = enabled,
+                        customInstructionsText = cleaned,
+                        customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVED,
+                        customInstructionsSaveError = ""
+                    )
+                }
+            } else {
+                val errMsg = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: "Failed to persist custom instructions to device storage."
+                _uiState.update {
+                    it.copy(
+                        customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.ERROR,
+                        customInstructionsSaveError = errMsg
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Real Skills Manager (~/.codegram/skills/<id>/SKILL.md) ---
+
+    fun refreshSkills() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val items = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(skills = items) }
+        }
+    }
+
+    fun toggleSkillEnabled(skillId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.skillsDiskManager.setSkillEnabled(skillId, enabled)
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update { it.copy(skills = items) }
+        }
+    }
+
+    fun previewSkill(skill: com.codegram.android.data.SkillItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val md = app.skillsDiskManager.readSkillMarkdown(skill.id)
+            _uiState.update {
+                it.copy(
+                    skillPreviewTitle = "${skill.name} (/${skill.id})",
+                    skillPreviewContent = md
+                )
+            }
+        }
+    }
+
+    fun dismissSkillPreview() {
+        _uiState.update { it.copy(skillPreviewTitle = "", skillPreviewContent = "") }
+    }
+
+    fun deleteSkill(skillId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.skillsDiskManager.deleteSkill(skillId)
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update { it.copy(skills = items, statusToast = "Skill deleted") }
+        }
+    }
+
+    fun importSkillZipFromUri(uri: Uri, displayName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isSkillsBusy = true, skillsErrorMessage = "") }
             val res = runCatching {
-                val json = app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    ?: error("Could not read selected file.")
-                com.codegram.android.data.BrainBackupCodec.importJson(db, json).getOrThrow()
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    app.skillsDiskManager.importFromZipStream(stream, displayName).getOrThrow()
+                } ?: error("Could not read selected ZIP file.")
             }
-            refreshBrain()
+            val items = app.skillsDiskManager.listSkills()
             _uiState.update {
-                it.copy(
-                    statusToast = res.fold(
-                        onSuccess = { r -> "Imported ${r.imported}, merged ${r.merged}" },
-                        onFailure = { err -> err.message ?: "Invalid brain backup JSON" }
-                    )
+                res.fold(
+                    onSuccess = { ids ->
+                        it.copy(
+                            skills = items,
+                            isSkillsBusy = false,
+                            skillsErrorMessage = "",
+                            statusToast = "Installed ${ids.size} skill(s): ${ids.joinToString(", ")}"
+                        )
+                    },
+                    onFailure = { err ->
+                        it.copy(
+                            skills = items,
+                            isSkillsBusy = false,
+                            skillsErrorMessage = err.message ?: "Skill ZIP import failed."
+                        )
+                    }
                 )
             }
         }
+    }
+
+    fun importSkillFromGitHub(url: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isSkillsBusy = true, skillsErrorMessage = "") }
+            val cmdRes = com.codegram.android.data.SkillsLogic.buildGitHubImportShellCommand(url)
+            if (cmdRes.isFailure) {
+                _uiState.update {
+                    it.copy(
+                        isSkillsBusy = false,
+                        skillsErrorMessage = cmdRes.exceptionOrNull()?.message ?: "Invalid GitHub URL."
+                    )
+                }
+                return@launch
+            }
+            if (!app.prootLauncher.isRootfsReady()) {
+                _uiState.update {
+                    it.copy(
+                        isSkillsBusy = false,
+                        skillsErrorMessage = "Linux runtime is not ready. Finish setup before importing from GitHub."
+                    )
+                }
+                return@launch
+            }
+            val (code, output) = app.prootLauncher.runGuestCommand(
+                shellCommand = cmdRes.getOrThrow(),
+                guestCwd = "/root/workspace",
+                inactivityTimeoutMs = 90_000L
+            )
+            if (code == 0) {
+                val installedId = output.lines()
+                    .firstOrNull { it.startsWith("CODEGRAM_SKILL_INSTALLED:") }
+                    ?.removePrefix("CODEGRAM_SKILL_INSTALLED:")
+                    ?.trim()
+                    .orEmpty()
+                if (installedId.isNotEmpty()) {
+                    app.skillsDiskManager.markSkillInstalled(installedId, "github")
+                }
+                val items = app.skillsDiskManager.listSkills()
+                _uiState.update {
+                    it.copy(
+                        skills = items,
+                        isSkillsBusy = false,
+                        skillsErrorMessage = "",
+                        statusToast = if (installedId.isNotEmpty()) "Installed skill /$installedId" else "Skill imported"
+                    )
+                }
+            } else {
+                val errLine = output.lines()
+                    .firstOrNull { it.startsWith("CODEGRAM_SKILL_ERROR:") }
+                    ?.removePrefix("CODEGRAM_SKILL_ERROR:")
+                    ?.trim()
+                    ?: output.lines().lastOrNull { it.isNotBlank() }
+                    ?: "GitHub import failed (exit $code)."
+                _uiState.update {
+                    it.copy(
+                        isSkillsBusy = false,
+                        skillsErrorMessage = errLine.take(240)
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Real Zero-Port stdio MCP Plugins Manager (~/.codegram/plugins/) ---
+
+    fun refreshInstalledPlugins() {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginsDiskManager.syncEnabledStdioConfig()
+            val list = runCatching { app.pluginsDiskManager.listPlugins() }.getOrDefault(emptyList())
+            val skills = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(installedPlugins = list, skills = skills) }
+        }
+    }
+
+    fun toggleInstalledPlugin(pluginId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginsDiskManager.setPluginEnabled(pluginId, enabled)
+            val list = app.pluginsDiskManager.listPlugins()
+            _uiState.update {
+                it.copy(
+                    installedPlugins = list,
+                    statusToast = if (enabled) "Plugin enabled (active on next turn)" else "Plugin disabled (0 MB RAM)"
+                )
+            }
+        }
+    }
+
+    fun installPluginZipFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isPluginsBusy = true, pluginsErrorMessage = "") }
+            val res = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    app.pluginsDiskManager.installFromZipStream(stream).getOrThrow()
+                } ?: error("Could not read selected plugin ZIP.")
+            }
+            val list = app.pluginsDiskManager.listPlugins()
+            val skills = app.skillsDiskManager.listSkills()
+            _uiState.update {
+                res.fold(
+                    onSuccess = { out ->
+                        val verNote = if (out.previousVersion != null) {
+                            "${out.action} ${out.pluginId} (${out.previousVersion} -> ${out.version})"
+                        } else {
+                            "Installed ${out.pluginId} v${out.version}"
+                        }
+                        it.copy(
+                            installedPlugins = list,
+                            skills = skills,
+                            isPluginsBusy = false,
+                            pluginsErrorMessage = "",
+                            statusToast = verNote
+                        )
+                    },
+                    onFailure = { err ->
+                        it.copy(
+                            installedPlugins = list,
+                            isPluginsBusy = false,
+                            pluginsErrorMessage = err.message ?: "Plugin install failed."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun probeInstalledPlugin(plugin: com.codegram.android.data.InstalledPlugin) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!app.prootLauncher.isRootfsReady()) {
+                _uiState.update { it.copy(pluginsErrorMessage = "Linux runtime is not ready.") }
+                return@launch
+            }
+            _uiState.update { it.copy(isPluginsBusy = true, pluginsErrorMessage = "") }
+            val guestEntry = "${com.codegram.android.data.PluginsLogic.GUEST_PLUGINS_ROOT}/${plugin.manifest.id}/${plugin.manifest.entry.trimStart('/')}"
+            val runtime = plugin.manifest.runtime
+            val cmd = """
+                printf '%s\n%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"codegram","version":"1.0"}}}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+                  | $runtime "$guestEntry"
+            """.trimIndent()
+            val (code, output) = app.prootLauncher.runGuestCommand(
+                shellCommand = cmd,
+                guestCwd = plugin.guestDir,
+                inactivityTimeoutMs = 15_000L
+            )
+            if (code == 0) {
+                app.pluginsDiskManager.recordPluginError(plugin.manifest.id, "")
+                val list = app.pluginsDiskManager.listPlugins()
+                _uiState.update {
+                    it.copy(
+                        installedPlugins = list,
+                        isPluginsBusy = false,
+                        statusToast = "stdio probe OK: ${plugin.manifest.name}"
+                    )
+                }
+            } else {
+                val errLog = output.ifBlank { "Exit code $code" }
+                app.pluginsDiskManager.recordPluginError(plugin.manifest.id, errLog)
+                val list = app.pluginsDiskManager.listPlugins()
+                _uiState.update {
+                    it.copy(
+                        installedPlugins = list,
+                        isPluginsBusy = false,
+                        pluginsErrorMessage = "${plugin.manifest.id}: probe failed (exit $code). Open Error Log."
+                    )
+                }
+            }
+        }
+    }
+
+    fun uninstallInstalledPlugin(pluginId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginsDiskManager.uninstallPlugin(pluginId)
+            val list = app.pluginsDiskManager.listPlugins()
+            val skills = app.skillsDiskManager.listSkills()
+            _uiState.update {
+                it.copy(
+                    installedPlugins = list,
+                    skills = skills,
+                    statusToast = "Plugin uninstalled"
+                )
+            }
+        }
+    }
+
+    // --- Real Modular On-Demand Reverse Engineering Assistant (REA) ---
+
+    private val reaCancelTokens = java.util.concurrent.ConcurrentHashMap<com.codegram.android.data.ReaToolGroup, java.util.concurrent.atomic.AtomicBoolean>()
+    private val reaActiveProcs = java.util.concurrent.ConcurrentHashMap<com.codegram.android.data.ReaToolGroup, Process>()
+    private val reaJobs = java.util.concurrent.ConcurrentHashMap<com.codegram.android.data.ReaToolGroup, Job>()
+
+    fun refreshReaStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cached = com.codegram.android.data.ReaLogic.decodeStatesJson(settings.reaStatusJson)
+            _uiState.update { it.copy(reaGroupStates = cached) }
+            if (!app.prootLauncher.isRootfsReady()) return@launch
+            _uiState.update { it.copy(isReaBusy = true) }
+            app.prootLauncher.ensureBridgeAssets()
+            val (_, output) = app.prootLauncher.runGuestCommand(
+                shellCommand = com.codegram.android.data.ReaLogic.buildSetupCommand("status").getOrThrow(),
+                guestCwd = "/root/workspace",
+                inactivityTimeoutMs = 45_000L
+            )
+            val parsed = com.codegram.android.data.ReaLogic.parseStatusOutput(output)
+            val merged = com.codegram.android.data.ReaLogic.mergeStates(cached, parsed)
+            settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(merged)
+            _uiState.update { it.copy(reaGroupStates = merged, isReaBusy = reaJobs.isNotEmpty()) }
+        }
+    }
+
+    fun installReaGroup(group: com.codegram.android.data.ReaToolGroup) {
+        runReaGroupAction("install", group)
+    }
+
+    fun verifyReaGroup(group: com.codegram.android.data.ReaToolGroup) {
+        runReaGroupAction("verify", group)
+    }
+
+    fun removeReaGroup(group: com.codegram.android.data.ReaToolGroup) {
+        runReaGroupAction("remove", group)
+    }
+
+    fun cancelReaGroup(group: com.codegram.android.data.ReaToolGroup) {
+        reaCancelTokens[group]?.set(true)
+        val proc = reaActiveProcs.remove(group)
+        if (proc != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                app.prootLauncher.cancelProcess(proc)
+            }
+        }
+        _uiState.update { state ->
+            val updated = state.reaGroupStates.map { st ->
+                if (st.group == group) com.codegram.android.data.ReaLogic.markCancelled(st) else st
+            }
+            settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(updated)
+            state.copy(
+                reaGroupStates = updated,
+                isReaBusy = updated.any { it.status == com.codegram.android.data.ReaInstallStatus.INSTALLING },
+                statusToast = "${group.title} cancelled"
+            )
+        }
+    }
+
+    private fun runReaGroupAction(action: String, group: com.codegram.android.data.ReaToolGroup) {
+        if (reaJobs[group]?.isActive == true) return
+        val cancelToken = java.util.concurrent.atomic.AtomicBoolean(false)
+        reaCancelTokens[group] = cancelToken
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (!app.prootLauncher.isRootfsReady()) {
+                    _uiState.update {
+                        it.copy(
+                            reaGroupStates = it.reaGroupStates.map { st ->
+                                if (st.group == group) st.copy(
+                                    status = com.codegram.android.data.ReaInstallStatus.ERROR,
+                                    lastError = "Linux runtime is not ready.",
+                                    verified = false
+                                ) else st
+                            }
+                        )
+                    }
+                    return@launch
+                }
+                app.prootLauncher.ensureBridgeAssets()
+                val initialGroupState = (_uiState.value.reaGroupStates.firstOrNull { it.group == group }
+                    ?: com.codegram.android.data.ReaGroupState(group)).copy(
+                    status = if (action == "install") com.codegram.android.data.ReaInstallStatus.INSTALLING else {
+                        _uiState.value.reaGroupStates.firstOrNull { it.group == group }?.status
+                            ?: com.codegram.android.data.ReaInstallStatus.NOT_INSTALLED
+                    },
+                    lastError = "",
+                    currentStep = when (action) {
+                        "install" -> "Starting installation..."
+                        "verify" -> "Verifying installed tools..."
+                        "remove" -> "Removing ${group.title}..."
+                        else -> ""
+                    },
+                    progressPercent = null,
+                    downloadedMb = null,
+                    totalMb = null,
+                    speedMbps = null,
+                    logLines = if (action == "install") emptyList() else {
+                        _uiState.value.reaGroupStates.firstOrNull { it.group == group }?.logLines.orEmpty()
+                    }
+                )
+                var liveGroupState = initialGroupState
+                _uiState.update {
+                    it.copy(
+                        isReaBusy = true,
+                        reaGroupStates = it.reaGroupStates.map { st ->
+                            if (st.group == group) initialGroupState else st
+                        }
+                    )
+                }
+
+                var lastEmitMs = 0L
+                val cmd = com.codegram.android.data.ReaLogic.buildSetupCommand(action, group).getOrThrow()
+                val (code, output) = app.prootLauncher.runGuestCommand(
+                    shellCommand = cmd,
+                    guestCwd = "/root/workspace",
+                    inactivityTimeoutMs = 180_000L,
+                    activityAware = action == "install",
+                    cancelSignal = cancelToken,
+                    onProcessStarted = { proc ->
+                        if (cancelToken.get()) {
+                            app.prootLauncher.cancelProcess(proc)
+                        } else {
+                            reaActiveProcs[group] = proc
+                        }
+                    },
+                    onActivityHeartbeat = { msg ->
+                        if (!cancelToken.get()) {
+                            liveGroupState = com.codegram.android.data.ReaLogic.applyProgressLine(
+                                liveGroupState,
+                                "[REA_STEP] $msg"
+                            )
+                            _uiState.update { state ->
+                                state.copy(
+                                    reaGroupStates = state.reaGroupStates.map { st ->
+                                        if (st.group == group) liveGroupState else st
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    onLine = { line ->
+                        if (!cancelToken.get()) {
+                            liveGroupState = com.codegram.android.data.ReaLogic.applyProgressLine(liveGroupState, line)
+                            val now = System.currentTimeMillis()
+                            val urgent = line.startsWith("[REA_STEP]") ||
+                                line.startsWith("[REA_DONE]") ||
+                                line.startsWith("[REA_ERROR]")
+                            if (urgent || now - lastEmitMs >= 120L) {
+                                lastEmitMs = now
+                                val snap = liveGroupState
+                                _uiState.update { state ->
+                                    state.copy(
+                                        reaGroupStates = state.reaGroupStates.map { st ->
+                                            if (st.group == group) snap else st
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
+
+                if (cancelToken.get() || code == -130) {
+                    val cancelledState = com.codegram.android.data.ReaLogic.markCancelled(liveGroupState)
+                    _uiState.update { state ->
+                        val updated = state.reaGroupStates.map { st ->
+                            if (st.group == group) cancelledState else st
+                        }
+                        settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(updated)
+                        state.copy(
+                            reaGroupStates = updated,
+                            isReaBusy = updated.any { it.status == com.codegram.android.data.ReaInstallStatus.INSTALLING }
+                        )
+                    }
+                    return@launch
+                }
+
+                val parsed = com.codegram.android.data.ReaLogic.parseStatusOutput(output)
+                val currentWithLive = _uiState.value.reaGroupStates.map { st ->
+                    if (st.group == group) liveGroupState else st
+                }
+                val merged = com.codegram.android.data.ReaLogic.mergeStates(currentWithLive, parsed).map { st ->
+                    if (st.group != group) return@map st
+                    when {
+                        code == 0 && action == "install" -> st.copy(
+                            status = if (parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED) {
+                                com.codegram.android.data.ReaInstallStatus.INSTALLED
+                            } else st.status,
+                            verified = parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED,
+                            currentStep = if (parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED) "Verified" else st.currentStep,
+                            progressPercent = 100,
+                            speedMbps = null,
+                            lastError = ""
+                        )
+                        code == 0 && action == "verify" -> st.copy(
+                            verified = parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED,
+                            currentStep = if (parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED) "Verified" else "Not installed",
+                            progressPercent = null,
+                            speedMbps = null,
+                            lastError = ""
+                        )
+                        code == 0 && action == "remove" -> st.copy(
+                            verified = false,
+                            currentStep = "",
+                            progressPercent = null,
+                            downloadedMb = null,
+                            totalMb = null,
+                            speedMbps = null,
+                            lastError = ""
+                        )
+                        code != 0 && action == "install" -> {
+                            val fallbackErr = output.lines().lastOrNull { it.isNotBlank() && !it.startsWith("[REA_PROGRESS]") }
+                                ?.removePrefix("[REA_ERROR]")?.trim()
+                                .orEmpty()
+                            st.copy(
+                                status = com.codegram.android.data.ReaInstallStatus.ERROR,
+                                verified = false,
+                                currentStep = "Failed",
+                                progressPercent = null,
+                                speedMbps = null,
+                                lastError = st.lastError.ifBlank { fallbackErr.ifBlank { "Exit code $code" } }
+                            )
+                        }
+                        code != 0 && action == "verify" && st.status != com.codegram.android.data.ReaInstallStatus.INSTALLED -> st.copy(
+                            status = com.codegram.android.data.ReaInstallStatus.NOT_INSTALLED,
+                            verified = false,
+                            progressPercent = null,
+                            speedMbps = null,
+                            lastError = output.lines().lastOrNull { it.isNotBlank() && !it.startsWith("[REA_PROGRESS]") }.orEmpty()
+                        )
+                        else -> st
+                    }
+                }
+                settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(merged)
+                val toast = when {
+                    code == 0 && action == "install" -> "${group.title} installed & verified"
+                    code == 0 && action == "remove" -> "${group.title} removed"
+                    code == 0 && action == "verify" -> "${group.title} verified"
+                    else -> "${group.title} $action finished (exit $code)"
+                }
+                _uiState.update {
+                    it.copy(
+                        reaGroupStates = merged,
+                        isReaBusy = merged.any { st -> st.status == com.codegram.android.data.ReaInstallStatus.INSTALLING },
+                        statusToast = toast
+                    )
+                }
+            } finally {
+                reaActiveProcs.remove(group)
+                reaCancelTokens.remove(group)
+                reaJobs.remove(group)
+            }
+        }
+        reaJobs[group] = job
     }
 
     fun setShowSectionTabs(enabled: Boolean) {
@@ -1619,8 +2086,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
     }
 
-    fun dismissBuiltApkCard() {
-        app.dismissDetectedApks()
+    fun dismissBuiltApkCard(apk: com.codegram.android.runtime.BuiltApkInfo? = null) {
+        app.dismissDetectedApks(chatId = _uiState.value.activeConversationId, apk = apk)
     }
 
     fun setThemeMode(mode: ThemeMode) {
@@ -2576,9 +3043,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun startNewChat() {
         flushCurrentDraftNow()
+        stopLiveBuildPolling()
         app.startNewChat()
         settings.githubRepoSlug = ""
         settings.activeBranch = "Default"
+        settings.activeWorkspacePath = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
         val nextKey = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
         val loaded = runCatching { db.getComposerDraft(nextKey) }.getOrNull()
         val legacyDraft = if (loaded == null) settings.getDraft("new") else ""
@@ -2593,8 +3062,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 draftHydrationVersion = it.draftHydrationVersion + 1,
                 sessionMode = com.codegram.android.data.SessionMode.CHAT,
                 githubRepoSlug = "",
+                workspacePath = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE,
                 activeBranch = "Default",
                 repoLocked = false,
+                detectedBuiltApks = emptyList(),
+                liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }
@@ -2690,7 +3162,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 activeConversationId = conv.id,
                 githubRepoSlug = conv.repoFullName.orEmpty(),
                 activeBranch = conv.repoBranch?.ifBlank { "Default" } ?: "Default",
-                workspacePath = conv.workspacePath,
+                workspacePath = conv.workspacePath.ifBlank { com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE },
+                detectedBuiltApks = app.apksForConversation(conv.id),
+                liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 repoLocked = com.codegram.android.data.TaskRepoLockPolicy.resolveLockedOnRestore(
                     sessionMode = conv.sessionMode,
                     storedLocked = conv.repoLocked,

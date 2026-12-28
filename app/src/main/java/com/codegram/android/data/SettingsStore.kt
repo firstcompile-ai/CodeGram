@@ -221,23 +221,71 @@ class SettingsStore(context: Context) {
             prefs.edit().putBoolean("explicit_exit_to_home", value).commit()
         }
 
-    var brainEnabled: Boolean
-        get() = prefs.getBoolean("brain_enabled", true)
+    var threadApkBannersJson: String
+        get() = prefs.getString("thread_apk_banners_json", "") ?: ""
         set(value) {
-            prefs.edit().putBoolean("brain_enabled", value).apply()
+            if (value.isBlank()) {
+                prefs.edit().remove("thread_apk_banners_json").apply()
+            } else {
+                prefs.edit().putString("thread_apk_banners_json", value).apply()
+            }
+        }
+
+    var customInstructionsEnabled: Boolean
+        get() = prefs.getBoolean("custom_instructions_enabled", false)
+        set(value) {
+            prefs.edit().putBoolean("custom_instructions_enabled", value).apply()
+        }
+
+    var customInstructionsText: String
+        get() = prefs.getString("custom_instructions_text", "") ?: ""
+        set(value) {
+            prefs.edit().putString("custom_instructions_text", value).apply()
+        }
+
+    fun activeCustomInstructions(): String =
+        if (customInstructionsEnabled) customInstructionsText.trim() else ""
+
+    /**
+     * Synchronously commits Custom Instructions to disk so callers can verify
+     * real persistence success/failure instead of fire-and-forget apply().
+     */
+    fun saveCustomInstructionsCommit(enabled: Boolean, text: String): Boolean =
+        prefs.edit()
+            .putBoolean("custom_instructions_enabled", enabled)
+            .putString("custom_instructions_text", text)
+            .commit()
+
+    var skillsMetadataJson: String
+        get() = prefs.getString("skills_metadata_json", "") ?: ""
+        set(value) {
+            if (value.isBlank()) prefs.edit().remove("skills_metadata_json").apply()
+            else prefs.edit().putString("skills_metadata_json", value).apply()
+        }
+
+    var pluginsMetadataJson: String
+        get() = prefs.getString("plugins_metadata_json", "") ?: ""
+        set(value) {
+            if (value.isBlank()) prefs.edit().remove("plugins_metadata_json").apply()
+            else prefs.edit().putString("plugins_metadata_json", value).apply()
+        }
+
+    var reaStatusJson: String
+        get() = prefs.getString("rea_status_json", "") ?: ""
+        set(value) {
+            if (value.isBlank()) prefs.edit().remove("rea_status_json").apply()
+            else prefs.edit().putString("rea_status_json", value).apply()
         }
 
     var voiceEngine: com.codegram.android.runtime.VoiceEngineType
         get() = com.codegram.android.runtime.VoiceEngineType.fromId(
-            prefs.getString(KEY_VOICE_ENGINE, com.codegram.android.runtime.VoiceEngineType.OFFLINE_WHISPER.id)
+            prefs.getString(KEY_VOICE_ENGINE, com.codegram.android.runtime.VoiceEngineType.DEVICE_SPEECH.id)
         )
         set(value) = prefs.edit().putString(KEY_VOICE_ENGINE, value.id).apply()
 
-    var whisperModelVariant: com.codegram.android.runtime.WhisperModelVariant
-        get() = com.codegram.android.runtime.WhisperModelVariant.fromId(
-            prefs.getString(KEY_WHISPER_MODEL_VARIANT, com.codegram.android.runtime.WhisperModelVariant.BASE.id)
-        )
-        set(value) = prefs.edit().putString(KEY_WHISPER_MODEL_VARIANT, value.id).apply()
+    var whisperModelsCleanedV1: Boolean
+        get() = prefs.getBoolean(KEY_WHISPER_MODELS_CLEANED_V1, false)
+        set(value) = prefs.edit().putBoolean(KEY_WHISPER_MODELS_CLEANED_V1, value).apply()
 
     var geminiTranscribeModel: com.codegram.android.runtime.GeminiTranscribeModel
         get() = com.codegram.android.runtime.GeminiTranscribeModel.fromId(
@@ -361,7 +409,7 @@ class SettingsStore(context: Context) {
         private const val KEY_SKIPPED_AGY_CLI_VERSION = "skipped_agy_cli_version"
         private const val KEY_LAST_AGY_UPDATE_CHECK_MS = "last_agy_update_check_ms"
         private const val KEY_VOICE_ENGINE = "voice_engine"
-        private const val KEY_WHISPER_MODEL_VARIANT = "whisper_model_variant"
+        private const val KEY_WHISPER_MODELS_CLEANED_V1 = "whisper_models_cleaned_v1"
         private const val KEY_GEMINI_TRANSCRIBE_MODEL = "gemini_transcribe_model"
         private const val KEY_VOICE_LANGUAGE_MODE = "voice_language_mode"
         private const val KEY_VOICE_AUTO_FALLBACK = "voice_auto_fallback"

@@ -77,6 +77,8 @@ import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import androidx.compose.runtime.collectAsState
 
 /**
  * Pure display visibility guards keeping plain conversational replies spotless.
@@ -1021,9 +1023,30 @@ fun LiquidShimmerIndicatorRow(
 @Composable
 fun MatrixNeonGlintThoughtRow(
     realThoughtText: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveStatusText: String = "",
+    startedAtMs: Long = 0L,
+    liveStatusFlow: StateFlow<String>? = null,
+    startedAtMsFlow: StateFlow<Long>? = null
 ) {
     val c = CodeGramThemeTokens.colors
+    val collectedStatus = if (liveStatusFlow != null) liveStatusFlow.collectAsState().value else liveStatusText
+    val collectedStartedAt = if (startedAtMsFlow != null) {
+        val v = startedAtMsFlow.collectAsState().value
+        if (v > 0L) v else startedAtMs
+    } else {
+        startedAtMs
+    }
+    var elapsedSec by remember(collectedStartedAt) { mutableLongStateOf(0L) }
+    LaunchedEffect(collectedStartedAt, collectedStatus.isNotBlank()) {
+        if (collectedStatus.isNotBlank()) {
+            val origin = if (collectedStartedAt > 0L) collectedStartedAt else System.currentTimeMillis()
+            while (true) {
+                elapsedSec = ((System.currentTimeMillis() - origin) / 1000L).coerceAtLeast(0L)
+                delay(1_000L)
+            }
+        }
+    }
     val infinite = rememberInfiniteTransition(label = "matrixNeonGlint")
     val phase by infinite.animateFloat(
         initialValue = 0f,
@@ -1064,49 +1087,95 @@ fun MatrixNeonGlintThoughtRow(
         )
     }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    val showPlainLiveStatus = collectedStatus.isNotBlank()
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Canvas(
+        Row(
             modifier = Modifier
-                .padding(top = 2.dp)
-                .size(18.dp)
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            verticalAlignment = if (showPlainLiveStatus) Alignment.CenterVertically else Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            val dotPx = 4.dp.toPx()
-            val gapPx = 3.dp.toPx()
-            val radiusPx = dotPx / 2f
-            for (row in 0..2) {
-                for (col in 0..2) {
-                    val diag = row + col
-                    val wave = ((sin((phase * 2.0 * PI) - (diag * 0.85)) + 1.0) / 2.0).toFloat()
-                    val dotColor = lerp(mutedDot, brightDot, wave)
-                    val cx = col * (dotPx + gapPx) + radiusPx
-                    val cy = row * (dotPx + gapPx) + radiusPx
-                    drawCircle(
-                        color = dotColor,
-                        radius = radiusPx * (0.82f + 0.20f * wave),
-                        center = Offset(cx, cy)
+            Canvas(
+                modifier = Modifier
+                    .padding(top = if (showPlainLiveStatus) 0.dp else 2.dp)
+                    .size(18.dp)
+            ) {
+                val dotPx = 4.dp.toPx()
+                val gapPx = 3.dp.toPx()
+                val radiusPx = dotPx / 2f
+                for (row in 0..2) {
+                    for (col in 0..2) {
+                        val diag = row + col
+                        val wave = ((sin((phase * 2.0 * PI) - (diag * 0.85)) + 1.0) / 2.0).toFloat()
+                        val dotColor = lerp(mutedDot, brightDot, wave)
+                        val cx = col * (dotPx + gapPx) + radiusPx
+                        val cy = row * (dotPx + gapPx) + radiusPx
+                        drawCircle(
+                            color = dotColor,
+                            radius = radiusPx * (0.82f + 0.20f * wave),
+                            center = Offset(cx, cy)
+                        )
+                    }
+                }
+            }
+            if (showPlainLiveStatus) {
+                Text(
+                    text = collectedStatus,
+                    color = c.textMuted,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${elapsedSec}s",
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            } else if (realThoughtText.isNotBlank()) {
+                AnimatedContent(
+                    targetState = realThoughtText,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(180)) },
+                    modifier = Modifier.weight(1f),
+                    label = "realThoughtHoldSwap"
+                ) { thought ->
+                    Text(
+                        text = thought,
+                        style = TextStyle(
+                            brush = glintBrush,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
         }
-        if (realThoughtText.isNotBlank()) {
+        if (showPlainLiveStatus && realThoughtText.isNotBlank()) {
             AnimatedContent(
                 targetState = realThoughtText,
                 transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(180)) },
-                modifier = Modifier.weight(1f),
-                label = "realThoughtHoldSwap"
+                modifier = Modifier.padding(start = 28.dp),
+                label = "chatRealThoughtBelowStatus"
             ) { thought ->
                 Text(
                     text = thought,
                     style = TextStyle(
                         brush = glintBrush,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp,
                         fontWeight = FontWeight.Medium
                     ),
                     maxLines = 2,
@@ -1197,7 +1266,9 @@ fun DotMatrixWaveIndicatorRow(
             color = timerColor,
             fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
