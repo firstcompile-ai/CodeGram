@@ -2031,6 +2031,9 @@ class MainActivity : FragmentActivity() {
         com.codegram.android.ui.settings.CustomInstructionsScreen(
             initialEnabled = state.customInstructionsEnabled,
             initialText = state.customInstructionsText,
+            saveState = state.customInstructionsSaveState,
+            saveError = state.customInstructionsSaveError,
+            onDirty = { viewModel.markCustomInstructionsDirty() },
             onSave = { enabled, text -> viewModel.saveCustomInstructions(enabled, text) },
             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
         )

@@ -246,6 +246,16 @@ class SettingsStore(context: Context) {
     fun activeCustomInstructions(): String =
         if (customInstructionsEnabled) customInstructionsText.trim() else ""
 
+    /**
+     * Synchronously commits Custom Instructions to disk so callers can verify
+     * real persistence success/failure instead of fire-and-forget apply().
+     */
+    fun saveCustomInstructionsCommit(enabled: Boolean, text: String): Boolean =
+        prefs.edit()
+            .putBoolean("custom_instructions_enabled", enabled)
+            .putString("custom_instructions_text", text)
+            .commit()
+
     var skillsMetadataJson: String
         get() = prefs.getString("skills_metadata_json", "") ?: ""
         set(value) {

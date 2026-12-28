@@ -252,6 +252,9 @@ data class MainUiState(
     val isLoadingUsage: Boolean = false,
     val customInstructionsEnabled: Boolean = false,
     val customInstructionsText: String = "",
+    val customInstructionsSaveState: com.codegram.android.ui.settings.CustomInstructionsSaveState =
+        com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE,
+    val customInstructionsSaveError: String = "",
     val skills: List<com.codegram.android.data.SkillItem> = emptyList(),
     val isSkillsBusy: Boolean = false,
     val skillsErrorMessage: String = "",
@@ -1091,25 +1094,60 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 customInstructionsEnabled = settings.customInstructionsEnabled,
-                customInstructionsText = settings.customInstructionsText
+                customInstructionsText = settings.customInstructionsText,
+                customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE,
+                customInstructionsSaveError = ""
             )
         }
     }
 
+    fun markCustomInstructionsDirty() {
+        val current = _uiState.value.customInstructionsSaveState
+        if (current != com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE &&
+            current != com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVING
+        ) {
+            _uiState.update {
+                it.copy(
+                    customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE,
+                    customInstructionsSaveError = ""
+                )
+            }
+        }
+    }
+
     fun saveCustomInstructions(enabled: Boolean, text: String) {
+        if (_uiState.value.customInstructionsSaveState == com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVING) {
+            return
+        }
         val cleaned = text.trim()
-        settings.customInstructionsEnabled = enabled
-        settings.customInstructionsText = cleaned
         _uiState.update {
             it.copy(
-                customInstructionsEnabled = enabled,
-                customInstructionsText = cleaned,
-                statusToast = if (enabled && cleaned.isNotEmpty()) {
-                    "Custom instructions saved"
-                } else {
-                    "Custom instructions updated"
-                }
+                customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVING,
+                customInstructionsSaveError = ""
             )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching { settings.saveCustomInstructionsCommit(enabled, cleaned) }
+            val committed = result.getOrNull() == true
+            if (committed) {
+                _uiState.update {
+                    it.copy(
+                        customInstructionsEnabled = enabled,
+                        customInstructionsText = cleaned,
+                        customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.SAVED,
+                        customInstructionsSaveError = ""
+                    )
+                }
+            } else {
+                val errMsg = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: "Failed to persist custom instructions to device storage."
+                _uiState.update {
+                    it.copy(
+                        customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.ERROR,
+                        customInstructionsSaveError = errMsg
+                    )
+                }
+            }
         }
     }
 
