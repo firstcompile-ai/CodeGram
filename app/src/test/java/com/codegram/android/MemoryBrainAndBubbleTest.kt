@@ -541,4 +541,58 @@ class MemoryBrainAndBubbleTest {
         assertFalse(settingsUi.contains("AI Brain & Memory"))
         assertEquals(AppScreen.SETTINGS, BackNavigationResolver.resolveParentScreen(AppScreen.SETTINGS_MEMORY_BRAIN))
     }
+
+    @Test
+    fun noHardcodedTemplateMemoriesAndZeroSavesWhenMasterToggleOffOrNoMarker() {
+        val engineSrc = resolveSource("com/codegram/android/data/BrainEngine.kt").readText()
+        assertFalse(engineSrc.contains("object BrainExtractor"))
+        assertFalse(engineSrc.contains("User often communicates in Hinglish"))
+        assertFalse(engineSrc.contains("User prefers to be called"))
+        assertFalse(engineSrc.contains("Language preference"))
+        assertFalse(engineSrc.contains("Verified fix:"))
+        assertFalse(engineSrc.contains("Tech stack for"))
+
+        val appSrc = resolveSource("com/codegram/android/CodeGramApp.kt").readText()
+        assertFalse(appSrc.contains("BrainExtractor"))
+        assertTrue(appSrc.contains("if (!settings.brainSmartAutoSaveEnabled) return@StreamingMemoryMarkerFilter"))
+
+        val store = FakeBrainStore()
+        val greetings = listOf(
+            "hi hello how are you",
+            "bhai kaise ho, mera naam Arjun hai aur mujhe ek script batao",
+            "always use Jetpack Compose and SQLite in this repo"
+        )
+        // 1. With Master toggle OFF, even valid marker payloads save 0 memories.
+        val validPayload = """{"memories":[{"scope":"GLOBAL","category":"PERSONAL","content":"User writes Hinglish","importance":4,"evidence":"bhai kaise ho"}]}"""
+        for ((idx, msg) in greetings.withIndex()) {
+            val savedOff = BrainAutoSaveProcessor.processCleanTurn(
+                store = store,
+                turnId = "off-$idx",
+                chatId = "c-off",
+                activeRepoKey = "firstcompile-ai/codegram",
+                rawPayloads = listOf(validPayload),
+                evidence = VerifiedTurnEvidence(userMessage = msg),
+                enabled = false,
+                nowMs = 100L + idx
+            )
+            assertEquals(0, savedOff)
+        }
+        assertTrue(store.listMemories(includeArchived = true).isEmpty())
+
+        // 2. Even with Master toggle ON, normal Hinglish/English greetings without a codegram-memory marker save 0 memories.
+        for ((idx, msg) in greetings.withIndex()) {
+            val savedNoMarker = BrainAutoSaveProcessor.processCleanTurn(
+                store = store,
+                turnId = "nomarker-$idx",
+                chatId = "c-on",
+                activeRepoKey = "firstcompile-ai/codegram",
+                rawPayloads = emptyList(),
+                evidence = VerifiedTurnEvidence(userMessage = msg),
+                enabled = true,
+                nowMs = 200L + idx
+            )
+            assertEquals(0, savedNoMarker)
+        }
+        assertTrue(store.listMemories(includeArchived = true).isEmpty())
+    }
 }

@@ -18,7 +18,6 @@ import com.codegram.android.data.Conversation
 import com.codegram.android.data.ApkArtifactDownloader
 import com.codegram.android.data.ApkArtifactMeta
 import com.codegram.android.data.BrainConflictResolver
-import com.codegram.android.data.BrainExtractor
 import com.codegram.android.data.BrainMaintenanceWorker
 import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.ChatCompactor
@@ -1834,6 +1833,7 @@ class CodeGramApp : Application() {
         perChatBridges[handle.chatId] = bridge
         val smartTitleApplied = java.util.concurrent.atomic.AtomicBoolean(false)
         val memoryMarkerFilter = com.codegram.android.data.StreamingMemoryMarkerFilter { payload ->
+            if (!settings.brainSmartAutoSaveEnabled) return@StreamingMemoryMarkerFilter
             synchronized(handle.pendingMemoryPayloads) {
                 if (handle.pendingMemoryPayloads.size < 10) {
                     handle.pendingMemoryPayloads += payload
