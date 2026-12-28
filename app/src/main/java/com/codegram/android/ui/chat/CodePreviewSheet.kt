@@ -148,19 +148,27 @@ fun CodePreviewBottomSheet(
 @Composable
 fun MessageActionsBottomSheet(
     message: ChatMessage,
+    isRegenerateEnabled: Boolean = true,
+    regenerateDisabledReason: String = "",
     onDismiss: () -> Unit,
-    onCopyFull: () -> Unit,
+    onCopySingleMessage: (String) -> Unit,
     onCopyCodeOnly: (String) -> Unit,
     onEditAndResend: (String) -> Unit,
     onRetry: () -> Unit = {},
-    onDelete: () -> Unit = {}
+    onBranchChat: () -> Unit = {},
+    onShare: (String) -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
-    val codeOnly = remember(message.content) { MarkdownParser.extractCodeOnly(message.content) }
+    val singleCopyText = remember(message.id, message.content) {
+        com.codegram.android.data.ChatBranchHelper.formatSingleMessageForCopy(message)
+    }
+    val codeOnly = remember(singleCopyText) { MarkdownParser.extractCodeOnly(singleCopyText) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = c.card,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = { androidx.compose.material3.BottomSheetDefaults.DragHandle(color = c.borderStrong) },
+        containerColor = if (c.isDark) Color(0xFF0A1228) else Color.White,
         contentColor = c.textPrimary
     ) {
         Column(
@@ -175,10 +183,10 @@ fun MessageActionsBottomSheet(
                 color = c.textMuted,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(bottom = 6.dp)
+                modifier = Modifier.padding(bottom = 4.dp)
             )
-            ActionSheetRow(iconRes = R.drawable.ic_copy, label = "Copy Full Message") {
-                onCopyFull()
+            ActionSheetRow(iconRes = R.drawable.ic_copy, label = "Copy") {
+                onCopySingleMessage(singleCopyText)
                 onDismiss()
             }
             if (codeOnly.isNotBlank()) {
@@ -187,43 +195,69 @@ fun MessageActionsBottomSheet(
                     onDismiss()
                 }
             }
-            if (message.role == "user") {
-                ActionSheetRow(iconRes = R.drawable.ic_new_chat, label = "Edit & Resend") {
-                    onEditAndResend(message.content)
-                    onDismiss()
-                }
-            }
-            ActionSheetRow(iconRes = R.drawable.ic_refresh, label = "Retry") {
+            ActionSheetRow(
+                iconRes = R.drawable.ic_refresh,
+                label = "Regenerate",
+                subtitle = if (!isRegenerateEnabled && regenerateDisabledReason.isNotBlank()) regenerateDisabledReason else "",
+                enabled = isRegenerateEnabled
+            ) {
                 onRetry()
                 onDismiss()
             }
-            ActionSheetRow(iconRes = R.drawable.ic_trash, label = "Delete") {
-                onDelete()
+            ActionSheetRow(iconRes = R.drawable.ic_git_branch, label = "Branch Chat Here") {
+                onBranchChat()
                 onDismiss()
+            }
+            ActionSheetRow(iconRes = R.drawable.ic_share, label = "Share") {
+                onShare(singleCopyText)
+                onDismiss()
+            }
+            if (message.role == "user") {
+                ActionSheetRow(iconRes = R.drawable.ic_edit, label = "Edit & Resend") {
+                    onEditAndResend(message.content)
+                    onDismiss()
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ActionSheetRow(iconRes: Int, label: String, onClick: () -> Unit) {
+private fun ActionSheetRow(
+    iconRes: Int,
+    label: String,
+    subtitle: String = "",
+    enabled: Boolean = true,
+    tint: Color? = null,
+    onClick: () -> Unit
+) {
     val c = CodeGramThemeTokens.colors
+    val fg = when {
+        !enabled -> c.textMuted.copy(alpha = 0.45f)
+        tint != null -> tint
+        else -> c.textPrimary
+    }
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = c.userBubble.copy(alpha = 0.65f),
-        border = BorderStroke(1.dp, c.border),
+        shape = RoundedCornerShape(14.dp),
+        color = if (c.isDark) Color(0xFF0E1A3C) else Color(0xFFF4F7FB),
+        border = BorderStroke(1.dp, if (c.isDark) Color(0xFF1B2D63) else c.border),
         modifier = Modifier
             .fillMaxWidth()
-            .pressScaleAnimation(pressedScale = 0.98f)
-            .clickable(onClick = onClick)
+            .pressScaleAnimation(enabled = enabled, pressedScale = 0.98f)
+            .clickable(enabled = enabled, onClick = onClick)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            CodeGramSvgIcon(iconRes, null, size = 18.dp, tint = c.textPrimary)
+            CodeGramSvgIcon(iconRes, null, size = 18.dp, tint = fg)
             Spacer(modifier = Modifier.width(12.dp))
-            Text(label, color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(label, color = fg, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                if (subtitle.isNotBlank()) {
+                    Text(subtitle, color = c.textMuted.copy(alpha = 0.7f), fontSize = 12.sp)
+                }
+            }
         }
     }
 }

@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -55,7 +56,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -500,8 +503,35 @@ object MarkdownParser {
     }
 }
 
+object CodeBlockLanguageFormatter {
+    fun canonicalLabel(rawLanguage: String): String {
+        val norm = rawLanguage.trim().lowercase(java.util.Locale.US)
+        return when (norm) {
+            "prompt", "master-prompt", "master_prompt" -> "MASTER PROMPT"
+            "system-prompt", "system_prompt" -> "SYSTEM PROMPT"
+            "kt", "kts", "kotlin" -> "KOTLIN"
+            "java" -> "JAVA"
+            "py", "python", "python3" -> "PYTHON"
+            "sh", "bash", "zsh", "shell" -> "BASH"
+            "json", "jsonc" -> "JSON"
+            "xml" -> "XML"
+            "html", "htm" -> "HTML"
+            "svg" -> "SVG"
+            "js", "javascript", "mjs", "cjs" -> "JAVASCRIPT"
+            "jsx" -> "JSX"
+            "ts", "typescript" -> "TYPESCRIPT"
+            "tsx" -> "TSX"
+            "sql", "sqlite", "postgres", "mysql" -> "SQL"
+            "css", "scss" -> norm.uppercase(java.util.Locale.US)
+            "md", "markdown" -> "MARKDOWN"
+            "" -> "TEXT"
+            else -> com.codegram.android.data.ChatCopyButtonPolicy.formatBlockHeaderLabel(rawLanguage)
+        }
+    }
+}
+
 object SyntaxHighlighter {
-    private val keywords = setOf(
+    private val codeKeywords = setOf(
         // Kotlin / Java / Gradle / Groovy
         "fun", "val", "var", "class", "object", "interface", "enum", "data", "sealed",
         "if", "else", "when", "for", "while", "return", "import", "package", "try", "catch",
@@ -509,94 +539,51 @@ object SyntaxHighlighter {
         "protected", "suspend", "companion", "lateinit", "by", "this", "super", "in", "is", "as",
         "void", "static", "final", "new", "extends", "implements", "plugins", "android",
         "dependencies", "implementation", "testImplementation", "buildTypes", "defaultConfig", "def",
+        "boolean", "int", "long", "double", "float", "char", "byte", "short", "abstract",
         // Python
         "from", "elif", "pass", "lambda", "with", "yield", "and", "or", "not", "None", "True", "False",
+        "async", "await", "raise", "except", "global", "nonlocal", "assert",
         // JS / TS
-        "async", "await", "const", "let", "function", "export", "default", "switch", "case", "break",
-        "type", "struct", "fn", "pub", "mut", "impl", "typeof", "undefined",
-        // SQL
-        "SELECT", "FROM", "WHERE", "CREATE", "TABLE", "INSERT", "UPDATE", "DELETE",
+        "const", "let", "function", "export", "default", "switch", "case", "break", "continue",
+        "type", "struct", "fn", "pub", "mut", "impl", "typeof", "undefined", "instanceof", "extends",
         // Bash
-        "echo", "fi", "then", "done", "do", "set", "elif", "esac", "local", "exit", "if"
+        "echo", "fi", "then", "done", "do", "set", "esac", "local", "exit", "export", "source", "cd", "ls"
     )
-    private val codeTokenRegex = Regex(
-        """(//[^\n]*|/\*[\s\S]*?\*/|#[^\n]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b([0-9]+(?:\.[0-9]+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b"""
-    )
-    private val markupTokenRegex = Regex(
-        """(<!--[\s\S]*?-->)|(</?[A-Za-z0-9:_-]+|/?>)|(\b[A-Za-z0-9:_-]+(?=\s*=))|("[^"]*"|'[^']*')"""
-    )
-    private val jsonTokenRegex = Regex(
-        """("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false|null)\b|\b(-?[0-9]+(?:\.[0-9]+)?)\b"""
+    private val sqlKeywordsUpper = setOf(
+        "SELECT", "FROM", "WHERE", "CREATE", "TABLE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+        "DELETE", "JOIN", "INNER", "LEFT", "RIGHT", "OUTER", "ON", "AND", "OR", "NOT", "NULL",
+        "AS", "ORDER", "BY", "GROUP", "HAVING", "LIMIT", "OFFSET", "DISTINCT", "PRIMARY", "KEY",
+        "IF", "EXISTS", "ALTER", "DROP", "INDEX", "UNIQUE", "DEFAULT", "BEGIN", "COMMIT", "ROLLBACK",
+        "TEXT", "INTEGER", "REAL", "BLOB", "ASC", "DESC", "UNION", "CASE", "WHEN", "THEN", "ELSE", "END"
     )
     private val cssTokenRegex = Regex(
-        """(/\*[\s\S]*?\*/)|([.#][A-Za-z_-][A-Za-z0-9_-]*)|([a-z-]+(?=\s*:))|(#[0-9a-fA-F]{3,8}\b)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\b([0-9]+(?:\.[0-9]+)?(?:px|em|rem|%|vh|vw|s|ms)?)\b"""
+        """(/\*[\s\S]*?(?:\*/|$))|([.#][A-Za-z_-][A-Za-z0-9_-]*)|([a-z-]+(?=\s*:))|(#[0-9a-fA-F]{3,8}\b)|("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$))|\b([0-9]+(?:\.[0-9]+)?(?:px|em|rem|%|vh|vw|s|ms)?)\b"""
     )
 
     fun highlight(code: String, language: String, isDark: Boolean): AnnotatedString {
-        val lang = language.lowercase().trim()
-        val defaultColor = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1F2937)
+        if (code.isEmpty()) return AnnotatedString("")
+        val lang = language.lowercase(java.util.Locale.US).trim()
+        val defaultColor = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1E293B)
         val kwColor = if (isDark) Color(0xFF7AA2F7) else Color(0xFF1D4ED8)
         val strColor = if (isDark) Color(0xFF9ECE6A) else Color(0xFF15803D)
-        val commentColor = if (isDark) Color(0xFF6B7280) else Color(0xFF6B7280)
+        val commentColor = if (isDark) Color(0xFF6E7A94) else Color(0xFF64748B)
         val numColor = if (isDark) Color(0xFFE0AF68) else Color(0xFFB45309)
         val typeColor = if (isDark) Color(0xFF7DCFFF) else Color(0xFF0369A1)
         val attrColor = if (isDark) Color(0xFFBB9AF7) else Color(0xFF6D28D9)
 
+        val knownCodeLangs = setOf(
+            "kt", "kts", "kotlin", "java", "groovy", "gradle",
+            "py", "python", "python3",
+            "sh", "bash", "zsh", "shell",
+            "js", "javascript", "mjs", "cjs", "jsx", "ts", "typescript", "tsx",
+            "sql", "sqlite", "postgres", "mysql"
+        )
         if (lang in setOf("xml", "html", "htm", "svg")) {
-            return buildAnnotatedString {
-                var cursor = 0
-                for (m in markupTokenRegex.findAll(code)) {
-                    if (m.range.first > cursor) {
-                        val s = length; append(code.substring(cursor, m.range.first))
-                        addStyle(SpanStyle(color = defaultColor), s, length)
-                    }
-                    val s = length; append(m.value)
-                    val col = when {
-                        m.groups[1] != null -> commentColor
-                        m.groups[2] != null -> kwColor
-                        m.groups[3] != null -> attrColor
-                        else -> strColor
-                    }
-                    addStyle(SpanStyle(color = col), s, length)
-                    cursor = m.range.last + 1
-                }
-                if (cursor < code.length) {
-                    val s = length; append(code.substring(cursor))
-                    addStyle(SpanStyle(color = defaultColor), s, length)
-                }
-            }
+            return scanMarkup(code, defaultColor, kwColor, attrColor, strColor, commentColor)
         }
-
-        if (lang == "json") {
-            return buildAnnotatedString {
-                var cursor = 0
-                for (m in jsonTokenRegex.findAll(code)) {
-                    if (m.range.first > cursor) {
-                        val s = length; append(code.substring(cursor, m.range.first))
-                        addStyle(SpanStyle(color = defaultColor), s, length)
-                    }
-                    val keyOrStr = m.groups[1]?.value
-                    val colon = m.groups[2]?.value
-                    if (keyOrStr != null) {
-                        val s = length; append(keyOrStr)
-                        addStyle(SpanStyle(color = if (colon != null) typeColor else strColor), s, length)
-                        if (colon != null) {
-                            val cs = length; append(colon)
-                            addStyle(SpanStyle(color = defaultColor), cs, length)
-                        }
-                    } else {
-                        val s = length; append(m.value)
-                        addStyle(SpanStyle(color = if (m.groups[3] != null) kwColor else numColor), s, length)
-                    }
-                    cursor = m.range.last + 1
-                }
-                if (cursor < code.length) {
-                    val s = length; append(code.substring(cursor))
-                    addStyle(SpanStyle(color = defaultColor), s, length)
-                }
-            }
+        if (lang in setOf("json", "jsonc")) {
+            return scanJson(code, defaultColor, kwColor, typeColor, strColor, numColor, commentColor)
         }
-
         if (lang in setOf("css", "scss")) {
             return buildAnnotatedString {
                 var cursor = 0
@@ -623,7 +610,6 @@ object SyntaxHighlighter {
                 }
             }
         }
-
         if (lang in setOf("md", "markdown")) {
             return buildAnnotatedString {
                 code.split('\n').forEachIndexed { idx, line ->
@@ -641,47 +627,272 @@ object SyntaxHighlighter {
                 }
             }
         }
+        if (lang !in knownCodeLangs) {
+            // Clean monospace fallback for empty or unknown languages.
+            return buildAnnotatedString {
+                append(code)
+                addStyle(SpanStyle(color = defaultColor), 0, code.length)
+            }
+        }
+        val isSql = lang in setOf("sql", "sqlite", "postgres", "mysql")
+        val hashIsComment = lang in setOf("py", "python", "python3", "sh", "bash", "zsh", "shell")
+        val slashIsComment = !hashIsComment && !isSql
+        val dashDashIsComment = isSql
+        return scanCode(
+            code = code,
+            isSql = isSql,
+            hashIsComment = hashIsComment,
+            slashIsComment = slashIsComment,
+            dashDashIsComment = dashDashIsComment,
+            defaultColor = defaultColor,
+            kwColor = kwColor,
+            strColor = strColor,
+            commentColor = commentColor,
+            numColor = numColor,
+            typeColor = typeColor
+        )
+    }
 
-        val hashIsComment = lang in setOf("py", "python", "sh", "bash", "zsh", "yml", "yaml", "toml", "properties", "env", "conf")
-        return buildAnnotatedString {
-            var cursor = 0
-            for (match in codeTokenRegex.findAll(code)) {
-                val start = match.range.first
-                if (start > cursor) {
-                    val seg = code.substring(cursor, start)
-                    val s = length
-                    append(seg)
+    private fun scanCode(
+        code: String,
+        isSql: Boolean,
+        hashIsComment: Boolean,
+        slashIsComment: Boolean,
+        dashDashIsComment: Boolean,
+        defaultColor: Color,
+        kwColor: Color,
+        strColor: Color,
+        commentColor: Color,
+        numColor: Color,
+        typeColor: Color
+    ): AnnotatedString = buildAnnotatedString {
+        val n = code.length
+        var i = 0
+        while (i < n) {
+            val ch = code[i]
+            val next = if (i + 1 < n) code[i + 1] else '\u0000'
+            when {
+                // Single-line // comment
+                slashIsComment && ch == '/' && next == '/' -> {
+                    val start = i
+                    while (i < n && code[i] != '\n') i++
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = commentColor), s, length)
+                }
+                // Block /* ... */ comment (handles unclosed gracefully through EOF)
+                (slashIsComment || isSql) && ch == '/' && next == '*' -> {
+                    val start = i
+                    i += 2
+                    while (i < n) {
+                        if (code[i] == '*' && i + 1 < n && code[i + 1] == '/') {
+                            i += 2
+                            break
+                        }
+                        i++
+                    }
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = commentColor), s, length)
+                }
+                // SQL -- comment
+                dashDashIsComment && ch == '-' && next == '-' -> {
+                    val start = i
+                    while (i < n && code[i] != '\n') i++
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = commentColor), s, length)
+                }
+                // Python/Bash # comment
+                hashIsComment && ch == '#' -> {
+                    val start = i
+                    while (i < n && code[i] != '\n') i++
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = commentColor), s, length)
+                }
+                // Quoted strings (handles unclosed quotes cleanly through newline/EOF)
+                ch == '"' || ch == '\'' || ch == '`' -> {
+                    val quote = ch
+                    val start = i
+                    i++
+                    while (i < n) {
+                        val c = code[i]
+                        if (c == '\\' && i + 1 < n) {
+                            i += 2
+                            continue
+                        }
+                        i++
+                        if (c == quote) break
+                        if (c == '\n' && quote != '`') break
+                    }
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = strColor), s, length)
+                }
+                // Numbers
+                ch.isDigit() -> {
+                    val start = i
+                    while (i < n && (code[i].isDigit() || code[i] == '.' || code[i] == '_' || code[i] == 'x' || code[i] == 'X' || code[i] in 'a'..'f' || code[i] in 'A'..'F')) {
+                        i++
+                    }
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = numColor), s, length)
+                }
+                // Identifiers / keywords / types
+                ch.isLetter() || ch == '_' -> {
+                    val start = i
+                    while (i < n && (code[i].isLetterOrDigit() || code[i] == '_')) i++
+                    val word = code.substring(start, i)
+                    val isKw = if (isSql) word.uppercase(java.util.Locale.US) in sqlKeywordsUpper else word in codeKeywords
+                    val isType = !isKw && word.length > 1 && word[0].isUpperCase()
+                    val color = when {
+                        isKw -> kwColor
+                        isType -> typeColor
+                        else -> defaultColor
+                    }
+                    val s = length; append(word)
+                    addStyle(
+                        SpanStyle(
+                            color = color,
+                            fontWeight = if (isKw) FontWeight.Medium else FontWeight.Normal
+                        ),
+                        s,
+                        length
+                    )
+                }
+                else -> {
+                    val start = i
+                    i++
+                    val s = length; append(code, start, i)
                     addStyle(SpanStyle(color = defaultColor), s, length)
                 }
-                val comment = match.groups[1]?.value
-                val str = match.groups[2]?.value
-                val num = match.groups[3]?.value
-                val ident = match.groups[4]?.value
-                val s = length
-                val text = match.value
-                append(text)
-                val color = when {
-                    comment != null -> if (comment.startsWith("#") && !hashIsComment && lang !in setOf("text", "")) defaultColor else commentColor
-                    str != null -> strColor
-                    num != null -> numColor
-                    ident != null && ident in keywords -> kwColor
-                    ident != null && ident.first().isUpperCase() && ident.length > 1 -> typeColor
-                    else -> defaultColor
-                }
-                addStyle(
-                    SpanStyle(
-                        color = color,
-                        fontWeight = if (ident != null && ident in keywords) FontWeight.Medium else FontWeight.Normal
-                    ),
-                    s,
-                    length
-                )
-                cursor = match.range.last + 1
             }
-            if (cursor < code.length) {
-                val s = length
-                append(code.substring(cursor))
-                addStyle(SpanStyle(color = defaultColor), s, length)
+        }
+    }
+
+    private fun scanJson(
+        code: String,
+        defaultColor: Color,
+        kwColor: Color,
+        keyColor: Color,
+        strColor: Color,
+        numColor: Color,
+        commentColor: Color
+    ): AnnotatedString = buildAnnotatedString {
+        val n = code.length
+        var i = 0
+        while (i < n) {
+            val ch = code[i]
+            val next = if (i + 1 < n) code[i + 1] else '\u0000'
+            when {
+                ch == '/' && next == '/' -> {
+                    val start = i
+                    while (i < n && code[i] != '\n') i++
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = commentColor), s, length)
+                }
+                ch == '"' -> {
+                    val start = i
+                    i++
+                    while (i < n) {
+                        val c = code[i]
+                        if (c == '\\' && i + 1 < n) {
+                            i += 2
+                            continue
+                        }
+                        i++
+                        if (c == '"' || c == '\n') break
+                    }
+                    var probe = i
+                    while (probe < n && (code[probe] == ' ' || code[probe] == '\t')) probe++
+                    val isKey = probe < n && code[probe] == ':'
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = if (isKey) keyColor else strColor), s, length)
+                }
+                ch == '-' && next.isDigit() || ch.isDigit() -> {
+                    val start = i
+                    if (ch == '-') i++
+                    while (i < n && (code[i].isDigit() || code[i] == '.')) i++
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = numColor), s, length)
+                }
+                ch.isLetter() -> {
+                    val start = i
+                    while (i < n && code[i].isLetterOrDigit()) i++
+                    val word = code.substring(start, i)
+                    val s = length; append(word)
+                    addStyle(
+                        SpanStyle(color = if (word == "true" || word == "false" || word == "null") kwColor else defaultColor),
+                        s,
+                        length
+                    )
+                }
+                else -> {
+                    val s = length; append(ch); i++
+                    addStyle(SpanStyle(color = defaultColor), s, length)
+                }
+            }
+        }
+    }
+
+    private fun scanMarkup(
+        code: String,
+        defaultColor: Color,
+        tagColor: Color,
+        attrColor: Color,
+        strColor: Color,
+        commentColor: Color
+    ): AnnotatedString = buildAnnotatedString {
+        val n = code.length
+        var i = 0
+        var insideTag = false
+        while (i < n) {
+            val ch = code[i]
+            when {
+                code.startsWith("<!--", i) -> {
+                    val close = code.indexOf("-->", i + 4)
+                    val end = if (close < 0) n else close + 3
+                    val s = length; append(code, i, end)
+                    addStyle(SpanStyle(color = commentColor), s, length)
+                    i = end
+                }
+                ch == '<' -> {
+                    insideTag = true
+                    val start = i
+                    i++
+                    if (i < n && code[i] == '/') i++
+                    while (i < n && (code[i].isLetterOrDigit() || code[i] == ':' || code[i] == '_' || code[i] == '-')) i++
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = tagColor), s, length)
+                }
+                insideTag && ch == '>' -> {
+                    val s = length; append(ch); i++; insideTag = false
+                    addStyle(SpanStyle(color = tagColor), s, length)
+                }
+                insideTag && ch == '/' && i + 1 < n && code[i + 1] == '>' -> {
+                    val s = length; append("/>"); i += 2; insideTag = false
+                    addStyle(SpanStyle(color = tagColor), s, length)
+                }
+                insideTag && (ch == '"' || ch == '\'') -> {
+                    val quote = ch
+                    val start = i
+                    i++
+                    while (i < n) {
+                        val c = code[i++]
+                        if (c == quote || c == '\n') break
+                    }
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = strColor), s, length)
+                }
+                insideTag && (ch.isLetter() || ch == '_' || ch == ':') -> {
+                    val start = i
+                    while (i < n && (code[i].isLetterOrDigit() || code[i] == ':' || code[i] == '_' || code[i] == '-')) i++
+                    var probe = i
+                    while (probe < n && (code[probe] == ' ' || code[probe] == '\t')) probe++
+                    val isAttr = probe < n && code[probe] == '='
+                    val s = length; append(code, start, i)
+                    addStyle(SpanStyle(color = if (isAttr) attrColor else defaultColor), s, length)
+                }
+                else -> {
+                    val s = length; append(ch); i++
+                    addStyle(SpanStyle(color = defaultColor), s, length)
+                }
             }
         }
     }
@@ -730,26 +941,33 @@ fun RichMarkdownView(
 ) {
     val c = CodeGramThemeTokens.colors
     val blocks = remember(text) { MarkdownParser.parseBlocks(text) }
-    val primaryColor = if (c.isDark) Color(0xFFE6EAF2) else Color(0xFF1A202C)
-    val secondaryColor = if (c.isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+    val primaryColor = if (c.isDark) Color(0xFFEAF0FA) else Color(0xFF1A202C)
+    val secondaryColor = if (c.isDark) Color(0xFF9FB0CC) else Color(0xFF475569)
     val accentColor = c.accent
-    val tableBg = if (c.isDark) Color(0xFF0D1017) else Color(0xFFF8FAFC)
-    val tableHeaderBg = if (c.isDark) Color(0xFF141925) else Color(0xFFEEF2F7)
+    val tableBg = if (c.isDark) Color(0xFF060E26) else Color(0xFFF4F7FB)
+    val tableHeaderBg = if (c.isDark) Color(0xFF0B1944) else Color(0xFFE8EEF7)
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(9.dp)
-    ) {
-        blocks.forEach { block ->
+    Column(modifier = modifier.fillMaxWidth()) {
+        blocks.forEachIndexed { idx, block ->
+            val prev = if (idx > 0) blocks[idx - 1] else null
+            val topGap = when {
+                idx == 0 -> 0.dp
+                block is MarkdownBlock.Heading -> 16.dp
+                prev is MarkdownBlock.Heading -> 6.dp
+                block is MarkdownBlock.BulletItem && prev is MarkdownBlock.BulletItem -> 6.dp
+                block is MarkdownBlock.NumberedItem && prev is MarkdownBlock.NumberedItem -> 6.dp
+                else -> 12.dp
+            }
+            if (topGap > 0.dp) Spacer(modifier = Modifier.height(topGap))
             when (block) {
                 is MarkdownBlock.Heading -> {
                     val (size, weight) = when (block.level) {
-                        1 -> 19.sp to FontWeight.SemiBold
-                        2 -> 17.5.sp to FontWeight.SemiBold
+                        1 -> 20.sp to FontWeight.Bold
+                        2 -> 18.sp to FontWeight.SemiBold
                         3 -> 16.sp to FontWeight.SemiBold
-                        4 -> 15.sp to FontWeight.Bold
-                        5 -> 14.sp to FontWeight.Bold
-                        else -> 13.sp to FontWeight.Bold
+                        4 -> 15.sp to FontWeight.SemiBold
+                        5 -> 14.5.sp to FontWeight.SemiBold
+                        else -> 14.sp to FontWeight.SemiBold
                     }
                     InlineLinkedText(
                         raw = block.text,
@@ -757,7 +975,7 @@ fun RichMarkdownView(
                         defaultColor = primaryColor,
                         accentColor = accentColor,
                         fontSize = size,
-                        lineHeight = size * 1.32f,
+                        lineHeight = size * 1.4f,
                         fontWeight = weight,
                         onOpenFile = onOpenFile
                     )
@@ -771,10 +989,10 @@ fun RichMarkdownView(
                             .fillMaxWidth()
                             .height(IntrinsicSize.Min)
                             .background(
-                                if (c.isDark) Color(0xFF111622) else Color(0xFFF1F5FB),
+                                if (c.isDark) Color(0xFF0A1432) else Color(0xFFF1F5FB),
                                 RoundedCornerShape(8.dp)
                             )
-                            .padding(vertical = 8.dp, horizontal = 10.dp)
+                            .padding(vertical = 9.dp, horizontal = 12.dp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -788,8 +1006,8 @@ fun RichMarkdownView(
                             isDark = c.isDark,
                             defaultColor = secondaryColor,
                             accentColor = accentColor,
-                            fontSize = 14.sp,
-                            lineHeight = 21.sp,
+                            fontSize = 14.5.sp,
+                            lineHeight = 23.sp,
                             fontWeight = FontWeight.Normal,
                             onOpenFile = onOpenFile
                         )
@@ -797,23 +1015,28 @@ fun RichMarkdownView(
                 }
                 is MarkdownBlock.BulletItem -> {
                     Row(
-                        modifier = Modifier.padding(start = (block.indentLevel * 14 + 4).dp),
+                        modifier = Modifier.padding(start = (block.indentLevel * 14).dp),
                         verticalAlignment = Alignment.Top
                     ) {
-                        Text(
-                            text = "-",
-                            color = accentColor,
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
+                        Box(
+                            modifier = Modifier.width(18.dp),
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            Text(
+                                text = "\u2022",
+                                color = accentColor,
+                                fontSize = 15.sp,
+                                lineHeight = 24.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                         InlineLinkedText(
                             raw = block.text,
                             isDark = c.isDark,
                             defaultColor = primaryColor,
                             accentColor = accentColor,
-                            fontSize = 14.5.sp,
-                            lineHeight = 22.sp,
+                            fontSize = 15.sp,
+                            lineHeight = 24.sp,
                             fontWeight = FontWeight.Normal,
                             onOpenFile = onOpenFile,
                             modifier = Modifier.weight(1f)
@@ -822,23 +1045,24 @@ fun RichMarkdownView(
                 }
                 is MarkdownBlock.NumberedItem -> {
                     Row(
-                        modifier = Modifier.padding(start = 4.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Top
                     ) {
                         Text(
                             text = "${block.number}.",
                             color = accentColor,
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(end = 8.dp)
+                            fontSize = 15.sp,
+                            lineHeight = 24.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.widthIn(min = 24.dp).padding(end = 6.dp)
                         )
                         InlineLinkedText(
                             raw = block.text,
                             isDark = c.isDark,
                             defaultColor = primaryColor,
                             accentColor = accentColor,
-                            fontSize = 14.5.sp,
-                            lineHeight = 22.sp,
+                            fontSize = 15.sp,
+                            lineHeight = 24.sp,
                             fontWeight = FontWeight.Normal,
                             onOpenFile = onOpenFile,
                             modifier = Modifier.weight(1f)
@@ -859,9 +1083,10 @@ fun RichMarkdownView(
                                 Text(
                                     text = header,
                                     color = primaryColor,
-                                    fontSize = 12.5.sp,
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(124.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(128.dp)
                                 )
                             }
                         }
@@ -874,11 +1099,11 @@ fun RichMarkdownView(
                                         isDark = c.isDark,
                                         defaultColor = secondaryColor,
                                         accentColor = accentColor,
-                                        fontSize = 12.5.sp,
-                                        lineHeight = 18.sp,
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp,
                                         fontWeight = FontWeight.Normal,
                                         onOpenFile = onOpenFile,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(124.dp)
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(128.dp)
                                     )
                                 }
                             }
@@ -891,8 +1116,8 @@ fun RichMarkdownView(
                         isDark = c.isDark,
                         defaultColor = primaryColor,
                         accentColor = accentColor,
-                        fontSize = 14.5.sp,
-                        lineHeight = 22.sp,
+                        fontSize = 15.sp,
+                        lineHeight = 24.sp,
                         fontWeight = FontWeight.Normal,
                         onOpenFile = onOpenFile
                     )
@@ -1311,11 +1536,14 @@ private fun InlineLinkedText(
 private fun FencedCodeBlockCard(language: String, code: String) {
     val c = CodeGramThemeTokens.colors
     val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
+    var showLineNumbers by remember { mutableStateOf(false) }
+    var wrapLines by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
-            delay(1_500L)
+            delay(1_800L)
             copied = false
         }
     }
@@ -1323,11 +1551,18 @@ private fun FencedCodeBlockCard(language: String, code: String) {
     val highlighted = remember(code, language, c.isDark) {
         SyntaxHighlighter.highlight(code, language, c.isDark)
     }
+    val lineCount = remember(code) { code.count { it == '\n' } + 1 }
+    val cardBg = if (c.isDark) Color(0xFF060E26) else Color(0xFFF4F7FB)
+    val headerBg = if (c.isDark) Color(0xFF0B1944) else Color(0xFFE8EEF7)
+    val borderCol = if (c.isDark) Color(0xFF1B2D63) else Color(0xFFCBD5E1)
+    val emerald = Color(0xFF10B981)
+    val gutterColor = if (c.isDark) Color(0xFF64748B) else Color(0xFF94A3B8)
+    val headerLabelColor = if (c.isDark) Color(0xFF9FB4DA) else Color(0xFF475569)
 
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (c.isDark) Color(0xFF0D1017) else Color(0xFFF6F8FA),
-        border = BorderStroke(1.dp, if (c.isDark) Color(0xFF1F2636) else c.border),
+        color = cardBg,
+        border = BorderStroke(1.dp, borderCol),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column {
@@ -1335,48 +1570,70 @@ private fun FencedCodeBlockCard(language: String, code: String) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(if (c.isDark) Color(0xFF141925) else Color(0xFFEBEEF3))
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                        .background(headerBg)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = com.codegram.android.data.ChatCopyButtonPolicy.formatBlockHeaderLabel(language),
-                        color = if (c.isDark) Color(0xFF9BA3B4) else Color(0xFF5F6368),
+                        text = CodeBlockLanguageFormatter.canonicalLabel(language),
+                        color = headerLabelColor,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.6.sp
+                        letterSpacing = 0.6.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false).padding(end = 6.dp)
                     )
-                    AnimatedContent(
-                        targetState = copied,
-                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
-                        label = "copyCodeMorph"
-                    ) { isCopied ->
-                        Row(
-                            modifier = Modifier
-                                .pressScaleAnimation(pressedScale = 0.92f)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    clipboard.setText(AnnotatedString(code))
-                                    copied = true
-                                }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CodeGramSvgIcon(
-                                resId = if (isCopied) R.drawable.ic_check else R.drawable.ic_copy,
-                                contentDescription = "Copy code",
-                                size = 14.dp,
-                                tint = if (isCopied) c.success else c.textMuted
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = if (isCopied) "Copied" else "Copy",
-                                color = if (isCopied) c.success else c.textMuted,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        CodeHeaderActionChip(
+                            iconRes = R.drawable.ic_line_numbers,
+                            label = "Lines",
+                            active = showLineNumbers,
+                            onClick = { showLineNumbers = !showLineNumbers }
+                        )
+                        CodeHeaderActionChip(
+                            iconRes = R.drawable.ic_text_wrap,
+                            label = "Wrap",
+                            active = wrapLines,
+                            onClick = { wrapLines = !wrapLines }
+                        )
+                        AnimatedContent(
+                            targetState = copied,
+                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                            label = "copyCodeMorph"
+                        ) { isCopied ->
+                            Row(
+                                modifier = Modifier
+                                    .pressScaleAnimation(pressedScale = 0.92f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        clipboard.setText(AnnotatedString(code))
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        copied = true
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CodeGramSvgIcon(
+                                    resId = if (isCopied) R.drawable.ic_check else R.drawable.ic_copy,
+                                    contentDescription = if (isCopied) "Copied" else "Copy code",
+                                    size = 13.dp,
+                                    tint = if (isCopied) emerald else headerLabelColor
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (isCopied) "Copied" else "Copy",
+                                    color = if (isCopied) emerald else headerLabelColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
@@ -1385,19 +1642,69 @@ private fun FencedCodeBlockCard(language: String, code: String) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(if (c.isDark) Color(0xFF1F2636) else c.border)
+                    .background(borderCol)
             )
-            Text(
-                text = highlighted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 12.dp)
-            )
+            val bodyModifier = if (wrapLines) {
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)
+            } else {
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 12.dp)
+            }
+            Row(modifier = bodyModifier, verticalAlignment = Alignment.Top) {
+                if (showLineNumbers) {
+                    DisableSelection {
+                        val gutterText = remember(lineCount) {
+                            (1..lineCount).joinToString("\n")
+                        }
+                        Text(
+                            text = gutterText,
+                            color = gutterColor,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.5.sp,
+                            lineHeight = 19.sp,
+                            modifier = Modifier.padding(end = 10.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = highlighted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
+                    softWrap = wrapLines,
+                    modifier = if (wrapLines) Modifier.weight(1f) else Modifier
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun CodeHeaderActionChip(
+    iconRes: Int,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val tint = if (active) c.accent else if (c.isDark) Color(0xFF9FB4DA) else Color(0xFF475569)
+    val bg = if (active) c.accent.copy(alpha = if (c.isDark) 0.22f else 0.14f) else Color.Transparent
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CodeGramSvgIcon(resId = iconRes, contentDescription = label, size = 13.dp, tint = tint)
+        Spacer(modifier = Modifier.width(3.dp))
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 11.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
     }
 }
 
@@ -1477,21 +1784,24 @@ fun buildInlineStyled(
                 }
                 token.startsWith("**") -> {
                     val inner = token.removeSurrounding("**")
+                    val boldColor = if (isDark) Color.White else Color(0xFF0F172A)
                     val s = length
                     append(inner)
-                    addStyle(SpanStyle(color = defaultColor, fontWeight = FontWeight.SemiBold), s, length)
+                    addStyle(SpanStyle(color = boldColor, fontWeight = FontWeight.SemiBold), s, length)
                 }
                 token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
                     val inner = token.removeSurrounding("*")
+                    val italicColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
                     val s = length
                     append(inner)
-                    addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
+                    addStyle(SpanStyle(color = italicColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
                 }
                 token.startsWith("_") && token.endsWith("_") && token.length > 2 -> {
                     val inner = token.removeSurrounding("_")
+                    val italicColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
                     val s = length
                     append(inner)
-                    addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
+                    addStyle(SpanStyle(color = italicColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
                 }
             }
             cursor = match.range.last + 1

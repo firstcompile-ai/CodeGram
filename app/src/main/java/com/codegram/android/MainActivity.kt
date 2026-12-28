@@ -1371,23 +1371,49 @@ class MainActivity : FragmentActivity() {
                         }
 
                         state.actionMenuMessage?.let { targetMsg ->
-                            MessageActionsBottomSheet(
-                                message = targetMsg,
-                                onDismiss = { viewModel.closeMessageMenu() },
-                                onCopyFull = {
-                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Message", targetMsg.content))
-                                    viewModel.showToast("Message copied")
-                                },
-                                onCopyCodeOnly = { code ->
-                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Code", code))
-                                    viewModel.showToast("Code copied")
-                                },
-                                onEditAndResend = { prompt -> viewModel.updateDraft(prompt) },
-                                onRetry = { viewModel.retryMessage(targetMsg) },
-                                onDelete = { viewModel.deleteMessage(targetMsg.id) }
-                            )
+                            androidx.compose.runtime.key(targetMsg.id, targetMsg.content) {
+                                val isOnlineNow by (application as CodeGramApp).networkMonitor.isOnline.collectAsState()
+                                val canRegenerate = !state.isGenerating && isOnlineNow
+                                val regenReason = when {
+                                    state.isGenerating -> "Unavailable while running"
+                                    !isOnlineNow -> "Offline"
+                                    else -> ""
+                                }
+                                MessageActionsBottomSheet(
+                                    message = targetMsg,
+                                    isRegenerateEnabled = canRegenerate,
+                                    regenerateDisabledReason = regenReason,
+                                    onDismiss = { viewModel.closeMessageMenu() },
+                                    onCopySingleMessage = { singleText ->
+                                        if (singleText.isNotEmpty()) {
+                                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("CodeGram Message", singleText))
+                                            viewModel.showToast("Message copied")
+                                        } else {
+                                            viewModel.showToast("Nothing to copy")
+                                        }
+                                    },
+                                    onCopyCodeOnly = { code ->
+                                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("CodeGram Code", code))
+                                        viewModel.showToast("Code copied")
+                                    },
+                                    onEditAndResend = { prompt -> viewModel.updateDraft(prompt, hydrateComposer = true) },
+                                    onRetry = { viewModel.retryMessage(targetMsg) },
+                                    onBranchChat = { viewModel.branchChatFromMessage(targetMsg) },
+                                    onShare = { singleText ->
+                                        if (singleText.isNotEmpty()) {
+                                            runCatching {
+                                                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(android.content.Intent.EXTRA_TEXT, singleText)
+                                                }
+                                                startActivity(android.content.Intent.createChooser(shareIntent, "Share message"))
+                                            }
+                                        }
+                                    }
+                                )
+                            }
                         }
 
                         state.turnActivitySteps?.let { steps ->

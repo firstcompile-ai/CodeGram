@@ -177,7 +177,7 @@ fun InlinePermissionCard(
                         .clip(RoundedCornerShape(19.dp))
                         .border(1.dp, c.borderStrong.copy(alpha = 0.8f), RoundedCornerShape(19.dp))
                         .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelectOption(denyId)
                         },
                     contentAlignment = Alignment.Center
@@ -199,7 +199,7 @@ fun InlinePermissionCard(
                         .background(c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f))
                         .border(1.dp, c.accent.copy(alpha = 0.45f), RoundedCornerShape(19.dp))
                         .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelectOption(allowOnceId)
                         },
                     contentAlignment = Alignment.Center
@@ -220,7 +220,7 @@ fun InlinePermissionCard(
                         .clip(RoundedCornerShape(19.dp))
                         .background(if (isSensitive) Color(0xFFD97706) else c.ctaFill)
                         .clickable {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelectOption(allowAlwaysId)
                         },
                     contentAlignment = Alignment.Center

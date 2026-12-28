@@ -807,6 +807,8 @@ fun ChatScreen(
                             val menuActions = remember(sessionMode) {
                                 com.codegram.android.data.OverflowMenuPolicy.actionsFor(sessionMode)
                             }
+                            val chatClipboard = LocalClipboardManager.current
+                            val canCopyFullChat = uniqueMessages.isNotEmpty()
                             androidx.compose.material3.DropdownMenu(
                                 expanded = overflowExpanded,
                                 onDismissRequest = { overflowExpanded = false },
@@ -815,6 +817,23 @@ fun ChatScreen(
                                 containerColor = if (c.isDark) Color(0xFF0D1322) else Color.White,
                                 border = BorderStroke(1.dp, if (c.isDark) Color(0xFF23304F) else c.border)
                             ) {
+                                if (canCopyFullChat) {
+                                    androidx.compose.material3.DropdownMenuItem(
+                                        text = { Text("Copy full chat", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                        leadingIcon = { CodeGramSvgIcon(R.drawable.ic_copy, null, size = 17.dp, tint = c.textPrimary) },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            val md = com.codegram.android.data.ChatBranchHelper.formatFullChatMarkdown(uniqueMessages)
+                                            if (md.isNotBlank()) {
+                                                chatClipboard.setText(AnnotatedString(md))
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                scrollScope.launch {
+                                                    snackbarHostState.showSnackbar("Full chat copied", duration = SnackbarDuration.Short)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
                                 menuActions.forEach { actionId ->
                                     when (actionId) {
                                         com.codegram.android.data.OverflowMenuActionId.REVIEW_CHANGES -> {
@@ -1634,6 +1653,7 @@ fun ChatScreen(
                                 maxLines = 6,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(onSend = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     if (isRunningOrHandoff) {
                                         stopTapGuard.recordEnqueueSend(System.currentTimeMillis())
                                     }
@@ -1841,6 +1861,7 @@ fun ChatScreen(
                                                 .clip(CircleShape)
                                                 .clickable {
                                                     if (stopTapGuard.allowStopTap(System.currentTimeMillis())) {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                         onStop()
                                                     }
                                                 },
@@ -1869,6 +1890,7 @@ fun ChatScreen(
                                                 .pressScaleAnimation(pressedScale = 0.90f)
                                                 .clip(CircleShape)
                                                 .clickable {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     stopTapGuard.recordEnqueueSend(System.currentTimeMillis())
                                                     submitComposerPayload()
                                                 },
@@ -1897,6 +1919,7 @@ fun ChatScreen(
                                                 .pressScaleAnimation(enabled = canSend, pressedScale = 0.90f)
                                                 .clip(CircleShape)
                                                 .clickable(enabled = canSend) {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     submitComposerPayload()
                                                 },
                                             contentAlignment = Alignment.Center
@@ -2658,6 +2681,7 @@ private fun UserBubble(
             )
             val bubbleFill = Color(if (c.isDark) UserBubbleTokens.DARK_FILL_HEX else UserBubbleTokens.LIGHT_FILL_HEX)
             val bubbleBorder = Color(if (c.isDark) UserBubbleTokens.DARK_BORDER_HEX else UserBubbleTokens.LIGHT_BORDER_HEX)
+            val bubbleHaptics = LocalHapticFeedback.current
             val surfaceModifier = Modifier
                 .widthIn(max = maxBubbleWidth)
                 .then(
@@ -2667,6 +2691,7 @@ private fun UserBubble(
                             onLongClick = onLongPress
                         )
                     } else {
+                        // Persisted user text stays free of onLongClick hijack so native drag handles work.
                         Modifier
                     }
                 )
@@ -3246,6 +3271,18 @@ private fun AssistantTurnBlock(
         taskExecutionTree != null &&
         (isStreaming || taskExecutionTree.hasAnyRealData)
 
+    val assistantHaptics = LocalHapticFeedback.current
+    val assistantCtx = LocalContext.current
+    val singleCopyText = remember(message.id, message.content) {
+        com.codegram.android.data.ChatBranchHelper.formatSingleMessageForCopy(message)
+    }
+    var copiedMessage by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(copiedMessage) {
+        if (copiedMessage) {
+            kotlinx.coroutines.delay(1_800L)
+            copiedMessage = false
+        }
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -3383,24 +3420,26 @@ private fun AssistantTurnBlock(
             } else {
                 cleanDisplayContent
             }
-            if (bodyWithoutWarning.isNotBlank()) {
-                // Per-message SelectionContainer: native Android drag handles, Copy / Select all / Share
-                SelectionContainer {
-                    RichMarkdownView(
-                        text = bodyWithoutWarning,
-                        isStreaming = isStreaming,
-                        onOpenFile = onOpenFile
-                    )
+            // Per-message SelectionContainer so Android drag handles and "Select all" stay strictly inside this 1 reply.
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (bodyWithoutWarning.isNotBlank()) {
+                        RichMarkdownView(
+                            text = bodyWithoutWarning,
+                            isStreaming = isStreaming,
+                            onOpenFile = onOpenFile
+                        )
+                    }
+                    if (hasNetworkWarning) {
+                        Text(
+                            text = netWarn,
+                            color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 19.sp
+                        )
+                    }
                 }
-            }
-            if (hasNetworkWarning) {
-                Text(
-                    text = netWarn,
-                    color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 19.sp
-                )
             }
         }
 
@@ -3636,8 +3675,68 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Message-level [Copy] pill button permanently removed from normal assistant replies.
-        // Users copy single messages via clean long-press; fenced code/master-prompt blocks have header Copy.
+        // Minimal Gemini-style icon-only action row below completed assistant replies (hidden while streaming).
+        val showAssistantActionRow = !isStreaming && (
+            singleCopyText.isNotBlank() ||
+                (!hasUnparsedInterview && (generatedImages.isNotEmpty() || canvasArtifacts.isNotEmpty()))
+            )
+        if (showAssistantActionRow) {
+            val actionIconTint = if (c.isDark) Color(0xFF8A99B8) else Color(0xFF64748B)
+            val emerald = Color(0xFF10B981)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (singleCopyText.isNotBlank()) {
+                    AnimatedContent(
+                        targetState = copiedMessage,
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        label = "assistantCopyIconMorph"
+                    ) { isCopied ->
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .pressScaleAnimation(pressedScale = 0.90f)
+                                .clip(CircleShape)
+                                .clickable {
+                                    val cm = assistantCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    cm.setPrimaryClip(android.content.ClipData.newPlainText("CodeGram Message", singleCopyText))
+                                    assistantHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    copiedMessage = true
+                                    onNotify("Message copied")
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(
+                                resId = if (isCopied) R.drawable.ic_check else R.drawable.ic_copy,
+                                contentDescription = if (isCopied) "Copied" else "Copy message",
+                                size = 17.dp,
+                                tint = if (isCopied) emerald else actionIconTint
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .pressScaleAnimation(pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .clickable {
+                            assistantHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onLongPress()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_more_horiz,
+                        contentDescription = "Message actions",
+                        size = 18.dp,
+                        tint = actionIconTint
+                    )
+                }
+            }
+        }
         val showCiButton = allowCiChip && ciRef != null && ciRef.htmlUrl.isNotBlank()
         if (!isStreaming && (showCiButton || showUndo)) {
             Row(
