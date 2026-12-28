@@ -109,6 +109,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -138,6 +139,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -2502,6 +2504,25 @@ private fun saveImageToGallery(context: android.content.Context, attachment: Cha
     }
 }
 
+object UserBubbleTokens {
+    const val CORNER_TOP_START_DP = 20
+    const val CORNER_TOP_END_DP = 20
+    const val CORNER_BOTTOM_END_DP = 6
+    const val CORNER_BOTTOM_START_DP = 20
+    const val PADDING_HORIZONTAL_DP = 15
+    const val PADDING_VERTICAL_DP = 10
+    const val BORDER_WIDTH_DP = 1
+    const val MAX_WIDTH_FRACTION = 0.82f
+    const val ROW_HORIZONTAL_PADDING_DP = 32
+    const val LIGHT_FILL_HEX = 0xFFE7EEF8L
+    const val LIGHT_BORDER_HEX = 0x141D4ED8L
+    const val DARK_FILL_HEX = 0xFF13255EL
+    const val DARK_BORDER_HEX = 0x2493C5FDL
+
+    fun maxWidthDp(rowWidthDp: Int): Float =
+        rowWidthDp.coerceAtLeast(120) * MAX_WIDTH_FRACTION
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun UserBubble(
@@ -2625,35 +2646,62 @@ private fun UserBubble(
         }
 
         if (text.isNotBlank()) {
-            if (allowTextSelection) {
-                // Borderless open right-aligned user text with native per-message drag-handle selection
-                SelectionContainer {
-                    Text(
-                        text = text,
-                        color = c.textPrimary,
-                        fontSize = 15.5.sp,
-                        lineHeight = 22.5.sp,
-                        textAlign = TextAlign.Start,
-                        modifier = Modifier
-                            .widthIn(max = 310.dp)
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                    )
-                }
-            } else {
-                Text(
-                    text = text,
-                    color = c.textPrimary,
-                    fontSize = 15.5.sp,
-                    lineHeight = 22.5.sp,
-                    textAlign = TextAlign.Start,
-                    modifier = Modifier
-                        .widthIn(max = 310.dp)
-                        .combinedClickable(
+            val rowWidthDp = (LocalConfiguration.current.screenWidthDp - UserBubbleTokens.ROW_HORIZONTAL_PADDING_DP)
+                .coerceAtLeast(120)
+            val maxBubbleWidth = UserBubbleTokens.maxWidthDp(rowWidthDp).dp
+            val bubbleShape = RoundedCornerShape(
+                topStart = UserBubbleTokens.CORNER_TOP_START_DP.dp,
+                topEnd = UserBubbleTokens.CORNER_TOP_END_DP.dp,
+                bottomEnd = UserBubbleTokens.CORNER_BOTTOM_END_DP.dp,
+                bottomStart = UserBubbleTokens.CORNER_BOTTOM_START_DP.dp
+            )
+            val bubbleFill = Color(if (c.isDark) UserBubbleTokens.DARK_FILL_HEX else UserBubbleTokens.LIGHT_FILL_HEX)
+            val bubbleBorder = Color(if (c.isDark) UserBubbleTokens.DARK_BORDER_HEX else UserBubbleTokens.LIGHT_BORDER_HEX)
+            val surfaceModifier = Modifier
+                .widthIn(max = maxBubbleWidth)
+                .then(
+                    if (!allowTextSelection) {
+                        Modifier.combinedClickable(
                             onClick = { onTextClick?.invoke() },
                             onLongClick = onLongPress
                         )
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                    } else {
+                        Modifier
+                    }
                 )
+            Surface(
+                shape = bubbleShape,
+                color = bubbleFill,
+                border = BorderStroke(UserBubbleTokens.BORDER_WIDTH_DP.dp, bubbleBorder),
+                modifier = surfaceModifier
+            ) {
+                if (allowTextSelection) {
+                    SelectionContainer {
+                        Text(
+                            text = text,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 15.5.sp,
+                            lineHeight = 22.5.sp,
+                            textAlign = TextAlign.Start,
+                            modifier = Modifier.padding(
+                                horizontal = UserBubbleTokens.PADDING_HORIZONTAL_DP.dp,
+                                vertical = UserBubbleTokens.PADDING_VERTICAL_DP.dp
+                            )
+                        )
+                    }
+                } else {
+                    Text(
+                        text = text,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontSize = 15.5.sp,
+                        lineHeight = 22.5.sp,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier.padding(
+                            horizontal = UserBubbleTokens.PADDING_HORIZONTAL_DP.dp,
+                            vertical = UserBubbleTokens.PADDING_VERTICAL_DP.dp
+                        )
+                    )
+                }
             }
         }
     }

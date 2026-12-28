@@ -5791,7 +5791,8 @@ class CodeGramUnitTest {
         // Context-aware Pencil icon hidden on Home, visible inside open conversations
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("HIDDEN on Home (activeChatId == null)"))
-        assertTrue(chatSrc.contains("Borderless open right-aligned user text"))
+        assertTrue(chatSrc.contains("object UserBubbleTokens"))
+        assertTrue(chatSrc.contains("MaterialTheme.colorScheme.onSurface"))
         assertTrue(chatSrc.contains("LinkSanitizer.stripBrokenFileLinks("))
         assertTrue(chatSrc.contains("SelectionContainer {"))
         val themeSrc = resolveSource("com/codegram/android/ui/theme/CodeGramTheme.kt").readText()
