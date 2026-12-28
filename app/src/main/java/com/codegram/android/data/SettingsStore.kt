@@ -279,15 +279,13 @@ class SettingsStore(context: Context) {
 
     var voiceEngine: com.codegram.android.runtime.VoiceEngineType
         get() = com.codegram.android.runtime.VoiceEngineType.fromId(
-            prefs.getString(KEY_VOICE_ENGINE, com.codegram.android.runtime.VoiceEngineType.OFFLINE_WHISPER.id)
+            prefs.getString(KEY_VOICE_ENGINE, com.codegram.android.runtime.VoiceEngineType.DEVICE_SPEECH.id)
         )
         set(value) = prefs.edit().putString(KEY_VOICE_ENGINE, value.id).apply()
 
-    var whisperModelVariant: com.codegram.android.runtime.WhisperModelVariant
-        get() = com.codegram.android.runtime.WhisperModelVariant.fromId(
-            prefs.getString(KEY_WHISPER_MODEL_VARIANT, com.codegram.android.runtime.WhisperModelVariant.BASE.id)
-        )
-        set(value) = prefs.edit().putString(KEY_WHISPER_MODEL_VARIANT, value.id).apply()
+    var whisperModelsCleanedV1: Boolean
+        get() = prefs.getBoolean(KEY_WHISPER_MODELS_CLEANED_V1, false)
+        set(value) = prefs.edit().putBoolean(KEY_WHISPER_MODELS_CLEANED_V1, value).apply()
 
     var geminiTranscribeModel: com.codegram.android.runtime.GeminiTranscribeModel
         get() = com.codegram.android.runtime.GeminiTranscribeModel.fromId(
@@ -411,7 +409,7 @@ class SettingsStore(context: Context) {
         private const val KEY_SKIPPED_AGY_CLI_VERSION = "skipped_agy_cli_version"
         private const val KEY_LAST_AGY_UPDATE_CHECK_MS = "last_agy_update_check_ms"
         private const val KEY_VOICE_ENGINE = "voice_engine"
-        private const val KEY_WHISPER_MODEL_VARIANT = "whisper_model_variant"
+        private const val KEY_WHISPER_MODELS_CLEANED_V1 = "whisper_models_cleaned_v1"
         private const val KEY_GEMINI_TRANSCRIBE_MODEL = "gemini_transcribe_model"
         private const val KEY_VOICE_LANGUAGE_MODE = "voice_language_mode"
         private const val KEY_VOICE_AUTO_FALLBACK = "voice_auto_fallback"

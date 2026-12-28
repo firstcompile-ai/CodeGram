@@ -1,14 +1,14 @@
 package com.codegram.android.runtime
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import androidx.core.content.ContextCompat
 import com.codegram.android.data.SettingsStore
-import dev.ffmpegkit.whisper.Whisper
-import dev.ffmpegkit.whisper.WhisperConfig
-import dev.ffmpegkit.whisper.WhisperModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,8 +20,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -31,7 +29,7 @@ import kotlin.math.sqrt
 data class LiveVoiceState(
     val isListening: Boolean = false,
     val isTranscribing: Boolean = false,
-    val activeEngine: VoiceEngineType = VoiceEngineType.OFFLINE_WHISPER,
+    val activeEngine: VoiceEngineType = VoiceEngineType.DEVICE_SPEECH,
     val languageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO,
     val statusLabel: String = "",
     val preVoiceDraft: String = "",
@@ -137,10 +135,10 @@ object LiveVoiceTranscriptMerger {
 
 /**
  * Pure JVM-testable session state controller guarding against stale transcript leakage
- * and concurrent updates between the elapsed timer and AudioRecord capture loop.
+ * and concurrent updates between the elapsed timer and active capture engine.
  */
 class LiveVoiceSessionController(
-    initialEngine: VoiceEngineType = VoiceEngineType.OFFLINE_WHISPER,
+    initialEngine: VoiceEngineType = VoiceEngineType.DEVICE_SPEECH,
     initialLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO
 ) {
     private val generationCounter = AtomicLong(0L)
@@ -183,6 +181,14 @@ class LiveVoiceSessionController(
                 statusLabel = statusLabel,
                 normalizedRms = 0f
             )
+        }
+    }
+
+    fun updatePartial(gen: Long, partialText: String) {
+        val clean = partialText.trim().replace(Regex("\\s+"), " ")
+        _state.update { cur ->
+            if (gen != generationCounter.get() || !cur.isListening) return@update cur
+            cur.copy(livePartialText = clean)
         }
     }
 
@@ -267,21 +273,21 @@ class LiveVoiceSessionController(
 }
 
 /**
- * Real silent 16 kHz AudioRecord capture + multi-engine Hinglish transcription runtime:
- * 1. Offline on-device `whisper.cpp` (default, zero API key, `ggml-base.bin` / `small-q5_1` / `small`)
- * 2. Groq Whisper Large v3 Turbo (`whisper-large-v3-turbo`, BYOK)
- * 3. Gemini Transcribe (`gemini-3.5-transcribe-live` / `gemini-transcribe-live-1`, BYOK)
+ * Multi-engine voice transcription runtime:
+ * 1. Android SpeechRecognizer (default when no cloud key is set; uses phone speech service, may use internet)
+ * 2. Groq Whisper Large v3 Turbo (`whisper-large-v3-turbo`, BYOK, silent 16 kHz AudioRecord)
+ * 3. Gemini Transcribe (`gemini-3.5-transcribe-live` / `gemini-transcribe-live-1`, BYOK, silent 16 kHz AudioRecord)
  *
- * Includes real automatic fallback chain on HTTP error / rate limit / offline,
- * zero system beep, zero 2-second silence cutoff, and zero fake/stubbed transcripts.
+ * Offline whisper.cpp has been removed. Leftover `filesDir/whisper_models` files are cleaned up
+ * once off the main thread. Never records with AudioRecord while SpeechRecognizer is active.
  */
 class LiveVoiceTranscriber(
     context: Context,
     private val settings: SettingsStore,
+    private val speechClient: DeviceSpeechClient = AndroidDeviceSpeechClient(context),
     private val onFatalError: (String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
-    val modelManager = WhisperModelManager(appContext)
     private val groqClient = GroqWhisperClient()
     private val geminiClient = GeminiTranscribeClient()
 
@@ -289,7 +295,7 @@ class LiveVoiceTranscriber(
     private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val controller = LiveVoiceSessionController(
-        initialEngine = settings.voiceEngine,
+        initialEngine = resolveActiveEngine().engine,
         initialLanguageMode = settings.voiceLanguageMode
     )
     val state: StateFlow<LiveVoiceState> = controller.state
@@ -303,10 +309,6 @@ class LiveVoiceTranscriber(
     private val _micTestState = MutableStateFlow(VoiceMicTestState())
     val micTestState: StateFlow<VoiceMicTestState> = _micTestState.asStateFlow()
 
-    private val whisperMutex = Mutex()
-    private var loadedVariant: WhisperModelVariant? = null
-    private var loadedModel: WhisperModel? = null
-
     @Volatile
     private var keepRecording = false
     @Volatile
@@ -315,6 +317,16 @@ class LiveVoiceTranscriber(
     private var activeRecorder: AudioRecord? = null
     @Volatile
     private var activeGeneration: Long = 0L
+    @Volatile
+    private var activeUsesDeviceSpeech = false
+    @Volatile
+    private var latestDevicePartial = ""
+    @Volatile
+    private var activeDeviceFallbackUsed = false
+    @Volatile
+    private var pendingDeviceComplete: ((String, String) -> Unit)? = null
+    @Volatile
+    private var activePartialCallback: ((String) -> Unit)? = null
 
     private val pcmLock = Any()
     private val pcmBufferStream = ByteArrayOutputStream(64 * 1024)
@@ -322,31 +334,71 @@ class LiveVoiceTranscriber(
     private var captureJob: Job? = null
     private var transcribeJob: Job? = null
     private var timerJob: Job? = null
+    private var deviceFinalizeJob: Job? = null
     private var micTestJob: Job? = null
+    private var micTestUsesDeviceSpeech = false
 
     init {
         ioScope.launch {
-            modelManager.cleanupLegacyVoskModels()
+            cleanupLeftoverWhisperModelsOnce()
         }
     }
 
-    fun syncSettings() {
-        controller.syncPreferences(settings.voiceEngine, settings.voiceLanguageMode)
-        modelManager.refreshStatuses()
+    private fun cleanupLeftoverWhisperModelsOnce() {
+        if (settings.whisperModelsCleanedV1) return
+        runCatching {
+            val dir = File(appContext.filesDir, "whisper_models")
+            if (dir.exists()) {
+                dir.deleteRecursively()
+            }
+        }
+        runCatching {
+            settings.whisperModelsCleanedV1 = true
+        }
     }
 
-    fun start(initialDraft: String) {
-        startListening(initialDraft)
+    fun resolveActiveEngine(): ResolvedVoiceEngine = VoiceEngineSelector.resolveActiveEngine(
+        storedEngine = settings.voiceEngine,
+        hasGroqKey = settings.groqApiKey.isNotBlank(),
+        hasGeminiKey = settings.geminiApiKey.isNotBlank()
+    )
+
+    fun isDeviceSpeechAvailable(): Boolean = speechClient.isAvailable()
+
+    fun syncSettings() {
+        controller.syncPreferences(resolveActiveEngine().engine, settings.voiceLanguageMode)
+    }
+
+    fun start(
+        initialDraft: String,
+        onPartialCombined: ((String) -> Unit)? = null,
+        onAutoComplete: ((String, String) -> Unit)? = null
+    ) {
+        startListening(initialDraft, onPartialCombined, onAutoComplete)
     }
 
     @SuppressLint("MissingPermission")
-    fun startListening(initialDraft: String = "") {
+    fun startListening(
+        initialDraft: String = "",
+        onPartialCombined: ((String) -> Unit)? = null,
+        onAutoComplete: ((String, String) -> Unit)? = null
+    ) {
+        stopMicTest()
         stopStreamsOnly(cancelTranscribe = true)
-        val engine = settings.voiceEngine
-        val langMode = settings.voiceLanguageMode
-        synchronized(pcmLock) {
-            pcmBufferStream.reset()
+
+        if (!hasRecordAudioPermission()) {
+            onFatalError("Microphone permission denied")
+            return
         }
+
+        val resolved = resolveActiveEngine()
+        val engine = resolved.engine
+        val langMode = settings.voiceLanguageMode
+        activePartialCallback = onPartialCombined
+        pendingDeviceComplete = onAutoComplete
+        latestDevicePartial = ""
+        activeDeviceFallbackUsed = resolved.usedMissingKeyFallback
+
         startedAtMs = System.currentTimeMillis()
         val generation = controller.beginSession(
             initialDraft = initialDraft,
@@ -356,6 +408,16 @@ class LiveVoiceTranscriber(
         activeGeneration = generation
         keepRecording = true
 
+        if (engine == VoiceEngineType.DEVICE_SPEECH) {
+            activeUsesDeviceSpeech = true
+            startDeviceSpeechSession(generation, initialDraft, langMode, resolved)
+            return
+        }
+
+        activeUsesDeviceSpeech = false
+        synchronized(pcmLock) {
+            pcmBufferStream.reset()
+        }
         launchElapsedTimer(generation)
         captureJob = ioScope.launch {
             val sampleRate = LiveVoiceTranscriptMerger.SAMPLE_RATE_HZ
@@ -440,6 +502,114 @@ class LiveVoiceTranscriber(
         }
     }
 
+    private fun startDeviceSpeechSession(
+        generation: Long,
+        initialDraft: String,
+        langMode: VoiceLanguageMode,
+        resolved: ResolvedVoiceEngine
+    ) {
+        if (!speechClient.isAvailable()) {
+            pendingDeviceComplete = null
+            activePartialCallback = null
+            surfaceFatalError(generation, "Android SpeechRecognizer is unavailable on this device.")
+            return
+        }
+        launchElapsedTimer(generation)
+        val badge = if (resolved.usedMissingKeyFallback) {
+            "Android SpeechRecognizer (fallback)"
+        } else {
+            "Android SpeechRecognizer"
+        }
+        speechClient.start(
+            languageTag = langMode.speechRecognizerLocale,
+            callbacks = object : DeviceSpeechCallbacks {
+                override fun onReady() = Unit
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (generation != controller.currentGeneration) return
+                    controller.updateRms(generation, LiveVoiceTranscriptMerger.normalizeRms(rmsdB))
+                }
+
+                override fun onPartialResult(text: String) {
+                    if (generation != controller.currentGeneration) return
+                    val clean = text.trim()
+                    if (clean.isEmpty()) return
+                    latestDevicePartial = clean
+                    controller.updatePartial(generation, clean)
+                    val combined = LiveVoiceTranscriptMerger.combineFullTranscript(initialDraft, "", clean)
+                    activePartialCallback?.invoke(combined)
+                }
+
+                override fun onFinalResult(text: String) {
+                    if (generation != controller.currentGeneration) return
+                    val spoken = text.trim().ifBlank { latestDevicePartial }
+                    finalizeDeviceSpeechSession(generation, initialDraft, spoken, badge, null)
+                }
+
+                override fun onError(errorCode: Int, message: String) {
+                    if (generation != controller.currentGeneration) return
+                    finalizeDeviceSpeechSession(generation, initialDraft, "", badge, message)
+                }
+            }
+        )
+    }
+
+    private fun finalizeDeviceSpeechSession(
+        generation: Long,
+        initialDraft: String,
+        spokenText: String,
+        engineBadge: String,
+        errorMessage: String?
+    ) {
+        deviceFinalizeJob?.cancel()
+        deviceFinalizeJob = null
+        keepRecording = false
+        timerJob?.cancel()
+        timerJob = null
+        activeUsesDeviceSpeech = false
+        val onComplete = pendingDeviceComplete
+        val onPartial = activePartialCallback
+        pendingDeviceComplete = null
+        activePartialCallback = null
+        val langMode = settings.voiceLanguageMode
+        val resolvedEngine = resolveActiveEngine().engine
+
+        if (!errorMessage.isNullOrBlank()) {
+            controller.failSession(generation, errorMessage)
+            ioScope.launch(Dispatchers.Main) {
+                onPartial?.invoke(initialDraft)
+                onFatalError(errorMessage)
+                onComplete?.invoke(initialDraft, "")
+            }
+            return
+        }
+
+        if (spokenText.isBlank()) {
+            controller.cancel(resolvedEngine, langMode)
+            ioScope.launch(Dispatchers.Main) {
+                onPartial?.invoke(initialDraft)
+                onFatalError("Could not recognize speech. Try speaking clearly.")
+                onComplete?.invoke(initialDraft, "")
+            }
+            return
+        }
+
+        val combined = controller.completeWithTranscript(
+            gen = generation,
+            engine = resolvedEngine,
+            languageMode = langMode,
+            transcript = spokenText
+        )
+        latestDevicePartial = ""
+        ioScope.launch(Dispatchers.Main) {
+            if (onComplete != null) {
+                onComplete(combined, engineBadge)
+            } else {
+                onPartial?.invoke(combined)
+            }
+        }
+    }
+
     private fun launchElapsedTimer(generation: Long) {
         timerJob?.cancel()
         timerJob = timerScope.launch {
@@ -452,9 +622,10 @@ class LiveVoiceTranscriber(
     }
 
     /**
-     * Stops recording and runs transcription through the configured engine + auto-fallback chain.
-     * Calls [onComplete] on the main thread with the combined `preVoiceDraft + transcript` so
-     * the composer inserts it for review before sending.
+     * Stops recording and finishes transcription.
+     * - For Android SpeechRecognizer: stops listening and waits briefly for `onFinalResult`,
+     *   falling back to the latest partial transcript if no final callback arrives.
+     * - For Groq / Gemini: runs the cloud fallback chain on captured 16 kHz PCM.
      */
     fun stopAndTranscribe(
         onComplete: (combinedText: String, engineUsed: String) -> Unit
@@ -465,6 +636,32 @@ class LiveVoiceTranscriber(
         keepRecording = false
         timerJob?.cancel()
         timerJob = null
+
+        if (activeUsesDeviceSpeech) {
+            pendingDeviceComplete = onComplete
+            controller.setTranscribing(generation, "Finalizing speech...")
+            speechClient.stop()
+            val badge = if (activeDeviceFallbackUsed) {
+                "Android SpeechRecognizer (fallback)"
+            } else {
+                "Android SpeechRecognizer"
+            }
+            deviceFinalizeJob?.cancel()
+            deviceFinalizeJob = ioScope.launch {
+                delay(1_200L)
+                if (generation == controller.currentGeneration && activeUsesDeviceSpeech) {
+                    val partial = latestDevicePartial
+                    speechClient.destroy()
+                    if (partial.isNotBlank()) {
+                        finalizeDeviceSpeechSession(generation, snap.preVoiceDraft, partial, badge, null)
+                    } else {
+                        finalizeDeviceSpeechSession(generation, snap.preVoiceDraft, "", badge, "No speech heard before timeout.")
+                    }
+                }
+            }
+            return
+        }
+
         val rec = activeRecorder
         activeRecorder = null
         captureJob?.cancel()
@@ -482,7 +679,7 @@ class LiveVoiceTranscriber(
                 pcmBufferStream.toByteArray().also { pcmBufferStream.reset() }
             }
             if (pcmBytes.size < MIN_PCM_BYTES) {
-                val restored = controller.cancel(settings.voiceEngine, settings.voiceLanguageMode)
+                val restored = controller.cancel(resolveActiveEngine().engine, settings.voiceLanguageMode)
                 withContext(Dispatchers.Main) {
                     onFatalError("Recording too short — speak for at least 1 second")
                     onComplete(restored, "")
@@ -496,7 +693,7 @@ class LiveVoiceTranscriber(
 
             result.onSuccess { outcome ->
                 if (outcome.text.isBlank()) {
-                    val restored = controller.cancel(settings.voiceEngine, settings.voiceLanguageMode)
+                    val restored = controller.cancel(resolveActiveEngine().engine, settings.voiceLanguageMode)
                     withContext(Dispatchers.Main) {
                         onFatalError("No speech detected (${outcome.engineLabel})")
                         onComplete(restored, "")
@@ -505,7 +702,7 @@ class LiveVoiceTranscriber(
                 }
                 val combined = controller.completeWithTranscript(
                     gen = generation,
-                    engine = settings.voiceEngine,
+                    engine = resolveActiveEngine().engine,
                     languageMode = settings.voiceLanguageMode,
                     transcript = outcome.text
                 )
@@ -526,7 +723,7 @@ class LiveVoiceTranscriber(
     }
 
     fun cancel(): String {
-        val restored = controller.cancel(settings.voiceEngine, settings.voiceLanguageMode)
+        val restored = controller.cancel(resolveActiveEngine().engine, settings.voiceLanguageMode)
         stopStreamsOnly(cancelTranscribe = true)
         synchronized(pcmLock) {
             pcmBufferStream.reset()
@@ -534,12 +731,12 @@ class LiveVoiceTranscriber(
         return restored
     }
 
-    fun testConnection(targetEngine: VoiceEngineType = settings.voiceEngine) {
+    fun testConnection(targetEngine: VoiceEngineType = resolveActiveEngine().engine) {
         if (_isTestingConnection.value) return
         _isTestingConnection.value = true
         ioScope.launch {
             val res = when (targetEngine) {
-                VoiceEngineType.OFFLINE_WHISPER -> testOfflineWhisper()
+                VoiceEngineType.DEVICE_SPEECH -> testDeviceSpeechAvailability()
                 VoiceEngineType.GROQ_WHISPER -> groqClient.testConnection(settings.groqApiKey)
                 VoiceEngineType.GEMINI_TRANSCRIBE -> geminiClient.testConnection(
                     apiKey = settings.geminiApiKey,
@@ -551,44 +748,40 @@ class LiveVoiceTranscriber(
         }
     }
 
-    private suspend fun testOfflineWhisper(): VoiceConnectionTestResult = withContext(Dispatchers.IO) {
+    private fun testDeviceSpeechAvailability(): VoiceConnectionTestResult {
         val started = System.currentTimeMillis()
-        val variant = settings.whisperModelVariant
-        val file = modelManager.modelFile(variant)
-        if (!modelManager.isModelInstalled(variant)) {
-            return@withContext VoiceConnectionTestResult(
-                engine = VoiceEngineType.OFFLINE_WHISPER,
-                success = false,
-                latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
-                detail = "${variant.displayName} not downloaded yet"
-            )
-        }
-        val sysInfo = runCatching { Whisper.getSystemInfo() }.getOrElse { err ->
-            return@withContext VoiceConnectionTestResult(
-                engine = VoiceEngineType.OFFLINE_WHISPER,
-                success = false,
-                latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
-                detail = "Native library error: ${err.message ?: err.javaClass.simpleName}"
-            )
-        }
-        val sizeOk = file.length() == variant.exactSizeBytes
-        VoiceConnectionTestResult(
-            engine = VoiceEngineType.OFFLINE_WHISPER,
-            success = sizeOk,
+        val available = speechClient.isAvailable()
+        return VoiceConnectionTestResult(
+            engine = VoiceEngineType.DEVICE_SPEECH,
+            success = available,
             latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
-            detail = if (sizeOk) {
-                "${variant.displayName} ready · ${sysInfo.lineSequence().firstOrNull()?.take(36) ?: "ARM64"}"
+            detail = if (available) {
+                "Phone speech service is available (may use internet)."
             } else {
-                "${variant.displayName} size mismatch — tap Verify"
+                "Android SpeechRecognizer is unavailable on this device."
             }
         )
     }
 
-    /** Records ~2.8s silently via 16 kHz AudioRecord and transcribes live inside Settings. */
+    /** Tests live mic input for ~3s using the resolved active engine (never mixes AudioRecord + SpeechRecognizer). */
     @SuppressLint("MissingPermission")
-    fun runMicTest(durationMs: Long = 2_800L) {
+    fun runMicTest(durationMs: Long = 3_000L) {
         if (_micTestState.value.isRunning) return
+        stopStreamsOnly(cancelTranscribe = true)
         micTestJob?.cancel()
+
+        if (!hasRecordAudioPermission()) {
+            _micTestState.value = VoiceMicTestState(errorMessage = "Microphone permission denied.")
+            return
+        }
+
+        val resolved = resolveActiveEngine()
+        if (resolved.engine == VoiceEngineType.DEVICE_SPEECH) {
+            runDeviceSpeechMicTest(durationMs, resolved)
+            return
+        }
+
+        micTestUsesDeviceSpeech = false
         _micTestState.value = VoiceMicTestState(isRunning = true, phaseLabel = "Recording (3s)...")
         micTestJob = ioScope.launch {
             val sampleRate = LiveVoiceTranscriptMerger.SAMPLE_RATE_HZ
@@ -668,6 +861,119 @@ class LiveVoiceTranscriber(
         }
     }
 
+    private fun runDeviceSpeechMicTest(durationMs: Long, resolved: ResolvedVoiceEngine) {
+        if (!speechClient.isAvailable()) {
+            _micTestState.value = VoiceMicTestState(
+                isRunning = false,
+                errorMessage = "Android SpeechRecognizer is unavailable on this device."
+            )
+            return
+        }
+        micTestUsesDeviceSpeech = true
+        val startMs = System.currentTimeMillis()
+        val langMode = settings.voiceLanguageMode
+        val engineLabel = if (resolved.usedMissingKeyFallback) {
+            "Android SpeechRecognizer (fallback)"
+        } else {
+            "Android SpeechRecognizer"
+        }
+        var lastPartial = ""
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        _micTestState.value = VoiceMicTestState(isRunning = true, phaseLabel = "Listening (3s)...")
+
+        speechClient.start(
+            languageTag = langMode.speechRecognizerLocale,
+            callbacks = object : DeviceSpeechCallbacks {
+                override fun onReady() {
+                    if (!finished.get()) {
+                        _micTestState.update { it.copy(phaseLabel = "Listening (3s)...") }
+                    }
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (!finished.get()) {
+                        val elapsed = ((System.currentTimeMillis() - startMs) / 1000L).toInt().coerceAtLeast(0)
+                        _micTestState.update {
+                            it.copy(
+                                rms = LiveVoiceTranscriptMerger.normalizeRms(rmsdB),
+                                elapsedSeconds = elapsed
+                            )
+                        }
+                    }
+                }
+
+                override fun onPartialResult(text: String) {
+                    if (!finished.get() && text.isNotBlank()) {
+                        lastPartial = text.trim()
+                        _micTestState.update { it.copy(transcript = lastPartial) }
+                    }
+                }
+
+                override fun onFinalResult(text: String) {
+                    if (!finished.compareAndSet(false, true)) return
+                    micTestUsesDeviceSpeech = false
+                    micTestJob?.cancel()
+                    val finalText = text.trim().ifBlank { lastPartial }
+                    _micTestState.value = VoiceMicTestState(
+                        isRunning = false,
+                        transcript = finalText.ifBlank { "(No speech detected)" },
+                        engineUsed = engineLabel,
+                        latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    )
+                }
+
+                override fun onError(errorCode: Int, message: String) {
+                    if (!finished.compareAndSet(false, true)) return
+                    micTestUsesDeviceSpeech = false
+                    micTestJob?.cancel()
+                    _micTestState.value = VoiceMicTestState(
+                        isRunning = false,
+                        errorMessage = message
+                    )
+                }
+            }
+        )
+
+        micTestJob = ioScope.launch {
+            delay(durationMs)
+            if (!finished.get()) {
+                _micTestState.update { it.copy(phaseLabel = "Finalizing...") }
+                speechClient.stop()
+                delay(1_500L)
+                if (finished.compareAndSet(false, true)) {
+                    micTestUsesDeviceSpeech = false
+                    speechClient.destroy()
+                    if (lastPartial.isNotBlank()) {
+                        _micTestState.value = VoiceMicTestState(
+                            isRunning = false,
+                            transcript = lastPartial,
+                            engineUsed = engineLabel,
+                            latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                        )
+                    } else {
+                        _micTestState.value = VoiceMicTestState(
+                            isRunning = false,
+                            errorMessage = "No speech heard before timeout."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopMicTest() {
+        val wasDevice = micTestUsesDeviceSpeech
+        micTestUsesDeviceSpeech = false
+        micTestJob?.cancel()
+        micTestJob = null
+        if (wasDevice) {
+            speechClient.destroy()
+        }
+        if (_micTestState.value.isRunning) {
+            _micTestState.value = VoiceMicTestState(isRunning = false)
+        }
+    }
+
     private suspend fun transcribePcmWithFallback(
         pcmBytes: ByteArray,
         onStatus: (String) -> Unit
@@ -676,7 +982,7 @@ class LiveVoiceTranscriber(
         val geminiKey = settings.geminiApiKey
         val langMode = settings.voiceLanguageMode
         val chain = VoiceFallbackChain.buildChain(
-            primaryEngine = settings.voiceEngine,
+            primaryEngine = resolveActiveEngine().engine,
             selectedGeminiModel = settings.geminiTranscribeModel,
             hasGroqKey = groqKey.isNotBlank(),
             hasGeminiKey = geminiKey.isNotBlank(),
@@ -705,7 +1011,9 @@ class LiveVoiceTranscriber(
                     model = step.geminiModel ?: settings.geminiTranscribeModel,
                     languageMode = langMode
                 )
-                VoiceEngineType.OFFLINE_WHISPER -> transcribeOfflineWhisper(wavBytes, langMode)
+                VoiceEngineType.DEVICE_SPEECH -> Result.failure(
+                    IllegalStateException("Android SpeechRecognizer runs live and cannot transcribe buffered audio.")
+                )
             }
 
             if (stepResult.isSuccess) {
@@ -728,52 +1036,9 @@ class LiveVoiceTranscriber(
         )
     }
 
-    private suspend fun transcribeOfflineWhisper(
-        wavBytes: ByteArray,
-        languageMode: VoiceLanguageMode
-    ): Result<Pair<String, Long>> = withContext(Dispatchers.IO) {
-        val variant = modelManager.findBestInstalledVariant(settings.whisperModelVariant)
-            ?: return@withContext Result.failure(
-                IllegalStateException(
-                    "Offline ${settings.whisperModelVariant.displayName} not downloaded. Open Settings -> Voice & Transcription."
-                )
-            )
-        val modelFile = modelManager.modelFile(variant)
-        val tempWav = File(appContext.cacheDir, "codegram_voice_${System.currentTimeMillis()}.wav")
-        val started = System.currentTimeMillis()
-        try {
-            tempWav.writeBytes(wavBytes)
-            whisperMutex.withLock {
-                val model = if (loadedVariant == variant && loadedModel?.isValid == true) {
-                    loadedModel!!
-                } else {
-                    runCatching { loadedModel?.let { Whisper.releaseModel(it) } }
-                    loadedModel = null
-                    loadedVariant = null
-                    Whisper.loadModel(appContext, modelFile.absolutePath).also {
-                        loadedModel = it
-                        loadedVariant = variant
-                    }
-                }
-                val config = WhisperConfig(
-                    language = languageMode.whisperCode,
-                    translate = false,
-                    threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
-                    printTimestamps = false
-                )
-                val res = Whisper.transcribe(model, tempWav.absolutePath, config)
-                val clean = res.text
-                    .replace(Regex("""\[[0-9:.]+\s*-->\s*[0-9:.]+\]"""), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                Result.success(clean to (System.currentTimeMillis() - started).coerceAtLeast(1L))
-            }
-        } catch (t: Throwable) {
-            Result.failure(t)
-        } finally {
-            runCatching { tempWav.delete() }
-        }
-    }
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
 
     private fun surfaceFatalError(generation: Long, message: String) {
         if (generation != controller.currentGeneration) return
@@ -787,12 +1052,21 @@ class LiveVoiceTranscriber(
         keepRecording = false
         timerJob?.cancel()
         timerJob = null
+        deviceFinalizeJob?.cancel()
+        deviceFinalizeJob = null
         captureJob?.cancel()
         captureJob = null
         if (cancelTranscribe) {
             transcribeJob?.cancel()
             transcribeJob = null
         }
+        if (activeUsesDeviceSpeech) {
+            activeUsesDeviceSpeech = false
+            speechClient.destroy()
+        }
+        pendingDeviceComplete = null
+        activePartialCallback = null
+        latestDevicePartial = ""
         val rec = activeRecorder
         activeRecorder = null
         if (rec != null) {
@@ -804,25 +1078,18 @@ class LiveVoiceTranscriber(
     }
 
     fun destroy() {
-        controller.reset(settings.voiceEngine, settings.voiceLanguageMode)
+        controller.reset(resolveActiveEngine().engine, settings.voiceLanguageMode)
         stopStreamsOnly(cancelTranscribe = true)
-        micTestJob?.cancel()
-        micTestJob = null
-        ioScope.launch {
-            whisperMutex.withLock {
-                runCatching { loadedModel?.let { Whisper.releaseModel(it) } }
-                loadedModel = null
-                loadedVariant = null
-            }
-        }
+        stopMicTest()
+        speechClient.destroy()
     }
 
     companion object {
         // 16,000 samples/s * 2 bytes/sample * 0.1s = 3,200 bytes (~100ms chunk cadence)
         const val PCM_CHUNK_BYTES_100MS = 3_200
-        // Require at least ~0.4s of audio before submitting to STT
+        // Require at least ~0.4s of audio before submitting to cloud STT
         const val MIN_PCM_BYTES = 12_800
-        // Cap recording buffer at 5 minutes (~9.6 MB PCM) for 4 GB RAM safety
+        // Cap cloud recording buffer at 5 minutes (~9.6 MB PCM) for 4 GB RAM safety
         const val MAX_PCM_BYTES = 16_000 * 2 * 300
     }
 }

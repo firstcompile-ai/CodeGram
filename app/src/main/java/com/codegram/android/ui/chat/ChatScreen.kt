@@ -1394,7 +1394,7 @@ fun ChatScreen(
                                 }
                             }
 
-                            // Mic button (silent continuous 16kHz AudioRecord + whisper.cpp / Groq / Gemini STT)
+                            // Mic button (Android SpeechRecognizer / Groq Whisper / Gemini Transcribe)
                             val pulseAlpha = if (isListeningVoice) {
                                 val inf = rememberInfiniteTransition(label = "micPulse")
                                 val a by inf.animateFloat(0.45f, 1f, infiniteRepeatable(tween(450), RepeatMode.Reverse), label = "micA")

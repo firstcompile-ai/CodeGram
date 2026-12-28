@@ -342,7 +342,23 @@ class MainActivity : FragmentActivity() {
     private fun startSpeechRecognition() {
         val currentDraft = viewModel.uiState.value.draftText
         viewModel.setVoiceListening(true)
-        liveVoiceTranscriber.start(currentDraft)
+        val resolved = liveVoiceTranscriber.resolveActiveEngine()
+        if (resolved.usedMissingKeyFallback && resolved.statusNotice.isNotBlank()) {
+            viewModel.showToast(resolved.statusNotice)
+        }
+        liveVoiceTranscriber.start(
+            initialDraft = currentDraft,
+            onPartialCombined = { combined ->
+                viewModel.updateDraft(combined, hydrateComposer = true)
+            },
+            onAutoComplete = { combined, engineUsed ->
+                viewModel.setVoiceListening(false)
+                viewModel.updateDraft(combined, hydrateComposer = true)
+                if (engineUsed.isNotBlank()) {
+                    viewModel.showToast("Transcribed via $engineUsed")
+                }
+            }
+        )
     }
 
     private fun requestBatteryOptimizationExemption() {
@@ -1898,7 +1914,12 @@ class MainActivity : FragmentActivity() {
             onOpenVoice = { viewModel.navigateTo(AppScreen.SETTINGS_VOICE) },
             voiceSummaryLabel = run {
                 val s = (application as CodeGramApp).settings
-                "${s.voiceEngine.displayName} · ${s.voiceLanguageMode.shortLabel}"
+                val resolved = com.codegram.android.runtime.VoiceEngineSelector.resolveActiveEngine(
+                    storedEngine = s.voiceEngine,
+                    hasGroqKey = s.groqApiKey.isNotBlank(),
+                    hasGeminiKey = s.geminiApiKey.isNotBlank()
+                )
+                "${resolved.engine.displayName} · ${s.voiceLanguageMode.shortLabel}"
             },
             onCopyAgentDiagnostics = {
                 viewModel.copyAgentDiagnostics { text ->
@@ -1933,34 +1954,45 @@ class MainActivity : FragmentActivity() {
     @androidx.compose.runtime.Composable
     private fun RenderVoiceSettingsScreen() {
         val settings = (application as CodeGramApp).settings
-        val modelStatuses by liveVoiceTranscriber.modelManager.statuses.collectAsState()
         val connResult by liveVoiceTranscriber.connectionTestResult.collectAsState()
         val isTestingConn by liveVoiceTranscriber.isTestingConnection.collectAsState()
         val micTestState by liveVoiceTranscriber.micTestState.collectAsState()
-        val scope = androidx.compose.runtime.rememberCoroutineScope()
 
         var activeEngine by remember { mutableStateOf(settings.voiceEngine) }
-        var activeVariant by remember { mutableStateOf(settings.whisperModelVariant) }
         var activeGeminiModel by remember { mutableStateOf(settings.geminiTranscribeModel) }
         var languageMode by remember { mutableStateOf(settings.voiceLanguageMode) }
         var autoFallback by remember { mutableStateOf(settings.voiceAutoFallback) }
         var groqKey by remember { mutableStateOf(settings.groqApiKey) }
         var geminiKey by remember { mutableStateOf(settings.geminiApiKey) }
+        val speechAvailable = remember { liveVoiceTranscriber.isDeviceSpeechAvailable() }
+
+        val resolved = com.codegram.android.runtime.VoiceEngineSelector.resolveActiveEngine(
+            storedEngine = activeEngine,
+            hasGroqKey = groqKey.isNotBlank(),
+            hasGeminiKey = geminiKey.isNotBlank()
+        )
 
         LaunchedEffect(Unit) {
             liveVoiceTranscriber.syncSettings()
         }
 
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose {
+                liveVoiceTranscriber.stopMicTest()
+            }
+        }
+
         com.codegram.android.ui.settings.VoiceSettingsScreen(
             uiState = com.codegram.android.runtime.VoiceSettingsUiState(
                 activeEngine = activeEngine,
-                activeWhisperVariant = activeVariant,
+                effectiveEngine = resolved.engine,
+                fallbackNotice = resolved.statusNotice,
+                speechServiceAvailable = speechAvailable,
                 activeGeminiModel = activeGeminiModel,
                 languageMode = languageMode,
                 autoFallbackEnabled = autoFallback,
                 groqKeyConfigured = groqKey.isNotBlank(),
                 geminiKeyConfigured = geminiKey.isNotBlank(),
-                modelStatuses = modelStatuses,
                 isTestingConnection = isTestingConn,
                 connectionTestResult = connResult,
                 micTestState = micTestState
@@ -1971,23 +2003,6 @@ class MainActivity : FragmentActivity() {
                 settings.voiceEngine = engine
                 activeEngine = engine
                 liveVoiceTranscriber.syncSettings()
-            },
-            onSelectWhisperVariant = { variant ->
-                settings.whisperModelVariant = variant
-                activeVariant = variant
-                liveVoiceTranscriber.syncSettings()
-            },
-            onDownloadModel = { variant -> liveVoiceTranscriber.modelManager.downloadModel(variant) },
-            onCancelDownload = { variant -> liveVoiceTranscriber.modelManager.cancelDownload(variant) },
-            onVerifyModel = { variant ->
-                scope.launch {
-                    val res = liveVoiceTranscriber.modelManager.verifyModel(variant)
-                    viewModel.showToast(res.getOrElse { it.message ?: "Verification failed" })
-                }
-            },
-            onDeleteModel = { variant ->
-                liveVoiceTranscriber.modelManager.deleteModel(variant)
-                viewModel.showToast("Deleted ${variant.displayName}")
             },
             onSelectGeminiModel = { gm ->
                 settings.geminiTranscribeModel = gm

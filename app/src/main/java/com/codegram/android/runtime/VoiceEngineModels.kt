@@ -11,11 +11,11 @@ enum class VoiceEngineType(
     val subtitle: String,
     val requiresApiKey: Boolean
 ) {
-    OFFLINE_WHISPER(
-        id = "offline_whisper",
-        displayName = "Offline whisper.cpp",
-        shortLabel = "Whisper",
-        subtitle = "On-device ARM64 · Zero API key · Hinglish-capable",
+    DEVICE_SPEECH(
+        id = "device_speech",
+        displayName = "Android SpeechRecognizer",
+        shortLabel = "Device",
+        subtitle = "Uses phone speech service (may use internet) · Zero API key",
         requiresApiKey = false
     ),
     GROQ_WHISPER(
@@ -34,54 +34,17 @@ enum class VoiceEngineType(
     );
 
     companion object {
-        fun fromId(raw: String?): VoiceEngineType =
-            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: OFFLINE_WHISPER
-    }
-}
-
-enum class WhisperModelVariant(
-    val id: String,
-    val displayName: String,
-    val fileName: String,
-    val exactSizeBytes: Long,
-    val sha256: String,
-    val approxSizeLabel: String,
-    val description: String
-) {
-    BASE(
-        id = "base",
-        displayName = "Whisper Base",
-        fileName = "ggml-base.bin",
-        exactSizeBytes = 147_951_465L,
-        sha256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-        approxSizeLabel = "148 MB",
-        description = "Recommended default · fast multilingual & Hinglish"
-    ),
-    SMALL_Q5_1(
-        id = "small_q5_1",
-        displayName = "Whisper Small (Q5_1)",
-        fileName = "ggml-small-q5_1.bin",
-        exactSizeBytes = 190_085_487L,
-        sha256 = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
-        approxSizeLabel = "190 MB",
-        description = "Quantized 5-bit · stronger Hindi/Hinglish accuracy"
-    ),
-    SMALL(
-        id = "small",
-        displayName = "Whisper Small (Full)",
-        fileName = "ggml-small.bin",
-        exactSizeBytes = 487_601_967L,
-        sha256 = "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-        approxSizeLabel = "488 MB",
-        description = "Full precision F16 · highest offline accuracy"
-    );
-
-    val downloadUrl: String
-        get() = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$fileName"
-
-    companion object {
-        fun fromId(raw: String?): WhisperModelVariant =
-            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: BASE
+        fun fromId(raw: String?): VoiceEngineType {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return DEVICE_SPEECH
+            if (clean.equals("offline_whisper", ignoreCase = true) ||
+                clean.equals("whisper_cpp", ignoreCase = true) ||
+                clean.equals("whisper", ignoreCase = true)
+            ) {
+                return DEVICE_SPEECH
+            }
+            return entries.firstOrNull { it.id.equals(clean, ignoreCase = true) } ?: DEVICE_SPEECH
+        }
     }
 }
 
@@ -105,15 +68,73 @@ enum class VoiceLanguageMode(
     val id: String,
     val shortLabel: String,
     val displayName: String,
-    val whisperCode: String
+    val whisperCode: String,
+    val speechRecognizerLocale: String
 ) {
-    AUTO("auto", "AUTO", "Auto (EN / HI / Hinglish)", "auto"),
-    ENGLISH("en", "EN", "English", "en"),
-    HINDI("hi", "HI", "Hindi", "hi");
+    AUTO("auto", "AUTO", "Auto (EN / HI / Hinglish)", "auto", "hi-IN"),
+    ENGLISH("en", "EN", "English", "en", "en-IN"),
+    HINDI("hi", "HI", "Hindi", "hi", "hi-IN");
 
     companion object {
         fun fromId(raw: String?): VoiceLanguageMode =
             entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
+data class ResolvedVoiceEngine(
+    val engine: VoiceEngineType,
+    val requestedEngine: VoiceEngineType,
+    val usedMissingKeyFallback: Boolean,
+    val statusNotice: String = ""
+)
+
+/**
+ * Pure JVM-testable engine migration and active-engine selection logic.
+ */
+object VoiceEngineSelector {
+    fun migrateStoredEngine(rawId: String?): VoiceEngineType = VoiceEngineType.fromId(rawId)
+
+    fun hasRequiredKey(
+        engine: VoiceEngineType,
+        hasGroqKey: Boolean,
+        hasGeminiKey: Boolean
+    ): Boolean = when (engine) {
+        VoiceEngineType.DEVICE_SPEECH -> true
+        VoiceEngineType.GROQ_WHISPER -> hasGroqKey
+        VoiceEngineType.GEMINI_TRANSCRIBE -> hasGeminiKey
+    }
+
+    /**
+     * Never overrides a user's saved cloud engine when its API key is configured.
+     * Defaults to Android SpeechRecognizer when no cloud key is set, and falls back
+     * to it with a clear notice when a selected cloud engine lacks its key.
+     */
+    fun resolveActiveEngine(
+        storedEngine: VoiceEngineType,
+        hasGroqKey: Boolean,
+        hasGeminiKey: Boolean
+    ): ResolvedVoiceEngine {
+        if (!storedEngine.requiresApiKey) {
+            return ResolvedVoiceEngine(
+                engine = VoiceEngineType.DEVICE_SPEECH,
+                requestedEngine = storedEngine,
+                usedMissingKeyFallback = false
+            )
+        }
+        if (hasRequiredKey(storedEngine, hasGroqKey, hasGeminiKey)) {
+            return ResolvedVoiceEngine(
+                engine = storedEngine,
+                requestedEngine = storedEngine,
+                usedMissingKeyFallback = false
+            )
+        }
+        val keyLabel = if (storedEngine == VoiceEngineType.GROQ_WHISPER) "Groq" else "Gemini"
+        return ResolvedVoiceEngine(
+            engine = VoiceEngineType.DEVICE_SPEECH,
+            requestedEngine = storedEngine,
+            usedMissingKeyFallback = true,
+            statusNotice = "$keyLabel API key not set — using Android SpeechRecognizer."
+        )
     }
 }
 
@@ -123,7 +144,7 @@ data class VoiceFallbackStep(
 ) {
     val label: String
         get() = when (engine) {
-            VoiceEngineType.OFFLINE_WHISPER -> "Offline whisper.cpp"
+            VoiceEngineType.DEVICE_SPEECH -> "Android SpeechRecognizer"
             VoiceEngineType.GROQ_WHISPER -> "Groq Whisper v3 Turbo"
             VoiceEngineType.GEMINI_TRANSCRIBE -> "Gemini (${(geminiModel ?: GeminiTranscribeModel.GEMINI_3_5_LIVE).modelId})"
         }
@@ -131,10 +152,11 @@ data class VoiceFallbackStep(
 
 object VoiceFallbackChain {
     /**
-     * Builds the ordered execution chain:
-     * - Starts with [primaryEngine]
-     * - If [autoFallbackEnabled] is true, adds other configured cloud engines (and alternate Gemini model),
-     *   ending with Offline `whisper.cpp` as the zero-network safety net.
+     * Builds the ordered execution chain for cloud audio capture:
+     * - Cloud engines fall back to other configured cloud engines (and alternate Gemini model)
+     *   when [autoFallbackEnabled] is true.
+     * - [VoiceEngineType.DEVICE_SPEECH] streams directly through Android SpeechRecognizer
+     *   (no simultaneous AudioRecord capture), so its chain contains only [VoiceEngineType.DEVICE_SPEECH].
      */
     fun buildChain(
         primaryEngine: VoiceEngineType,
@@ -151,26 +173,16 @@ object VoiceFallbackChain {
         }
 
         when (primaryEngine) {
-            VoiceEngineType.OFFLINE_WHISPER -> {
-                addUnique(VoiceFallbackStep(VoiceEngineType.OFFLINE_WHISPER))
-                if (autoFallbackEnabled) {
-                    if (hasGroqKey) addUnique(VoiceFallbackStep(VoiceEngineType.GROQ_WHISPER))
-                    if (hasGeminiKey) {
-                        addUnique(VoiceFallbackStep(VoiceEngineType.GEMINI_TRANSCRIBE, selectedGeminiModel))
-                        addUnique(VoiceFallbackStep(VoiceEngineType.GEMINI_TRANSCRIBE, selectedGeminiModel.alternate()))
-                    }
-                }
+            VoiceEngineType.DEVICE_SPEECH -> {
+                addUnique(VoiceFallbackStep(VoiceEngineType.DEVICE_SPEECH))
             }
             VoiceEngineType.GROQ_WHISPER -> {
                 if (hasGroqKey || !autoFallbackEnabled) {
                     addUnique(VoiceFallbackStep(VoiceEngineType.GROQ_WHISPER))
                 }
-                if (autoFallbackEnabled) {
-                    if (hasGeminiKey) {
-                        addUnique(VoiceFallbackStep(VoiceEngineType.GEMINI_TRANSCRIBE, selectedGeminiModel))
-                        addUnique(VoiceFallbackStep(VoiceEngineType.GEMINI_TRANSCRIBE, selectedGeminiModel.alternate()))
-                    }
-                    addUnique(VoiceFallbackStep(VoiceEngineType.OFFLINE_WHISPER))
+                if (autoFallbackEnabled && hasGeminiKey) {
+                    addUnique(VoiceFallbackStep(VoiceEngineType.GEMINI_TRANSCRIBE, selectedGeminiModel))
+                    addUnique(VoiceFallbackStep(VoiceEngineType.GEMINI_TRANSCRIBE, selectedGeminiModel.alternate()))
                 }
             }
             VoiceEngineType.GEMINI_TRANSCRIBE -> {
@@ -182,20 +194,11 @@ object VoiceFallbackChain {
                         addUnique(VoiceFallbackStep(VoiceEngineType.GEMINI_TRANSCRIBE, selectedGeminiModel.alternate()))
                     }
                     if (hasGroqKey) addUnique(VoiceFallbackStep(VoiceEngineType.GROQ_WHISPER))
-                    addUnique(VoiceFallbackStep(VoiceEngineType.OFFLINE_WHISPER))
                 }
             }
         }
         return steps
     }
-}
-
-sealed interface WhisperModelStatus {
-    data object NotDownloaded : WhisperModelStatus
-    data class Downloading(val percent: Int, val downloadedBytes: Long, val totalBytes: Long) : WhisperModelStatus
-    data object Verifying : WhisperModelStatus
-    data class Ready(val sizeBytes: Long, val verified: Boolean = false) : WhisperModelStatus
-    data class Error(val message: String) : WhisperModelStatus
 }
 
 data class VoiceConnectionTestResult(
@@ -218,14 +221,15 @@ data class VoiceMicTestState(
 )
 
 data class VoiceSettingsUiState(
-    val activeEngine: VoiceEngineType = VoiceEngineType.OFFLINE_WHISPER,
-    val activeWhisperVariant: WhisperModelVariant = WhisperModelVariant.BASE,
+    val activeEngine: VoiceEngineType = VoiceEngineType.DEVICE_SPEECH,
+    val effectiveEngine: VoiceEngineType = VoiceEngineType.DEVICE_SPEECH,
+    val fallbackNotice: String = "",
+    val speechServiceAvailable: Boolean = true,
     val activeGeminiModel: GeminiTranscribeModel = GeminiTranscribeModel.GEMINI_3_5_LIVE,
     val languageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO,
     val autoFallbackEnabled: Boolean = true,
     val groqKeyConfigured: Boolean = false,
     val geminiKeyConfigured: Boolean = false,
-    val modelStatuses: Map<WhisperModelVariant, WhisperModelStatus> = emptyMap(),
     val isTestingConnection: Boolean = false,
     val connectionTestResult: VoiceConnectionTestResult? = null,
     val micTestState: VoiceMicTestState = VoiceMicTestState()

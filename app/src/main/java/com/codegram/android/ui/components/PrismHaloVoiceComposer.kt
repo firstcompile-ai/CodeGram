@@ -169,6 +169,15 @@ fun PrismHaloVoiceComposer(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                    } else if (voiceState.livePartialText.isNotBlank()) {
+                        Text(
+                            text = voiceState.livePartialText,
+                            color = c.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     } else {
                         Text(
                             text = "Listening... tap Stop to insert for review",

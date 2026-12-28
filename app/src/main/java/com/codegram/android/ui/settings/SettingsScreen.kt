@@ -89,7 +89,7 @@ fun SettingsScreen(
     onOpenAppearance: () -> Unit = {},
     onOpenSecurity: () -> Unit = {},
     onOpenVoice: () -> Unit = {},
-    voiceSummaryLabel: String = "Offline whisper.cpp · Auto Mix",
+    voiceSummaryLabel: String = "Android SpeechRecognizer · Auto Mix",
     includePrereleaseUpdates: Boolean = false,
     onToggleIncludePrereleaseUpdates: (Boolean) -> Unit = {},
     updateStatusLabel: String = "Check for Updates",

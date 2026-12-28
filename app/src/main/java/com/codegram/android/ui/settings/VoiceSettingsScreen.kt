@@ -22,14 +22,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,8 +54,6 @@ import com.codegram.android.runtime.VoiceEngineType
 import com.codegram.android.runtime.VoiceLanguageMode
 import com.codegram.android.runtime.VoiceMicTestState
 import com.codegram.android.runtime.VoiceSettingsUiState
-import com.codegram.android.runtime.WhisperModelStatus
-import com.codegram.android.runtime.WhisperModelVariant
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
@@ -70,11 +66,6 @@ fun VoiceSettingsScreen(
     groqSavedKey: String,
     geminiSavedKey: String,
     onSelectEngine: (VoiceEngineType) -> Unit,
-    onSelectWhisperVariant: (WhisperModelVariant) -> Unit,
-    onDownloadModel: (WhisperModelVariant) -> Unit,
-    onCancelDownload: (WhisperModelVariant) -> Unit,
-    onVerifyModel: (WhisperModelVariant) -> Unit,
-    onDeleteModel: (WhisperModelVariant) -> Unit,
     onSelectGeminiModel: (GeminiTranscribeModel) -> Unit,
     onSelectLanguageMode: (VoiceLanguageMode) -> Unit,
     onToggleAutoFallback: (Boolean) -> Unit,
@@ -87,7 +78,6 @@ fun VoiceSettingsScreen(
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    var pendingDeleteVariant by remember { mutableStateOf<WhisperModelVariant?>(null) }
 
     val heroBrush = if (c.isDark) {
         Brush.verticalGradient(listOf(Color(0xFF0D1938), Color(0xFF091024), Color(0xFF070B16)))
@@ -99,17 +89,19 @@ fun VoiceSettingsScreen(
     val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
     val amber = if (c.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
 
-    val activeReady = when (uiState.activeEngine) {
-        VoiceEngineType.OFFLINE_WHISPER -> uiState.modelStatuses[uiState.activeWhisperVariant] is WhisperModelStatus.Ready
-        VoiceEngineType.GROQ_WHISPER -> uiState.groqKeyConfigured
-        VoiceEngineType.GEMINI_TRANSCRIBE -> uiState.geminiKeyConfigured
-    }
+    val displayedEngine = uiState.effectiveEngine
     val heroStatusText = when {
-        activeReady -> "Ready"
-        uiState.activeEngine == VoiceEngineType.OFFLINE_WHISPER -> "Model Missing"
+        uiState.fallbackNotice.isNotBlank() -> "Fallback"
+        displayedEngine == VoiceEngineType.DEVICE_SPEECH && uiState.speechServiceAvailable -> "Ready"
+        displayedEngine == VoiceEngineType.DEVICE_SPEECH -> "Unavailable"
+        displayedEngine == VoiceEngineType.GROQ_WHISPER && uiState.groqKeyConfigured -> "Ready"
+        displayedEngine == VoiceEngineType.GEMINI_TRANSCRIBE && uiState.geminiKeyConfigured -> "Ready"
         else -> "Key Missing"
     }
-    val heroStatusColor = if (activeReady) emerald else amber
+    val heroStatusColor = when (heroStatusText) {
+        "Ready" -> emerald
+        else -> amber
+    }
 
     AmbientGlowBackground {
         Column(
@@ -169,7 +161,7 @@ fun VoiceSettingsScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
-                                        text = uiState.activeEngine.displayName,
+                                        text = displayedEngine.displayName,
                                         color = c.textPrimary,
                                         fontSize = 16.5.sp,
                                         fontWeight = FontWeight.Bold,
@@ -177,14 +169,14 @@ fun VoiceSettingsScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = when (uiState.activeEngine) {
-                                            VoiceEngineType.OFFLINE_WHISPER -> uiState.activeWhisperVariant.fileName
+                                        text = when (displayedEngine) {
+                                            VoiceEngineType.DEVICE_SPEECH -> "Phone speech service (may use internet)"
                                             VoiceEngineType.GROQ_WHISPER -> "whisper-large-v3-turbo"
                                             VoiceEngineType.GEMINI_TRANSCRIBE -> uiState.activeGeminiModel.modelId
                                         },
                                         color = c.textMuted,
                                         fontSize = 12.sp,
-                                        fontFamily = FontFamily.Monospace
+                                        fontFamily = if (displayedEngine == VoiceEngineType.DEVICE_SPEECH) FontFamily.Default else FontFamily.Monospace
                                     )
                                 }
                                 Surface(
@@ -202,13 +194,28 @@ fun VoiceSettingsScreen(
                                     )
                                 }
                             }
+                            if (uiState.fallbackNotice.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = amber.copy(alpha = if (c.isDark) 0.14f else 0.10f),
+                                    border = BorderStroke(1.dp, amber.copy(alpha = 0.4f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = uiState.fallbackNotice,
+                                        color = amber,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 StatusPill(uiState.languageMode.displayName, c.accent)
                                 StatusPill(
-                                    if (uiState.autoFallbackEnabled) "Auto Fallback ON" else "Fallback OFF",
+                                    if (uiState.autoFallbackEnabled) "Cloud Fallback ON" else "Fallback OFF",
                                     if (uiState.autoFallbackEnabled) emerald else c.textMuted
                                 )
                             }
@@ -244,25 +251,6 @@ fun VoiceSettingsScreen(
                                 Text(engine.subtitle, color = c.textMuted, fontSize = 12.sp)
                             }
                         }
-                    }
-                }
-
-                // Offline whisper.cpp Models Card
-                VoiceCardSection(title = "WHISPER.CPP MODELS (HUGGINGFACE)") {
-                    WhisperModelVariant.entries.forEachIndexed { idx, variant ->
-                        if (idx > 0) VoiceDivider()
-                        val status = uiState.modelStatuses[variant] ?: WhisperModelStatus.NotDownloaded
-                        val isSelected = uiState.activeWhisperVariant == variant
-                        WhisperModelRow(
-                            variant = variant,
-                            status = status,
-                            isSelected = isSelected,
-                            onSelect = { onSelectWhisperVariant(variant) },
-                            onDownload = { onDownloadModel(variant) },
-                            onCancel = { onCancelDownload(variant) },
-                            onVerify = { onVerifyModel(variant) },
-                            onDelete = { pendingDeleteVariant = variant }
-                        )
                     }
                 }
 
@@ -309,9 +297,10 @@ fun VoiceSettingsScreen(
                             }
                         }
                         Text(
-                            text = "Auto Mix supports English, Hindi, and Hinglish code-switching.",
+                            text = "Android SpeechRecognizer uses en-IN for English and hi-IN for Hindi and Auto Mix (best effort; mixed-language switching depends on the phone speech service).",
                             color = c.textMuted,
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
                         )
                     }
                     VoiceDivider()
@@ -324,9 +313,9 @@ fun VoiceSettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Auto Fallback Chain", color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                            Text("Auto Cloud Fallback", color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
                             Text(
-                                "On HTTP error, rate limit, or offline, try next cloud model then Offline whisper.cpp",
+                                "On cloud HTTP error or rate limit, try the other configured cloud engine (if its API key is saved).",
                                 color = c.textMuted,
                                 fontSize = 12.sp
                             )
@@ -402,163 +391,13 @@ fun VoiceSettingsScreen(
                 // Live Diagnostics Card
                 VoiceCardSection(title = "LIVE DIAGNOSTICS") {
                     DiagnosticsSection(
-                        activeEngine = uiState.activeEngine,
+                        activeEngine = displayedEngine,
                         isTestingConnection = uiState.isTestingConnection,
                         connectionResult = uiState.connectionTestResult,
                         micTestState = uiState.micTestState,
-                        onTestConnection = { onTestConnection(uiState.activeEngine) },
+                        onTestConnection = { onTestConnection(displayedEngine) },
                         onTestMic = onTestMic
                     )
-                }
-            }
-        }
-    }
-
-    pendingDeleteVariant?.let { variant ->
-        AlertDialog(
-            onDismissRequest = { pendingDeleteVariant = null },
-            title = { Text("Delete ${variant.displayName}?", color = c.textPrimary) },
-            text = {
-                Text(
-                    "Removes ${variant.fileName} (${variant.approxSizeLabel}) from device storage. You can re-download it anytime.",
-                    color = c.textMuted,
-                    fontSize = 13.5.sp
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onDeleteModel(variant)
-                        pendingDeleteVariant = null
-                    }
-                ) {
-                    Text("Delete", color = c.danger, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteVariant = null }) {
-                    Text("Cancel", color = c.textMuted)
-                }
-            },
-            containerColor = c.card
-        )
-    }
-}
-
-@Composable
-private fun WhisperModelRow(
-    variant: WhisperModelVariant,
-    status: WhisperModelStatus,
-    isSelected: Boolean,
-    onSelect: () -> Unit,
-    onDownload: () -> Unit,
-    onCancel: () -> Unit,
-    onVerify: () -> Unit,
-    onDelete: () -> Unit
-) {
-    val c = CodeGramThemeTokens.colors
-    val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(variant.displayName, color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                    if (isSelected) {
-                        StatusPill("Active", c.accent)
-                    }
-                }
-                Text(
-                    text = "${variant.fileName} · ${variant.approxSizeLabel}",
-                    color = c.textMuted,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-                Text(variant.description, color = c.textMuted, fontSize = 12.sp)
-            }
-        }
-
-        when (status) {
-            is WhisperModelStatus.Downloading -> {
-                val frac = if (status.totalBytes > 0L) {
-                    (status.downloadedBytes.toFloat() / status.totalBytes.toFloat()).coerceIn(0f, 1f)
-                } else status.percent / 100f
-                LinearProgressIndicator(
-                    progress = { frac },
-                    color = c.accent,
-                    trackColor = c.chip,
-                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp))
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val dlMb = status.downloadedBytes / (1024.0 * 1024.0)
-                    val totMb = status.totalBytes / (1024.0 * 1024.0)
-                    Text(
-                        text = "Downloading ${status.percent}% (%.1f / %.1f MB)".format(dlMb, totMb),
-                        color = c.accent,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    ActionChip("Cancel", R.drawable.ic_close, c.danger, onCancel)
-                }
-            }
-            WhisperModelStatus.Verifying -> {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CircularProgressIndicator(modifier = Modifier.size(14.dp), color = c.accent, strokeWidth = 2.dp)
-                    Text("Verifying SHA-256 checksum...", color = c.accent, fontSize = 12.sp)
-                }
-            }
-            is WhisperModelStatus.Ready -> {
-                val mb = status.sizeBytes / (1024.0 * 1024.0)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (status.verified) "Verified · %.1f MB".format(mb) else "Ready · %.1f MB".format(mb),
-                        color = emerald,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (!isSelected) {
-                        ActionChip("Use", R.drawable.ic_check, c.accent, onSelect)
-                    }
-                    ActionChip("Verify", R.drawable.ic_shield, c.textPrimary, onVerify)
-                    ActionChip("Delete", R.drawable.ic_trash, c.danger, onDelete)
-                }
-            }
-            is WhisperModelStatus.Error -> {
-                Text(status.message, color = c.danger, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionChip("Retry", R.drawable.ic_download, c.accent, onDownload)
-                    ActionChip("Delete", R.drawable.ic_trash, c.danger, onDelete)
-                }
-            }
-            WhisperModelStatus.NotDownloaded -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Not downloaded", color = c.textMuted, fontSize = 12.sp)
-                    ActionChip("Download", R.drawable.ic_download, c.accent, onDownload)
                 }
             }
         }
@@ -743,7 +582,7 @@ private fun DiagnosticsSection(
             }
         } else {
             Text(
-                text = "Active engine: ${activeEngine.displayName}. Tap Test Connection to check HTTP status and latency (or local model integrity).",
+                text = "Active engine: ${activeEngine.displayName}. Tap Test Connection to check service availability or cloud HTTP status.",
                 color = c.textMuted,
                 fontSize = 12.sp
             )
@@ -751,13 +590,16 @@ private fun DiagnosticsSection(
 
         if (micTestState.isRunning) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(micTestState.phaseLabel.ifBlank { "Recording..." }, color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                Text(micTestState.phaseLabel.ifBlank { "Listening..." }, color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                 LinearProgressIndicator(
                     progress = { micTestState.rms.coerceIn(0.05f, 1f) },
                     color = c.accent,
                     trackColor = c.chip,
                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp))
                 )
+                if (micTestState.transcript.isNotBlank()) {
+                    Text(micTestState.transcript, color = c.textPrimary, fontSize = 13.sp)
+                }
             }
         } else if (!micTestState.errorMessage.isNullOrBlank()) {
             Surface(
