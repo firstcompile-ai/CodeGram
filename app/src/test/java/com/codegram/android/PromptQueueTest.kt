@@ -59,7 +59,7 @@ class PromptQueueTest {
         override fun onToast(message: String) {}
     }
 
-    private fun cleanRunner(onTurn: (ActiveSessionHandle, SessionTurnRequest, suspend (AgentEvent) -> Unit) -> Unit = { _, _, _ -> }) =
+    private fun cleanRunner(onTurn: suspend (ActiveSessionHandle, SessionTurnRequest, suspend (AgentEvent) -> Unit) -> Unit = { _, _, _ -> }) =
         object : SessionTurnRunner {
             override suspend fun runTurn(
                 handle: ActiveSessionHandle,
