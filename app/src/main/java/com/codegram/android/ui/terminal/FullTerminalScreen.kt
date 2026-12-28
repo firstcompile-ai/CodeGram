@@ -506,7 +506,7 @@ fun FullTerminalScreen(
                 )
 
                 // Centered non-focusable [n] pill toast shown for ~1s on session switch/close
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = badgeToast != null,
                     enter = fadeIn(animationSpec = tween(120)),
                     exit = fadeOut(animationSpec = tween(160)),
