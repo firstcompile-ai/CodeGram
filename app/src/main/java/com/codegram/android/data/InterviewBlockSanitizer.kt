@@ -23,12 +23,12 @@ object InterviewBlockSanitizer {
     )
 
     private val COMPLETE_INTERVIEW_FENCE_RE = Regex(
-        "```[ \\t]*codegram[-_]interview[^\\n]*\\r?\\n([\\s\\S]*?)```",
+        "```[ \\t]*codegram[-_]interview(?![A-Za-z0-9_-])(?:[ \\t]+[^\\r\\n`{]*|[ \\t]*)(?:\\r?\\n|\\s*)([\\s\\S]*?)```",
         RegexOption.IGNORE_CASE
     )
 
     private val PARTIAL_INTERVIEW_FENCE_RE = Regex(
-        "```[ \\t]*codegram[-_]interview[\\s\\S]*$",
+        "```[ \\t]*codegram[-_]interview(?![A-Za-z0-9_-])(?:[ \\t]+[^\\r\\n`{]*|[ \\t]*)(?:\\r?\\n|\\s*)([\\s\\S]*)$",
         RegexOption.IGNORE_CASE
     )
 
@@ -107,6 +107,17 @@ object InterviewBlockSanitizer {
             val parsed = InterviewParser.parseSpecJson(body)
             if (parsed != null) {
                 return parsed to sanitizeForDisplay(rawText)
+            }
+        }
+        // Completed reply may omit the trailing ``` fence after valid JSON; recover safely.
+        val partialMatch = PARTIAL_INTERVIEW_FENCE_RE.find(rawText)
+        if (partialMatch != null) {
+            val body = partialMatch.groupValues[1].trim()
+            if (body.startsWith("{") && body.endsWith("}")) {
+                val parsed = InterviewParser.parseSpecJson(body)
+                if (parsed != null) {
+                    return parsed to sanitizeForDisplay(rawText)
+                }
             }
         }
         return null to sanitizeForDisplay(rawText)

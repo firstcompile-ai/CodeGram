@@ -190,4 +190,79 @@ class InterviewPipelineFixTest {
         val finalizeCall = skipBody.indexOf("finalizeInterviewAndStartBuildLocked(skippedState)")
         assertTrue(clearCall in 0 until finalizeCall)
     }
+
+    @Test
+    fun parsesHydrogenLowMalformedAndVariantExpenseTrackerPayloadsWithoutSwallowingJson() {
+        // 1. Unescaped inner quotes, inline // comments, Python True/False/None, URL preserved
+        val unescapedAndComments = """
+            Mujhe kuch sawal poochne hain:
+            ```codegram-interview
+            {
+              "project_type": "website", // expense tracker
+              "title": "Personal Expense Tracker",
+              "language": "hinglish",
+              "questions": [
+                {
+                  "id": "q1",
+                  "text": "Kya aapko "Dark Mode" ya "Light Mode" theme pasand hai?",
+                  "options": ["OLED "Dark" Mode", "Clean Light", "Auto (https://example.com)"],
+                  "multi_select": False,
+                  "allow_custom": True,
+                },
+                {
+                  "id": "q2",
+                  "label": "Data kahan save karna hai?",
+                  "suggested_options": "LocalStorage, IndexedDB, JSON Export",
+                  "multiSelect": "true",
+                },
+              ],
+            }
+            ```
+        """.trimIndent()
+        val (s1, c1) = InterviewBlockSanitizer.extractInterviewSpecFallback(unescapedAndComments)
+        assertNotNull(s1)
+        assertEquals(2, s1!!.questions.size)
+        assertTrue(s1.questions[0].text.contains("\"Dark Mode\""))
+        assertEquals(listOf("OLED \"Dark\" Mode", "Clean Light", "Auto (https://example.com)"), s1.questions[0].options)
+        assertFalse(s1.questions[0].multiSelect)
+        assertTrue(s1.questions[1].multiSelect)
+        assertEquals(listOf("LocalStorage", "IndexedDB", "JSON Export"), s1.questions[1].options)
+        assertEquals("Mujhe kuch sawal poochne hain:", c1)
+
+        // 2. Single-quoted JSON with payload/items wrapper and missing closing fence
+        val singleQuotedNoClosingFence = """
+            Quick setup:
+            ```codegram_interview
+            {'payload': {'title': 'Expense Tracker', 'items': [{'prompt': 'Currency?', 'choices': ['INR', 'USD'], 'type': 'checkbox'}]}}
+        """.trimIndent()
+        val (s2, c2) = InterviewBlockSanitizer.extractInterviewSpecFallback(singleQuotedNoClosingFence)
+        assertNotNull(s2)
+        assertEquals("Expense Tracker", s2!!.title)
+        assertEquals(1, s2.questions.size)
+        assertEquals(listOf("INR", "USD"), s2.questions[0].options)
+        assertTrue(s2.questions[0].multiSelect)
+        assertEquals("Quick setup:", c2)
+
+        // 3. Single-line fence without newline after tag
+        val singleLineFence = """```codegram-interview {"questions":[{"text":"Charts?","options":["Pie","Bar"]}]}```"""
+        val (s3, c3) = InterviewBlockSanitizer.extractInterviewSpecFallback(singleLineFence)
+        assertNotNull(s3)
+        assertEquals(1, s3!!.questions.size)
+        assertEquals("", c3)
+
+        // 4. Diagnostic captures failure reason and masks secrets on unparseable payload
+        assertNull(InterviewParser.parseSpecJson("{invalid ghp_1234567890abcdefghijklmnopqrstuvwx}"))
+        assertTrue(InterviewParser.lastParseFailureDiagnostic.contains("codegram-interview parse failed"))
+        assertFalse(InterviewParser.lastParseFailureDiagnostic.contains("ghp_1234567890abcdefghijklmnopqrstuvwx"))
+
+        // 5. Normal ```json code blocks remain untouched
+        val normalJson = """
+            ```json
+            {"items":[{"prompt":"Keep me visible","choices":["A","B"]}]}
+            ```
+        """.trimIndent()
+        val (s5, c5) = InterviewBlockSanitizer.extractInterviewSpecFallback(normalJson)
+        assertNull(s5)
+        assertEquals(normalJson, c5)
+    }
 }
