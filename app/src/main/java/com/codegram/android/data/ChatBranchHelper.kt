@@ -35,6 +35,14 @@ object ChatBranchHelper {
     }
 
     /**
+     * Strictly returns ONLY a single message's clean text for long-press Copy / Share.
+     * Strips hidden title and memory markers and never falls back to raw hidden markers
+     * or concatenates other thread messages.
+     */
+    fun formatSingleMessageForCopy(message: ChatMessage): String =
+        stripHiddenMarkers(message.content)
+
+    /**
      * Formats persisted thread messages in order as clean Markdown for "Copy full chat".
      * Strips hidden title and memory markers and skips blank placeholders.
      */
@@ -42,12 +50,16 @@ object ChatBranchHelper {
         if (messages.isEmpty()) return ""
         return messages.distinctBy { it.id }
             .mapNotNull { msg ->
-                val noMemory = MemoryMarkerLogic.stripMemoryMarkers(msg.content, isStreaming = false)
-                val clean = ChatTitleMarkerLogic.stripTitleMarkers(noMemory, isStreaming = false).trim()
+                val clean = stripHiddenMarkers(msg.content)
                 if (clean.isEmpty()) return@mapNotNull null
                 val speaker = if (msg.role == "user") "**You:**" else "**CodeGram:**"
                 "$speaker $clean"
             }
             .joinToString("\n\n")
+    }
+
+    private fun stripHiddenMarkers(raw: String): String {
+        val noMemory = MemoryMarkerLogic.stripMemoryMarkers(raw, isStreaming = false)
+        return ChatTitleMarkerLogic.stripTitleMarkers(noMemory, isStreaming = false).trim()
     }
 }

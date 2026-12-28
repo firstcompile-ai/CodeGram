@@ -151,15 +151,18 @@ fun MessageActionsBottomSheet(
     isRegenerateEnabled: Boolean = true,
     regenerateDisabledReason: String = "",
     onDismiss: () -> Unit,
-    onCopyFull: () -> Unit,
+    onCopySingleMessage: (String) -> Unit,
     onCopyCodeOnly: (String) -> Unit,
     onEditAndResend: (String) -> Unit,
     onRetry: () -> Unit = {},
     onBranchChat: () -> Unit = {},
-    onShare: () -> Unit = {}
+    onShare: (String) -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
-    val codeOnly = remember(message.content) { MarkdownParser.extractCodeOnly(message.content) }
+    val singleCopyText = remember(message.id, message.content) {
+        com.codegram.android.data.ChatBranchHelper.formatSingleMessageForCopy(message)
+    }
+    val codeOnly = remember(singleCopyText) { MarkdownParser.extractCodeOnly(singleCopyText) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -183,7 +186,7 @@ fun MessageActionsBottomSheet(
                 modifier = Modifier.padding(bottom = 4.dp)
             )
             ActionSheetRow(iconRes = R.drawable.ic_copy, label = "Copy") {
-                onCopyFull()
+                onCopySingleMessage(singleCopyText)
                 onDismiss()
             }
             if (codeOnly.isNotBlank()) {
@@ -206,7 +209,7 @@ fun MessageActionsBottomSheet(
                 onDismiss()
             }
             ActionSheetRow(iconRes = R.drawable.ic_share, label = "Share") {
-                onShare()
+                onShare(singleCopyText)
                 onDismiss()
             }
             if (message.role == "user") {

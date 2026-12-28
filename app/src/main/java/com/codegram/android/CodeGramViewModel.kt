@@ -3354,6 +3354,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 activeBranch = "Default",
                 repoLocked = false,
                 detectedBuiltApks = emptyList(),
+                actionMenuMessage = null,
                 liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 currentScreen = AppScreen.MAIN_CHAT
             )
@@ -3452,6 +3453,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 activeBranch = conv.repoBranch?.ifBlank { "Default" } ?: "Default",
                 workspacePath = conv.workspacePath.ifBlank { com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE },
                 detectedBuiltApks = app.apksForConversation(conv.id),
+                actionMenuMessage = null,
                 liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 repoLocked = com.codegram.android.data.TaskRepoLockPolicy.resolveLockedOnRestore(
                     sessionMode = conv.sessionMode,

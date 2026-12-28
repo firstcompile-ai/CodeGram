@@ -183,4 +183,64 @@ class OutputCodeBlockAndBranchTest {
         assertEquals("**You:** Hello\n\n**CodeGram:** Hi there!", formatted)
         assertEquals("", ChatBranchHelper.formatFullChatMarkdown(emptyList()))
     }
+
+    @Test
+    fun singleMessageCopyIsStrictlyIsolatedFromFullChatCopy() {
+        val userMsg = ChatMessage("u1", "c1", "user", "Explain Kotlin data classes", createdAt = 1L)
+        val assistantMsg = ChatMessage(
+            "a1",
+            "c1",
+            "assistant",
+            "<!--codegram-title:Kotlin Data Classes-->\nA data class holds state.\n<!--codegram-memory:{\"memories\":[]}-->",
+            createdAt = 2L
+        )
+        val markerOnlyMsg = ChatMessage(
+            "a2",
+            "c1",
+            "assistant",
+            "<!--codegram-title:Hidden--><!--codegram-memory:{\"memories\":[]}-->",
+            createdAt = 3L
+        )
+        val thread = listOf(userMsg, assistantMsg, markerOnlyMsg)
+
+        // Single-message copy returns ONLY the selected message without speaker prefix or siblings
+        val singleUser = ChatBranchHelper.formatSingleMessageForCopy(userMsg)
+        assertEquals("Explain Kotlin data classes", singleUser)
+        assertFalse(singleUser.contains("A data class holds state."))
+        assertFalse(singleUser.contains("**You:**"))
+
+        val singleAssistant = ChatBranchHelper.formatSingleMessageForCopy(assistantMsg)
+        assertEquals("A data class holds state.", singleAssistant)
+        assertFalse(singleAssistant.contains("Explain Kotlin data classes"))
+        assertFalse(singleAssistant.contains("codegram-title"))
+        assertFalse(singleAssistant.contains("codegram-memory"))
+        assertFalse(singleAssistant.contains("**CodeGram:**"))
+
+        // Marker-only message never falls back to leaking raw hidden markers
+        assertEquals("", ChatBranchHelper.formatSingleMessageForCopy(markerOnlyMsg))
+
+        // Full-chat copy stays strictly separate and includes both turns with speaker prefixes
+        val fullChat = ChatBranchHelper.formatFullChatMarkdown(thread)
+        assertEquals(
+            "**You:** Explain Kotlin data classes\n\n**CodeGram:** A data class holds state.",
+            fullChat
+        )
+
+        // Verify wiring contract: MessageActionsBottomSheet uses single-message helper and never formatFullChatMarkdown
+        val sheetSrc = resolveSource("com/codegram/android/ui/chat/CodePreviewSheet.kt").readText()
+        val sheetBody = sheetSrc.substringAfter("fun MessageActionsBottomSheet(").substringBefore("private fun ActionSheetRow(")
+        assertTrue(sheetBody.contains("formatSingleMessageForCopy(message)"))
+        assertTrue(sheetBody.contains("onCopySingleMessage(singleCopyText)"))
+        assertFalse(sheetBody.contains("onCopyFull"))
+        assertFalse(sheetBody.contains("formatFullChatMarkdown"))
+
+        val mainSrc = listOf(
+            File("src/main/java/com/codegram/android/MainActivity.kt"),
+            File("app/src/main/java/com/codegram/android/MainActivity.kt")
+        ).first { it.exists() }.readText()
+        val menuBlock = mainSrc.substringAfter("state.actionMenuMessage?.let").substringBefore("state.turnActivitySteps?.let")
+        assertTrue(menuBlock.contains("androidx.compose.runtime.key(targetMsg.id, targetMsg.content)"))
+        assertTrue(menuBlock.contains("onCopySingleMessage"))
+        assertFalse(menuBlock.contains("formatFullChatMarkdown"))
+    }
 }
