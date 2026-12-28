@@ -214,6 +214,10 @@ class StreamingMemoryMarkerFilter(
                     var fenceEnd = indentEnd
                     while (fenceEnd < n && src[fenceEnd] == fenceCh) fenceEnd++
                     val runLen = fenceEnd - indentEnd
+                    if (fenceEnd == n && !isFinal && runLen < 3) {
+                        consumeUpTo = i
+                        break
+                    }
                     if (runLen >= 3) {
                         val nl = src.indexOf('\n', fenceEnd)
                         if (nl < 0 && !isFinal) {

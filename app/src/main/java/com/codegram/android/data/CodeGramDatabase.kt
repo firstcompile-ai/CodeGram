@@ -15,7 +15,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 ), BrainStore {
     companion object {
         const val DB_NAME = "codegram.db"
-        const val DB_VERSION = 7
+        const val DB_VERSION = 6
 
         private const val TABLE_CONVERSATIONS = "conversations"
         private const val TABLE_MESSAGES = "messages"
