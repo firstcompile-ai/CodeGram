@@ -2464,6 +2464,8 @@ class CodeGramApp : Application() {
         }
     }
 
+    fun isQueueDispatchBlocked(threadId: String): Boolean = !canDispatchQueuedPrompt(threadId)
+
     private fun canDispatchQueuedPrompt(threadId: String): Boolean {
         if (threadId.isBlank()) return false
         if (sessionManager.isRunning(threadId)) return false
@@ -2519,7 +2521,8 @@ class CodeGramApp : Application() {
                 bypassInterviewGate = false,
                 skipUserMessageInsert = false,
                 onUserMessagePersisted = null,
-                preStartGuard = { canDispatchQueuedPrompt(threadId) }
+                preStartGuard = { canDispatchQueuedPrompt(threadId) },
+                userMessageId = item.id
             )
         }.getOrDefault(false)
     }
@@ -2540,7 +2543,8 @@ class CodeGramApp : Application() {
         bypassInterviewGate: Boolean,
         skipUserMessageInsert: Boolean,
         onUserMessagePersisted: (() -> Unit)?,
-        preStartGuard: (() -> Boolean)? = null
+        preStartGuard: (() -> Boolean)? = null,
+        userMessageId: String? = null
     ): Boolean {
             val existing = database.getConversation(convId)
             // Strict per-conversation isolation: resolve repo/branch/workspace from SQLite row FIRST
@@ -2642,6 +2646,7 @@ class CodeGramApp : Application() {
                 createdAt = now,
                 isExistingLockedProject = isExistingLockedProject,
                 isTurn1 = isTurn1 && existing?.titleUserRenamed != true,
+                userMessageId = userMessageId,
                 onUserMessagePersisted = onUserMessagePersisted
             )
             if (bypassInterviewGate) {

@@ -13,11 +13,17 @@ import com.codegram.android.pty.ActiveSessionHandle
 import com.codegram.android.pty.AgentEvent
 import com.codegram.android.pty.PromptQueueController
 import com.codegram.android.pty.QueueEnqueueResult
+import com.codegram.android.pty.QueuedPrompt
 import com.codegram.android.pty.SessionExecutionManager
 import com.codegram.android.pty.SessionLifecycleCallbacks
 import com.codegram.android.pty.SessionPersistence
 import com.codegram.android.pty.SessionTurnRequest
 import com.codegram.android.pty.SessionTurnRunner
+import com.codegram.android.ui.chat.ChatTimelineItem
+import com.codegram.android.ui.chat.ComposerActionButtonLogic
+import com.codegram.android.ui.chat.ComposerActionMode
+import com.codegram.android.ui.chat.PromptQueueTimelineMerger
+import com.codegram.android.ui.chat.QueuedPromptEditMerger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -447,5 +453,166 @@ class PromptQueueTest {
         assertEquals("caption", head?.text)
         assertEquals(listOf(attachment), head?.attachments)
         assertEquals(listOf(pasted), head?.pastedBlocks)
+    }
+
+    @Test
+    fun composerActionButtonLogicHandlesIdleRunningAndPayloadStates() {
+        assertEquals(ComposerActionMode.SEND_IDLE, ComposerActionButtonLogic.resolveMode(isRunningOrHandoff = false, hasPayload = false))
+        assertEquals(ComposerActionMode.SEND_IDLE, ComposerActionButtonLogic.resolveMode(isRunningOrHandoff = false, hasPayload = true))
+        assertEquals(ComposerActionMode.STOP, ComposerActionButtonLogic.resolveMode(isRunningOrHandoff = true, hasPayload = false))
+        assertEquals(ComposerActionMode.SEND_QUEUE, ComposerActionButtonLogic.resolveMode(isRunningOrHandoff = true, hasPayload = true))
+    }
+
+    @Test
+    fun stopTapGuardBlocksAccidentalStopFor500MsAfterEnqueueSend() {
+        val guard = ComposerActionButtonLogic.StopTapGuard(guardMs = 500L)
+        assertTrue(guard.allowStopTap(1_000L))
+        guard.recordEnqueueSend(2_000L)
+        assertFalse(guard.allowStopTap(2_000L))
+        assertFalse(guard.allowStopTap(2_250L))
+        assertFalse(guard.allowStopTap(2_499L))
+        assertTrue(guard.allowStopTap(2_500L))
+        assertTrue(guard.allowStopTap(3_000L))
+    }
+
+    @Test
+    fun timelineMergerUsesSingleStableKeyAcrossPromotionWithZeroGapAndNoDuplicate() {
+        val u1 = ChatMessage("u1", "c1", "user", "first", createdAt = 1L)
+        val a1 = ChatMessage("a1", "c1", "assistant", "reply 1", createdAt = 2L)
+        val q1 = QueuedPrompt(id = "q-stable-1", text = "second")
+        val q2 = QueuedPrompt(id = "q-stable-2", text = "third")
+
+        // 1. Before dispatch: queued items sit below active response in FIFO order.
+        val before = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1),
+            queueItems = listOf(q1, q2),
+            promotingItem = null
+        )
+        assertEquals(listOf("u1", "a1", "q-stable-1", "q-stable-2"), before.map { it.stableKey })
+        assertTrue(before[2] is ChatTimelineItem.QueuedItem && (before[2] as ChatTimelineItem.QueuedItem).isHead)
+        assertFalse((before[3] as ChatTimelineItem.QueuedItem).isHead)
+
+        // 2. Mid-handoff: q1 popped from queueItems, still in promotingItem -> 1 copy, same key.
+        val during = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1),
+            queueItems = listOf(q2),
+            promotingItem = q1
+        )
+        assertEquals(listOf("u1", "a1", "q-stable-1", "q-stable-2"), during.map { it.stableKey })
+        assertEquals(1, during.count { it.stableKey == "q-stable-1" })
+        assertTrue((during[2] as ChatTimelineItem.QueuedItem).isPromoting)
+
+        // 3. Message inserted with item.id while promotingItem has not yet cleared -> still 1 copy, same key.
+        val u2 = ChatMessage(id = "q-stable-1", conversationId = "c1", role = "user", content = "second", createdAt = 3L)
+        val a2 = ChatMessage(id = "a2", conversationId = "c1", role = "assistant", content = "", createdAt = 4L)
+        val overlap = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1, u2, a2),
+            queueItems = listOf(q2),
+            promotingItem = q1
+        )
+        assertEquals(listOf("u1", "a1", "q-stable-1", "a2", "q-stable-2"), overlap.map { it.stableKey })
+        assertEquals(1, overlap.count { it.stableKey == "q-stable-1" })
+        assertTrue(overlap[2] is ChatTimelineItem.MessageItem)
+
+        // 4. After promotion clears: manual message while paused sits above queued items.
+        val manual = ChatMessage("m1", "c1", "user", "urgent manual", createdAt = 5L)
+        val after = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1, u2, a2, manual),
+            queueItems = listOf(q2),
+            promotingItem = null
+        )
+        assertEquals(listOf("u1", "a1", "q-stable-1", "a2", "m1", "q-stable-2"), after.map { it.stableKey })
+        assertTrue((after.last() as ChatTimelineItem.QueuedItem).isHead)
+    }
+
+    @Test
+    fun editQueuedPromptAppendsToExistingDraftAndPreservesBothAttachments() {
+        val draftAtt = ChatAttachment("d1", "draft.txt", "/root/draft.txt", false, hostPath = "/tmp/draft.txt")
+        val queuedAtt = ChatAttachment("q1", "queued.txt", "/root/queued.txt", false, hostPath = "/tmp/queued.txt")
+        val draftPaste = PastedPromptBlock("pd1", "existing pasted")
+        val queuedPaste = PastedPromptBlock("pq1", "queued pasted")
+        val queued = QueuedPrompt("item-1", "follow up", listOf(queuedAtt), listOf(queuedPaste))
+
+        val merged = QueuedPromptEditMerger.mergeIntoDraft(
+            existingDraft = "current draft",
+            existingAttachments = listOf(draftAtt),
+            existingPastedBlocks = listOf(draftPaste),
+            queued = queued
+        )
+        assertTrue(merged.hadExistingDraft)
+        assertEquals("current draft\n\nfollow up", merged.text)
+        assertEquals(listOf(draftAtt, queuedAtt), merged.attachments)
+        assertEquals(listOf(draftPaste, queuedPaste), merged.pastedBlocks)
+    }
+
+    @Test
+    fun menuActionsOnAlreadyDispatchedItemAreSafeNoOps() {
+        val controller = PromptQueueController()
+        val first = (controller.enqueue("chat-race", "head") as QueueEnqueueResult.Enqueued).item
+        controller.enqueue("chat-race", "second")
+
+        // Item dispatched while menu was open.
+        val dispatched = controller.onCleanTurnCompleted("chat-race", "turn-1")
+        assertEquals(first.id, dispatched?.id)
+
+        // Late Edit, Remove, and Send next on the already-dispatched item do nothing.
+        assertNull(controller.popForEdit("chat-race", first.id))
+        assertNull(controller.remove("chat-race", first.id))
+        assertNull(controller.takeNextForManualSend("chat-race", isIdle = true, canDispatch = true))
+        assertEquals(listOf("second"), controller.stateFor("chat-race").value.items.map { it.text })
+    }
+
+    @Test
+    fun sessionManagerPreservesQueuedIdAndExposesPromotingDuringHandoff() = runBlocking {
+        val promotionObserved = CompletableDeferred<String>()
+        val allowDispatchFinish = CompletableDeferred<Unit>()
+        var promotedMsgId = ""
+        lateinit var manager: SessionExecutionManager
+        val runner = cleanRunner { handle, _, onEvent ->
+            onEvent(AgentEvent.Token("done", turnId = handle.activeTurnId))
+            onEvent(AgentEvent.TurnDone(turnId = handle.activeTurnId, status = "completed"))
+            onEvent(AgentEvent.Done(turnId = handle.activeTurnId, shadowGitRef = ""))
+        }
+        manager = SessionExecutionManager(
+            persistence = fakePersistence(),
+            turnRunner = runner,
+            callbacks = fakeCallbacks(),
+            dispatchQueuedPrompt = { chatId, item ->
+                val activePromoting = manager.promotingQueuedPrompt(chatId).value
+                if (activePromoting != null && !promotionObserved.isCompleted) {
+                    promotionObserved.complete(activePromoting.id)
+                }
+                allowDispatchFinish.await()
+                val nextHandle = manager.startSession(
+                    SessionTurnRequest(
+                        chatId = chatId,
+                        title = "Queue Test",
+                        agentId = AgentId.AGY,
+                        workspacePath = "/root/chats/$chatId",
+                        sessionMode = SessionMode.CHAT,
+                        promptText = item.text,
+                        visibleUserText = item.text,
+                        userMessageId = item.id
+                    ),
+                    isExistingConversation = true
+                )
+                promotedMsgId = nextHandle.messages.value.firstOrNull { it.role == "user" }?.id.orEmpty()
+                true
+            }
+        )
+        val queued = (manager.enqueueQueuedPrompt("chat-handoff", "promoted") as QueueEnqueueResult.Enqueued).item
+        val firstHandle = manager.startSession(startRequest("chat-handoff"), isExistingConversation = false)
+        assertEquals(queued.id, withTimeout(3_000L) { promotionObserved.await() })
+        allowDispatchFinish.complete(Unit)
+        firstHandle.job?.join()
+        // Wait briefly for the promoted turn's runner job to finish clearing promoting state.
+        withTimeout(3_000L) {
+            while (manager.promotingQueuedPrompt("chat-handoff").value != null) {
+                kotlinx.coroutines.delay(10L)
+            }
+        }
+        assertEquals(queued.id, promotedMsgId)
+        assertNull(manager.promotingQueuedPrompt("chat-handoff").value)
+        assertTrue(manager.promptQueueState("chat-handoff").value.items.isEmpty())
     }
 }

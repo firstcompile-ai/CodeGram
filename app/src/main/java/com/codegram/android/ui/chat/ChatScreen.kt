@@ -15,6 +15,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -112,6 +114,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -136,6 +139,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -184,6 +189,7 @@ import kotlinx.coroutines.launch
 import java.util.Calendar
 import kotlinx.coroutines.flow.StateFlow
 import com.codegram.android.pty.PromptQueueState
+import com.codegram.android.pty.QueuedPrompt
 
 /**
  * Flagship clean mobile Chat screen:
@@ -224,6 +230,8 @@ fun ChatScreen(
     pastedBlocks: List<PastedPromptBlock> = emptyList(),
     draftHydrationVersion: Int = 0,
     queueStateFlow: StateFlow<PromptQueueState>? = null,
+    promotingPromptFlow: StateFlow<QueuedPrompt?>? = null,
+    isSendNextBlocked: Boolean = false,
     onEditQueuedPrompt: (String) -> Unit = {},
     onRemoveQueuedPrompt: (String) -> Unit = {},
     onSendNextQueuedPrompt: () -> Unit = {},
@@ -322,6 +330,14 @@ fun ChatScreen(
         }
     }
     val uniqueMessages = remember(messages) { messages.distinctBy { it.id } }
+    val queueState = queueStateFlow?.collectAsState()?.value ?: PromptQueueState()
+    val promotingItem = promotingPromptFlow?.collectAsState()?.value
+    val isRunningOrHandoff = isGenerating || promotingItem != null
+    val timelineItems = remember(uniqueMessages, queueState.items, promotingItem) {
+        PromptQueueTimelineMerger.merge(uniqueMessages, queueState.items, promotingItem)
+    }
+    val queuedCount = (timelineItems.size - uniqueMessages.size).coerceAtLeast(0)
+    val stopTapGuard = remember { ComposerActionButtonLogic.StopTapGuard() }
     val scrollSessionKey = activeConversationId ?: uniqueMessages.firstOrNull()?.conversationId
     // Initialize LazyListState directly at the bottom item on frame 1 so opening any long thread
     // has ZERO slow animation and ZERO top-to-bottom flash.
@@ -460,7 +476,8 @@ fun ChatScreen(
     }
 
     // 2. Pause live auto-follow cleanly when the user manually scrolls up; resume when back near bottom.
-    LaunchedEffect(listState, scrollSessionKey) {
+    //    When queued bubbles sit below the active response, near-bottom anchors to the active response row.
+    LaunchedEffect(listState, scrollSessionKey, queuedCount) {
         snapshotFlow {
             Triple(
                 listState.isScrollInProgress,
@@ -469,10 +486,12 @@ fun ChatScreen(
             ) to listState.layoutInfo.totalItemsCount
         }.collect { (scrollState, totalLayoutItems) ->
             val (scrolling, canScrollFwd, lastVisibleIdx) = scrollState
+            val effectiveTotalItems = (totalLayoutItems - queuedCount).coerceAtLeast(1)
+            val effectiveCanScrollFwd = if (queuedCount > 0) lastVisibleIdx < effectiveTotalItems - 1 else canScrollFwd
             val nearBottom = SmartScrollLogic.isNearBottom(
                 lastVisibleIndex = lastVisibleIdx,
-                totalLayoutItems = totalLayoutItems,
-                canScrollForward = canScrollFwd
+                totalLayoutItems = effectiveTotalItems,
+                canScrollForward = effectiveCanScrollFwd
             )
             if (nearBottom) {
                 autoFollowEnabled = true
@@ -483,7 +502,7 @@ fun ChatScreen(
     }
 
     // 3. Follow live streaming tokens, new messages, thoughts, and Task execution steps only when near bottom;
-    //    always re-anchor when the user sends a new message.
+    //    always re-anchor to the active response/status row (never the last queued bubble).
     val lastMsg = uniqueMessages.lastOrNull()
     val lastTree = if (sessionMode == SessionMode.TASK && lastMsg != null) taskExecutionTrees[lastMsg.id] else null
     val liveTailKey = Triple(
@@ -493,13 +512,17 @@ fun ChatScreen(
     )
     LaunchedEffect(liveTailKey, scrollSessionKey) {
         if (uniqueMessages.isEmpty()) return@LaunchedEffect
-        val bottomIdx = SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+        val activeTargetIdx = if (queuedCount > 0) {
+            uniqueMessages.size
+        } else {
+            SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+        }
         if (lastMsg != null && lastMsg.role == "user" && lastMsg.id != lastUserMessageIdSeen) {
             lastUserMessageIdSeen = lastMsg.id
             autoFollowEnabled = true
             isProgrammaticScroll = true
             try {
-                listState.animateScrollToItem(index = bottomIdx)
+                listState.animateScrollToItem(index = activeTargetIdx)
             } finally {
                 isProgrammaticScroll = false
             }
@@ -507,11 +530,11 @@ fun ChatScreen(
         }
         if (hasDoneInitialJump && autoFollowEnabled && !listState.isScrollInProgress) {
             if (isGenerating) {
-                listState.scrollToItem(index = bottomIdx)
+                listState.scrollToItem(index = activeTargetIdx)
             } else {
                 isProgrammaticScroll = true
                 try {
-                    listState.animateScrollToItem(index = bottomIdx)
+                    listState.animateScrollToItem(index = activeTargetIdx)
                 } finally {
                     isProgrammaticScroll = false
                 }
@@ -519,14 +542,19 @@ fun ChatScreen(
         }
     }
 
-    // 4. Smoothly re-anchor to the bottom when the soft keyboard opens while user is near the bottom.
+    // 4. Smoothly re-anchor to the active response when the soft keyboard opens while user is near the bottom.
     val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
     var prevImeBottomPx by remember(scrollSessionKey) { mutableStateOf(imeBottomPx) }
     LaunchedEffect(imeBottomPx) {
         if (imeBottomPx > prevImeBottomPx && imeBottomPx > 0 && autoFollowEnabled && uniqueMessages.isNotEmpty()) {
+            val activeTargetIdx = if (queuedCount > 0) {
+                uniqueMessages.size
+            } else {
+                SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
+            }
             isProgrammaticScroll = true
             try {
-                listState.animateScrollToItem(index = SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
+                listState.animateScrollToItem(index = activeTargetIdx)
             } finally {
                 isProgrammaticScroll = false
             }
@@ -767,100 +795,183 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             item { Spacer(modifier = Modifier.height(4.dp)) }
-                            // Layer 3 single-source-of-truth: strictly deduplicate by unique message.id
-                            items(uniqueMessages, key = { it.id }) { msg ->
-                                val shouldAnimate = remember(msg.id) {
-                                    !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
-                                }
-                                val entryProgress = remember(msg.id) {
-                                    androidx.compose.animation.core.Animatable(if (shouldAnimate) 0f else 1f)
-                                }
-                                LaunchedEffect(msg.id) {
-                                    if (shouldAnimate) {
-                                        entryProgress.animateTo(1f, animationSpec = CodeGramSprings.BouncyEntrance)
-                                    }
-                                }
-                                Box(
-                                    modifier = Modifier.graphicsLayer {
-                                        val p = entryProgress.value
-                                        alpha = p.coerceIn(0f, 1f)
-                                        translationY = (1f - p) * 24.dp.toPx()
-                                        val s = 0.96f + 0.04f * p
-                                        scaleX = s
-                                        scaleY = s
-                                    }
-                                ) {
-                                    if (msg.role == "user") {
-                                        if (msg.content.trimStart().startsWith(InterviewParser.LOCKED_CARD_MARKER)) {
-                                            val isLatestLockedCard = hasPendingInterviewConfirmation &&
-                                                msg.id == messages.lastOrNull {
-                                                    it.role == "user" && it.content.trimStart().startsWith(InterviewParser.LOCKED_CARD_MARKER)
-                                                }?.id
-                                            LockedRequirementsCard(
-                                                rawContent = msg.content,
-                                                actionLabel = if (isLatestLockedCard) "Generate Master Prompt" else null,
-                                                onAction = if (isLatestLockedCard) onConfirmPendingInterview else null
-                                            )
-                                        } else {
-                                            UserBubble(
-                                                text = msg.content,
-                                                attachments = msg.attachments,
-                                                pastedBlocks = msg.pastedBlocks,
-                                                onOpenImage = { att -> previewImageAttachment = att },
-                                                onOpenFile = onOpenFilePreview,
-                                                onOpenPastedBlock = { block -> previewPastedBlock = block },
-                                                onLongPress = { onMessageLongPress(msg) }
-                                            )
+                            // Single stable key per prompt across queued -> promoted -> real message.
+                            items(timelineItems, key = { it.stableKey }) { entry ->
+                                when (entry) {
+                                    is ChatTimelineItem.QueuedItem -> {
+                                        val queued = entry.item
+                                        animatedMessageIds.add(queued.id)
+                                        var menuExpanded by remember(queued.id) { mutableStateOf(false) }
+                                        LaunchedEffect(entry.isPromoting) {
+                                            if (entry.isPromoting) menuExpanded = false
                                         }
-                                    } else {
-                                        val userPrompt = remember(messages, msg.id) {
-                                            GeneratedImageExtractor.findPromptForRegenerate(messages, msg)
+                                        val showSendNextInMenu = entry.isHead &&
+                                            queueState.isPaused &&
+                                            !isRunningOrHandoff &&
+                                            !isStopping &&
+                                            !isSendNextBlocked &&
+                                            !entry.isPromoting
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .semantics {
+                                                    contentDescription = if (entry.isPromoting) {
+                                                        "Queued prompt, sending next"
+                                                    } else {
+                                                        "Queued prompt"
+                                                    }
+                                                },
+                                            contentAlignment = Alignment.CenterEnd
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .graphicsLayer { alpha = if (entry.isPromoting) 0.78f else 0.62f }
+                                                    .combinedClickable(
+                                                        onClick = { if (!entry.isPromoting) menuExpanded = true },
+                                                        onLongClick = { if (!entry.isPromoting) menuExpanded = true }
+                                                    )
+                                            ) {
+                                                UserBubble(
+                                                    text = queued.text,
+                                                    attachments = queued.attachments,
+                                                    pastedBlocks = queued.pastedBlocks,
+                                                    onOpenImage = { att -> previewImageAttachment = att },
+                                                    onOpenFile = onOpenFilePreview,
+                                                    onOpenPastedBlock = { block -> previewPastedBlock = block },
+                                                    onLongPress = { if (!entry.isPromoting) menuExpanded = true },
+                                                    allowTextSelection = false,
+                                                    onTextClick = { if (!entry.isPromoting) menuExpanded = true }
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = menuExpanded,
+                                                onDismissRequest = { menuExpanded = false },
+                                                modifier = Modifier.background(c.card)
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Edit", color = c.textPrimary) },
+                                                    enabled = !entry.isPromoting,
+                                                    onClick = {
+                                                        menuExpanded = false
+                                                        onEditQueuedPrompt(queued.id)
+                                                    }
+                                                )
+                                                if (showSendNextInMenu) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Send next", color = c.accent, fontWeight = FontWeight.SemiBold) },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            onSendNextQueuedPrompt()
+                                                        }
+                                                    )
+                                                }
+                                                DropdownMenuItem(
+                                                    text = { Text("Remove", color = c.danger) },
+                                                    enabled = !entry.isPromoting,
+                                                    onClick = {
+                                                        menuExpanded = false
+                                                        onRemoveQueuedPrompt(queued.id)
+                                                    }
+                                                )
+                                            }
                                         }
-                                        AssistantTurnBlock(
-                                            message = msg,
-                                            userPrompt = userPrompt,
-                                            sessionMode = sessionMode,
-                                            isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
-                                            onUndo = { onUndo(msg) },
-                                            onOpenFile = onOpenFilePreview,
-                                            onOpenImage = { att -> previewImageAttachment = att },
-                                            onSaveImage = requestSaveImage,
-                                            onRegenerate = { onRegenerateMessage(msg) },
-                                            onDeleteImage = { att -> onDeleteImageAttachment(msg.id, att.id) },
-                                            onNotify = { note ->
-                                                scrollScope.launch { snackbarHostState.showSnackbar(note) }
-                                            },
-                                            onOpenTurnActivity = onOpenTurnActivity,
-                                            onOpenReviewChanges = onOpenReviewChanges,
-                                            onOpenDeliverable = onOpenDeliverable,
-                                            onOpenCanvasArtifact = onOpenCanvasArtifact,
-                                            onDownloadDeliverable = onDownloadDeliverable,
-                                            onOpenHtmlPreview = onOpenHtmlPreview,
-                                            resolveHostFile = resolveHostFile,
-                                            apkArtifacts = apkArtifacts,
-                                            apkDownloadProgress = apkDownloadProgress,
-                                            apkDownloadErrors = apkDownloadErrors,
-                                            onDownloadApkArtifact = onDownloadApkArtifact,
-                                            onInstallApkArtifact = onInstallApkArtifact,
-                                            onOpenInstalledApp = onOpenInstalledApp,
-                                            onOpenCiUrl = onOpenCiUrl,
-                                            activeCiStatus = if (msg.id == messages.lastOrNull()?.id) activeCiStatus else "",
-                                            isBackgroundBuildActive = isBackgroundBuildActive && msg.id == messages.lastOrNull()?.id,
-                                            buildCompletedSteps = buildCompletedSteps,
-                                            buildTotalSteps = buildTotalSteps,
-                                            onOpenBuildStatus = onOpenBuildStatus,
-                                            taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
-                                            liveStatusFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusFlow else null,
-                                            turnStartedAtFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) activeTurnStartedAtFlow else null,
-                                            onStopTask = onStop,
-                                            onOpenTaskFile = onOpenTaskFileInEditor,
-                                            allowApkCard = msg.id in apkCardOwners,
-                                            allowCiChip = msg.id in ciChipOwners,
-                                            onOpenInterviewFallback = { rawContent -> onOpenInterviewFallback(rawContent, userPrompt) },
-                                            onRetryInterviewFallback = { onRetryInterviewFallback(userPrompt) },
-                                            onSkipInterviewFallback = { onSkipInterviewFallback(userPrompt) },
-                                            onLongPress = { onMessageLongPress(msg) }
-                                        )
+                                    }
+                                    is ChatTimelineItem.MessageItem -> {
+                                        val msg = entry.message
+                                        val shouldAnimate = remember(msg.id) {
+                                            !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
+                                        }
+                                        val entryProgress = remember(msg.id) {
+                                            androidx.compose.animation.core.Animatable(if (shouldAnimate) 0f else 1f)
+                                        }
+                                        LaunchedEffect(msg.id) {
+                                            if (shouldAnimate) {
+                                                entryProgress.animateTo(1f, animationSpec = CodeGramSprings.BouncyEntrance)
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier.graphicsLayer {
+                                                val p = entryProgress.value
+                                                alpha = p.coerceIn(0f, 1f)
+                                                translationY = (1f - p) * 24.dp.toPx()
+                                                val s = 0.96f + 0.04f * p
+                                                scaleX = s
+                                                scaleY = s
+                                            }
+                                        ) {
+                                            if (msg.role == "user") {
+                                                if (msg.content.trimStart().startsWith(InterviewParser.LOCKED_CARD_MARKER)) {
+                                                    val isLatestLockedCard = hasPendingInterviewConfirmation &&
+                                                        msg.id == messages.lastOrNull {
+                                                            it.role == "user" && it.content.trimStart().startsWith(InterviewParser.LOCKED_CARD_MARKER)
+                                                        }?.id
+                                                    LockedRequirementsCard(
+                                                        rawContent = msg.content,
+                                                        actionLabel = if (isLatestLockedCard) "Generate Master Prompt" else null,
+                                                        onAction = if (isLatestLockedCard) onConfirmPendingInterview else null
+                                                    )
+                                                } else {
+                                                    UserBubble(
+                                                        text = msg.content,
+                                                        attachments = msg.attachments,
+                                                        pastedBlocks = msg.pastedBlocks,
+                                                        onOpenImage = { att -> previewImageAttachment = att },
+                                                        onOpenFile = onOpenFilePreview,
+                                                        onOpenPastedBlock = { block -> previewPastedBlock = block },
+                                                        onLongPress = { onMessageLongPress(msg) }
+                                                    )
+                                                }
+                                            } else {
+                                                val userPrompt = remember(messages, msg.id) {
+                                                    GeneratedImageExtractor.findPromptForRegenerate(messages, msg)
+                                                }
+                                                AssistantTurnBlock(
+                                                    message = msg,
+                                                    userPrompt = userPrompt,
+                                                    sessionMode = sessionMode,
+                                                    isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
+                                                    onUndo = { onUndo(msg) },
+                                                    onOpenFile = onOpenFilePreview,
+                                                    onOpenImage = { att -> previewImageAttachment = att },
+                                                    onSaveImage = requestSaveImage,
+                                                    onRegenerate = { onRegenerateMessage(msg) },
+                                                    onDeleteImage = { att -> onDeleteImageAttachment(msg.id, att.id) },
+                                                    onNotify = { note ->
+                                                        scrollScope.launch { snackbarHostState.showSnackbar(note) }
+                                                    },
+                                                    onOpenTurnActivity = onOpenTurnActivity,
+                                                    onOpenReviewChanges = onOpenReviewChanges,
+                                                    onOpenDeliverable = onOpenDeliverable,
+                                                    onOpenCanvasArtifact = onOpenCanvasArtifact,
+                                                    onDownloadDeliverable = onDownloadDeliverable,
+                                                    onOpenHtmlPreview = onOpenHtmlPreview,
+                                                    resolveHostFile = resolveHostFile,
+                                                    apkArtifacts = apkArtifacts,
+                                                    apkDownloadProgress = apkDownloadProgress,
+                                                    apkDownloadErrors = apkDownloadErrors,
+                                                    onDownloadApkArtifact = onDownloadApkArtifact,
+                                                    onInstallApkArtifact = onInstallApkArtifact,
+                                                    onOpenInstalledApp = onOpenInstalledApp,
+                                                    onOpenCiUrl = onOpenCiUrl,
+                                                    activeCiStatus = if (msg.id == messages.lastOrNull()?.id) activeCiStatus else "",
+                                                    isBackgroundBuildActive = isBackgroundBuildActive && msg.id == messages.lastOrNull()?.id,
+                                                    buildCompletedSteps = buildCompletedSteps,
+                                                    buildTotalSteps = buildTotalSteps,
+                                                    onOpenBuildStatus = onOpenBuildStatus,
+                                                    taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
+                                                    liveStatusFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusFlow else null,
+                                                    turnStartedAtFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) activeTurnStartedAtFlow else null,
+                                                    onStopTask = onStop,
+                                                    onOpenTaskFile = onOpenTaskFileInEditor,
+                                                    allowApkCard = msg.id in apkCardOwners,
+                                                    allowCiChip = msg.id in ciChipOwners,
+                                                    onOpenInterviewFallback = { rawContent -> onOpenInterviewFallback(rawContent, userPrompt) },
+                                                    onRetryInterviewFallback = { onRetryInterviewFallback(userPrompt) },
+                                                    onSkipInterviewFallback = { onSkipInterviewFallback(userPrompt) },
+                                                    onLongPress = { onMessageLongPress(msg) }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1218,13 +1329,11 @@ fun ChatScreen(
                     }
                 }
 
-                // Compact queued prompt strip (paused label + Send next + editable rows)
-                PromptQueueStrip(
+                // Compact paused pill shown ONLY when paused with queued items
+                PausedPromptQueuePill(
                     queueStateFlow = queueStateFlow,
-                    isGenerating = isGenerating,
-                    isStopping = isStopping,
-                    onEditQueuedPrompt = onEditQueuedPrompt,
-                    onRemoveQueuedPrompt = onRemoveQueuedPrompt,
+                    isRunningOrHandoff = isRunningOrHandoff || isStopping,
+                    isBlockedByGate = isSendNextBlocked,
                     onSendNextQueuedPrompt = onSendNextQueuedPrompt
                 )
 
@@ -1286,7 +1395,12 @@ fun ChatScreen(
                                 },
                                 maxLines = 6,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(onSend = { submitComposerPayload() }),
+                                keyboardActions = KeyboardActions(onSend = {
+                                    if (isRunningOrHandoff) {
+                                        stopTapGuard.recordEnqueueSend(System.currentTimeMillis())
+                                    }
+                                    submitComposerPayload()
+                                }),
                                 textStyle = TextStyle(
                                     color = c.textPrimary,
                                     fontSize = 15.sp,
@@ -1460,76 +1574,111 @@ fun ChatScreen(
 
                             Spacer(modifier = Modifier.width(6.dp))
 
-                            // Running: Queue icon (48dp) when composer has payload + Stop always visible.
-                            // Idle: circular Send arrow (muted when composer empty).
+                            // Single action button:
+                            // Running + empty -> Stop; running + payload -> Send (enqueues); idle -> Send.
+                            // Ignores Stop taps for 500ms after Send morphs back to Stop.
                             val canSend = composerFieldValue.text.isNotBlank() || pastedBlocks.isNotEmpty() || attachments.isNotEmpty()
-                            if (isGenerating) {
-                                if (canSend) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .pressScaleAnimation(pressedScale = 0.90f)
-                                            .clip(CircleShape)
-                                            .clickable { submitComposerPayload() },
-                                        contentAlignment = Alignment.Center
-                                    ) {
+                            val actionMode = ComposerActionButtonLogic.resolveMode(isRunningOrHandoff, canSend)
+                            var prevActionMode by remember { mutableStateOf(actionMode) }
+                            LaunchedEffect(actionMode) {
+                                if (prevActionMode == ComposerActionMode.SEND_QUEUE && actionMode == ComposerActionMode.STOP) {
+                                    stopTapGuard.recordEnqueueSend(System.currentTimeMillis())
+                                }
+                                prevActionMode = actionMode
+                            }
+                            AnimatedContent(
+                                targetState = actionMode,
+                                transitionSpec = {
+                                    (fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.86f)) togetherWith
+                                        (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.86f))
+                                },
+                                label = "composerActionMorph"
+                            ) { mode ->
+                                when (mode) {
+                                    ComposerActionMode.STOP -> {
                                         Box(
                                             modifier = Modifier
-                                                .size(34.dp)
+                                                .size(48.dp)
+                                                .pressScaleAnimation(pressedScale = 0.90f)
                                                 .clip(CircleShape)
-                                                .background(c.chip),
+                                                .clickable {
+                                                    if (stopTapGuard.allowStopTap(System.currentTimeMillis())) {
+                                                        onStop()
+                                                    }
+                                                },
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            CodeGramSvgIcon(
-                                                resId = R.drawable.ic_queue,
-                                                contentDescription = "Queue",
-                                                size = 19.dp,
-                                                tint = c.accent
-                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .clip(CircleShape)
+                                                    .background(c.danger),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_stop_square,
+                                                    contentDescription = "Stop",
+                                                    size = 18.dp,
+                                                    tint = Color.White
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .pressScaleAnimation(pressedScale = 0.90f)
-                                        .clip(CircleShape)
-                                        .clickable { onStop() },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(c.danger),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        CodeGramSvgIcon(
-                                            resId = R.drawable.ic_stop_square,
-                                            contentDescription = "Stop",
-                                            size = 18.dp,
-                                            tint = Color.White
-                                        )
+                                    ComposerActionMode.SEND_QUEUE -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .pressScaleAnimation(pressedScale = 0.90f)
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    stopTapGuard.recordEnqueueSend(System.currentTimeMillis())
+                                                    submitComposerPayload()
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .clip(CircleShape)
+                                                    .background(c.ctaFill),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_send_up,
+                                                    contentDescription = "Send",
+                                                    size = 18.dp,
+                                                    tint = Color.White
+                                                )
+                                            }
+                                        }
                                     }
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .pressScaleAnimation(enabled = canSend)
-                                        .clip(CircleShape)
-                                        .background(if (canSend) c.ctaFill else c.chip)
-                                        .clickable(enabled = canSend) {
-                                            submitComposerPayload()
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CodeGramSvgIcon(
-                                        resId = R.drawable.ic_send_up,
-                                        contentDescription = "Send",
-                                        size = 18.dp,
-                                        tint = if (canSend) Color.White else c.textMuted
-                                    )
+                                    ComposerActionMode.SEND_IDLE -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .pressScaleAnimation(enabled = canSend, pressedScale = 0.90f)
+                                                .clip(CircleShape)
+                                                .clickable(enabled = canSend) {
+                                                    submitComposerPayload()
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (canSend) c.ctaFill else c.chip),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_send_up,
+                                                    contentDescription = "Send",
+                                                    size = 18.dp,
+                                                    tint = if (canSend) Color.White else c.textMuted
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2127,7 +2276,9 @@ private fun UserBubble(
     onOpenImage: (ChatAttachment) -> Unit = {},
     onOpenFile: (String) -> Unit = {},
     onOpenPastedBlock: (PastedPromptBlock) -> Unit = {},
-    onLongPress: () -> Unit
+    onLongPress: () -> Unit,
+    allowTextSelection: Boolean = true,
+    onTextClick: (() -> Unit)? = null
 ) {
     val c = CodeGramThemeTokens.colors
     val imageAtts = attachments.filter { it.isImage }
@@ -2239,8 +2390,21 @@ private fun UserBubble(
         }
 
         if (text.isNotBlank()) {
-            // Borderless open right-aligned user text with native per-message drag-handle selection
-            SelectionContainer {
+            if (allowTextSelection) {
+                // Borderless open right-aligned user text with native per-message drag-handle selection
+                SelectionContainer {
+                    Text(
+                        text = text,
+                        color = c.textPrimary,
+                        fontSize = 15.5.sp,
+                        lineHeight = 22.5.sp,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier
+                            .widthIn(max = 310.dp)
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                }
+            } else {
                 Text(
                     text = text,
                     color = c.textPrimary,
@@ -2249,6 +2413,10 @@ private fun UserBubble(
                     textAlign = TextAlign.Start,
                     modifier = Modifier
                         .widthIn(max = 310.dp)
+                        .combinedClickable(
+                            onClick = { onTextClick?.invoke() },
+                            onLongClick = onLongPress
+                        )
                         .padding(horizontal = 4.dp, vertical = 2.dp)
                 )
             }

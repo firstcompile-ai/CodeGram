@@ -68,6 +68,7 @@ data class SessionTurnRequest(
     val createdAt: Long = System.currentTimeMillis(),
     val isExistingLockedProject: Boolean = false,
     val isTurn1: Boolean = false,
+    val userMessageId: String? = null,
     val onUserMessagePersisted: (() -> Unit)? = null
 )
 
@@ -200,6 +201,8 @@ class SessionExecutionManager(
     private val activeSessions = ConcurrentHashMap<String, ActiveSessionHandle>()
     private val promptQueue = PromptQueueController()
     private val queueDispatchMutex = Mutex()
+    private val promotingFlows = ConcurrentHashMap<String, MutableStateFlow<QueuedPrompt?>>()
+    private val promotingViews = ConcurrentHashMap<String, StateFlow<QueuedPrompt?>>()
     private val cancelledAtByChat = ConcurrentHashMap<String, Long>()
     private val suppressedAutoFixChats = ConcurrentHashMap.newKeySet<String>()
     private val deniedApprovalRequestIds = ConcurrentHashMap.newKeySet<String>()
@@ -209,6 +212,19 @@ class SessionExecutionManager(
     val runningChatIds: StateFlow<Set<String>> = _runningChatIds.asStateFlow()
 
     fun promptQueueState(threadId: String): StateFlow<PromptQueueState> = promptQueue.stateFor(threadId)
+
+    fun promotingQueuedPrompt(threadId: String): StateFlow<QueuedPrompt?> {
+        val key = threadId.ifBlank { "" }
+        return promotingViews.computeIfAbsent(key) { promotingFlowFor(it).asStateFlow() }
+    }
+
+    private fun promotingFlowFor(threadId: String): MutableStateFlow<QueuedPrompt?> =
+        promotingFlows.computeIfAbsent(threadId) { MutableStateFlow(null) }
+
+    private fun setPromoting(threadId: String, item: QueuedPrompt?) {
+        if (threadId.isBlank()) return
+        promotingFlowFor(threadId).value = item
+    }
 
     fun enqueueQueuedPrompt(
         threadId: String,
@@ -223,7 +239,10 @@ class SessionExecutionManager(
     fun popQueuedPromptForEdit(threadId: String, itemId: String): QueuedPrompt? =
         promptQueue.popForEdit(threadId, itemId)
 
-    fun deletePromptQueue(threadId: String) = promptQueue.deleteThread(threadId)
+    fun deletePromptQueue(threadId: String) {
+        setPromoting(threadId, null)
+        promptQueue.deleteThread(threadId)
+    }
 
     fun pausePromptQueue(threadId: String, turnId: String? = null) =
         promptQueue.pauseForTurn(threadId, turnId)
@@ -238,13 +257,27 @@ class SessionExecutionManager(
             val canDispatch = idle &&
                 queueDispatchAllowed(threadId) &&
                 activeSessions[threadId]?.pendingApproval?.value == null
+            val candidateHead = if (idle && canDispatch) {
+                promptQueue.stateFor(threadId).value.let { if (it.isPaused) it.head else null }
+            } else null
+            if (candidateHead != null) {
+                setPromoting(threadId, candidateHead)
+            }
             val item = promptQueue.takeNextForManualSend(
                 threadId = threadId,
                 isIdle = idle,
                 canDispatch = canDispatch
-            ) ?: return
+            )
+            if (item == null) {
+                if (candidateHead != null) setPromoting(threadId, null)
+                return
+            }
+            setPromoting(threadId, item)
             val sent = runCatching { dispatchQueuedPrompt(threadId, item) }.getOrDefault(false)
-            if (!sent) promptQueue.restoreHead(threadId, item)
+            if (!sent) {
+                promptQueue.restoreHead(threadId, item)
+            }
+            setPromoting(threadId, null)
         }
     }
 
@@ -253,17 +286,34 @@ class SessionExecutionManager(
             val idle = !isRunning(threadId) && activeSessions[threadId]?.isGenerating?.value != true
             // A new manual turn may have started during the tiny post-turn housekeeping window.
             // Leave the queue untouched so it dispatches after that turn's clean completion.
-            if (!idle) return
+            if (!idle) {
+                setPromoting(threadId, null)
+                return
+            }
             val canDispatch =
                 queueDispatchAllowed(threadId) &&
                     activeSessions[threadId]?.pendingApproval?.value == null
+            val candidateHead = if (canDispatch) {
+                promptQueue.stateFor(threadId).value.let { if (!it.isPaused) it.head else null }
+            } else null
+            if (candidateHead != null) {
+                setPromoting(threadId, candidateHead)
+            }
             val item = promptQueue.onCleanTurnCompleted(
                 threadId = threadId,
                 turnId = turnId,
                 canDispatch = canDispatch
-            ) ?: return
+            )
+            if (item == null) {
+                setPromoting(threadId, null)
+                return
+            }
+            setPromoting(threadId, item)
             val sent = runCatching { dispatchQueuedPrompt(threadId, item) }.getOrDefault(false)
-            if (!sent) promptQueue.restoreHead(threadId, item)
+            if (!sent) {
+                promptQueue.restoreHead(threadId, item)
+            }
+            setPromoting(threadId, null)
         }
     }
 
@@ -308,7 +358,7 @@ class SessionExecutionManager(
         val seeded = baseList.toMutableList()
         val userMsg = if (!request.skipUserMessageInsert) {
             ChatMessage(
-                id = UUID.randomUUID().toString(),
+                id = request.userMessageId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
                 conversationId = request.chatId,
                 role = "user",
                 content = request.visibleUserText,
@@ -792,6 +842,16 @@ class SessionExecutionManager(
                     !finishError.isNullOrBlank() -> TaskRunStatus.FAILED
                     else -> TaskRunStatus.COMPLETED
                 }
+                // Keep Stop active continuously across clean Turn N -> queued Turn N+1 handoff.
+                if (finalStatus == TaskRunStatus.COMPLETED &&
+                    handle.pendingApproval.value == null &&
+                    queueDispatchAllowed(handle.chatId)
+                ) {
+                    val qSnap = promptQueue.stateFor(handle.chatId).value
+                    if (!qSnap.isPaused && qSnap.head != null) {
+                        setPromoting(handle.chatId, qSnap.head)
+                    }
+                }
                 // Ensure composer is unlocked FIRST before awaiting SQLite flush housekeeping.
                 releaseComposerRunningStateImmediately(handle)
                 handle.ciStatusText.value = ""
@@ -869,6 +929,7 @@ class SessionExecutionManager(
     fun hardCancelSession(chatId: String, nowMs: Long = System.currentTimeMillis()) {
         suppressedAutoFixChats.add(chatId)
         cancelledAtByChat[chatId] = nowMs
+        setPromoting(chatId, null)
         promptQueue.pauseForTurn(chatId, activeSessions[chatId]?.activeTurnId)
         val handle = activeSessions[chatId] ?: return
         handle.autoFixSuppressedForTurn.value = true

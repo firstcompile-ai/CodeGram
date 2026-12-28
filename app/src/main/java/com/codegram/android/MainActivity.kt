@@ -1027,6 +1027,8 @@ class MainActivity : FragmentActivity() {
                                 pastedBlocks = state.pastedBlocks,
                                 draftHydrationVersion = state.draftHydrationVersion,
                                 queueStateFlow = viewModel.promptQueueState(state.activeConversationId),
+                                promotingPromptFlow = viewModel.promotingQueuedPrompt(state.activeConversationId),
+                                isSendNextBlocked = viewModel.isQueuedSendNextBlocked(state.activeConversationId),
                                 onEditQueuedPrompt = { viewModel.editQueuedPrompt(it) },
                                 onRemoveQueuedPrompt = { viewModel.removeQueuedPrompt(it) },
                                 onSendNextQueuedPrompt = { viewModel.sendNextQueuedPrompt() },

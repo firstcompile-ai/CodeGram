@@ -3230,6 +3230,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun promptQueueState(threadId: String?): StateFlow<com.codegram.android.pty.PromptQueueState> =
         app.sessionManager.promptQueueState(threadId.orEmpty())
 
+    fun promotingQueuedPrompt(threadId: String?): StateFlow<com.codegram.android.pty.QueuedPrompt?> =
+        app.sessionManager.promotingQueuedPrompt(threadId.orEmpty())
+
+    fun isQueuedSendNextBlocked(threadId: String?): Boolean {
+        val id = threadId?.takeIf { it.isNotBlank() } ?: return true
+        val st = _uiState.value
+        return st.pendingApproval != null ||
+            st.pendingInterviewConfirmation != null ||
+            app.isQueueDispatchBlocked(id)
+    }
+
     fun enqueuePrompt(rawPrompt: String) {
         if (!_uiState.value.baseRuntimeReady && _uiState.value.isBaseSetupRunning) {
             val pct = _uiState.value.setupProgress.percent
@@ -3302,27 +3313,25 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val threadId = state.activeConversationId ?: return
         val item = app.sessionManager.popQueuedPromptForEdit(threadId, itemId) ?: return
-        val hasExistingDraft = state.draftText.isNotBlank() ||
-            state.attachments.isNotEmpty() ||
-            state.pastedBlocks.isNotEmpty()
-        val combinedText = when {
-            state.draftText.isBlank() -> item.text
-            item.text.isBlank() -> state.draftText
-            else -> state.draftText.trimEnd() + "\n\n" + item.text.trim()
-        }
+        val merged = com.codegram.android.ui.chat.QueuedPromptEditMerger.mergeIntoDraft(
+            existingDraft = state.draftText,
+            existingAttachments = state.attachments,
+            existingPastedBlocks = state.pastedBlocks,
+            queued = item
+        )
         draftSaveJob?.cancel()
         draftSaveJob = null
         _uiState.update {
             it.copy(
-                draftText = combinedText,
-                attachments = state.attachments + item.attachments,
-                pastedBlocks = state.pastedBlocks + item.pastedBlocks,
+                draftText = merged.text,
+                attachments = merged.attachments,
+                pastedBlocks = merged.pastedBlocks,
                 draftHydrationVersion = it.draftHydrationVersion + 1,
-                statusToast = if (hasExistingDraft) "Draft kept - queued prompt added" else it.statusToast
+                statusToast = if (merged.hadExistingDraft) "Draft kept - queued prompt added" else it.statusToast
             )
         }
         val legacyKey = threadId.ifBlank { "new" }
-        settings.saveDraft(legacyKey, combinedText)
+        settings.saveDraft(legacyKey, merged.text)
         scheduleDraftAutoSave()
     }
 
@@ -3340,6 +3349,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             (state.activeConversationId == activeId && state.isGenerating) ||
                 state.runningConversationIds.contains(activeId) ||
                 app.sessionManager.isRunning(activeId) ||
+                app.sessionManager.promotingQueuedPrompt(activeId).value != null ||
                 (appActiveId == activeId && app.isGenerating.value)
             )
         if (threadRunning) {
