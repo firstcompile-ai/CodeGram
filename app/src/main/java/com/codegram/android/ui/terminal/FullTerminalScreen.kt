@@ -5,6 +5,7 @@ import android.net.Uri
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -16,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -58,19 +60,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import kotlin.math.roundToInt
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -89,13 +101,15 @@ import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlinx.coroutines.launch
 
 /**
- * Pure Edge-to-Edge Real Termux-Style Terminal:
- *  - ZERO top header bar, ZERO toolbar buttons, ZERO tab bar clutter
+ * Ultra-Clean OLED-Black Cyberpunk Termux-Style Terminal:
+ *  - Minimal top bar (#000000): hamburger sessions icon (left) and + new session icon (right)
+ *  - Single-line edge-to-edge glowing CODEGRAM wordmark + 2.dp gradient hairline divider
+ *    that collapses gracefully once output scrolls or alternate buffer opens
  *  - Full-bleed OLED Black (#000000) / crisp Light (#FFFFFF) direct-typing NativeTermuxView
  *  - Classic 2-Row Swipeable Termux Extra-Keys Bar (Page 1 & Page 2) above the IME keyboard
  *  - Left-edge swipe Drawer (exact Termux sessions drawer): Sessions list, Rename, Close,
  *    NEW SESSION, KEYBOARD, Copy/Paste/Clear/Reconnect/Keep Awake, Back to Chat, Files/Git/Preview
- *  - Long-press Selection teardrop handles + floating Copy | Paste | All | More | Cancel pill
+ *  - Long-press Selection teardrop handles + floating Copy | Paste | More pill
  *  - Optional WorkspaceTabBar only when user explicitly enables "Show section tabs"
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -182,6 +196,30 @@ fun FullTerminalScreen(
 
     val terminalBg = if (c.isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
     val drawerBg = if (c.isDark) Color(0xFF050914) else Color(0xFFF8FAFC)
+    val currentSnap = remember(tabId, revision, c.isDark) {
+        if (tabId.isNotEmpty()) getSnapshot(tabId, 0, c.isDark) else null
+    }
+    var showCyberBanner by remember(tabId) {
+        mutableStateOf(
+            computeShowCyberBanner(
+                currentlyVisible = true,
+                activeTranscriptRows = currentSnap?.activeTranscriptRows ?: 0,
+                isAlternateBuffer = currentSnap?.isAlternateBuffer ?: false,
+                cursorRow = currentSnap?.cursorRow ?: 0,
+                rows = currentSnap?.rows ?: 0
+            )
+        )
+    }
+    LaunchedEffect(tabId, revision, currentSnap) {
+        val snap = currentSnap
+        showCyberBanner = computeShowCyberBanner(
+            currentlyVisible = showCyberBanner,
+            activeTranscriptRows = snap?.activeTranscriptRows ?: 0,
+            isAlternateBuffer = snap?.isAlternateBuffer ?: false,
+            cursorRow = snap?.cursorRow ?: 0,
+            rows = snap?.rows ?: 0
+        )
+    }
 
     // Close the Termux sessions drawer or exit selection cleanly on Back before returning to Chat.
     BackHandler(enabled = drawerState.isOpen) {
@@ -424,7 +462,7 @@ fun FullTerminalScreen(
             }
         }
     ) {
-        // Pure Edge-to-Edge Real Termux Canvas (ZERO top header buttons!)
+        // OLED-Black Cyberpunk Terminal Canvas with minimal top bar + collapsible wordmark banner
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -433,6 +471,19 @@ fun FullTerminalScreen(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
+            TerminalMinimalTopBar(
+                isDark = c.isDark,
+                onOpenDrawer = {
+                    scope.launch {
+                        if (drawerState.isOpen) drawerState.close() else drawerState.open()
+                    }
+                },
+                onNewSession = {
+                    nativeViewRef?.resetScrollToBottom()
+                    onNewTab()
+                }
+            )
+
             // Optional WorkspaceTabBar ONLY when user explicitly turns ON "Show section tabs"
             AnimatedVisibility(
                 visible = showSectionTabs,
@@ -444,6 +495,14 @@ fun FullTerminalScreen(
                     terminalTabCount = tabs.size,
                     onSelectTab = onSelectWorkspaceTab
                 )
+            }
+
+            AnimatedVisibility(
+                visible = showCyberBanner,
+                enter = fadeIn(animationSpec = tween(180)) + expandVertically(animationSpec = tween(180)),
+                exit = fadeOut(animationSpec = tween(160)) + shrinkVertically(animationSpec = tween(160))
+            ) {
+                TerminalCyberBanner(isDark = c.isDark)
             }
 
             // Full-bleed native direct-typing Termux viewport
@@ -485,14 +544,17 @@ fun FullTerminalScreen(
                         view.getCtrlState = { ctrlState }
                         view.getAltState = { altState }
                         val liveRev = revision
-                        val liveSnap = if (tabId.isNotEmpty()) {
-                            getSnapshot(tabId, view.currentScrollOffsetRows(), c.isDark)
+                        val viewScroll = view.currentScrollOffsetRows()
+                        val liveSnap = if (viewScroll == 0) {
+                            currentSnap
+                        } else if (tabId.isNotEmpty()) {
+                            getSnapshot(tabId, viewScroll, c.isDark)
                         } else null
                         view.updateState(
                             newSnapshot = liveSnap,
                             newFontSizeSp = fontSizeSp,
                             darkTheme = c.isDark,
-                            requestedScrollOffset = view.currentScrollOffsetRows(),
+                            requestedScrollOffset = viewScroll,
                             revision = liveRev
                         )
                     }
@@ -1073,5 +1135,244 @@ private fun SelectionIconButton(
             size = 18.dp,
             tint = tint
         )
+    }
+}
+
+private val CyberCyan = Color(0xFF22D3EE)
+private val CyberIndigo = Color(0xFF4F7CFF)
+private val CyberMagenta = Color(0xFFE843FF)
+private val CyberGradientColors = listOf(CyberCyan, CyberIndigo, CyberMagenta)
+
+internal fun computeShowCyberBanner(
+    currentlyVisible: Boolean,
+    activeTranscriptRows: Int,
+    isAlternateBuffer: Boolean,
+    cursorRow: Int,
+    rows: Int
+): Boolean {
+    if (isAlternateBuffer || activeTranscriptRows > 0) return false
+    if (rows > 0 && cursorRow >= (rows - 1).coerceAtLeast(1)) return false
+    if (!currentlyVisible) {
+        return cursorRow <= 1
+    }
+    return true
+}
+
+@Composable
+private fun TerminalMinimalTopBar(
+    isDark: Boolean,
+    onOpenDrawer: () -> Unit,
+    onNewSession: () -> Unit
+) {
+    val barBg = if (isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
+    val iconTint = if (isDark) Color(0xFFE6EDF3) else Color(0xFF111827)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .background(barBg)
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .focusProperties { canFocus = false }
+                .clip(CircleShape)
+                .pressScaleAnimation(pressedScale = 0.9f)
+                .clickable(onClick = onOpenDrawer),
+            contentAlignment = Alignment.Center
+        ) {
+            CodeGramSvgIcon(
+                resId = R.drawable.ic_terminal_menu,
+                contentDescription = "Sessions menu",
+                size = 20.dp,
+                tint = iconTint
+            )
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .focusProperties { canFocus = false }
+                .clip(CircleShape)
+                .pressScaleAnimation(pressedScale = 0.9f)
+                .clickable(onClick = onNewSession),
+            contentAlignment = Alignment.Center
+        ) {
+            CodeGramSvgIcon(
+                resId = R.drawable.ic_plus,
+                contentDescription = "New session",
+                size = 21.dp,
+                tint = iconTint
+            )
+        }
+    }
+}
+
+@Composable
+private fun TerminalCyberBanner(isDark: Boolean) {
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val bannerBg = if (isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
+    val glowAlpha = if (isDark) 0.22f else 0.08f
+    val shadowAlpha = if (isDark) 0.52f else 0.20f
+    val shadowBlurPx = with(density) { 14.dp.toPx() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(bannerBg)
+            .padding(top = 2.dp, bottom = 6.dp)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    val r = size.height * 1.15f
+                    val cy = size.height * 0.52f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(CyberCyan.copy(alpha = glowAlpha), Color.Transparent),
+                            center = Offset(size.width * 0.18f, cy),
+                            radius = r
+                        ),
+                        radius = r,
+                        center = Offset(size.width * 0.18f, cy)
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(CyberIndigo.copy(alpha = glowAlpha * 0.95f), Color.Transparent),
+                            center = Offset(size.width * 0.50f, cy),
+                            radius = r
+                        ),
+                        radius = r,
+                        center = Offset(size.width * 0.50f, cy)
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(CyberMagenta.copy(alpha = glowAlpha), Color.Transparent),
+                            center = Offset(size.width * 0.82f, cy),
+                            radius = r
+                        ),
+                        radius = r,
+                        center = Offset(size.width * 0.82f, cy)
+                    )
+                }
+                .padding(horizontal = 16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val availablePx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+            val baseStyle = remember {
+                TextStyle(
+                    fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.08.em,
+                    textGeometricTransform = TextGeometricTransform(scaleX = 1.06f),
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                )
+            }
+            val (fittedSp, measuredWidthPx) = remember(availablePx, density.density, density.fontScale) {
+                val refSp = 48f
+                val refWidth = textMeasurer.measure(
+                    text = "CODEGRAM",
+                    style = baseStyle.copy(fontSize = refSp.sp),
+                    maxLines = 1,
+                    softWrap = false
+                ).size.width.toFloat().coerceAtLeast(1f)
+                val targetPx = availablePx * 0.985f
+                var spValue = (refSp * (targetPx / refWidth)).coerceIn(22f, 84f)
+                var wPx = refWidth
+                repeat(2) {
+                    val m = textMeasurer.measure(
+                        text = "CODEGRAM",
+                        style = baseStyle.copy(fontSize = spValue.sp),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    wPx = m.size.width.toFloat()
+                    if (wPx > targetPx && wPx > 0f) {
+                        spValue = (spValue * (targetPx / wPx) * 0.99f).coerceAtLeast(22f)
+                    }
+                }
+                val finalMeasure = textMeasurer.measure(
+                    text = "CODEGRAM",
+                    style = baseStyle.copy(fontSize = spValue.sp),
+                    maxLines = 1,
+                    softWrap = false
+                )
+                spValue to finalMeasure.size.width.toFloat().coerceAtLeast(1f)
+            }
+
+            val wordmarkBrush = remember(measuredWidthPx) {
+                Brush.linearGradient(
+                    colors = CyberGradientColors,
+                    start = Offset.Zero,
+                    end = Offset(measuredWidthPx, 0f)
+                )
+            }
+
+            Text(
+                text = "CODEGRAM",
+                style = baseStyle.copy(
+                    fontSize = fittedSp.sp,
+                    brush = wordmarkBrush,
+                    textAlign = TextAlign.Center,
+                    shadow = Shadow(
+                        color = CyberIndigo.copy(alpha = shadowAlpha),
+                        offset = Offset.Zero,
+                        blurRadius = shadowBlurPx
+                    )
+                ),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip
+            )
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .height(10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = CyberGradientColors.map {
+                                it.copy(alpha = if (isDark) 0.11f else 0.05f)
+                            }
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = CyberGradientColors.map {
+                                it.copy(alpha = if (isDark) 0.26f else 0.12f)
+                            }
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(Brush.linearGradient(colors = CyberGradientColors))
+            )
+        }
     }
 }

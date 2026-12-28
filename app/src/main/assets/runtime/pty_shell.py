@@ -174,17 +174,23 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
     env.setdefault("COLORTERM", "truecolor")
     env.setdefault("HOME", "/root" if os.path.isdir("/root") else os.getcwd())
     env.setdefault("LANG", "C.UTF-8")
-    # Force crisp green Termux-style prompt so /etc/profile or bashrc never blanks it out.
-    env["PS1"] = r"\[\033[0;32m\]\w\[\033[0m\] $ "
+    # Clean OLED cyberpunk prompt: Neon Cyan cwd (~ for HOME and default workspace), Neon Magenta $.
+    env["PS1"] = r"\[\033[38;2;34;211;238m\]~\[\033[0m\] \[\033[38;2;232;67;255m\]$\[\033[0m\] "
+    env["PROMPT_COMMAND"] = (
+        '_cg_d="$PWD"; '
+        'case "$_cg_d" in '
+        '"$HOME/workspace") _cg_d="~" ;; '
+        '"$HOME/workspace/"*) _cg_d="~/${_cg_d#$HOME/workspace/}" ;; '
+        '"$HOME") _cg_d="~" ;; '
+        '"$HOME/"*) _cg_d="~/${_cg_d#$HOME/}" ;; '
+        'esac; '
+        r"PS1='\[\033[38;2;34;211;238m\]${_cg_d}\[\033[0m\] \[\033[38;2;232;67;255m\]$\[\033[0m\] '"
+    )
     env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     try:
         _detect_java_and_android_env(env)
     except Exception:
         pass
-
-    is_shell_mode = any(arg in ("-i", "--norc") for arg in cmd) or (
-        len(cmd) == 1 and os.path.basename(cmd[0]) in ("bash", "sh")
-    )
 
     pid = os.fork()
     if pid == 0:
@@ -246,13 +252,6 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
 
     if framed:
         emit({"type": "ready", "pid": pid})
-        if is_shell_mode:
-            banner = (
-                "\033[1;34mWelcome to CodeGram Terminal!\033[0m\r\n"
-                "ARM64 Linux shell · Direct PTY\r\n"
-                "Type commands below or run \033[0;32magy\033[0m\r\n"
-            )
-            emit({"type": "output", "data": banner})
 
     stdin_fd = sys.stdin.fileno()
     old_tty = None
