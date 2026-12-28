@@ -59,10 +59,10 @@ object LiveStatusLabelFormatter {
     private val DELETE_TOOL_RE = Regex("""\b(?:delete|remove|unlink|rm_file|rm)\b""")
     private val URL_RE = Regex("""https?://[^\s'"`<>)]+""", RegexOption.IGNORE_CASE)
     private val URL_HOST_RE = Regex("""^https?://(?:[^/@\s]+@)?([A-Za-z0-9.\-:]+)(?:[/?#].*)?$""", RegexOption.IGNORE_CASE)
-    private val ENV_ASSIGN_RE = Regex("""(?:^|\s)(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)""")
-    private val AUTH_HEADER_FLAG_RE = Regex("""(?i)(?:-H|--header)\s+(?:"[^"]*"|'[^']*'|\S+)""")
+    private val ENV_ASSIGN_RE = Regex("""(?:^|\s)(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)""")
+    private val AUTH_HEADER_FLAG_RE = Regex("""(?i)(?:-H|--header)(?:\s+|=)(?:"[^"]*"|'[^']*'|\S+)""")
     private val AUTH_HEADER_INLINE_RE = Regex("""(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*(?:"[^"]*"|'[^']*'|\S+(?:\s+\S+)?)""")
-    private val SECRET_FLAG_RE = Regex("""(?i)(?:--(?:token|api-key|apikey|password|pass|secret|auth|bearer|client-secret|access-token)|-[up])(?:\s+|=)(?:"[^"]*"|'[^']*'|\S+)""")
+    private val SECRET_FLAG_RE = Regex("""(?i)(?:--(?:token|api-key|apikey|password|passwd|pwd|pass|secret|auth|bearer|client-secret|access-token)|-[up])(?:\s+|=)(?:"[^"]*"|'[^']*'|\S+)""")
     private val BEARER_TOKEN_RE = Regex("""(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+""")
     private val KNOWN_SECRET_VALUE_RE = Regex(
         """\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]+|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*)\b"""
@@ -210,16 +210,21 @@ object LiveStatusLabelFormatter {
         return if (short.isNotBlank()) "Running $short" else "Running"
     }
 
+    private val BARE_CD_LINE_RE = Regex("""^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)$""")
+    private val SET_OPT_LINE_RE = Regex("""^set\s+-[a-zA-Z]+(?:\s+pipefail)?$""")
+
     fun extractFirstMeaningfulCommandLine(raw: String): String {
         if (raw.isBlank()) return ""
         val lines = raw.replace("\r\n", "\n").replace('\r', '\n').split('\n')
         for (line in lines) {
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            if (BARE_CD_LINE_RE.matches(trimmed) || SET_OPT_LINE_RE.matches(trimmed)) continue
             val redacted = redactSecrets(trimmed)
             if (redacted.isBlank() || redacted == "export") continue
             val stripped = stripLeadingCdAndExports(redacted)
             if (stripped.isBlank() || stripped == "export") continue
+            if (BARE_CD_LINE_RE.matches(stripped) || SET_OPT_LINE_RE.matches(stripped)) continue
             return stripped
         }
         return ""
@@ -315,6 +320,9 @@ object LiveStatusLabelFormatter {
         if (KNOWN_SECRET_VALUE_RE.containsMatchIn(candidate) ||
             candidate.contains("authorization:", ignoreCase = true) ||
             candidate.contains("bearer ", ignoreCase = true) ||
+            candidate.contains("--token", ignoreCase = true) ||
+            candidate.contains("--password", ignoreCase = true) ||
+            candidate.contains("--api-key", ignoreCase = true) ||
             Regex("""^[A-Za-z_][A-Za-z0-9_]*=""").containsMatchIn(candidate)
         ) {
             return ""

@@ -37,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -86,6 +87,7 @@ fun TaskExecutionTreeHud(
     onOpenFile: (String) -> Unit,
     onNotify: (String) -> Unit = {},
     liveStatusText: String = "",
+    liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
@@ -148,31 +150,13 @@ fun TaskExecutionTreeHud(
                 TaskRunStatus.STOPPED -> amber
                 TaskRunStatus.FAILED -> red
             }
-            val headerText = when {
-                state.status == TaskRunStatus.FAILED && state.errorMessage.isNotBlank() -> state.errorMessage
-                state.status == TaskRunStatus.RUNNING -> liveStatusText.ifBlank {
-                    state.livePreviewText.ifBlank {
-                        if (state.totalSteps > 0) "${state.completedSteps}/${state.totalSteps} steps" else ""
-                    }
-                }
-                state.status == TaskRunStatus.COMPLETED && state.totalSteps > 0 ->
-                    "Completed \u00b7 ${state.completedSteps}/${state.totalSteps} steps"
-                state.status == TaskRunStatus.COMPLETED -> "Completed"
-                state.status == TaskRunStatus.STOPPED -> "Stopped"
-                else -> "Failed"
-            }
-            if (headerText.isNotBlank()) {
-                Text(
-                    text = headerText,
-                    color = statusTint,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            } else {
-                Spacer(modifier = Modifier.weight(1f))
-            }
+            TaskHudStatusText(
+                state = state,
+                statusTint = statusTint,
+                staticLiveStatus = liveStatusText,
+                liveStatusFlow = liveStatusFlow,
+                modifier = Modifier.weight(1f)
+            )
 
             Text(
                 text = elapsedText,
@@ -295,6 +279,46 @@ fun TaskExecutionTreeHud(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TaskHudStatusText(
+    state: TaskExecutionTreeState,
+    statusTint: Color,
+    staticLiveStatus: String,
+    liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>?,
+    modifier: Modifier = Modifier
+) {
+    val liveStatusText = if (state.status == TaskRunStatus.RUNNING && liveStatusFlow != null) {
+        liveStatusFlow.collectAsState().value
+    } else {
+        staticLiveStatus
+    }
+    val headerText = when {
+        state.status == TaskRunStatus.FAILED && state.errorMessage.isNotBlank() -> state.errorMessage
+        state.status == TaskRunStatus.RUNNING -> liveStatusText.ifBlank {
+            state.livePreviewText.ifBlank {
+                if (state.totalSteps > 0) "${state.completedSteps}/${state.totalSteps} steps" else ""
+            }
+        }
+        state.status == TaskRunStatus.COMPLETED && state.totalSteps > 0 ->
+            "Completed \u00b7 ${state.completedSteps}/${state.totalSteps} steps"
+        state.status == TaskRunStatus.COMPLETED -> "Completed"
+        state.status == TaskRunStatus.STOPPED -> "Stopped"
+        else -> "Failed"
+    }
+    if (headerText.isNotBlank()) {
+        Text(
+            text = headerText,
+            color = statusTint,
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier
+        )
+    } else {
+        Spacer(modifier = modifier)
     }
 }
 

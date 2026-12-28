@@ -264,8 +264,8 @@ fun ChatScreen(
     onOpenBuildStatus: () -> Unit = {},
     livePlanItems: List<TaskChecklistItem> = emptyList(),
     taskExecutionTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState> = emptyMap(),
-    liveStatusText: String = "",
-    activeTurnStartedAtMs: Long = 0L,
+    liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
+    activeTurnStartedAtFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
     onOpenTaskFileInEditor: (String) -> Unit = onOpenFilePreview,
     hasPendingInterviewConfirmation: Boolean = false,
     onConfirmPendingInterview: () -> Unit = {},
@@ -822,8 +822,8 @@ fun ChatScreen(
                                             buildTotalSteps = buildTotalSteps,
                                             onOpenBuildStatus = onOpenBuildStatus,
                                             taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
-                                            liveStatusText = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusText else "",
-                                            turnStartedAtMs = if (msg.id == messages.lastOrNull()?.id && isGenerating && activeTurnStartedAtMs > 0L) activeTurnStartedAtMs else msg.createdAt,
+                                            liveStatusFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusFlow else null,
+                                            turnStartedAtFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) activeTurnStartedAtFlow else null,
                                             onStopTask = onStop,
                                             onOpenTaskFile = onOpenTaskFileInEditor,
                                             allowApkCard = msg.id in apkCardOwners,
@@ -2608,8 +2608,8 @@ private fun AssistantTurnBlock(
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
     taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
-    liveStatusText: String = "",
-    turnStartedAtMs: Long = 0L,
+    liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
+    turnStartedAtFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
     onStopTask: () -> Unit = {},
     onOpenTaskFile: (String) -> Unit = onOpenFile,
     allowApkCard: Boolean = true,
@@ -2728,10 +2728,10 @@ private fun AssistantTurnBlock(
         if (showTaskHud && taskExecutionTree != null) {
             com.codegram.android.ui.components.TaskExecutionTreeHud(
                 state = taskExecutionTree,
-                liveStatusText = if (isStreaming) liveStatusText else "",
                 onStop = onStopTask,
                 onOpenFile = onOpenTaskFile,
-                onNotify = onNotify
+                onNotify = onNotify,
+                liveStatusFlow = if (isStreaming) liveStatusFlow else null
             )
         }
 
@@ -2933,14 +2933,14 @@ private fun AssistantTurnBlock(
         val hasDeliverableCardNow = primaryDeliverableCardState !is DeliverableCardState.Hidden
         val showMatrixThoughtRow = isStreaming &&
             sessionMode == SessionMode.CHAT &&
-            (liveStatusText.isNotBlank() || cleanDisplayContent.isBlank()) &&
+            (liveStatusFlow != null || cleanDisplayContent.isBlank()) &&
             !hasDeliverableCardNow &&
             !showImagePlaceholder &&
             !hasInProgressInterview
         AnimatedVisibility(
             visible = indicatorState !is StreamingIndicatorState.Idle &&
                 (!showTaskHud || isBackgroundBuildActive) &&
-                !(showMatrixThoughtRow && liveStatusText.isNotBlank()),
+                !(showMatrixThoughtRow && liveStatusFlow != null),
             enter = fadeIn() + expandVertically(),
             exit = fadeOut(tween(180)) + shrinkVertically()
         ) {
@@ -2990,8 +2990,9 @@ private fun AssistantTurnBlock(
         ) {
             MatrixNeonGlintThoughtRow(
                 realThoughtText = activeRealThought,
-                liveStatusText = liveStatusText,
-                startedAtMs = if (turnStartedAtMs > 0L) turnStartedAtMs else liveStartedAtMs,
+                startedAtMs = if (message.createdAt > 0L) message.createdAt else liveStartedAtMs,
+                liveStatusFlow = liveStatusFlow,
+                startedAtMsFlow = turnStartedAtFlow,
                 modifier = Modifier.padding(top = 2.dp)
             )
         }

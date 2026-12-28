@@ -469,6 +469,7 @@ class SessionExecutionManager(
                                 if (mapped == TaskRunStatus.STOPPED) {
                                     wasStopped = true
                                 }
+                                syncLiveStatus(handle, handle.liveStatusTracker.clear())
                                 updateTaskTree(handle, flushNow = false) { tree ->
                                     TaskExecutionTreeReducer.applyRunStatus(tree, mapped, "")
                                 }
@@ -648,6 +649,7 @@ class SessionExecutionManager(
                             persistence.recordUsage(handle.chatId, event)
                         }
                         is AgentEvent.Error -> {
+                            syncLiveStatus(handle, handle.liveStatusTracker.clear())
                             if (NetworkErrorClassifier.isNetworkFailure(event.message)) {
                                 wasNetworkDrop = true
                                 finishError = NETWORK_DROP_WARNING_TEXT
@@ -661,6 +663,7 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.Stopped -> {
                             wasStopped = true
+                            syncLiveStatus(handle, handle.liveStatusTracker.clear())
                             markStoppedAndFlush(handle)
                         }
                         is AgentEvent.Done -> {

@@ -1037,8 +1037,8 @@ class MainActivity : FragmentActivity() {
                                 onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
                                 livePlanItems = state.activePlanItems,
                                 taskExecutionTrees = state.taskExecutionTrees,
-                                liveStatusText = state.activeLiveStatusText,
-                                activeTurnStartedAtMs = state.activeTurnStartedAtMs,
+                                liveStatusFlow = viewModel.liveStatusFlow,
+                                activeTurnStartedAtFlow = viewModel.turnStartedAtFlow,
                                 onOpenTaskFileInEditor = { path ->
                                     viewModel.openEditorFile(path, null)
                                     viewModel.navigateTo(AppScreen.FILES)
