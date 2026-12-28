@@ -34,13 +34,7 @@ jobs:
           echo "PASS: 0 raster UI icons in res/drawable*."
 
       - name: Zero-backend and zero-port grep check
-        run: |
-          FORBIDDEN='8787|8797|http\.createServer|ServerSocket|firebase|google-services|mongodb|supabase|venom'
-          if grep -rnE "$FORBIDDEN" app/ 2>/dev/null; then
-            echo "ERROR: Forbidden pattern detected in app/!" >&2
-            exit 1
-          fi
-          echo "PASS: 0 forbidden matches."
+        run: python3 scripts/check_forbidden_patterns.py
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

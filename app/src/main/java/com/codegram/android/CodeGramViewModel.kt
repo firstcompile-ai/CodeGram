@@ -266,6 +266,11 @@ data class MainUiState(
     val installedPlugins: List<com.codegram.android.data.InstalledPlugin> = emptyList(),
     val isPluginsBusy: Boolean = false,
     val pluginsErrorMessage: String = "",
+    val pluginInstallProgress: String = "",
+    val pluginRuntimeInfo: com.codegram.android.data.RuntimeToolchainInfo = com.codegram.android.data.RuntimeToolchainInfo(),
+    val presetInstallStates: Map<String, com.codegram.android.data.PresetInstallState> = emptyMap(),
+    val pendingGitHubPluginReview: Pair<com.codegram.android.data.ParsedGitHubRepo, com.codegram.android.data.PluginInstallPlan>? = null,
+    val lastPluginHealthCheck: Pair<String, com.codegram.android.pty.McpHealthCheckResult>? = null,
     val reaGroupStates: List<com.codegram.android.data.ReaGroupState> = com.codegram.android.data.ReaLogic.defaultStates(),
     val isReaBusy: Boolean = false,
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
@@ -1104,6 +1109,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
         if (screen == AppScreen.SETTINGS_PLUGINS) {
             refreshInstalledPlugins()
+            refreshPluginRuntime()
             refreshPluginTools()
         }
     }
@@ -1581,28 +1587,653 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- Real Zero-Port stdio MCP Plugins Manager (~/.codegram/plugins/) ---
+    // --- Real Zero-Port stdio MCP Plugins Manager V2 (~/.codegram/plugins/) ---
+
+    private var pendingGitHubStagingDir: java.io.File? = null
+    private val activePluginHealthProcs = java.util.concurrent.ConcurrentHashMap<String, Process>()
+    private val presetInstallJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val presetDownloadCalls = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
+    private val presetActiveProcs = java.util.concurrent.ConcurrentHashMap<String, Process>()
+    private val runtimeHttpClient: okhttp3.OkHttpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     fun refreshInstalledPlugins() {
         viewModelScope.launch(Dispatchers.IO) {
             app.pluginsDiskManager.syncEnabledStdioConfig()
             val list = runCatching { app.pluginsDiskManager.listPlugins() }.getOrDefault(emptyList())
             val skills = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList())
-            _uiState.update { it.copy(installedPlugins = list, skills = skills) }
+            _uiState.update { state -> state.copy(installedPlugins = list, skills = skills) }
+        }
+    }
+
+    fun refreshPluginRuntime() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = probeRuntimeSync()
+            _uiState.update { state -> state.copy(pluginRuntimeInfo = info) }
+        }
+    }
+
+    private fun probeRuntimeSync(): com.codegram.android.data.RuntimeToolchainInfo {
+        if (!app.prootLauncher.isRootfsReady()) {
+            return com.codegram.android.data.RuntimeToolchainInfo(probed = true)
+        }
+        app.prootLauncher.ensureBridgeAssets()
+        return runCatching {
+            val pb = app.prootLauncher.buildProcessBuilder(
+                guestCommand = listOf("python3", "/opt/codegram/plugin_mcp_supervisor.py", "--probe-runtime"),
+                guestCwd = "/root/workspace",
+                mergeStderr = false
+            )
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            proc.waitFor(8L, java.util.concurrent.TimeUnit.SECONDS)
+            if (proc.isAlive) proc.destroyForcibly()
+            val o = org.json.JSONObject(out.trim().lineSequence().lastOrNull().orEmpty())
+            com.codegram.android.data.RuntimeToolchainInfo(
+                nodeVersion = o.optString("node_version", ""),
+                pythonVersion = o.optString("python_version", ""),
+                hasNpx = o.optBoolean("has_npx", false),
+                hasUvx = o.optBoolean("has_uvx", false),
+                probed = true,
+                isolatedNode24Version = o.optString("isolated_node24_version", ""),
+                hasIsolatedUvx = o.optBoolean("has_isolated_uvx", false),
+                hasFirebaseCached = o.optBoolean("has_firebase_cached", false),
+                firebaseCachedJs = o.optString("firebase_cached_js", ""),
+                hasMemoryCached = o.optBoolean("has_memory_cached", false),
+                memoryCachedJs = o.optString("memory_cached_js", "")
+            )
+        }.getOrElse {
+            com.codegram.android.data.RuntimeToolchainInfo(probed = true)
         }
     }
 
     fun toggleInstalledPlugin(pluginId: String, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
+            val target = app.pluginsDiskManager.listPlugins().firstOrNull { it.manifest.id == pluginId }
+            if (enabled && target != null) {
+                if (target.manualReviewRequired) {
+                    _uiState.update {
+                        it.copy(pluginsErrorMessage = "$pluginId requires manual review and cannot be auto-enabled.")
+                    }
+                    return@launch
+                }
+                if (target.healthStatus == "blocked_port") {
+                    _uiState.update {
+                        it.copy(pluginsErrorMessage = "$pluginId was blocked for opening a listening TCP port.")
+                    }
+                    return@launch
+                }
+            }
             app.pluginsDiskManager.setPluginEnabled(pluginId, enabled)
             val list = app.pluginsDiskManager.listPlugins()
             _uiState.update {
                 it.copy(
                     installedPlugins = list,
-                    statusToast = if (enabled) "Plugin enabled (active on next turn)" else "Plugin disabled (0 MB RAM)"
+                    pluginsErrorMessage = "",
+                    statusToast = if (enabled) "Plugin enabled (active on matching turns)" else "Plugin disabled (0 idle plugin processes)"
                 )
             }
         }
+    }
+
+    fun setInstalledPluginScope(pluginId: String, chatEnabled: Boolean, taskEnabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginsDiskManager.setPluginScope(pluginId, chatEnabled, taskEnabled)
+            val list = app.pluginsDiskManager.listPlugins()
+            _uiState.update { it.copy(installedPlugins = list) }
+        }
+    }
+
+    fun savePluginSecret(pluginId: String, key: String, value: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.pluginSecretStore.upsertSecret(pluginId, key, value)
+            val list = app.pluginsDiskManager.listPlugins()
+            _uiState.update { state ->
+                res.fold(
+                    onSuccess = {
+                        state.copy(
+                            installedPlugins = list,
+                            pluginsErrorMessage = "",
+                            statusToast = "Encrypted secret saved (${key.trim()})"
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(pluginsErrorMessage = err.message ?: "Failed to save secret.")
+                    }
+                )
+            }
+        }
+    }
+
+    fun removePluginSecret(pluginId: String, key: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginSecretStore.removeSecret(pluginId, key)
+            val list = app.pluginsDiskManager.listPlugins()
+            _uiState.update { it.copy(installedPlugins = list, statusToast = "Secret removed ($key)") }
+        }
+    }
+
+    private fun setPresetState(presetId: String, newState: com.codegram.android.data.PresetInstallState) {
+        _uiState.update { state ->
+            state.copy(presetInstallStates = state.presetInstallStates + (presetId to newState))
+        }
+    }
+
+    fun cancelPresetInstall(presetId: String) {
+        presetDownloadCalls.remove(presetId)?.cancel()
+        presetActiveProcs.remove(presetId)?.let { p ->
+            runCatching { p.destroy() }
+            if (p.isAlive) runCatching { p.destroyForcibly() }
+        }
+        presetInstallJobs.remove(presetId)?.cancel()
+        setPresetState(presetId, com.codegram.android.data.PresetInstallState.Idle)
+        _uiState.update { state -> state.copy(statusToast = "Install cancelled") }
+    }
+
+    fun launchFirebaseLoginInTerminal() {
+        val cmd = com.codegram.android.data.IsolatedRuntimes.buildFirebaseLoginCommand(app.prootLauncher.rootfsDir)
+        app.openTerminalAndRunCommand(cmd)
+        navigateTo(AppScreen.TERMINAL)
+    }
+
+    private fun fetchSmallHttpsText(url: String, presetId: String): String {
+        require(com.codegram.android.data.IsolatedRuntimes.isApprovedDownloadUrl(url)) {
+            "Blocked unapproved download host."
+        }
+        val req = okhttp3.Request.Builder().url(url).header("User-Agent", "CodeGram-Plugins/2.2").build()
+        val call = runtimeHttpClient.newCall(req)
+        presetDownloadCalls[presetId] = call
+        try {
+            call.execute().use { resp ->
+                require(resp.isSuccessful) { "HTTP ${resp.code} downloading checksum." }
+                return resp.body?.string().orEmpty()
+            }
+        } finally {
+            presetDownloadCalls.remove(presetId, call)
+        }
+    }
+
+    private fun downloadVerifiedArchive(
+        presetId: String,
+        label: String,
+        tarballUrl: String,
+        checksumUrl: String,
+        archiveName: String,
+        destFile: java.io.File
+    ) {
+        require(com.codegram.android.data.IsolatedRuntimes.isApprovedDownloadUrl(tarballUrl)) {
+            "Blocked unapproved download host."
+        }
+        setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing("Fetching $label checksum..."))
+        val checksumText = fetchSmallHttpsText(checksumUrl, presetId)
+        val expectedSha = com.codegram.android.data.IsolatedRuntimes
+            .parseExpectedSha256(checksumText, archiveName)
+            .getOrThrow()
+
+        val req = okhttp3.Request.Builder().url(tarballUrl).header("User-Agent", "CodeGram-Plugins/2.2").build()
+        val call = runtimeHttpClient.newCall(req)
+        presetDownloadCalls[presetId] = call
+        try {
+            destFile.parentFile?.mkdirs()
+            destFile.delete()
+            call.execute().use { resp ->
+                require(resp.isSuccessful) { "HTTP ${resp.code} downloading $label." }
+                val body = resp.body ?: error("Empty download response for $label.")
+                val total = body.contentLength()
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                var received = 0L
+                var lastReportMs = 0L
+                body.byteStream().use { inp ->
+                    destFile.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        var n = inp.read(buf)
+                        while (n > 0) {
+                            if (presetInstallJobs[presetId]?.isActive == false) {
+                                throw java.util.concurrent.CancellationException("Cancelled")
+                            }
+                            out.write(buf, 0, n)
+                            md.update(buf, 0, n)
+                            received += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 200L) {
+                                lastReportMs = now
+                                val mbDone = "%.1f".format(received / (1024.0 * 1024.0))
+                                val pct = if (total > 0L) ((received * 100L) / total).toInt().coerceIn(0, 100) else null
+                                val txt = if (total > 0L) {
+                                    "Downloading $label ($mbDone / ${"%.1f".format(total / (1024.0 * 1024.0))} MB)..."
+                                } else {
+                                    "Downloading $label ($mbDone MB)..."
+                                }
+                                setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing(txt, pct))
+                            }
+                            n = inp.read(buf)
+                        }
+                    }
+                }
+                setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing("Verifying $label SHA-256..."))
+                val actualSha = md.digest().joinToString("") { "%02x".format(it) }
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    destFile.delete()
+                    error("SHA-256 verification failed for $label.")
+                }
+            }
+        } catch (e: Exception) {
+            destFile.delete()
+            throw e
+        } finally {
+            presetDownloadCalls.remove(presetId, call)
+        }
+    }
+
+    private fun runPresetGuestProcess(
+        presetId: String,
+        command: List<String>,
+        timeoutSeconds: Long,
+        extraEnv: Map<String, String> = emptyMap(),
+        progressLabel: String
+    ) {
+        setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing(progressLabel))
+        val pb = app.prootLauncher.buildProcessBuilder(
+            guestCommand = command,
+            guestCwd = "/root/workspace",
+            extraEnv = extraEnv,
+            mergeStderr = true
+        )
+        val proc = pb.start()
+        presetActiveProcs[presetId] = proc
+        try {
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (!proc.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                error("$progressLabel timed out after ${timeoutSeconds}s.")
+            }
+            if (proc.exitValue() != 0) {
+                error("${out.trim().takeLast(320).ifBlank { "Exit code ${proc.exitValue()}" }}")
+            }
+        } finally {
+            presetActiveProcs.remove(presetId, proc)
+        }
+    }
+
+    fun installOfficialPreset(preset: com.codegram.android.data.OfficialPluginPreset) {
+        if (presetInstallJobs[preset.id]?.isActive == true) return
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            if (!app.prootLauncher.isRootfsReady()) {
+                setPresetState(
+                    preset.id,
+                    com.codegram.android.data.PresetInstallState.Failed("Linux runtime is not ready.")
+                )
+                return@launch
+            }
+            app.prootLauncher.ensureBridgeAssets()
+            _uiState.update { state -> state.copy(pluginsErrorMessage = "") }
+            try {
+                val configuredPreset = when (preset.id) {
+                    "firebase-mcp" -> {
+                        val rtDir = com.codegram.android.data.IsolatedRuntimes.FIREBASE_RUNTIME_GUEST_DIR
+                        java.io.File(app.prootLauncher.rootfsDir, rtDir.removePrefix("/")).mkdirs()
+                        runPresetGuestProcess(
+                            presetId = preset.id,
+                            command = listOf(
+                                "npm", "install",
+                                "--prefix", rtDir,
+                                "--no-audit", "--no-fund", "--omit=dev",
+                                "firebase-tools@${preset.pinnedVersion}"
+                            ),
+                            timeoutSeconds = 240L,
+                            progressLabel = "Caching firebase-tools@${preset.pinnedVersion}..."
+                        )
+                        val jsPath = com.codegram.android.data.IsolatedRuntimes
+                            .findCachedFirebaseJsGuestPath(app.prootLauncher.rootfsDir)
+                            ?: error("Installed firebase-tools binary entrypoint not found.")
+                        preset.copy(
+                            command = "node",
+                            args = listOf(jsPath, "mcp", "--only", "auth,firestore,database,crashlytics")
+                        )
+                    }
+                    "mcp-server-fetch" -> {
+                        val info = probeRuntimeSync()
+                        val hasSysUvx = info.hasUvx
+                        val hasIsoUvx = com.codegram.android.data.IsolatedRuntimes.hasIsolatedUvx(app.prootLauncher.rootfsDir)
+                        if (!hasSysUvx && !hasIsoUvx) {
+                            val stageHost = java.io.File(
+                                app.prootLauncher.rootfsDir,
+                                "tmp/${com.codegram.android.data.IsolatedRuntimes.UV_ARCHIVE_NAME}"
+                            )
+                            val stageGuest = "/tmp/${com.codegram.android.data.IsolatedRuntimes.UV_ARCHIVE_NAME}"
+                            try {
+                                downloadVerifiedArchive(
+                                    presetId = preset.id,
+                                    label = "Astral uv ${com.codegram.android.data.IsolatedRuntimes.UV_VERSION}",
+                                    tarballUrl = com.codegram.android.data.IsolatedRuntimes.UV_TARBALL_URL,
+                                    checksumUrl = com.codegram.android.data.IsolatedRuntimes.UV_SHA256_URL,
+                                    archiveName = com.codegram.android.data.IsolatedRuntimes.UV_ARCHIVE_NAME,
+                                    destFile = stageHost
+                                )
+                                runPresetGuestProcess(
+                                    presetId = preset.id,
+                                    command = listOf(
+                                        "python3", "/opt/codegram/plugin_mcp_supervisor.py",
+                                        "--extract-tar",
+                                        stageGuest,
+                                        com.codegram.android.data.IsolatedRuntimes.UV_GUEST_DIR,
+                                        "1"
+                                    ),
+                                    timeoutSeconds = 60L,
+                                    progressLabel = "Extracting isolated uv runtime..."
+                                )
+                                // Ensure binaries are executable
+                                java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/uv/uv").setExecutable(true, false)
+                                java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/uv/uvx").setExecutable(true, false)
+                            } finally {
+                                stageHost.delete()
+                            }
+                        }
+                        val uvxCmd = if (com.codegram.android.data.IsolatedRuntimes.hasIsolatedUvx(app.prootLauncher.rootfsDir)) {
+                            com.codegram.android.data.IsolatedRuntimes.UVX_GUEST_BIN
+                        } else "uvx"
+                        preset.copy(
+                            command = uvxCmd,
+                            args = listOf("--from", "mcp-server-fetch==${preset.pinnedVersion}", "mcp-server-fetch")
+                        )
+                    }
+                    "mcp-server-memory" -> {
+                        val info = probeRuntimeSync()
+                        val sysMajor = com.codegram.android.data.RuntimeCompatibilityChecker.parseMajorVersion(info.nodeVersion) ?: 0
+                        val needIsoNode = sysMajor < 24 &&
+                            !com.codegram.android.data.IsolatedRuntimes.hasIsolatedNode24(app.prootLauncher.rootfsDir)
+                        if (needIsoNode) {
+                            val stageHost = java.io.File(
+                                app.prootLauncher.rootfsDir,
+                                "tmp/${com.codegram.android.data.IsolatedRuntimes.NODE24_ARCHIVE_NAME}"
+                            )
+                            val stageGuest = "/tmp/${com.codegram.android.data.IsolatedRuntimes.NODE24_ARCHIVE_NAME}"
+                            try {
+                                downloadVerifiedArchive(
+                                    presetId = preset.id,
+                                    label = "Node.js ${com.codegram.android.data.IsolatedRuntimes.NODE24_VERSION}",
+                                    tarballUrl = com.codegram.android.data.IsolatedRuntimes.NODE24_TARBALL_URL,
+                                    checksumUrl = com.codegram.android.data.IsolatedRuntimes.NODE24_SHASUMS_URL,
+                                    archiveName = com.codegram.android.data.IsolatedRuntimes.NODE24_ARCHIVE_NAME,
+                                    destFile = stageHost
+                                )
+                                runPresetGuestProcess(
+                                    presetId = preset.id,
+                                    command = listOf(
+                                        "python3", "/opt/codegram/plugin_mcp_supervisor.py",
+                                        "--extract-tar",
+                                        stageGuest,
+                                        com.codegram.android.data.IsolatedRuntimes.NODE24_GUEST_DIR,
+                                        "1"
+                                    ),
+                                    timeoutSeconds = 120L,
+                                    progressLabel = "Extracting isolated Node 24 LTS..."
+                                )
+                                java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/node24/bin/node").setExecutable(true, false)
+                                java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/node24/bin/npm").setExecutable(true, false)
+                                java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/node24/bin/npx").setExecutable(true, false)
+                            } finally {
+                                stageHost.delete()
+                            }
+                        }
+                        val useIso = com.codegram.android.data.IsolatedRuntimes.hasIsolatedNode24(app.prootLauncher.rootfsDir)
+                        val nodeCmd = if (useIso) com.codegram.android.data.IsolatedRuntimes.NODE24_GUEST_BIN else "node"
+                        val npmCmd = if (useIso) com.codegram.android.data.IsolatedRuntimes.NODE24_NPM_GUEST_BIN else "npm"
+                        val memDir = com.codegram.android.data.IsolatedRuntimes.MEMORY_RUNTIME_GUEST_DIR
+                        java.io.File(app.prootLauncher.rootfsDir, memDir.removePrefix("/")).mkdirs()
+                        val nodePathPrefix = if (useIso) {
+                            "${com.codegram.android.data.IsolatedRuntimes.NODE24_GUEST_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
+                        } else "/usr/local/bin:/usr/bin:/bin"
+                        runPresetGuestProcess(
+                            presetId = preset.id,
+                            command = listOf(
+                                npmCmd, "install",
+                                "--prefix", memDir,
+                                "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev",
+                                "@modelcontextprotocol/server-memory@${preset.pinnedVersion}"
+                            ),
+                            timeoutSeconds = 180L,
+                            extraEnv = mapOf("PATH" to nodePathPrefix),
+                            progressLabel = "Installing server-memory@${preset.pinnedVersion}..."
+                        )
+                        val memJs = com.codegram.android.data.IsolatedRuntimes
+                            .findCachedMemoryJsGuestPath(app.prootLauncher.rootfsDir)
+                            ?: error("Installed server-memory entrypoint not found.")
+                        preset.copy(
+                            command = nodeCmd,
+                            args = listOf(memJs)
+                        )
+                    }
+                    else -> preset
+                }
+
+                setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Installing("Registering ${preset.name}..."))
+                val out = app.pluginsDiskManager.installPreset(configuredPreset).getOrThrow()
+                val list = app.pluginsDiskManager.listPlugins()
+                val freshInfo = probeRuntimeSync()
+                setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Idle)
+                _uiState.update { state ->
+                    state.copy(
+                        installedPlugins = list,
+                        pluginRuntimeInfo = freshInfo,
+                        statusToast = "${out.action.replaceFirstChar { ch -> ch.uppercase() }} ${preset.name} v${preset.pinnedVersion}"
+                    )
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Idle)
+            } catch (err: Exception) {
+                setPresetState(
+                    preset.id,
+                    com.codegram.android.data.PresetInstallState.Failed(
+                        err.message?.take(280) ?: "Installation failed."
+                    )
+                )
+            } finally {
+                presetInstallJobs.remove(preset.id)
+            }
+        }
+        presetInstallJobs[preset.id] = job
+    }
+
+    fun prepareGitHubPluginInstall(rawUrl: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!app.prootLauncher.isRootfsReady()) {
+                _uiState.update { it.copy(pluginsErrorMessage = "Linux runtime is not ready.") }
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    isPluginsBusy = true,
+                    pluginInstallProgress = "Validating GitHub URL...",
+                    pluginsErrorMessage = ""
+                )
+            }
+            val parsed = com.codegram.android.data.GitHubRepoUrlValidator.validate(rawUrl)
+            if (parsed.isFailure) {
+                _uiState.update {
+                    it.copy(
+                        isPluginsBusy = false,
+                        pluginInstallProgress = "",
+                        pluginsErrorMessage = parsed.exceptionOrNull()?.message ?: "Invalid GitHub URL."
+                    )
+                }
+                return@launch
+            }
+            val repo = parsed.getOrThrow()
+            clearPendingGitHubStaging()
+            val stageName = ".clone_${System.currentTimeMillis()}"
+            val guestStage = "${com.codegram.android.data.PluginsLogic.GUEST_PLUGINS_ROOT}/$stageName"
+            val hostStage = java.io.File(app.pluginsDiskManager.pluginsRootHostDir, stageName)
+            app.pluginsDiskManager.pluginsRootHostDir.mkdirs()
+
+            _uiState.update {
+                it.copy(pluginInstallProgress = "Shallow-cloning ${repo.owner}/${repo.repo} (--depth 1)...")
+            }
+            val cloneOutcome = runCatching {
+                val pb = app.prootLauncher.buildProcessBuilder(
+                    guestCommand = com.codegram.android.data.GitHubRepoUrlValidator.buildShallowCloneCommand(repo, guestStage),
+                    guestCwd = "/root/workspace",
+                    extraEnv = com.codegram.android.data.GitHubRepoUrlValidator.nonInteractiveGitEnv(),
+                    mergeStderr = true
+                )
+                val proc = pb.start()
+                val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val finished = proc.waitFor(60L, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    error("Git clone timed out after 60s.")
+                }
+                if (proc.exitValue() != 0) {
+                    error("Git clone failed (exit ${proc.exitValue()}): ${out.take(400).trim()}")
+                }
+            }
+            if (cloneOutcome.isFailure) {
+                runCatching { hostStage.deleteRecursively() }
+                _uiState.update {
+                    it.copy(
+                        isPluginsBusy = false,
+                        pluginInstallProgress = "",
+                        pluginsErrorMessage = cloneOutcome.exceptionOrNull()?.message ?: "Git clone failed."
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update { it.copy(pluginInstallProgress = "Scanning manifest, entrypoints & zero-port rules...") }
+            val planRes = com.codegram.android.data.GitHubPluginAutoDetector.inspect(hostStage, repo.repo)
+            if (planRes.isFailure) {
+                runCatching { hostStage.deleteRecursively() }
+                _uiState.update {
+                    it.copy(
+                        isPluginsBusy = false,
+                        pluginInstallProgress = "",
+                        pluginsErrorMessage = planRes.exceptionOrNull()?.message ?: "Failed to inspect repository."
+                    )
+                }
+                return@launch
+            }
+            pendingGitHubStagingDir = hostStage
+            _uiState.update {
+                it.copy(
+                    isPluginsBusy = false,
+                    pluginInstallProgress = "",
+                    pendingGitHubPluginReview = repo to planRes.getOrThrow()
+                )
+            }
+        }
+    }
+
+    fun cancelGitHubPluginReview() {
+        viewModelScope.launch(Dispatchers.IO) {
+            clearPendingGitHubStaging()
+            _uiState.update { it.copy(pendingGitHubPluginReview = null, pluginInstallProgress = "") }
+        }
+    }
+
+    fun confirmGitHubPluginInstall() {
+        val review = _uiState.value.pendingGitHubPluginReview ?: return
+        val staging = pendingGitHubStagingDir ?: run {
+            _uiState.update { it.copy(pendingGitHubPluginReview = null, pluginsErrorMessage = "Staging clone missing.") }
+            return
+        }
+        val (repo, plan) = review
+        viewModelScope.launch(Dispatchers.IO) {
+            if (plan.verdict == com.codegram.android.data.SecurityVerdict.BLOCKED_HTTP_ONLY) {
+                clearPendingGitHubStaging()
+                _uiState.update {
+                    it.copy(
+                        pendingGitHubPluginReview = null,
+                        pluginsErrorMessage = "Blocked HTTP/SSE-only server. Zero-port stdio plugins only."
+                    )
+                }
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    isPluginsBusy = true,
+                    pendingGitHubPluginReview = null,
+                    pluginInstallProgress = if (plan.requiresNodeInstall) {
+                        "Installing Node dependencies (--ignore-scripts)..."
+                    } else {
+                        "Installing reviewed plugin files..."
+                    },
+                    pluginsErrorMessage = ""
+                )
+            }
+            if (plan.requiresNodeInstall && java.io.File(staging, "package.json").isFile) {
+                val guestStage = "${com.codegram.android.data.PluginsLogic.GUEST_PLUGINS_ROOT}/${staging.name}"
+                val npmRes = runCatching {
+                    val pb = app.prootLauncher.buildProcessBuilder(
+                        guestCommand = listOf("npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev"),
+                        guestCwd = guestStage,
+                        mergeStderr = true
+                    )
+                    val proc = pb.start()
+                    val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val done = proc.waitFor(120L, java.util.concurrent.TimeUnit.SECONDS)
+                    if (!done) {
+                        proc.destroyForcibly()
+                        error("npm install timed out after 120s.")
+                    }
+                    if (proc.exitValue() != 0) {
+                        error("npm install failed (exit ${proc.exitValue()}): ${out.take(400).trim()}")
+                    }
+                }
+                if (npmRes.isFailure) {
+                    clearPendingGitHubStaging()
+                    _uiState.update {
+                        it.copy(
+                            isPluginsBusy = false,
+                            pluginInstallProgress = "",
+                            pluginsErrorMessage = npmRes.exceptionOrNull()?.message ?: "Dependency install failed."
+                        )
+                    }
+                    return@launch
+                }
+            }
+            val res = app.pluginsDiskManager.installFromReviewedClone(staging, plan, repo.displayUrl)
+            clearPendingGitHubStaging()
+            val list = app.pluginsDiskManager.listPlugins()
+            val skills = app.skillsDiskManager.listSkills()
+            _uiState.update { state ->
+                res.fold(
+                    onSuccess = { out ->
+                        state.copy(
+                            installedPlugins = list,
+                            skills = skills,
+                            isPluginsBusy = false,
+                            pluginInstallProgress = "",
+                            pluginsErrorMessage = "",
+                            statusToast = "${out.action.replaceFirstChar { ch -> ch.uppercase() }} ${out.pluginId} (OFF until tested)"
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(
+                            installedPlugins = list,
+                            isPluginsBusy = false,
+                            pluginInstallProgress = "",
+                            pluginsErrorMessage = err.message ?: "Plugin install failed."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    private fun clearPendingGitHubStaging() {
+        val dir = pendingGitHubStagingDir
+        pendingGitHubStagingDir = null
+        if (dir != null) runCatching { dir.deleteRecursively() }
+    }
+
+    fun clearPluginHealthCheckDialog() {
+        _uiState.update { it.copy(lastPluginHealthCheck = null) }
     }
 
     fun installPluginZipFromUri(uri: Uri) {
@@ -1649,47 +2280,124 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(pluginsErrorMessage = "Linux runtime is not ready.") }
                 return@launch
             }
-            _uiState.update { it.copy(isPluginsBusy = true, pluginsErrorMessage = "") }
-            val guestEntry = "${com.codegram.android.data.PluginsLogic.GUEST_PLUGINS_ROOT}/${plugin.manifest.id}/${plugin.manifest.entry.trimStart('/')}"
-            val runtime = plugin.manifest.runtime
-            val cmd = """
-                printf '%s\n%s\n' \
-                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"codegram","version":"1.0"}}}' \
-                  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-                  | $runtime "$guestEntry"
-            """.trimIndent()
-            val (code, output) = app.prootLauncher.runGuestCommand(
-                shellCommand = cmd,
-                guestCwd = plugin.guestDir,
-                inactivityTimeoutMs = 15_000L
-            )
-            if (code == 0) {
-                app.pluginsDiskManager.recordPluginError(plugin.manifest.id, "")
-                val list = app.pluginsDiskManager.listPlugins()
+            val (cmd, args) = app.pluginsDiskManager.resolveLaunch(plugin)
+            val check = com.codegram.android.data.CommandSafetyValidator.validate(cmd, args)
+            if (!check.allowed) {
+                val res = com.codegram.android.pty.McpHealthCheckResult(
+                    connected = false,
+                    protocolVersion = "",
+                    serverName = "",
+                    serverVersion = "",
+                    tools = emptyList(),
+                    toolCount = 0,
+                    errorMessage = "Blocked unsafe command: ${check.reason}"
+                )
+                app.pluginsDiskManager.recordHealthCheckResult(plugin.manifest.id, res)
                 _uiState.update {
                     it.copy(
-                        installedPlugins = list,
-                        isPluginsBusy = false,
-                        statusToast = "stdio probe OK: ${plugin.manifest.name}"
+                        installedPlugins = app.pluginsDiskManager.listPlugins(),
+                        lastPluginHealthCheck = plugin.manifest.name to res
                     )
                 }
-            } else {
-                val errLog = output.ifBlank { "Exit code $code" }
-                app.pluginsDiskManager.recordPluginError(plugin.manifest.id, errLog)
-                val list = app.pluginsDiskManager.listPlugins()
-                _uiState.update {
-                    it.copy(
-                        installedPlugins = list,
-                        isPluginsBusy = false,
-                        pluginsErrorMessage = "${plugin.manifest.id}: probe failed (exit $code). Open Error Log."
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(
+                    isPluginsBusy = true,
+                    pluginInstallProgress = "Running MCP health check for ${plugin.manifest.name}...",
+                    pluginsErrorMessage = ""
+                )
+            }
+            app.prootLauncher.ensureBridgeAssets()
+            val secretLoad = app.pluginSecretStore.loadForSpawn(plugin.manifest.id)
+            val envMap = linkedMapOf<String, String>()
+            if (plugin.persistentDataDir.isNotBlank() && plugin.manifest.id == "mcp-server-memory") {
+                envMap["MEMORY_FILE_PATH"] = plugin.persistentDataDir
+            }
+            envMap.putAll(secretLoad.secrets)
+            val secretsToRedact = secretLoad.secrets.values
+
+            var proc: Process? = null
+            val result = try {
+                val pb = app.prootLauncher.buildProcessBuilder(
+                    guestCommand = listOf("python3", "/opt/codegram/plugin_mcp_supervisor.py", "--run"),
+                    guestCwd = if (java.io.File(plugin.hostDir).isDirectory) plugin.guestDir else "/root/workspace",
+                    mergeStderr = false
+                )
+                val launchedProc = pb.start()
+                proc = launchedProc
+                activePluginHealthProcs[plugin.manifest.id] = launchedProc
+                val launchObj = org.json.JSONObject()
+                    .put("command", cmd)
+                    .put("args", org.json.JSONArray(args))
+                    .put("cwd", if (java.io.File(plugin.hostDir).isDirectory) plugin.guestDir else "/root/workspace")
+                    .put("env", org.json.JSONObject(envMap as Map<*, *>))
+                launchedProc.outputStream.write((launchObj.toString() + "\n").toByteArray(Charsets.UTF_8))
+                launchedProc.outputStream.flush()
+
+                com.codegram.android.pty.McpStdioClient.performHealthCheck(
+                    stdout = launchedProc.inputStream,
+                    stdin = launchedProc.outputStream,
+                    stderr = launchedProc.errorStream,
+                    processExitCodeProvider = {
+                        runCatching { if (!launchedProc.isAlive) launchedProc.exitValue() else null }.getOrNull()
+                    },
+                    secretValuesToRedact = secretsToRedact,
+                    onProgress = { msg ->
+                        _uiState.update { state -> state.copy(pluginInstallProgress = msg) }
+                    }
+                )
+            } catch (e: Exception) {
+                com.codegram.android.pty.McpHealthCheckResult(
+                    connected = false,
+                    protocolVersion = "",
+                    serverName = "",
+                    serverVersion = "",
+                    tools = emptyList(),
+                    toolCount = 0,
+                    errorMessage = com.codegram.android.data.PluginSecretStore.redactSecrets(
+                        e.message ?: "Health check failed.",
+                        secretsToRedact
                     )
+                )
+            } finally {
+                activePluginHealthProcs.remove(plugin.manifest.id)
+                proc?.let { p ->
+                    runCatching { p.outputStream.close() }
+                    runCatching { p.destroy() }
+                    var waited = 0
+                    while (p.isAlive && waited < 1_500) {
+                        kotlinx.coroutines.delay(50L)
+                        waited += 50
+                    }
+                    if (p.isAlive) runCatching { p.destroyForcibly() }
                 }
+            }
+
+            app.pluginsDiskManager.recordHealthCheckResult(plugin.manifest.id, result)
+            val list = app.pluginsDiskManager.listPlugins()
+            _uiState.update {
+                it.copy(
+                    installedPlugins = list,
+                    isPluginsBusy = false,
+                    pluginInstallProgress = "",
+                    lastPluginHealthCheck = plugin.manifest.name to result,
+                    pluginsErrorMessage = if (!result.connected && result.blockedListeningPort) {
+                        "${plugin.manifest.id}: blocked listening TCP port and disabled."
+                    } else ""
+                )
             }
         }
     }
 
     fun uninstallInstalledPlugin(pluginId: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            activePluginHealthProcs.remove(pluginId)?.let { p ->
+                runCatching { p.outputStream.close() }
+                runCatching { p.destroy() }
+                if (p.isAlive) runCatching { p.destroyForcibly() }
+            }
             app.pluginsDiskManager.uninstallPlugin(pluginId)
             val list = app.pluginsDiskManager.listPlugins()
             val skills = app.skillsDiskManager.listSkills()
@@ -1697,7 +2405,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     installedPlugins = list,
                     skills = skills,
-                    statusToast = "Plugin uninstalled"
+                    statusToast = "Plugin uninstalled (secrets & Keystore alias removed)"
                 )
             }
         }

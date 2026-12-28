@@ -1252,6 +1252,7 @@ def execute_chat(msg: dict) -> None:
     policy_seq = int(msg.get("policy_seq", 0) or 0)
     cli_session_id = str(msg.get("cli_session_id", "")).strip()
     auth_active = bool(msg.get("auth_active", False))
+    mcp_plugins = msg.get("mcp_plugins") if isinstance(msg.get("mcp_plugins"), list) else None
     turn_id = str(msg.get("turn_id", uuid.uuid4()))
 
     with APPROVAL_LOCK:
@@ -1289,6 +1290,7 @@ def execute_chat(msg: dict) -> None:
             turn_id=turn_id,
             auth_active=auth_active,
             policy_seq=policy_seq,
+            mcp_plugins=mcp_plugins,
         )
         return
 
@@ -1456,6 +1458,7 @@ def _execute_agy_acp_turn(
     turn_id: str,
     auth_active: bool = False,
     policy_seq: int = 0,
+    mcp_plugins: list[dict] | None = None,
 ) -> None:
     """Runs `agy` via long-lived `agy acp --stdio` (no --dangerously-skip-permissions, no system wrapper)."""
     client = get_agy_acp_client()
@@ -1481,6 +1484,7 @@ def _execute_agy_acp_turn(
         is_image_intent=skip_shadow,
         auth_active=auth_active,
         policy_seq=policy_seq,
+        mcp_plugins=mcp_plugins,
     )
 
     # Guarantee turn_done is emitted & flushed immediately before shadow-git diff / usage housekeeping

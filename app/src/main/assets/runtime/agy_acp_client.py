@@ -441,6 +441,52 @@ def is_path_inside_workspace(target_path: str, workspace: str) -> bool:
         return False
 
 
+def is_safe_skill_read_path(target_path: str) -> bool:
+    """Allows read-only inspection strictly inside ~/.codegram/skills/ (never escapes via symlink)."""
+    if not target_path:
+        return False
+    try:
+        skills_root = os.path.realpath("/root/.codegram/skills")
+        expanded = os.path.expanduser(target_path)
+        real_target = os.path.realpath(expanded)
+        return os.path.commonpath([skills_root, real_target]) == skills_root
+    except Exception:
+        return False
+
+
+def is_mcp_tool_call(tool_call: dict, active_mcp_names: set[str] | None = None) -> bool:
+    """Identifies tool calls belonging to enabled stdio MCP plugins."""
+    name = str(tool_call.get("name") or "").lower().strip()
+    if name.startswith("mcp__") or name.startswith("mcp_"):
+        return True
+    if active_mcp_names:
+        for srv in active_mcp_names:
+            low = str(srv).lower().strip()
+            if not low:
+                continue
+            prefix = low.replace("-", "_")
+            if name.startswith(f"{low}_") or name.startswith(f"{prefix}_") or f"__{low}__" in name:
+                return True
+    return False
+
+
+def format_permission_denied_message(tool_name: str, preview: str, reason: str, policy: str) -> str:
+    """Returns a factual, non-opaque permission denial message with mode hint."""
+    target = (preview or tool_name or "requested action").strip()[:220]
+    label = f"{tool_name} ({target})" if (tool_name and tool_name.lower() not in target.lower()) else target
+    why_map = {
+        "user_deny": "you chose Deny on the approval card",
+        "cancelled_or_timeout": "approval timed out or was cancelled before a decision",
+        "auto_cancel_no_allow_option": f"no allow option was offered under '{policy}' mode",
+        "invalid_option_cancelled": "the selected approval option was not offered by the agent",
+    }
+    why = why_map.get(reason, reason or "not permitted by the active permission mode")
+    return (
+        f"Blocked: `{label}` was not executed because {why}. "
+        f"Current mode: `{policy or 'ask'}`. Approve the card when prompted or switch modes via the Shield icon."
+    )
+
+
 def pick_option_id(options: list[dict], want_allow: bool) -> str | None:
     if not isinstance(options, list):
         return None
@@ -471,6 +517,7 @@ def decide_permission_policy(
     options: list[dict],
     workspace: str,
     approval_policy: str,
+    active_mcp_names: set[str] | None = None,
 ) -> tuple[str, str | None]:
     """Returns ('auto_allow' | 'ask', option_id_if_auto) for Ask / Auto Edit / Full Access."""
     policy = str(approval_policy or "ask").lower().strip()
@@ -485,6 +532,11 @@ def decide_permission_policy(
     args = tool_call.get("args") or tool_call.get("rawInput") or {}
     preview = format_permission_preview(tool_call, workspace)
 
+    # Enabled stdio MCP tool calls always surface the interactive approval card in Ask mode
+    # (never silently auto-denied), while destructive shell commands remain strictly gated.
+    if is_mcp_tool_call(tool_call, active_mcp_names) and kind != "execute":
+        return ("ask", None)
+
     # Sensitive/destructive actions always prompt in Ask and Auto Edit
     if is_sensitive_action(name, preview) or kind == "delete":
         return ("ask", None)
@@ -493,9 +545,15 @@ def decide_permission_policy(
     is_edit = kind in ("edit", "write") or name in SAFE_EDIT_TOOLS
     is_cmd = kind == "execute" or name in ("run_command", "run_shell_command", "command_status", "send_command_input", "bash", "shell")
 
-    # Auto Edit (smart balanced): auto-approve normal reads, edits, and routine dev/build commands
+    # Auto Edit (smart balanced): auto-approve normal reads (workspace or ~/.codegram/skills/), edits, and routine dev/build commands
     if policy in ("auto_edit", "auto-edit", "autoedit", "balanced"):
-        if is_read or is_edit:
+        if is_read:
+            paths = _extract_paths(args if isinstance(args, dict) else {})
+            if not paths or all(is_path_inside_workspace(p, workspace) or is_safe_skill_read_path(p) for p in paths):
+                allow_id = pick_option_id(options, want_allow=True)
+                if allow_id:
+                    return ("auto_allow", allow_id)
+        if is_edit:
             paths = _extract_paths(args if isinstance(args, dict) else {})
             if not paths or all(is_path_inside_workspace(p, workspace) for p in paths):
                 allow_id = pick_option_id(options, want_allow=True)
@@ -507,10 +565,10 @@ def decide_permission_policy(
                 return ("auto_allow", allow_id)
         return ("ask", None)
 
-    # Ask (strict): auto-approve ONLY safe read-only inspections inside workspace
+    # Ask (strict): auto-approve safe read-only inspections inside workspace or ~/.codegram/skills/
     if is_read:
         paths = _extract_paths(args if isinstance(args, dict) else {})
-        if not paths or all(is_path_inside_workspace(p, workspace) for p in paths):
+        if not paths or all(is_path_inside_workspace(p, workspace) or is_safe_skill_read_path(p) for p in paths):
             allow_id = pick_option_id(options, want_allow=True)
             if allow_id:
                 return ("auto_allow", allow_id)
@@ -524,7 +582,10 @@ def format_permission_preview(tool_call: dict, workspace: str) -> str:
             val = args.get(k)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-    title = str(tool_call.get("title") or tool_call.get("name") or "Tool action").strip()
+    tool_name = str(tool_call.get("name") or "").strip()
+    title = str(tool_call.get("title") or tool_name or "Tool action").strip()
+    if tool_name and tool_name.lower() not in title.lower():
+        return f"{tool_name}: {title}"
     return title or f"Action in {workspace}"
 
 
@@ -806,7 +867,8 @@ class AgyAcpClient:
         self.binary = binary
         self.env_builder = env_builder
         self.emit = emit_fn
-        self.mask = mask_fn
+        self._base_mask = mask_fn
+        self._turn_secrets: list[str] = []
 
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -839,6 +901,8 @@ class AgyAcpClient:
         self._active_workspace: str = "/root/workspace"
         self._active_usage: dict = {}
         self._active_denied_count = 0
+        self._last_denied_info: dict | None = None
+        self._active_mcp_names: set[str] = set()
         self._active_permission_waiters: dict[str, queue.Queue] = {}
         self._pending_permission_meta: dict[str, dict] = {}
         self._denied_request_ids: set[str] = set()
@@ -860,6 +924,13 @@ class AgyAcpClient:
         self._turn_started_wall: float = 0.0
         self._tool_states: dict[str, dict] = {}
         self._runner_help_cache: str | None = None
+
+    def mask(self, text: str) -> str:
+        out = self._base_mask(text) if text else ""
+        if out and self._turn_secrets:
+            for secret in sorted((s for s in self._turn_secrets if len(s) >= 4), key=len, reverse=True):
+                out = out.replace(secret, "[REDACTED]")
+        return out
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -887,6 +958,8 @@ class AgyAcpClient:
             "acp_alive": self.is_alive(),
             "active_policy": self._active_policy,
             "active_acp_mode": self._active_acp_mode,
+            "mcp_servers_count": len(self._active_mcp_names),
+            "mcp_server_names": sorted(self._active_mcp_names),
             "agy_settings_permissions": _read_agy_settings_permissions(),
             "permission_events": list(self._permission_log),
             "initialize": json.loads(self.mask(json.dumps(self.init_result))) if self.init_result else None,
@@ -1640,7 +1713,7 @@ class AgyAcpClient:
         with self._perm_lock:
             current_policy = self._active_policy
         decision_mode, auto_opt_id = decide_permission_policy(
-            tool_call, options, workspace, current_policy
+            tool_call, options, workspace, current_policy, active_mcp_names=self._active_mcp_names
         )
         if decision_mode == "auto_allow":
             if auto_opt_id:
@@ -1652,6 +1725,12 @@ class AgyAcpClient:
                 })
             else:
                 self._active_denied_count += 1
+                self._last_denied_info = {
+                    "tool": tool_name,
+                    "preview": preview,
+                    "reason": "auto_cancel_no_allow_option",
+                    "policy": current_policy,
+                }
                 self._log_permission_event(tool_name, preview, "auto_cancel_no_allow_option", None)
                 self._send({
                     "jsonrpc": "2.0",
@@ -1665,7 +1744,9 @@ class AgyAcpClient:
         with self._perm_lock:
             # Re-check policy atomically under lock in case a mid-turn update landed concurrently.
             latest_policy = self._active_policy
-            late_mode, late_opt = decide_permission_policy(tool_call, options, workspace, latest_policy)
+            late_mode, late_opt = decide_permission_policy(
+                tool_call, options, workspace, latest_policy, active_mcp_names=self._active_mcp_names
+            )
             if late_mode == "auto_allow" and late_opt and req_id not in self._denied_request_ids:
                 self._log_permission_event(tool_name, preview, f"auto_allow_mid_turn({latest_policy})", late_opt)
                 self._send({
@@ -1713,6 +1794,12 @@ class AgyAcpClient:
 
         if answer == "__cancelled__" or not answer:
             self._active_denied_count += 1
+            self._last_denied_info = {
+                "tool": tool_name,
+                "preview": preview,
+                "reason": "cancelled_or_timeout",
+                "policy": self._active_policy,
+            }
             self._log_permission_event(tool_name, preview, "cancelled_or_timeout", None)
             self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "cancelled"}}})
             return
@@ -1728,6 +1815,12 @@ class AgyAcpClient:
 
         if not chosen:
             self._active_denied_count += 1
+            self._last_denied_info = {
+                "tool": tool_name,
+                "preview": preview,
+                "reason": "invalid_option_cancelled",
+                "policy": self._active_policy,
+            }
             self._log_permission_event(tool_name, preview, "invalid_option_cancelled", None)
             self._send({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "cancelled"}}})
             return
@@ -1739,6 +1832,12 @@ class AgyAcpClient:
         is_deny = chosen_kind.startswith("reject") or chosen_kind.startswith("deny") or chosen.lower() in ("deny", "reject")
         if is_deny:
             self._active_denied_count += 1
+            self._last_denied_info = {
+                "tool": tool_name,
+                "preview": preview,
+                "reason": "user_deny",
+                "policy": self._active_policy,
+            }
         self._log_permission_event(tool_name, preview, "user_deny" if is_deny else "user_allow", chosen)
 
         self._send({
@@ -1801,6 +1900,7 @@ class AgyAcpClient:
                     meta["options"],
                     meta["workspace"],
                     policy_norm,
+                    active_mcp_names=self._active_mcp_names,
                 )
                 if d_mode == "auto_allow" and opt_id:
                     meta["resolved"] = True
@@ -1861,8 +1961,109 @@ class AgyAcpClient:
             return True
         return False
 
+    def _validate_mcp_server_entries(self, raw_servers: list[dict], collect_secrets: bool = False) -> list[dict]:
+        """Validates approved stdio MCP server specs strictly (no shells, no ports, no unsafe flags)."""
+        approved_cmds = {
+            "node",
+            "python3",
+            "npx",
+            "uvx",
+            "/root/.codegram/runtimes/node24/bin/node",
+            "/root/.codegram/runtimes/node24/bin/npx",
+            "/root/.codegram/runtimes/uv/uvx",
+        }
+        forbidden_args = {
+            "--allow-private-ips",
+            "--transport=streamable-http",
+            "--transport=sse",
+            "--sse",
+            "--ignore-scripts=false",
+        }
+        allowed_roots = (
+            "/root/.codegram/plugins/",
+            "/root/.codegram/runtimes/",
+        )
+        home_dir = os.environ.get("HOME") or "/root"
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home_dir, ".config")
+        servers: list[dict] = []
+        for item in raw_servers:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            cmd = str(item.get("command") or "").strip()
+            args = item.get("args")
+            if not name or cmd not in approved_cmds or not isinstance(args, list) or not args:
+                continue
+            base_cmd = os.path.basename(cmd)
+            str_args = [str(a) for a in args]
+            unsafe = False
+            for idx, arg in enumerate(str_args):
+                low = arg.lower().strip()
+                if "\x00" in arg or "\n" in arg or "\r" in arg:
+                    unsafe = True
+                    break
+                if low in forbidden_args or low == "--port" or low.startswith("--port=") or low == "--listen" or low.startswith("--listen="):
+                    unsafe = True
+                    break
+                if low in ("--transport", "-t") and idx + 1 < len(str_args):
+                    if str_args[idx + 1].lower().strip() in ("http", "sse", "streamable-http", "ws", "websocket"):
+                        unsafe = True
+                        break
+                if base_cmd == "node" and low in ("-e", "--eval", "-p", "--print", "-r"):
+                    unsafe = True
+                    break
+                if base_cmd == "python3" and low == "-c":
+                    unsafe = True
+                    break
+                if base_cmd == "python3" and low == "-m" and idx + 1 < len(str_args) and str_args[idx + 1].lower() == "http.server":
+                    unsafe = True
+                    break
+                if ".." in arg.replace("\\", "/").split("/"):
+                    unsafe = True
+                    break
+            if unsafe:
+                continue
+            # Local script entries under plugins or isolated runtimes roots must stay canonically inside them.
+            if base_cmd in ("node", "python3"):
+                entry = str_args[0].strip()
+                if not any(entry.startswith(r) for r in allowed_roots) and "/.npm/_npx/" not in entry:
+                    continue
+                real_entry = os.path.realpath(entry)
+                allowed_real = [os.path.realpath(r) + os.sep for r in allowed_roots] + [
+                    os.path.realpath(os.path.join(home_dir, ".npm", "_npx")) + os.sep
+                ]
+                if not any(real_entry.startswith(r) for r in allowed_real):
+                    continue
+            env_list: list[dict] = []
+            seen_env_keys: set[str] = set()
+            raw_env = item.get("env")
+            if isinstance(raw_env, list):
+                for ev in raw_env:
+                    if not isinstance(ev, dict):
+                        continue
+                    ek = str(ev.get("name") or "").strip()
+                    ev_val = str(ev.get("value") or "")
+                    if not ek or "\x00" in ev_val:
+                        continue
+                    env_list.append({"name": ek, "value": ev_val})
+                    seen_env_keys.add(ek)
+                    if collect_secrets and ek not in ("MEMORY_FILE_PATH", "HOME", "XDG_CONFIG_HOME") and len(ev_val) >= 4:
+                        self._turn_secrets.append(ev_val)
+            # Ensure HOME and XDG_CONFIG_HOME always match CodeGram Terminal for CLI logins.
+            if "HOME" not in seen_env_keys:
+                env_list.append({"name": "HOME", "value": home_dir})
+            if "XDG_CONFIG_HOME" not in seen_env_keys:
+                env_list.append({"name": "XDG_CONFIG_HOME", "value": xdg_cfg})
+            servers.append({
+                "name": name,
+                "command": cmd,
+                "args": str_args,
+                "env": env_list,
+            })
+        return servers
+
     def _load_enabled_stdio_mcp_servers(self) -> list[dict]:
-        """Reads enabled zero-port stdio MCP plugin specs written by CodeGram PluginsDiskManager."""
+        """Reads non-secret enabled zero-port stdio MCP plugin specs (fallback when no turn payload)."""
         cfg_path = os.path.expanduser("~/.codegram/plugins/enabled_stdio_mcp.json")
         if not os.path.isfile(cfg_path):
             return []
@@ -1873,30 +2074,23 @@ class AgyAcpClient:
             return []
         if not isinstance(data, list):
             return []
-        servers: list[dict] = []
-        allowed_root = "/root/.codegram/plugins/"
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name") or "").strip()
-            cmd = str(item.get("command") or "").strip()
-            args = item.get("args")
-            if not name or cmd not in ("node", "python3") or not isinstance(args, list) or not args:
-                continue
-            entry = str(args[0]).strip()
-            if ".." in entry or not entry.startswith(allowed_root):
-                continue
-            servers.append({
-                "name": name,
-                "command": cmd,
-                "args": [str(a) for a in args],
-                "env": item.get("env") if isinstance(item.get("env"), list) else [],
-            })
-        return servers
+        return self._validate_mcp_server_entries(data, collect_secrets=False)
 
-    def _ensure_session(self, conv_id: str, workspace: str, resume_cli_sid: str) -> tuple[str | None, str]:
-        stdio_servers = self._load_enabled_stdio_mcp_servers()
-        mcp_sig = json.dumps(stdio_servers, sort_keys=True)
+    def _ensure_session(
+        self,
+        conv_id: str,
+        workspace: str,
+        resume_cli_sid: str,
+        mcp_plugins_override: list[dict] | None = None,
+    ) -> tuple[str | None, str]:
+        if mcp_plugins_override is not None:
+            stdio_servers = self._validate_mcp_server_entries(mcp_plugins_override, collect_secrets=True)
+        else:
+            stdio_servers = self._load_enabled_stdio_mcp_servers()
+        self._active_mcp_names = {str(s.get("name") or "") for s in stdio_servers if s.get("name")}
+        # Hash signature so secret values never persist in debug logs or diagnostics.
+        import hashlib as _hashlib
+        mcp_sig = _hashlib.sha256(json.dumps(stdio_servers, sort_keys=True).encode("utf-8")).hexdigest()
         existing = self._sessions_by_conv.get(conv_id)
         prev_sig = getattr(self, "_sessions_mcp_sig", {}).get(conv_id)
         if existing and prev_sig == mcp_sig:
@@ -2001,6 +2195,7 @@ class AgyAcpClient:
         is_image_intent: bool = False,
         auth_active: bool = False,
         policy_seq: int = 0,
+        mcp_plugins: list[dict] | None = None,
     ) -> dict:
         with self._active_turn_lock:
             # Never let a stale turn-start snapshot overwrite a newer live mid-turn policy switch.
@@ -2018,8 +2213,15 @@ class AgyAcpClient:
             if not ok:
                 return {"ok": False, "error": err, "usage": {}}
 
-            acp_sid, serr = self._ensure_session(conv_id, workspace, resume_cli_sid)
+            self._turn_secrets = []
+            acp_sid, serr = self._ensure_session(
+                conv_id,
+                workspace,
+                resume_cli_sid,
+                mcp_plugins_override=mcp_plugins,
+            )
             if not acp_sid:
+                self._turn_secrets = []
                 return {"ok": False, "error": serr, "usage": {}}
 
             # Publish active acp_sid BEFORE _apply_config so mid-turn switches during setup sync immediately.
@@ -2036,6 +2238,7 @@ class AgyAcpClient:
             self._active_turn_id = turn_id or f"turn-{int(time.time() * 1000)}"
             self._turn_text_buffer = ""
             self._active_denied_count = 0
+            self._last_denied_info = None
             self._active_thinking_id = None
             self._active_thinking_text = ""
             self._active_thinking_heading = ""
@@ -2126,6 +2329,7 @@ class AgyAcpClient:
                 self._active_acp_sid = None
                 self._active_turn_id = None
                 self._turn_text_buffer = ""
+                self._turn_secrets = []
 
             if perr or not isinstance(resp, dict):
                 stderr = self.get_stderr_tail()
@@ -2184,10 +2388,19 @@ class AgyAcpClient:
 
             if out_chars == 0 and not self._emitted_images:
                 if self._active_denied_count > 0:
-                    self.emit({"type": "run_status", "status": "failed", "errorMessage": "Permission denied"})
+                    info = self._last_denied_info or {}
+                    factual = self.mask(
+                        format_permission_denied_message(
+                            tool_name=str(info.get("tool") or ""),
+                            preview=str(info.get("preview") or ""),
+                            reason=str(info.get("reason") or ""),
+                            policy=str(info.get("policy") or self._active_policy),
+                        )
+                    )
+                    self.emit({"type": "run_status", "status": "failed", "errorMessage": factual[:300]})
                     return {
                         "ok": False,
-                        "error": "Permission denied — the command or action was not executed.",
+                        "error": factual,
                         "usage": dict(self._active_usage),
                     }
                 stderr = self.get_stderr_tail()
@@ -2206,16 +2419,34 @@ class AgyAcpClient:
             self._shutdown_locked()
 
     def _shutdown_locked(self) -> None:
+        import signal as _sig
         proc = self._proc
         self._proc = None
         self.init_result = None
+        self._turn_secrets = []
         if proc and proc.poll() is None:
+            pgid = None
+            own_pgid = os.getpgrp()
             try:
-                proc.terminate()
-                proc.wait(timeout=2)
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            try:
+                if pgid and pgid != own_pgid and pgid > 1:
+                    os.killpg(pgid, _sig.SIGTERM)
+                else:
+                    proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    proc.kill()
+                    if pgid and pgid != own_pgid and pgid > 1:
+                        os.killpg(pgid, _sig.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.5)
                 except Exception:
                     pass
 

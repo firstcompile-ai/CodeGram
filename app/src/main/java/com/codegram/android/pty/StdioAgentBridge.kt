@@ -626,6 +626,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         cliSessionId: String = "",
         authActive: Boolean = false,
         policySeq: Long = 0L,
+        mcpPluginsPayload: org.json.JSONArray? = null,
         extraEnv: Map<String, String> = emptyMap()
     ) {
         val effectivePolicy = latestGlobalPolicy ?: policy
@@ -663,6 +664,9 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("cli_session_id", cliSessionId)
             .put("auth_active", authActive)
             .put("attachments", attArr)
+        if (mcpPluginsPayload != null) {
+            payload.put("mcp_plugins", mcpPluginsPayload)
+        }
         controlChannel.trySend(payload)
     }
 
