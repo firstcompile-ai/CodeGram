@@ -371,7 +371,8 @@ fun ChatScreen(
     }
     val activeDisplayContent = remember(activeAssistantMsg?.id, activeAssistantMsg?.content, isActiveTurnRunning, sessionMode) {
         val msg = activeAssistantMsg ?: return@remember ""
-        val strippedTitle = com.codegram.android.data.ChatTitleMarkerLogic.stripTitleMarkers(msg.content, isStreaming = isActiveTurnRunning)
+        val strippedMemory = com.codegram.android.data.MemoryMarkerLogic.stripMemoryMarkers(msg.content, isStreaming = isActiveTurnRunning)
+        val strippedTitle = com.codegram.android.data.ChatTitleMarkerLogic.stripTitleMarkers(strippedMemory, isStreaming = isActiveTurnRunning)
         val strippedImages = GeneratedImageExtractor.stripImageLinks(strippedTitle)
         val sanitized = com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
         LinkSanitizer.stripBrokenFileLinks(
@@ -3163,7 +3164,8 @@ private fun AssistantTurnBlock(
     }
     // Raw codegram-interview JSON must NEVER be rendered in a chat bubble, even when invalid.
     val sanitizedContentForExtraction = remember(message.content, isStreaming) {
-        val strippedTitle = com.codegram.android.data.ChatTitleMarkerLogic.stripTitleMarkers(message.content, isStreaming = isStreaming)
+        val strippedMemory = com.codegram.android.data.MemoryMarkerLogic.stripMemoryMarkers(message.content, isStreaming = isStreaming)
+        val strippedTitle = com.codegram.android.data.ChatTitleMarkerLogic.stripTitleMarkers(strippedMemory, isStreaming = isStreaming)
         val strippedImages = GeneratedImageExtractor.stripImageLinks(strippedTitle)
         com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
     }

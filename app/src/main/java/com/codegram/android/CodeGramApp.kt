@@ -278,6 +278,38 @@ class CodeGramApp : Application() {
                     if (customBlock.isNotEmpty()) {
                         promptForCli = "$customBlock\n\n$promptForCli"
                     }
+                    // Optional Memory & Project Brain recall + hidden auto-save directive (OFF by default).
+                    val brainRepoKey = if (settings.brainSmartAutoSaveEnabled) {
+                        resolveBrainRepoKey(request.repoSlug, effectiveWorkspace)
+                    } else null
+                    handle.pendingTurnUserText = request.visibleUserText
+                    handle.pendingTurnRepoKey = brainRepoKey
+                    if (settings.brainSmartAutoSaveEnabled) {
+                        val sessionMapPair = sentBrainMemoriesByChat.getOrPut(request.chatId) {
+                            request.cliSessionId to java.util.concurrent.ConcurrentHashMap<String, Long>()
+                        }
+                        val sentMap = if (request.cliSessionId.isBlank() || sessionMapPair.first != request.cliSessionId) {
+                            val fresh = java.util.concurrent.ConcurrentHashMap<String, Long>()
+                            sentBrainMemoriesByChat[request.chatId] = request.cliSessionId to fresh
+                            fresh
+                        } else {
+                            sessionMapPair.second
+                        }
+                        val recall = runCatching {
+                            com.codegram.android.data.BrainRecallEngine.buildRecallBlock(
+                                store = database,
+                                userQuery = request.visibleUserText,
+                                activeRepoKey = brainRepoKey,
+                                alreadySent = sentMap
+                            )
+                        }.getOrNull()
+                        if (recall != null && recall.blockText.isNotBlank()) {
+                            sentMap.putAll(recall.sentMemoryTimestamps)
+                            promptForCli = "${recall.blockText}\n\n$promptForCli"
+                        }
+                        val autoSaveDirective = CodingAgentSystemPromptEngine.buildAutoSaveMemoryDirective(brainRepoKey)
+                        promptForCli = "$autoSaveDirective\n\n$promptForCli"
+                    }
                     runSingleBridgeTurn(
                         handle = handle,
                         workspace = effectiveWorkspace,
@@ -403,6 +435,53 @@ class CodeGramApp : Application() {
                         turnStartedAtMs = turnStartedAtMs,
                         hasBuildActivity = hasBuildActivity
                     )
+                    if (activeHandle != null) {
+                        val payloadsSnap = synchronized(activeHandle.pendingMemoryPayloads) {
+                            activeHandle.pendingMemoryPayloads.toList().also { activeHandle.pendingMemoryPayloads.clear() }
+                        }
+                        val userTextSnap = activeHandle.pendingTurnUserText
+                        val repoKeySnap = activeHandle.pendingTurnRepoKey
+                        val turnIdSnap = activeHandle.activeTurnId
+                        if (!isError && !wasStopped && settings.brainSmartAutoSaveEnabled && payloadsSnap.isNotEmpty()) {
+                            val lastAssistant = msgs.lastOrNull { it.role == "assistant" }
+                            val cmdEvidence = buildList {
+                                lastAssistant?.toolSteps?.filter { it.exitCode == 0 }?.forEach { step ->
+                                    add("${step.command}\n${step.output}".trim())
+                                }
+                                val turnTree = lastAssistant?.id?.let { activeHandle.executionTrees.value[it] }
+                                turnTree?.entries
+                                    ?.filterIsInstance<com.codegram.android.data.ExecutionTimelineEntry.Command>()
+                                    ?.filter { it.record.exitCode == 0 }
+                                    ?.forEach { cmd ->
+                                        add("${cmd.record.command}\n${cmd.record.stdout}\n${cmd.record.stderr}".trim())
+                                    }
+                            }.filter { it.isNotBlank() }
+                            val ciSuccessText = cmdEvidence.firstOrNull {
+                                it.contains("conclusion", ignoreCase = true) && it.contains("success", ignoreCase = true)
+                            }.orEmpty()
+                            appScope.launch(Dispatchers.IO) {
+                                val saved = runCatching {
+                                    com.codegram.android.data.BrainAutoSaveProcessor.processCleanTurn(
+                                        store = database,
+                                        turnId = turnIdSnap,
+                                        chatId = chatId,
+                                        activeRepoKey = repoKeySnap,
+                                        rawPayloads = payloadsSnap,
+                                        evidence = com.codegram.android.data.VerifiedTurnEvidence(
+                                            userMessage = userTextSnap,
+                                            successfulCommandsAndOutputs = cmdEvidence,
+                                            hasSuccessfulCiEvent = ciSuccessText.isNotBlank(),
+                                            ciSummaryText = ciSuccessText
+                                        ),
+                                        enabled = settings.brainSmartAutoSaveEnabled
+                                    )
+                                }.getOrDefault(0)
+                                if (saved > 0) {
+                                    _brainUpdatedTick.value += 1L
+                                }
+                            }
+                        }
+                    }
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
@@ -427,6 +506,32 @@ class CodeGramApp : Application() {
 
     private val _activeCiStatus = MutableStateFlow("")
     val activeCiStatus: StateFlow<String> = _activeCiStatus.asStateFlow()
+
+    private val _brainUpdatedTick = MutableStateFlow(0L)
+    val brainUpdatedTick: StateFlow<Long> = _brainUpdatedTick.asStateFlow()
+
+    fun notifyBrainUpdated() {
+        _brainUpdatedTick.value += 1L
+    }
+
+    private val sentBrainMemoriesByChat =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<String, java.util.concurrent.ConcurrentHashMap<String, Long>>>()
+
+    private fun resolveBrainRepoKey(repoSlug: String, workspace: String): String? {
+        com.codegram.android.data.BrainRepoKeyParser.fromGitRemote(repoSlug)?.let { return it }
+        if (workspace.isBlank() || workspace == "/root/workspace" || workspace.startsWith("/root/chats/")) {
+            return null
+        }
+        if (!prootLauncher.isRootfsReady()) return null
+        val (_, out) = runCatching {
+            prootLauncher.runGuestCommand(
+                "git remote get-url origin 2>/dev/null || true",
+                guestCwd = workspace,
+                inactivityTimeoutMs = 5_000L
+            )
+        }.getOrNull() ?: return null
+        return com.codegram.android.data.BrainRepoKeyParser.fromGitRemote(out)
+    }
 
     private val _conversationsUpdatedTick = MutableStateFlow(0L)
     val conversationsUpdatedTick: StateFlow<Long> = _conversationsUpdatedTick.asStateFlow()
@@ -1728,6 +1833,13 @@ class CodeGramApp : Application() {
         val bridge = StdioAgentBridge(prootLauncher)
         perChatBridges[handle.chatId] = bridge
         val smartTitleApplied = java.util.concurrent.atomic.AtomicBoolean(false)
+        val memoryMarkerFilter = com.codegram.android.data.StreamingMemoryMarkerFilter { payload ->
+            synchronized(handle.pendingMemoryPayloads) {
+                if (handle.pendingMemoryPayloads.size < 10) {
+                    handle.pendingMemoryPayloads += payload
+                }
+            }
+        }
         val titleMarkerFilter = com.codegram.android.data.StreamingTitleMarkerFilter { extractedTitle ->
             if (isTurn1 && smartTitleApplied.compareAndSet(false, true)) {
                 appScope.launch(Dispatchers.IO) {
@@ -1773,7 +1885,9 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.Token -> {
-                        val filteredChunk = titleMarkerFilter.feed(event.text)
+                        val afterMemoryFilter = memoryMarkerFilter.feed(event.text)
+                        if (afterMemoryFilter.isEmpty()) return@collect
+                        val filteredChunk = titleMarkerFilter.feed(afterMemoryFilter)
                         if (filteredChunk.isEmpty()) return@collect
                         val delSlug = com.codegram.android.data.DeleteRepoConfirmationValidator.extractDeleteRequestSlug(filteredChunk)
                         if (delSlug != null) {
@@ -1798,7 +1912,12 @@ class CodeGramApp : Application() {
                         }
                     }
                     is AgentEvent.Done -> {
-                        val flushedTitleTail = titleMarkerFilter.finish()
+                        val flushedMemoryTail = memoryMarkerFilter.finish()
+                        val flushedTitleTail = if (flushedMemoryTail.isNotEmpty()) {
+                            titleMarkerFilter.feed(flushedMemoryTail) + titleMarkerFilter.finish()
+                        } else {
+                            titleMarkerFilter.finish()
+                        }
                         if (flushedTitleTail.isNotEmpty()) {
                             onEvent(AgentEvent.Token(flushedTitleTail))
                         }

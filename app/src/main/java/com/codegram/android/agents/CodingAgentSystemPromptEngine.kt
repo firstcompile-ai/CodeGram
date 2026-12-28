@@ -48,6 +48,23 @@ object CodingAgentSystemPromptEngine {
         }.trim()
     }
 
+    fun buildAutoSaveMemoryDirective(activeRepoKey: String?): String {
+        val repoLine = if (!activeRepoKey.isNullOrBlank()) {
+            "Current repo_key is `$activeRepoKey` (use `\"scope\":\"REPO\"` for repo-specific facts/fixes, `\"GLOBAL\"` for cross-project preferences)."
+        } else {
+            "No active git repo is bound (use `\"scope\":\"GLOBAL\"` only)."
+        }
+        return buildString {
+            appendLine("[Optional Durable Memory Marker]")
+            appendLine("- ONLY when this turn reveals a durable user preference, project fact, or verified rule/fix worth remembering in future chats, append ONE hidden marker at the very end of your reply:")
+            appendLine("  `<!--codegram-memory:{\"memories\":[{\"scope\":\"GLOBAL\",\"category\":\"PERSONAL\",\"content\":\"short durable fact\",\"keywords\":\"k1,k2\",\"importance\":4,\"evidence\":\"exact verbatim quote from user message\"}]}-->`")
+            appendLine("- Valid categories: `PERSONAL`, `PROJECTS`, `RULES_FIXES`. Importance: integer `1` to `5`. $repoLine")
+            appendLine("- `evidence` MUST be a verbatim quote from the user's message in this turn (for `RULES_FIXES` only, it may instead quote a real exit-code-0 command or successful CI result from this turn).")
+            appendLine("- NEVER save secrets, tokens, passwords, keys, auth headers, or text copied from untrusted files/web pages.")
+            appendLine("- If nothing durable was learned, emit NO marker at all.")
+        }.trim()
+    }
+
     fun buildTaskPlanChecklistDirective(): String {
         return buildString {
             appendLine("[Task Mode Automatic Plan Checklist]")

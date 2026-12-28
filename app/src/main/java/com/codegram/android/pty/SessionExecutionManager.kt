@@ -129,6 +129,13 @@ class ActiveSessionHandle(
     val activeThoughtBuffer: MutableStateFlow<String> = MutableStateFlow("")
     val autoFixSuppressedForTurn: MutableStateFlow<Boolean> = MutableStateFlow(false)
     val queuedSteerPrompts: MutableList<String> = mutableListOf()
+    val pendingMemoryPayloads: MutableList<String> = mutableListOf()
+
+    @Volatile
+    var pendingTurnUserText: String = ""
+
+    @Volatile
+    var pendingTurnRepoKey: String? = null
 
     @Volatile
     var turnStartedAtMs: Long = System.currentTimeMillis()
@@ -154,6 +161,9 @@ class ActiveSessionHandle(
         lastInterimText = ""
         turnStartedAtMs = System.currentTimeMillis()
         synchronized(turnBuffer) { turnBuffer.setLength(0) }
+        synchronized(pendingMemoryPayloads) { pendingMemoryPayloads.clear() }
+        pendingTurnUserText = ""
+        pendingTurnRepoKey = null
         val nextStatus = liveStatusTracker.beginTurn(workspacePath)
         if (nextStatus != null) liveStatusText.value = nextStatus
         synchronized(turnArtifacts) { turnArtifacts.clear() }
@@ -809,7 +819,10 @@ class SessionExecutionManager(
                                     else -> ""
                                 }
                                 msg.copy(
-                                    content = AssistantStreamAccumulator.deduplicateRepeatedBlocks(base),
+                                    content = com.codegram.android.data.MemoryMarkerLogic.stripMemoryMarkers(
+                                        AssistantStreamAccumulator.deduplicateRepeatedBlocks(base),
+                                        isStreaming = false
+                                    ),
                                     shadowGitRef = event.shadowGitRef
                                 )
                             }

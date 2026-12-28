@@ -256,6 +256,12 @@ class SettingsStore(context: Context) {
             .putString("custom_instructions_text", text)
             .commit()
 
+    var brainSmartAutoSaveEnabled: Boolean
+        get() = prefs.getBoolean("brain_smart_auto_save_enabled", false)
+        set(value) {
+            prefs.edit().putBoolean("brain_smart_auto_save_enabled", value).apply()
+        }
+
     var skillsMetadataJson: String
         get() = prefs.getString("skills_metadata_json", "") ?: ""
         set(value) {
