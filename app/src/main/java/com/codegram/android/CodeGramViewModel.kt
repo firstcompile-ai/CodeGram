@@ -104,6 +104,9 @@ data class MainUiState(
     val keepScreenAwake: Boolean = false,
     val terminalFontSizeSp: Float = 13f,
     val isIgnoringBatteryOpt: Boolean = false,
+    val cpuWakeLockEnabled: Boolean = true,
+    val notificationsGranted: Boolean = true,
+    val showFirstOpenSetupPopup: Boolean = false,
     val hasCrashLog: Boolean = false,
     val baseRuntimeReady: Boolean = false,
     val baseRuntimeSizeBytes: Long = 0L,
@@ -734,6 +737,38 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        viewModelScope.launch {
+            app.gitHubOAuthManager.authState.collect { ghState ->
+                _uiState.update { state ->
+                    state.copy(
+                        githubAuthState = ghState,
+                        isGitHubAuthorized = ghState.phase == GitHubAuthPhase.CONNECTED,
+                        deviceAuthChallenge = ghState.challenge,
+                        deviceAuthBusy = ghState.phase == GitHubAuthPhase.REQUESTING,
+                        githubError = ghState.errorMessage.takeIf { it.isNotBlank() && ghState.phase == GitHubAuthPhase.ERROR }
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.gitHubOAuthManager.events.collect { ev ->
+                when (ev) {
+                    is com.codegram.android.data.GitHubOAuthEvent.Authorized -> {
+                        _uiState.update { state ->
+                            state.copy(
+                                isGitHubAuthorized = true,
+                                profileDisplayName = ev.profile?.displayName ?: state.profileDisplayName
+                            )
+                        }
+                        loadGitHubRepos()
+                        if (_uiState.value.showGitCiSheet) refreshGitCi()
+                    }
+                    is com.codegram.android.data.GitHubOAuthEvent.StatusToast -> {
+                        showToast(ev.message)
+                    }
+                }
+            }
+        }
     }
 
     @Volatile
@@ -874,14 +909,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val resumeScrollOffset = if (resumeScrollIndex != null) {
                             savedState?.scrollOffset ?: settings.lastScrollOffset
                         } else 0
-                        val resumeRoute = if (hasLiveWork || savedState != null || resumeChatId != null) {
-                            val rawRoute = savedState?.routeName ?: settings.lastActiveRoute
-                            AppScreen.entries.firstOrNull {
-                                it.name == rawRoute && !it.name.startsWith("ONBOARDING_")
-                            } ?: AppScreen.MAIN_CHAT
-                        } else {
-                            AppScreen.MAIN_CHAT
-                        }
+                        val hasPendingOAuth = app.gitHubOAuthManager.hasPendingTransaction()
+                        val resumeRoute = com.codegram.android.data.ResumeRoutingResolver.resolveRouteAfterStartup(
+                            savedInstanceRoute = savedState?.routeName,
+                            lastPersistedRoute = settings.lastActiveRoute,
+                            hasLiveWork = hasLiveWork,
+                            hasPendingOAuth = hasPendingOAuth,
+                            hasResumeChatId = resumeChatId != null
+                        )
                         if (resumeChatId != null) {
                             settings.lastActiveChatId = resumeChatId
                             settings.lastActiveMode = resumeMode
@@ -924,6 +959,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             keepScreenAwake = keepAwake,
                             terminalFontSizeSp = fontSp,
                             isIgnoringBatteryOpt = batteryIgnored,
+                            cpuWakeLockEnabled = settings.keepCpuWakeLockEnabled,
+                            notificationsGranted = checkNotificationsGranted(),
+                            showFirstOpenSetupPopup = !settings.backgroundSetupPopupDismissed,
                             hasCrashLog = hasCrash,
                             baseRuntimeReady = baseReady,
                             baseRuntimeSizeBytes = 0L,
@@ -1053,11 +1091,37 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }.getOrDefault(false)
     }
 
+    private fun checkNotificationsGranted(): Boolean {
+        val enabled = runCatching {
+            androidx.core.app.NotificationManagerCompat.from(app).areNotificationsEnabled()
+        }.getOrDefault(true)
+        if (!enabled) return false
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                app,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else true
+    }
+
+    fun toggleCpuWakeLock(enabled: Boolean) {
+        settings.keepCpuWakeLockEnabled = enabled
+        com.codegram.android.pty.CodeGramWorkspaceService.setWakeLockEnabled(app, enabled)
+        _uiState.update { state -> state.copy(cpuWakeLockEnabled = enabled) }
+    }
+
+    fun dismissBackgroundSetupPopup() {
+        settings.backgroundSetupPopupDismissed = true
+        _uiState.update { state -> state.copy(showFirstOpenSetupPopup = false) }
+    }
+
     fun refreshBatteryOptAndCrashState() {
         val allFiles = launcher.hasAllFilesAccess()
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            state.copy(
                 isIgnoringBatteryOpt = checkBatteryOptIgnored(),
+                cpuWakeLockEnabled = settings.keepCpuWakeLockEnabled,
+                notificationsGranted = checkNotificationsGranted(),
                 hasCrashLog = app.readLastCrashLog() != null,
                 hasAllFilesAccess = allFiles,
                 isGitHubAuthorized = settings.githubToken.isNotBlank()
@@ -2328,6 +2392,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 val launchedProc = pb.start()
                 proc = launchedProc
                 activePluginHealthProcs[plugin.manifest.id] = launchedProc
+                app.registerMcpProcess(plugin.manifest.id, launchedProc)
                 val launchObj = org.json.JSONObject()
                     .put("command", cmd)
                     .put("args", org.json.JSONArray(args))
@@ -2363,6 +2428,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 )
             } finally {
                 activePluginHealthProcs.remove(plugin.manifest.id)
+                proc?.let { p -> app.unregisterMcpProcess(plugin.manifest.id, p) }
                 proc?.let { p ->
                     runCatching { p.outputStream.close() }
                     runCatching { p.destroy() }
@@ -5538,48 +5604,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun completeGitHubSignIn(token: String) {
-        val clean = token.trim()
-        if (clean.isEmpty()) return
+        devicePollJob?.cancel()
         deviceCountdownJob?.cancel()
-        settings.githubToken = clean
-        _uiState.update {
-            it.copy(
-                isGitHubAuthorized = true,
-                deviceAuthChallenge = null,
-                deviceAuthBusy = false,
-                githubError = null,
-                githubAuthState = GitHubAuthUiState(
-                    phase = GitHubAuthPhase.CONNECTED,
-                    profile = it.githubAuthState.profile
-                )
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val profile = GitHubDeviceAuthManager.fetchUserProfile(clean).getOrNull()
-            if (settings.githubToken != clean) return@launch
-            if (profile != null) {
-                settings.githubProfileJson = profile.serialize()
-                settings.profileDisplayName = profile.displayName
-            }
-            if (launcher.isRootfsReady()) {
-                GitHubDeviceAuthManager.syncCredentialsToPRoot(launcher.rootfsDir, clean, profile)
-            }
-            _uiState.update {
-                it.copy(
-                    isGitHubAuthorized = true,
-                    profileDisplayName = profile?.displayName ?: it.profileDisplayName,
-                    githubAuthState = GitHubAuthUiState(
-                        phase = GitHubAuthPhase.CONNECTED,
-                        profile = profile ?: it.githubAuthState.profile
-                    ),
-                    statusToast = if (profile != null) "Connected as @${profile.login}" else "GitHub connected"
-                )
-            }
-        }
-        loadGitHubRepos()
-        if (_uiState.value.showGitCiSheet) {
-            refreshGitCi()
-        }
+        app.gitHubOAuthManager.completeAuthorization(token)
     }
 
     fun saveGitHubPat(token: String) {
@@ -5587,18 +5614,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (clean.isEmpty()) return
         devicePollJob?.cancel()
         deviceCountdownJob?.cancel()
-        completeGitHubSignIn(clean)
+        app.gitHubOAuthManager.completeAuthorization(clean)
     }
 
     fun signOutGitHub() {
         devicePollJob?.cancel()
         deviceCountdownJob?.cancel()
         settings.clearGitHubAuthOnly()
+        app.gitHubOAuthManager.onSignedOut()
         viewModelScope.launch(Dispatchers.IO) {
             GitHubDeviceAuthManager.wipeCredentialsFromPRoot(launcher.rootfsDir)
         }
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            state.copy(
                 isGitHubAuthorized = false,
                 githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.DISCONNECTED),
                 githubRepos = emptyList(),
@@ -5614,63 +5642,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun cancelGitHubDeviceOAuth() {
         devicePollJob?.cancel()
         deviceCountdownJob?.cancel()
-        _uiState.update {
-            it.copy(
-                deviceAuthChallenge = null,
-                deviceAuthBusy = false,
-                githubError = null,
-                githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.DISCONNECTED)
-            )
-        }
+        app.gitHubOAuthManager.cancelPendingAuth()
     }
 
     fun startGitHubDeviceOAuth(clientId: String = BuildConfig.GITHUB_OAUTH_CLIENT_ID) {
         val cleanId = clientId.trim().ifBlank {
             BuildConfig.GITHUB_OAUTH_CLIENT_ID.ifBlank { GitHubDeviceAuthManager.DEFAULT_CLIENT_ID }
         }
-        settings.githubOAuthClientId = cleanId
         devicePollJob?.cancel()
         deviceCountdownJob?.cancel()
-        _uiState.update {
-            it.copy(
-                deviceAuthBusy = true,
-                deviceAuthChallenge = null,
-                githubError = null,
-                githubOAuthClientId = cleanId,
-                githubAuthState = GitHubAuthUiState(phase = GitHubAuthPhase.REQUESTING)
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val res = GitHubDeviceAuthManager.requestDeviceCode(cleanId)
-            res.onSuccess { challenge ->
-                _uiState.update {
-                    it.copy(
-                        deviceAuthChallenge = challenge,
-                        deviceAuthBusy = false,
-                        githubAuthState = GitHubAuthUiState(
-                            phase = GitHubAuthPhase.WAITING_FOR_USER,
-                            challenge = challenge,
-                            secondsRemaining = challenge.expiresInSec,
-                            statusMessage = GitHubDeviceAuthManager.MSG_WAITING
-                        )
-                    )
-                }
-                startDeviceCountdownLoop(challenge.expiresInSec)
-                pollDeviceTokenLoop(cleanId, challenge)
-            }.onFailure { err ->
-                val msg = err.message ?: "Device OAuth failed"
-                _uiState.update {
-                    it.copy(
-                        deviceAuthBusy = false,
-                        githubError = msg,
-                        githubAuthState = GitHubAuthUiState(
-                            phase = GitHubAuthPhase.ERROR,
-                            errorMessage = msg
-                        )
-                    )
-                }
-            }
-        }
+        val returnRoute = _uiState.value.currentScreen.name
+        app.gitHubOAuthManager.startDeviceOAuth(cleanId, returnRoute)
     }
 
     private fun startDeviceCountdownLoop(expiresInSec: Int) {

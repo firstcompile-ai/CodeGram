@@ -85,6 +85,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -1084,6 +1085,29 @@ class CodeGramApp : Application() {
         )
     }
 
+    /** Application-scoped owner for GitHub OAuth Device Flow persistence & recovery. */
+    val gitHubOAuthManager: com.codegram.android.data.GitHubOAuthSessionManager by lazy {
+        com.codegram.android.data.GitHubOAuthSessionManager(
+            settings = settings,
+            launcher = prootLauncher,
+            scope = appScope
+        )
+    }
+
+    /** One-shot task-finish event emitted by CodeGramWorkspaceService on explicit Exit (no Activity ref). */
+    private val _exitAppTaskEvents = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    val exitAppTaskEvents: kotlinx.coroutines.flow.SharedFlow<Unit> = _exitAppTaskEvents.asSharedFlow()
+
+    private val activeMcpProcesses = java.util.concurrent.ConcurrentHashMap<String, Process>()
+
+    fun registerMcpProcess(id: String, process: Process) {
+        activeMcpProcesses[id] = process
+    }
+
+    fun unregisterMcpProcess(id: String, process: Process) {
+        activeMcpProcesses.remove(id, process)
+    }
+
     private val apkBannerRegistry = com.codegram.android.data.ThreadScopedApkRegistry()
     @Volatile
     private var apkBannerRegistryLoaded: Boolean = false
@@ -1132,7 +1156,49 @@ class CodeGramApp : Application() {
             _isGenerating.value ||
             isAnyDownloadRunning() ||
             isWorkspaceBuildRunning ||
+            gitHubOAuthManager.isPollingActive() ||
+            gitHubOAuthManager.hasPendingTransaction() ||
+            activeMcpProcesses.isNotEmpty() ||
             terminalSessions.values.any { it.session.isRunning }
+    }
+
+    /**
+     * Idempotent 7-step graceful exit sequence triggered from notification Exit action:
+     * cancels owned jobs, stops OAuth polling (preserving unexpired tx), terminates PTY/agy/MCP,
+     * and notifies MainActivity to finishAndRemoveTask() without holding any Activity ref.
+     */
+    fun performFullGracefulExitCleanup(finishTask: Boolean = true) {
+        runCatching { gitHubOAuthManager.stopPollingForExit() }
+        runCatching { sessionManager.stopAllSessions() }
+        runCatching { stopActiveTurn() }
+        runCatching {
+            if (isAnyDownloadRunning()) cancelActiveDownloadsAndCleanup(userInitiated = true)
+        }
+        isWorkspaceBuildRunning = false
+        runCatching { ptyAuthManager.closeSession() }
+        val mcpProcs = activeMcpProcesses.values.toList()
+        activeMcpProcesses.clear()
+        mcpProcs.forEach { proc ->
+            runCatching { proc.outputStream.close() }
+            runCatching { proc.destroy() }
+            if (proc.isAlive) runCatching { proc.destroyForcibly() }
+        }
+        val toClose = synchronized(terminalStateLock) {
+            val list = terminalSessions.values.toList()
+            terminalSessions.clear()
+            terminalEmulators.clear()
+            terminalOscInterceptors.clear()
+            _terminalTabs.value = emptyList()
+            _activeTerminalTabId.value = null
+            terminalBadgeToastJob?.cancel()
+            terminalBadgeToastJob = null
+            _terminalBadgeToast.value = null
+            list
+        }
+        toClose.forEach { runCatching { it.session.close() } }
+        if (finishTask) {
+            _exitAppTaskEvents.tryEmit(Unit)
+        }
     }
 
     fun stopActiveWorkspaceWork() {

@@ -191,7 +191,9 @@ class MainActivity : FragmentActivity() {
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { _ -> /* silent non-blocking notification permission */ }
+    ) { _ ->
+        viewModel.refreshBatteryOptAndCrashState()
+    }
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -397,7 +399,42 @@ class MainActivity : FragmentActivity() {
             }
             startActivity(intent)
         }.onFailure {
-            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }.onFailure {
+                runCatching {
+                    val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(details)
+                }
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionOrSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                runCatching { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                return
+            }
+        }
+        runCatching {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+            startActivity(intent)
+        }.onFailure {
+            runCatching {
+                val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(details)
+            }
         }
     }
 
@@ -586,6 +623,10 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         viewModel.refreshBatteryOptAndCrashState()
         val app = application as CodeGramApp
+        app.gitHubOAuthManager.recoverPendingIfNeeded(
+            trigger = "onResume",
+            callbackState = intent?.data?.getQueryParameter("state")
+        )
         app.appUpdateManager.onResumeCheckPendingInstall()
         app.updateManager.onResumeCheckPendingInstall()
     }
@@ -609,10 +650,15 @@ class MainActivity : FragmentActivity() {
         super.onDestroy()
     }
 
-    private fun handleIncomingIntent(incoming: Intent?) {
+    private fun handleIncomingIntent(incoming: Intent?, trigger: String = "intent") {
         if (incoming == null) return
+        val app = application as CodeGramApp
+        app.gitHubOAuthManager.recoverPendingIfNeeded(
+            trigger = trigger,
+            callbackState = incoming.data?.getQueryParameter("state")
+        )
         if (incoming.getBooleanExtra(AppUpdateDownloadService.EXTRA_OPEN_UPDATE_SCREEN, false)) {
-            (application as CodeGramApp).appUpdateManager.reopenUpdateScreenIfActive()
+            app.appUpdateManager.reopenUpdateScreenIfActive()
             return
         }
         val shouldNav = incoming.getBooleanExtra(
@@ -634,7 +680,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleIncomingIntent(intent)
+        handleIncomingIntent(intent, trigger = "onNewIntent")
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -666,8 +712,13 @@ class MainActivity : FragmentActivity() {
             runCatching { splashViewProvider.remove() }
         }
         enableEdgeToEdge()
-        biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
-        handleIncomingIntent(intent)
+        val appForService = application as CodeGramApp
+        com.codegram.android.pty.CodeGramWorkspaceService.ensureStarted(
+            context = this,
+            holdWakeLock = appForService.settings.keepCpuWakeLockEnabled
+        )
+        biometricGuardController.onConfigChanged(appForService.settings.biometricLockEnabled)
+        handleIncomingIntent(intent, trigger = "onCreate")
 
         setContent {
             val state by viewModel.uiState.collectAsState()
@@ -692,6 +743,11 @@ class MainActivity : FragmentActivity() {
 
             LaunchedEffect(Unit) {
                 appUpdateMgr.checkForUpdates(manual = false)
+            }
+            LaunchedEffect(Unit) {
+                appInstance.exitAppTaskEvents.collect {
+                    finishAndRemoveTask()
+                }
             }
             LaunchedEffect(state.baseRuntimeReady) {
                 if (state.baseRuntimeReady) {
@@ -774,6 +830,17 @@ class MainActivity : FragmentActivity() {
                     if (!state.isBootstrapping) {
                         showSplashOverlay = false
                     }
+                }
+
+                if (state.showFirstOpenSetupPopup && !state.isBootstrapping) {
+                    com.codegram.android.ui.settings.BackgroundSetupDialog(
+                        notificationsGranted = state.notificationsGranted,
+                        isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
+                        cpuWakeLockEnabled = state.cpuWakeLockEnabled,
+                        onRequestNotifications = { requestNotificationPermissionOrSettings() },
+                        onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
+                        onDismiss = { viewModel.dismissBackgroundSetupPopup() }
+                    )
                 }
 
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -1981,6 +2048,8 @@ class MainActivity : FragmentActivity() {
         SettingsScreen(
             isDarkTheme = effectiveDark,
             keepScreenAwake = state.keepScreenAwake,
+            cpuWakeLockEnabled = state.cpuWakeLockEnabled,
+            notificationsGranted = state.notificationsGranted,
             isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
             hasCrashLog = state.hasCrashLog,
             installedAgents = state.installedAgents,
@@ -2001,6 +2070,8 @@ class MainActivity : FragmentActivity() {
             onBack = { viewModel.navigateTo(AppScreen.MAIN_CHAT) },
             onToggleTheme = { viewModel.toggleTheme(it) },
             onToggleKeepAwake = { viewModel.toggleKeepScreenAwake(it) },
+            onToggleCpuWakeLock = { viewModel.toggleCpuWakeLock(it) },
+            onRequestNotifications = { requestNotificationPermissionOrSettings() },
             onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
             onCopyCrashLog = { copyCrashLogToClipboard() },
             onExportBackup = { runCatching { exportBackupLauncher.launch("codegram-backup.json") } },
