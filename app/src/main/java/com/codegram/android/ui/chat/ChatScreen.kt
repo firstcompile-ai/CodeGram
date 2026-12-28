@@ -624,7 +624,11 @@ fun ChatScreen(
                 runCatching { listState.scrollToItem(savedIdx, initialScrollOffset.coerceAtLeast(0)) }
                 autoFollowEnabled = savedIdx >= (activeTargetIdx - 1).coerceAtLeast(0)
             } else {
-                listState.scrollToItem(index = activeTargetIdx)
+                if (timelineItems.size == uniqueMessages.size) {
+                    listState.scrollToItem(index = SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
+                } else {
+                    listState.scrollToItem(index = activeTargetIdx)
+                }
                 autoFollowEnabled = true
             }
             hasDoneInitialJump = true
