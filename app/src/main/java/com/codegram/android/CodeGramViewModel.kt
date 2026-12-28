@@ -122,6 +122,8 @@ data class MainUiState(
     val messages: List<ChatMessage> = emptyList(),
     val attachments: List<ChatAttachment> = emptyList(),
     val isGenerating: Boolean = false,
+    val activeLiveStatusText: String = "",
+    val activeTurnStartedAtMs: Long = 0L,
     val runningConversationIds: Set<String> = emptySet(),
     val activeCiStatus: String = "",
     val pendingApproval: ApprovalRequest? = null,
@@ -463,6 +465,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.isGenerating.collect { gen ->
                 _uiState.update { it.copy(isGenerating = gen) }
                 recomputeContextualWorkspaceState(checkAutoOpen = gen)
+            }
+        }
+        viewModelScope.launch {
+            app.activeLiveStatusText.collect { status ->
+                _uiState.update {
+                    if (it.activeLiveStatusText == status) it else it.copy(activeLiveStatusText = status)
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.activeTurnStartedAtMs.collect { started ->
+                _uiState.update {
+                    if (it.activeTurnStartedAtMs == started) it else it.copy(activeTurnStartedAtMs = started)
+                }
             }
         }
         viewModelScope.launch {

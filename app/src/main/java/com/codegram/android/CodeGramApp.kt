@@ -927,6 +927,12 @@ class CodeGramApp : Application() {
     private val _activeTaskExecutionTrees = MutableStateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>>(emptyMap())
     val activeTaskExecutionTrees: StateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>> = _activeTaskExecutionTrees.asStateFlow()
 
+    private val _activeLiveStatusText = MutableStateFlow("")
+    val activeLiveStatusText: StateFlow<String> = _activeLiveStatusText.asStateFlow()
+
+    private val _activeTurnStartedAtMs = MutableStateFlow(0L)
+    val activeTurnStartedAtMs: StateFlow<Long> = _activeTurnStartedAtMs.asStateFlow()
+
     private val _pendingDeleteRepoSlug = MutableStateFlow<String?>(null)
     val pendingDeleteRepoSlug: StateFlow<String?> = _pendingDeleteRepoSlug.asStateFlow()
 
@@ -1525,6 +1531,8 @@ class CodeGramApp : Application() {
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
         _activeTaskExecutionTrees.value = emptyMap()
+        _activeLiveStatusText.value = ""
+        _activeTurnStartedAtMs.value = 0L
         _activeCiStatus.value = ""
         _pendingInterviewConfirmation.value = null
         _detectedBuiltApks.value = emptyList()
@@ -1578,6 +1586,8 @@ class CodeGramApp : Application() {
             _pendingApproval.value = liveHandle.pendingApproval.value
             _activePlanItems.value = liveHandle.activePlanItems.value
             _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) liveHandle.executionTrees.value else emptyMap()
+            _activeLiveStatusText.value = liveHandle.liveStatusText.value
+            _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
             _activeCiStatus.value = liveHandle.ciStatusText.value
             activeViewObserverJob = appScope.launch {
                 launch {
@@ -1636,6 +1646,14 @@ class CodeGramApp : Application() {
                         }
                     }
                 }
+                launch {
+                    liveHandle.liveStatusText.collect { status ->
+                        if (_activeConversationId.value == chatId) {
+                            _activeLiveStatusText.value = status
+                            _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
+                        }
+                    }
+                }
             }
             return
         }
@@ -1646,6 +1664,8 @@ class CodeGramApp : Application() {
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
         _activeTaskExecutionTrees.value = emptyMap()
+        _activeLiveStatusText.value = ""
+        _activeTurnStartedAtMs.value = 0L
         _activeCiStatus.value = ""
         activeViewObserverJob = appScope.launch {
             val convMode = runCatching { database.getConversation(chatId)?.sessionMode }.getOrNull() ?: _activeSessionMode.value

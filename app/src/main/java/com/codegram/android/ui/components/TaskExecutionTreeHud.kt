@@ -85,6 +85,7 @@ fun TaskExecutionTreeHud(
     onStop: () -> Unit = {},
     onOpenFile: (String) -> Unit,
     onNotify: (String) -> Unit = {},
+    liveStatusText: String = "",
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
@@ -142,15 +143,17 @@ fun TaskExecutionTreeHud(
             }
 
             val statusTint = when (state.status) {
-                TaskRunStatus.RUNNING -> c.textPrimary
+                TaskRunStatus.RUNNING -> c.textMuted
                 TaskRunStatus.COMPLETED -> c.textMuted
                 TaskRunStatus.STOPPED -> amber
                 TaskRunStatus.FAILED -> red
             }
             val headerText = when {
                 state.status == TaskRunStatus.FAILED && state.errorMessage.isNotBlank() -> state.errorMessage
-                state.status == TaskRunStatus.RUNNING -> state.livePreviewText.ifBlank {
-                    if (state.totalSteps > 0) "${state.completedSteps}/${state.totalSteps} steps" else ""
+                state.status == TaskRunStatus.RUNNING -> liveStatusText.ifBlank {
+                    state.livePreviewText.ifBlank {
+                        if (state.totalSteps > 0) "${state.completedSteps}/${state.totalSteps} steps" else ""
+                    }
                 }
                 state.status == TaskRunStatus.COMPLETED && state.totalSteps > 0 ->
                     "Completed \u00b7 ${state.completedSteps}/${state.totalSteps} steps"
@@ -176,7 +179,9 @@ fun TaskExecutionTreeHud(
                 color = c.textMuted,
                 fontSize = 11.5.sp,
                 fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
             )
         }
 

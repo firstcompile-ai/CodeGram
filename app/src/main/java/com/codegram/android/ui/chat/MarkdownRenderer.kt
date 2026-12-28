@@ -1021,9 +1021,21 @@ fun LiquidShimmerIndicatorRow(
 @Composable
 fun MatrixNeonGlintThoughtRow(
     realThoughtText: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveStatusText: String = "",
+    startedAtMs: Long = 0L
 ) {
     val c = CodeGramThemeTokens.colors
+    var elapsedSec by remember(startedAtMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(startedAtMs, liveStatusText.isNotBlank()) {
+        if (liveStatusText.isNotBlank()) {
+            val origin = if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
+            while (true) {
+                elapsedSec = ((System.currentTimeMillis() - origin) / 1000L).coerceAtLeast(0L)
+                delay(1_000L)
+            }
+        }
+    }
     val infinite = rememberInfiniteTransition(label = "matrixNeonGlint")
     val phase by infinite.animateFloat(
         initialValue = 0f,
@@ -1064,16 +1076,17 @@ fun MatrixNeonGlintThoughtRow(
         )
     }
 
+    val showPlainLiveStatus = liveStatusText.isNotBlank()
     Row(
         modifier = modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = if (showPlainLiveStatus) Alignment.CenterVertically else Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Canvas(
             modifier = Modifier
-                .padding(top = 2.dp)
+                .padding(top = if (showPlainLiveStatus) 0.dp else 2.dp)
                 .size(18.dp)
         ) {
             val dotPx = 4.dp.toPx()
@@ -1094,7 +1107,27 @@ fun MatrixNeonGlintThoughtRow(
                 }
             }
         }
-        if (realThoughtText.isNotBlank()) {
+        if (showPlainLiveStatus) {
+            Text(
+                text = liveStatusText,
+                color = c.textMuted,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${elapsedSec}s",
+                color = c.textMuted,
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+        } else if (realThoughtText.isNotBlank()) {
             AnimatedContent(
                 targetState = realThoughtText,
                 transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(180)) },
@@ -1197,7 +1230,9 @@ fun DotMatrixWaveIndicatorRow(
             color = timerColor,
             fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

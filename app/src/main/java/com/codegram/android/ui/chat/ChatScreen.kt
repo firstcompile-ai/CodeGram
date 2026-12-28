@@ -264,6 +264,8 @@ fun ChatScreen(
     onOpenBuildStatus: () -> Unit = {},
     livePlanItems: List<TaskChecklistItem> = emptyList(),
     taskExecutionTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState> = emptyMap(),
+    liveStatusText: String = "",
+    activeTurnStartedAtMs: Long = 0L,
     onOpenTaskFileInEditor: (String) -> Unit = onOpenFilePreview,
     hasPendingInterviewConfirmation: Boolean = false,
     onConfirmPendingInterview: () -> Unit = {},
@@ -820,6 +822,8 @@ fun ChatScreen(
                                             buildTotalSteps = buildTotalSteps,
                                             onOpenBuildStatus = onOpenBuildStatus,
                                             taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
+                                            liveStatusText = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusText else "",
+                                            turnStartedAtMs = if (msg.id == messages.lastOrNull()?.id && isGenerating && activeTurnStartedAtMs > 0L) activeTurnStartedAtMs else msg.createdAt,
                                             onStopTask = onStop,
                                             onOpenTaskFile = onOpenTaskFileInEditor,
                                             allowApkCard = msg.id in apkCardOwners,
@@ -2604,6 +2608,8 @@ private fun AssistantTurnBlock(
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
     taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
+    liveStatusText: String = "",
+    turnStartedAtMs: Long = 0L,
     onStopTask: () -> Unit = {},
     onOpenTaskFile: (String) -> Unit = onOpenFile,
     allowApkCard: Boolean = true,
@@ -2722,6 +2728,7 @@ private fun AssistantTurnBlock(
         if (showTaskHud && taskExecutionTree != null) {
             com.codegram.android.ui.components.TaskExecutionTreeHud(
                 state = taskExecutionTree,
+                liveStatusText = if (isStreaming) liveStatusText else "",
                 onStop = onStopTask,
                 onOpenFile = onOpenTaskFile,
                 onNotify = onNotify
@@ -2923,9 +2930,17 @@ private fun AssistantTurnBlock(
         if (indicatorState !is StreamingIndicatorState.Idle) {
             lastActiveIndicator = indicatorState
         }
+        val hasDeliverableCardNow = primaryDeliverableCardState !is DeliverableCardState.Hidden
+        val showMatrixThoughtRow = isStreaming &&
+            sessionMode == SessionMode.CHAT &&
+            (liveStatusText.isNotBlank() || cleanDisplayContent.isBlank()) &&
+            !hasDeliverableCardNow &&
+            !showImagePlaceholder &&
+            !hasInProgressInterview
         AnimatedVisibility(
             visible = indicatorState !is StreamingIndicatorState.Idle &&
-                (!showTaskHud || isBackgroundBuildActive),
+                (!showTaskHud || isBackgroundBuildActive) &&
+                !(showMatrixThoughtRow && liveStatusText.isNotBlank()),
             enter = fadeIn() + expandVertically(),
             exit = fadeOut(tween(180)) + shrinkVertically()
         ) {
@@ -2956,10 +2971,8 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Option 5: 3x3 Sapphire Dot Matrix + Neon Glint directly on 100% real `agy` thoughts
-        // Hold-Until-Next-Real-Thought rule: zero fake "Writing response..." / "Thinking..." fallbacks.
+        // Option 5: 3x3 Sapphire Dot Matrix + muted plain live status + elapsed timer (Chat mode)
         var heldRealThought by remember(message.id) { mutableStateOf("") }
-        val hasDeliverableCardNow = primaryDeliverableCardState !is DeliverableCardState.Hidden
         val activeRealThought = RealThoughtHoldTracker.resolveDisplayedThought(
             isStreaming = isStreaming,
             hasFinalAnswerContent = cleanDisplayContent.isNotBlank(),
@@ -2970,12 +2983,6 @@ private fun AssistantTurnBlock(
         if (activeRealThought.isNotBlank()) {
             heldRealThought = activeRealThought
         }
-        val showMatrixThoughtRow = isStreaming &&
-            sessionMode == SessionMode.CHAT &&
-            cleanDisplayContent.isBlank() &&
-            !hasDeliverableCardNow &&
-            !showImagePlaceholder &&
-            !hasInProgressInterview
         AnimatedVisibility(
             visible = showMatrixThoughtRow,
             enter = fadeIn(tween(150)) + expandVertically(tween(150)),
@@ -2983,6 +2990,8 @@ private fun AssistantTurnBlock(
         ) {
             MatrixNeonGlintThoughtRow(
                 realThoughtText = activeRealThought,
+                liveStatusText = liveStatusText,
+                startedAtMs = if (turnStartedAtMs > 0L) turnStartedAtMs else liveStartedAtMs,
                 modifier = Modifier.padding(top = 2.dp)
             )
         }
