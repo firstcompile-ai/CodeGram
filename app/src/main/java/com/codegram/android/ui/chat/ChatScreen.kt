@@ -2691,13 +2691,8 @@ private fun UserBubble(
                             onLongClick = onLongPress
                         )
                     } else {
-                        Modifier.combinedClickable(
-                            onClick = {},
-                            onLongClick = {
-                                bubbleHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onLongPress()
-                            }
-                        )
+                        // Persisted user text stays free of onLongClick hijack so native drag handles work.
+                        Modifier
                     }
                 )
             Surface(
@@ -3277,18 +3272,19 @@ private fun AssistantTurnBlock(
         (isStreaming || taskExecutionTree.hasAnyRealData)
 
     val assistantHaptics = LocalHapticFeedback.current
+    val assistantCtx = LocalContext.current
+    val singleCopyText = remember(message.id, message.content) {
+        com.codegram.android.data.ChatBranchHelper.formatSingleMessageForCopy(message)
+    }
+    var copiedMessage by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(copiedMessage) {
+        if (copiedMessage) {
+            kotlinx.coroutines.delay(1_800L)
+            copiedMessage = false
+        }
+    }
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(
-                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                indication = null,
-                onClick = {},
-                onLongClick = {
-                    assistantHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPress()
-                }
-            ),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Style 5: Split-Header Pro IDE HUD strictly in Task mode (single source of truth)
@@ -3424,23 +3420,26 @@ private fun AssistantTurnBlock(
             } else {
                 cleanDisplayContent
             }
-            if (bodyWithoutWarning.isNotBlank()) {
-                // Assistant long-press opens the rounded M3 Action Sheet (Copy / Regenerate / Branch / Share / Delete)
-                // without intercepting taps on links or code block action chips.
-                RichMarkdownView(
-                    text = bodyWithoutWarning,
-                    isStreaming = isStreaming,
-                    onOpenFile = onOpenFile
-                )
-            }
-            if (hasNetworkWarning) {
-                Text(
-                    text = netWarn,
-                    color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 19.sp
-                )
+            // Per-message SelectionContainer so Android drag handles and "Select all" stay strictly inside this 1 reply.
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (bodyWithoutWarning.isNotBlank()) {
+                        RichMarkdownView(
+                            text = bodyWithoutWarning,
+                            isStreaming = isStreaming,
+                            onOpenFile = onOpenFile
+                        )
+                    }
+                    if (hasNetworkWarning) {
+                        Text(
+                            text = netWarn,
+                            color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
             }
         }
 
@@ -3676,8 +3675,68 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Message-level [Copy] pill button permanently removed from normal assistant replies.
-        // Users copy single messages via clean long-press; fenced code/master-prompt blocks have header Copy.
+        // Minimal Gemini-style icon-only action row below completed assistant replies (hidden while streaming).
+        val showAssistantActionRow = !isStreaming && (
+            singleCopyText.isNotBlank() ||
+                (!hasUnparsedInterview && (generatedImages.isNotEmpty() || canvasArtifacts.isNotEmpty()))
+            )
+        if (showAssistantActionRow) {
+            val actionIconTint = if (c.isDark) Color(0xFF8A99B8) else Color(0xFF64748B)
+            val emerald = Color(0xFF10B981)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (singleCopyText.isNotBlank()) {
+                    AnimatedContent(
+                        targetState = copiedMessage,
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        label = "assistantCopyIconMorph"
+                    ) { isCopied ->
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .pressScaleAnimation(pressedScale = 0.90f)
+                                .clip(CircleShape)
+                                .clickable {
+                                    val cm = assistantCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    cm.setPrimaryClip(android.content.ClipData.newPlainText("CodeGram Message", singleCopyText))
+                                    assistantHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    copiedMessage = true
+                                    onNotify("Message copied")
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(
+                                resId = if (isCopied) R.drawable.ic_check else R.drawable.ic_copy,
+                                contentDescription = if (isCopied) "Copied" else "Copy message",
+                                size = 17.dp,
+                                tint = if (isCopied) emerald else actionIconTint
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .pressScaleAnimation(pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .clickable {
+                            assistantHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onLongPress()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_more_horiz,
+                        contentDescription = "Message actions",
+                        size = 18.dp,
+                        tint = actionIconTint
+                    )
+                }
+            }
+        }
         val showCiButton = allowCiChip && ciRef != null && ciRef.htmlUrl.isNotBlank()
         if (!isStreaming && (showCiButton || showUndo)) {
             Row(

@@ -243,4 +243,42 @@ class OutputCodeBlockAndBranchTest {
         assertTrue(menuBlock.contains("onCopySingleMessage"))
         assertFalse(menuBlock.contains("formatFullChatMarkdown"))
     }
+
+    @Test
+    fun nativePerMessageSelectionAndGeminiIconActionRowContracts() {
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        // Persisted user bubble must NOT hijack long-press when allowTextSelection is true
+        val userBubbleSection = chatSrc.substringAfter("fun UserBubble(").substringBefore("/**\n * Minimal, compact inline thinking indicator")
+        assertTrue(userBubbleSection.contains("if (!allowTextSelection)"))
+        assertTrue(userBubbleSection.contains("SelectionContainer {"))
+        assertEquals(
+            "Only queued non-selectable branch may attach combinedClickable inside UserBubble",
+            1,
+            Regex("\\.combinedClickable\\(").findAll(userBubbleSection.substringAfter("val surfaceModifier =")).count()
+        )
+
+        // AssistantTurnBlock must NOT hijack long-press on its outer Column, must wrap body in SelectionContainer,
+        // and must show compact icon-only Copy + 3-dot row ONLY when !isStreaming
+        val assistantSection = chatSrc.substringAfter("fun AssistantTurnBlock(").substringBefore("private fun LiveActivityCard(")
+        val outerColHeader = assistantSection.substringAfter("var copiedMessage by remember").substringBefore("if (showTaskHud && taskExecutionTree != null)")
+        assertFalse(outerColHeader.contains("combinedClickable"))
+        assertTrue(assistantSection.contains("SelectionContainer {\n                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {"))
+        assertTrue(assistantSection.contains("val showAssistantActionRow = !isStreaming && ("))
+        assertTrue(assistantSection.contains("formatSingleMessageForCopy(message)"))
+        assertTrue(assistantSection.contains("R.drawable.ic_more_horiz"))
+        assertTrue(assistantSection.contains("R.drawable.ic_copy"))
+        assertTrue(assistantSection.contains("R.drawable.ic_check"))
+        assertTrue(assistantSection.contains("delay(1_800L)"))
+        assertTrue(assistantSection.contains("onNotify(\"Message copied\")"))
+        assertTrue(assistantSection.contains(".size(40.dp)"))
+
+        // LazyColumn itself must NEVER be wrapped in SelectionContainer
+        val beforeLazy = chatSrc.substringBefore("LazyColumn(").takeLast(300)
+        assertFalse(beforeLazy.contains("SelectionContainer"))
+
+        // Code block header & line-number gutter remain non-selectable so Lines/Wrap/Copy stay clickable
+        val mdSrc = resolveSource("com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
+        val codeBlockSection = mdSrc.substringAfter("fun FencedCodeBlockCard(").substringBefore("fun CodeHeaderActionChip(")
+        assertEquals(2, Regex("DisableSelection \\{").findAll(codeBlockSection).count())
+    }
 }
