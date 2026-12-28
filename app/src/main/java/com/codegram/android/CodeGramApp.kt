@@ -256,9 +256,9 @@ class CodeGramApp : Application() {
                     if (request.isTurn1) {
                         promptForCli = "${CodingAgentSystemPromptEngine.buildTurn1TitleDirective()}\n\n$promptForCli"
                     }
-                    val customInstr = settings.activeCustomInstructions()
-                    if (customInstr.isNotEmpty()) {
-                        promptForCli = "[Top-Priority User Custom Instructions]\n$customInstr\n\n$promptForCli"
+                    val customBlock = CodingAgentSystemPromptEngine.buildCustomInstructionsSection(settings.activeCustomInstructions())
+                    if (customBlock.isNotEmpty()) {
+                        promptForCli = "$customBlock\n\n$promptForCli"
                     }
                     runSingleBridgeTurn(
                         handle = handle,

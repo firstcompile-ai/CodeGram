@@ -2129,12 +2129,26 @@ class CodeGramUnitTest {
             agentId = com.codegram.android.data.AgentId.AGY,
             workspacePath = "/root/workspace/Demo",
             activeBranch = "main",
-            hasAllFilesAccess = true
+            hasAllFilesAccess = true,
+            sessionMode = com.codegram.android.data.SessionMode.TASK
         )
         assertTrue(prompt.contains("/usr/local/bin/codegram-install-android-sdk"))
         assertTrue(prompt.contains("android.aapt2FromMavenOverride"))
         assertTrue(prompt.contains("Self-Healing Error-Fix Loop"))
         assertTrue(prompt.contains("6 attempts"))
+        val chatPrompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = com.codegram.android.data.AgentId.AGY,
+            workspacePath = "/root/workspace/Demo",
+            hasAllFilesAccess = true,
+            sessionMode = com.codegram.android.data.SessionMode.CHAT,
+            customInstructions = "Always respond with terse bullets."
+        )
+        assertFalse(chatPrompt.contains("On-Device ARM64 Android App Builder"))
+        assertFalse(chatPrompt.contains("Shared Android storage is mounted at /sdcard"))
+        assertTrue(chatPrompt.contains("/storage/emulated/0/Download/CodeGram/apks/"))
+        assertTrue(chatPrompt.contains("if LOCKED_WORKING_FEATURES.md exists"))
+        assertTrue(chatPrompt.startsWith("[Top-Priority User Custom Instructions]"))
+        assertTrue(chatPrompt.contains("Always respond with terse bullets."))
     }
 
     @Test
@@ -2777,7 +2791,8 @@ class CodeGramUnitTest {
         // 3. Hardcoded CodingAgentSystemPromptEngine self-healing build loop & honest image-gen rules
         val prompt = com.codegram.android.agents.CodingAgentSystemPromptEngine.buildSystemPrompt(
             agentId = AgentId.AGY,
-            workspacePath = "/root/workspace"
+            workspacePath = "/root/workspace",
+            sessionMode = com.codegram.android.data.SessionMode.TASK
         )
         assertTrue(prompt.contains("6 attempts in Full Access mode"))
         assertTrue(prompt.contains("generate_image"))
