@@ -1627,6 +1627,7 @@ class MainActivity : FragmentActivity() {
                             onInstall = { viewModel.installReaGroup(it) },
                             onVerify = { viewModel.verifyReaGroup(it) },
                             onRemove = { viewModel.removeReaGroup(it) },
+                            onCancel = { viewModel.cancelReaGroup(it) },
                             onRefreshAll = { viewModel.refreshReaStatus() },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )

@@ -2,6 +2,7 @@ package com.codegram.android.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 enum class ReaToolGroup(
     val id: String,
@@ -37,6 +38,7 @@ enum class ReaInstallStatus {
     NOT_INSTALLED,
     INSTALLING,
     INSTALLED,
+    CANCELLED,
     ERROR
 }
 
@@ -45,11 +47,19 @@ data class ReaGroupState(
     val status: ReaInstallStatus = ReaInstallStatus.NOT_INSTALLED,
     val detectedVersion: String = "",
     val details: String = "",
-    val lastError: String = ""
+    val lastError: String = "",
+    val currentStep: String = "",
+    val progressPercent: Int? = null,
+    val downloadedMb: Float? = null,
+    val totalMb: Float? = null,
+    val speedMbps: Float? = null,
+    val logLines: List<String> = emptyList(),
+    val verified: Boolean = false
 )
 
 object ReaLogic {
     const val SETUP_SCRIPT_GUEST_PATH = "/usr/local/bin/rea-setup.sh"
+    const val MAX_LOG_LINES = 60
     private val ALLOWED_ACTIONS = setOf("status", "install", "verify", "remove")
 
     fun defaultStates(): List<ReaGroupState> =
@@ -64,6 +74,117 @@ object ReaLogic {
             val g = group ?: error("REA tool group is required for '$cleanAction'.")
             "bash $SETUP_SCRIPT_GUEST_PATH $cleanAction ${g.id}"
         }
+    }
+
+    /**
+     * Parses structured live output lines from `rea-setup.sh`:
+     * - `[REA_STEP] <label>` -> updates currentStep, resets byte progress to honest indeterminate
+     * - `[REA_PROGRESS] <pct_or_-1>|<dl_mb>|<tot_mb_or_0>|<speed_mbps>` -> updates real transfer stats
+     * - `[REA_DONE] <group>|<summary>` -> marks step complete
+     * - `[REA_ERROR] <message>` -> records real error message
+     * - Any other stdout/stderr line (excluding `REA_GROUP:`) -> appended to trailing [logLines].
+     */
+    fun applyProgressLine(state: ReaGroupState, rawLine: String): ReaGroupState {
+        val line = rawLine.trimEnd()
+        val trimmed = line.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("REA_GROUP:")) return state
+
+        return when {
+            trimmed.startsWith("[REA_STEP]") -> {
+                val step = trimmed.removePrefix("[REA_STEP]").trim()
+                state.copy(
+                    currentStep = step,
+                    progressPercent = null,
+                    downloadedMb = null,
+                    totalMb = null,
+                    speedMbps = null,
+                    logLines = appendLogLine(state.logLines, step)
+                )
+            }
+            trimmed.startsWith("[REA_PROGRESS]") -> {
+                val payload = trimmed.removePrefix("[REA_PROGRESS]").trim()
+                val parts = payload.split('|')
+                val pct = parts.getOrNull(0)?.trim()?.toIntOrNull()?.takeIf { it in 0..100 }
+                val dlMb = parts.getOrNull(1)?.trim()?.toFloatOrNull()?.takeIf { it >= 0f }
+                val totMb = parts.getOrNull(2)?.trim()?.toFloatOrNull()?.takeIf { it > 0f }
+                val speed = parts.getOrNull(3)?.trim()?.toFloatOrNull()?.takeIf { it >= 0f }
+                state.copy(
+                    progressPercent = pct,
+                    downloadedMb = dlMb,
+                    totalMb = totMb,
+                    speedMbps = speed
+                )
+            }
+            trimmed.startsWith("[REA_DONE]") -> {
+                val payload = trimmed.removePrefix("[REA_DONE]").trim()
+                val summary = payload.substringAfter('|', missingDelimiterValue = "Verified").trim()
+                    .ifBlank { "Verified" }
+                state.copy(
+                    currentStep = summary,
+                    progressPercent = 100,
+                    speedMbps = null,
+                    logLines = appendLogLine(state.logLines, summary)
+                )
+            }
+            trimmed.startsWith("[REA_ERROR]") -> {
+                val msg = trimmed.removePrefix("[REA_ERROR]").trim().ifBlank { "Installation error" }
+                state.copy(
+                    currentStep = "Failed",
+                    progressPercent = null,
+                    speedMbps = null,
+                    lastError = msg,
+                    logLines = appendLogLine(state.logLines, "ERROR: $msg")
+                )
+            }
+            else -> {
+                state.copy(logLines = appendLogLine(state.logLines, trimmed))
+            }
+        }
+    }
+
+    fun markCancelled(state: ReaGroupState): ReaGroupState {
+        val updatedLogs = if (state.logLines.lastOrNull() == "Cancelled by user") {
+            state.logLines
+        } else {
+            appendLogLine(state.logLines, "Cancelled by user")
+        }
+        return state.copy(
+            status = ReaInstallStatus.CANCELLED,
+            currentStep = "Cancelled - tap Install to retry",
+            progressPercent = null,
+            downloadedMb = null,
+            totalMb = null,
+            speedMbps = null,
+            lastError = "",
+            verified = false,
+            logLines = updatedLogs
+        )
+    }
+
+    fun formatTransferStats(state: ReaGroupState): String {
+        val parts = mutableListOf<String>()
+        val dl = state.downloadedMb
+        val tot = state.totalMb
+        if (dl != null && tot != null && tot > 0f) {
+            parts.add(String.format(Locale.US, "%.1f / %.1f MB", dl, tot))
+        } else if (dl != null && dl > 0f) {
+            parts.add(String.format(Locale.US, "%.1f MB downloaded", dl))
+        }
+        val speed = state.speedMbps
+        if (speed != null && speed > 0f) {
+            parts.add(String.format(Locale.US, "%.2f MB/s", speed))
+        }
+        val pct = state.progressPercent
+        if (pct != null && pct in 0..100) {
+            parts.add("$pct%")
+        }
+        return parts.joinToString(" | ")
+    }
+
+    private fun appendLogLine(existing: List<String>, line: String): List<String> {
+        if (line.isBlank()) return existing
+        val next = existing + line
+        return if (next.size > MAX_LOG_LINES) next.takeLast(MAX_LOG_LINES) else next
     }
 
     /**
@@ -91,7 +212,8 @@ object ReaLogic {
                 status = status,
                 detectedVersion = version,
                 details = details,
-                lastError = if (status == ReaInstallStatus.ERROR) details else ""
+                lastError = if (status == ReaInstallStatus.ERROR) details else "",
+                verified = status == ReaInstallStatus.INSTALLED
             )
         }
         return map
@@ -103,7 +225,16 @@ object ReaLogic {
     ): List<ReaGroupState> {
         val base = if (current.isEmpty()) defaultStates() else current
         return ReaToolGroup.entries.map { group ->
-            parsed[group] ?: base.firstOrNull { it.group == group } ?: ReaGroupState(group)
+            val prev = base.firstOrNull { it.group == group } ?: ReaGroupState(group)
+            val next = parsed[group] ?: return@map prev
+            next.copy(
+                currentStep = prev.currentStep,
+                progressPercent = prev.progressPercent,
+                downloadedMb = prev.downloadedMb,
+                totalMb = prev.totalMb,
+                speedMbps = prev.speedMbps,
+                logLines = prev.logLines
+            )
         }
     }
 
@@ -133,6 +264,7 @@ object ReaLogic {
                     put("detectedVersion", st.detectedVersion)
                     put("details", st.details)
                     put("lastError", st.lastError)
+                    put("verified", st.verified)
                 }
             )
         }
@@ -150,12 +282,16 @@ object ReaLogic {
                 val status = runCatching {
                     ReaInstallStatus.valueOf(o.optString("status", "NOT_INSTALLED"))
                 }.getOrDefault(ReaInstallStatus.NOT_INSTALLED)
+                val normalized = if (status == ReaInstallStatus.INSTALLING) ReaInstallStatus.NOT_INSTALLED else status
                 parsed[group] = ReaGroupState(
                     group = group,
-                    status = if (status == ReaInstallStatus.INSTALLING) ReaInstallStatus.NOT_INSTALLED else status,
+                    status = normalized,
                     detectedVersion = o.optString("detectedVersion", ""),
                     details = o.optString("details", ""),
-                    lastError = o.optString("lastError", "")
+                    lastError = o.optString("lastError", ""),
+                    currentStep = if (normalized == ReaInstallStatus.CANCELLED) "Cancelled - tap Install to retry" else "",
+                    verified = o.optBoolean("verified", normalized == ReaInstallStatus.INSTALLED) &&
+                        normalized == ReaInstallStatus.INSTALLED
                 )
             }
         }

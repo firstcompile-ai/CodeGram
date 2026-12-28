@@ -13,12 +13,134 @@ REA_ROOT="/opt/codegram-rea"
 SDK_ROOT="${ANDROID_HOME:-/opt/android-sdk}"
 APT_FLAGS="-o APT::Sandbox::User=root -o Acquire::ForceIPv4=true -o Acquire::Languages=none -o Acquire::Retries=3 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 -o APT::Install-Recommends=false -o APT::Install-Suggests=false -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-unsafe-io"
 
+TMP_CLEANUP_FILES=()
+cleanup_tmp() {
+  local f
+  for f in "${TMP_CLEANUP_FILES[@]:-}"; do
+    [ -n "$f" ] && rm -f "$f" "$f.part" 2>/dev/null || true
+  done
+  rm -f /tmp/codegram-jadx.zip /tmp/codegram-jadx.zip.part 2>/dev/null || true
+}
+trap cleanup_tmp INT TERM EXIT
+
+emit_step() {
+  echo "[REA_STEP] $1"
+}
+
+emit_error() {
+  echo "[REA_ERROR] $1"
+}
+
+emit_done() {
+  echo "[REA_DONE] $1|$2"
+}
+
+download_with_progress() {
+  local url="$1"
+  local dest="$2"
+  local label="$3"
+  TMP_CLEANUP_FILES+=("$dest")
+  emit_step "Downloading ${label}..."
+  if ! python3 - "$url" "$dest" <<'PYEOF'
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+dest = sys.argv[2]
+part = dest + ".part"
+
+try:
+    req = urllib.request.Request(url, headers={"User-Agent": "CodeGram-REA/1.0"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        raw_len = resp.headers.get("Content-Length")
+        total = int(raw_len) if raw_len and raw_len.isdigit() and int(raw_len) > 0 else 0
+        downloaded = 0
+        start = time.monotonic()
+        last_emit = 0.0
+        print(f"[REA_PROGRESS] {'0' if total > 0 else '-1'}|0.00|{total / (1024 * 1024):.2f}|0.00", flush=True)
+        with open(part, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                now = time.monotonic()
+                if now - last_emit >= 0.35:
+                    elapsed = max(now - start, 0.001)
+                    speed = (downloaded / (1024 * 1024)) / elapsed
+                    pct = min(99, int((downloaded * 100) / total)) if total > 0 else -1
+                    tot_mb = total / (1024 * 1024) if total > 0 else 0.0
+                    print(f"[REA_PROGRESS] {pct}|{downloaded / (1024 * 1024):.2f}|{tot_mb:.2f}|{speed:.2f}", flush=True)
+                    last_emit = now
+        os.replace(part, dest)
+        elapsed = max(time.monotonic() - start, 0.001)
+        speed = (downloaded / (1024 * 1024)) / elapsed
+        dl_mb = downloaded / (1024 * 1024)
+        print(f"[REA_PROGRESS] 100|{dl_mb:.2f}|{dl_mb:.2f}|{speed:.2f}", flush=True)
+except urllib.error.HTTPError as exc:
+    try:
+        os.remove(part)
+    except OSError:
+        pass
+    print(f"[REA_ERROR] HTTP {exc.code} while downloading {os.path.basename(dest)}: {exc.reason}", flush=True)
+    sys.exit(1)
+except Exception as exc:
+    try:
+        os.remove(part)
+    except OSError:
+        pass
+    print(f"[REA_ERROR] Download failed: {exc}", flush=True)
+    sys.exit(1)
+PYEOF
+  then
+    return 1
+  fi
+}
+
+resolve_github_asset_url() {
+  local repo="$1"
+  local prefix="$2"
+  local suffix="$3"
+  python3 - "$repo" "$prefix" "$suffix" <<'PYEOF'
+import json
+import sys
+import urllib.error
+import urllib.request
+
+repo, prefix, suffix = sys.argv[1], sys.argv[2], sys.argv[3]
+api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+try:
+    req = urllib.request.Request(api_url, headers={"User-Agent": "CodeGram-REA/1.0", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.load(resp)
+    for asset in data.get("assets", []):
+        name = asset.get("name", "")
+        if name.startswith(prefix) and name.endswith(suffix):
+            print(asset.get("browser_download_url", ""))
+            sys.exit(0)
+    print(f"[REA_ERROR] No matching release asset ({prefix}*{suffix}) in {repo}", file=sys.stderr)
+    sys.exit(1)
+except urllib.error.HTTPError as exc:
+    print(f"[REA_ERROR] GitHub API HTTP {exc.code} for {repo}: {exc.reason}", file=sys.stderr)
+    sys.exit(1)
+except Exception as exc:
+    print(f"[REA_ERROR] Failed to resolve {repo} release: {exc}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+}
+
 apt_install_pkgs() {
   local pkgs=("$@")
   [ "${#pkgs[@]}" -gt 0 ] || return 0
   rm -f /var/lib/dpkg/lock* /var/lib/apt/lists/lock /var/cache/apt/archives/lock || true
   dpkg --configure -a --force-confdef --force-confold --force-unsafe-io || true
-  apt-get $APT_FLAGS update -qq
+  emit_step "Updating package index..."
+  apt-get $APT_FLAGS update
+  emit_step "Installing packages (${pkgs[*]})..."
   apt-get $APT_FLAGS install -y --no-install-recommends "${pkgs[@]}"
   apt-get clean || true
   rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* || true
@@ -82,7 +204,7 @@ find_apktool_jar() {
 }
 
 install_apk_core() {
-  echo "[rea] Installing apk_core (jadx, apktool, ARM64 aapt2, dexdump)..."
+  emit_step "Checking existing dependencies..."
   mkdir -p "$REA_ROOT/jadx" "$REA_ROOT/apktool" /usr/local/bin
   local missing=()
   command -v java >/dev/null 2>&1 || missing+=(openjdk-17-jdk-headless)
@@ -97,21 +219,25 @@ install_apk_core() {
 
   # Install jadx dynamically from official latest GitHub release (no hardcoded patch version).
   if ! command -v jadx >/dev/null 2>&1 || ! jadx --version >/dev/null 2>&1; then
+    emit_step "Resolving latest jadx release..."
     local jadx_url
-    jadx_url="$(curl -fsSL "https://api.github.com/repos/skylot/jadx/releases/latest" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a.get("name","").startswith("jadx-") and a.get("name","").endswith(".zip")), ""))' 2>/dev/null || true)"
+    jadx_url="$(resolve_github_asset_url "skylot/jadx" "jadx-" ".zip" || true)"
     if [ -z "$jadx_url" ]; then
-      echo "[rea] Failed to resolve latest jadx release URL." >&2
+      emit_error "Failed to resolve latest jadx release URL."
       return 1
     fi
     rm -rf "$REA_ROOT/jadx"
     mkdir -p "$REA_ROOT/jadx"
-    curl -fsSL "$jadx_url" -o /tmp/codegram-jadx.zip
+    if ! download_with_progress "$jadx_url" "/tmp/codegram-jadx.zip" "jadx"; then
+      return 1
+    fi
+    emit_step "Extracting jadx..."
     unzip -q -o /tmp/codegram-jadx.zip -d "$REA_ROOT/jadx"
     rm -f /tmp/codegram-jadx.zip
     local jadx_bin
     jadx_bin="$(find "$REA_ROOT/jadx" -maxdepth 3 -type f -path '*/bin/jadx' | head -n 1 || true)"
     if [ -z "$jadx_bin" ]; then
-      echo "[rea] jadx binary missing after extraction." >&2
+      emit_error "jadx binary missing after extraction."
       return 1
     fi
     chmod +x "$jadx_bin"
@@ -120,13 +246,16 @@ install_apk_core() {
 
   # Install apktool via official latest release JAR + wrapper (fallback apt package).
   if ! command -v apktool >/dev/null 2>&1 || ! apktool --version >/dev/null 2>&1; then
+    emit_step "Resolving latest apktool release..."
     local apktool_url
-    apktool_url="$(curl -fsSL "https://api.github.com/repos/iBotPeaches/Apktool/releases/latest" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a.get("name","").startswith("apktool_") and a.get("name","").endswith(".jar")), ""))' 2>/dev/null || true)"
+    apktool_url="$(resolve_github_asset_url "iBotPeaches/Apktool" "apktool_" ".jar" || true)"
     if [ -n "$apktool_url" ]; then
       rm -f "$REA_ROOT"/apktool/apktool*.jar
       local jar_name
       jar_name="$(basename "$apktool_url")"
-      curl -fsSL "$apktool_url" -o "$REA_ROOT/apktool/$jar_name"
+      if ! download_with_progress "$apktool_url" "$REA_ROOT/apktool/$jar_name" "apktool"; then
+        return 1
+      fi
       cat > /usr/local/bin/apktool <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -145,17 +274,25 @@ exec java -Xmx512m -jar "$JAR" "$@"
 EOF
       chmod +x /usr/local/bin/apktool
     else
+      emit_step "GitHub release unavailable; trying apt apktool..."
       apt_install_pkgs apktool
     fi
   fi
 
-  verify_group apk_core
+  emit_step "Verifying apk_core binaries..."
+  if verify_group apk_core; then
+    emit_done apk_core "Verified"
+    return 0
+  fi
+  emit_error "apk_core verification failed after install."
+  return 1
 }
 
 install_cross_platform() {
-  echo "[rea] Installing cross_platform (React Native / Flutter inspection scripts)..."
+  emit_step "Checking Python 3..."
   mkdir -p "$REA_ROOT/cross_platform" /usr/local/bin
   command -v python3 >/dev/null 2>&1 || apt_install_pkgs python3
+  emit_step "Writing React Native / Flutter inspection helpers..."
 
   cat > /usr/local/bin/codegram-rea-rn-inspect <<'EOF'
 #!/usr/bin/env python3
@@ -263,13 +400,25 @@ for r in routes[:40]:
 EOF
   chmod +x /usr/local/bin/codegram-rea-strings-scan
 
-  verify_group cross_platform
+  emit_step "Verifying cross_platform helpers..."
+  if verify_group cross_platform; then
+    emit_done cross_platform "Verified"
+    return 0
+  fi
+  emit_error "cross_platform verification failed."
+  return 1
 }
 
 install_native_bin() {
-  echo "[rea] Installing native_bin (binutils: readelf, objdump, nm, strings)..."
+  emit_step "Installing binutils (readelf, objdump, nm, strings)..."
   apt_install_pkgs binutils
-  verify_group native_bin
+  emit_step "Verifying native_bin binaries..."
+  if verify_group native_bin; then
+    emit_done native_bin "Verified"
+    return 0
+  fi
+  emit_error "native_bin verification failed."
+  return 1
 }
 
 verify_group() {

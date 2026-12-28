@@ -1371,6 +1371,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     // --- Real Modular On-Demand Reverse Engineering Assistant (REA) ---
 
+    private val reaCancelTokens = java.util.concurrent.ConcurrentHashMap<com.codegram.android.data.ReaToolGroup, java.util.concurrent.atomic.AtomicBoolean>()
+    private val reaActiveProcs = java.util.concurrent.ConcurrentHashMap<com.codegram.android.data.ReaToolGroup, Process>()
+    private val reaJobs = java.util.concurrent.ConcurrentHashMap<com.codegram.android.data.ReaToolGroup, Job>()
+
     fun refreshReaStatus() {
         viewModelScope.launch(Dispatchers.IO) {
             val cached = com.codegram.android.data.ReaLogic.decodeStatesJson(settings.reaStatusJson)
@@ -1386,7 +1390,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val parsed = com.codegram.android.data.ReaLogic.parseStatusOutput(output)
             val merged = com.codegram.android.data.ReaLogic.mergeStates(cached, parsed)
             settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(merged)
-            _uiState.update { it.copy(reaGroupStates = merged, isReaBusy = false) }
+            _uiState.update { it.copy(reaGroupStates = merged, isReaBusy = reaJobs.isNotEmpty()) }
         }
     }
 
@@ -1402,63 +1406,223 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         runReaGroupAction("remove", group)
     }
 
+    fun cancelReaGroup(group: com.codegram.android.data.ReaToolGroup) {
+        reaCancelTokens[group]?.set(true)
+        val proc = reaActiveProcs.remove(group)
+        if (proc != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                app.prootLauncher.cancelProcess(proc)
+            }
+        }
+        _uiState.update { state ->
+            val updated = state.reaGroupStates.map { st ->
+                if (st.group == group) com.codegram.android.data.ReaLogic.markCancelled(st) else st
+            }
+            settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(updated)
+            state.copy(
+                reaGroupStates = updated,
+                isReaBusy = updated.any { it.status == com.codegram.android.data.ReaInstallStatus.INSTALLING },
+                statusToast = "${group.title} cancelled"
+            )
+        }
+    }
+
     private fun runReaGroupAction(action: String, group: com.codegram.android.data.ReaToolGroup) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (!app.prootLauncher.isRootfsReady()) {
+        if (reaJobs[group]?.isActive == true) return
+        val cancelToken = java.util.concurrent.atomic.AtomicBoolean(false)
+        reaCancelTokens[group] = cancelToken
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (!app.prootLauncher.isRootfsReady()) {
+                    _uiState.update {
+                        it.copy(
+                            reaGroupStates = it.reaGroupStates.map { st ->
+                                if (st.group == group) st.copy(
+                                    status = com.codegram.android.data.ReaInstallStatus.ERROR,
+                                    lastError = "Linux runtime is not ready.",
+                                    verified = false
+                                ) else st
+                            }
+                        )
+                    }
+                    return@launch
+                }
+                app.prootLauncher.ensureBridgeAssets()
+                val initialGroupState = (_uiState.value.reaGroupStates.firstOrNull { it.group == group }
+                    ?: com.codegram.android.data.ReaGroupState(group)).copy(
+                    status = if (action == "install") com.codegram.android.data.ReaInstallStatus.INSTALLING else {
+                        _uiState.value.reaGroupStates.firstOrNull { it.group == group }?.status
+                            ?: com.codegram.android.data.ReaInstallStatus.NOT_INSTALLED
+                    },
+                    lastError = "",
+                    currentStep = when (action) {
+                        "install" -> "Starting installation..."
+                        "verify" -> "Verifying installed tools..."
+                        "remove" -> "Removing ${group.title}..."
+                        else -> ""
+                    },
+                    progressPercent = null,
+                    downloadedMb = null,
+                    totalMb = null,
+                    speedMbps = null,
+                    logLines = if (action == "install") emptyList() else {
+                        _uiState.value.reaGroupStates.firstOrNull { it.group == group }?.logLines.orEmpty()
+                    }
+                )
+                var liveGroupState = initialGroupState
                 _uiState.update {
                     it.copy(
+                        isReaBusy = true,
                         reaGroupStates = it.reaGroupStates.map { st ->
-                            if (st.group == group) st.copy(status = com.codegram.android.data.ReaInstallStatus.ERROR, lastError = "Linux runtime is not ready.") else st
+                            if (st.group == group) initialGroupState else st
                         }
                     )
                 }
-                return@launch
-            }
-            app.prootLauncher.ensureBridgeAssets()
-            _uiState.update {
-                it.copy(
-                    isReaBusy = true,
-                    reaGroupStates = it.reaGroupStates.map { st ->
-                        if (st.group == group) {
-                            st.copy(
-                                status = if (action == "install") com.codegram.android.data.ReaInstallStatus.INSTALLING else st.status,
-                                lastError = ""
+
+                var lastEmitMs = 0L
+                val cmd = com.codegram.android.data.ReaLogic.buildSetupCommand(action, group).getOrThrow()
+                val (code, output) = app.prootLauncher.runGuestCommand(
+                    shellCommand = cmd,
+                    guestCwd = "/root/workspace",
+                    inactivityTimeoutMs = 180_000L,
+                    activityAware = action == "install",
+                    cancelSignal = cancelToken,
+                    onProcessStarted = { proc ->
+                        if (cancelToken.get()) {
+                            app.prootLauncher.cancelProcess(proc)
+                        } else {
+                            reaActiveProcs[group] = proc
+                        }
+                    },
+                    onActivityHeartbeat = { msg ->
+                        if (!cancelToken.get()) {
+                            liveGroupState = com.codegram.android.data.ReaLogic.applyProgressLine(
+                                liveGroupState,
+                                "[REA_STEP] $msg"
                             )
-                        } else st
+                            _uiState.update { state ->
+                                state.copy(
+                                    reaGroupStates = state.reaGroupStates.map { st ->
+                                        if (st.group == group) liveGroupState else st
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    onLine = { line ->
+                        if (!cancelToken.get()) {
+                            liveGroupState = com.codegram.android.data.ReaLogic.applyProgressLine(liveGroupState, line)
+                            val now = System.currentTimeMillis()
+                            val urgent = line.startsWith("[REA_STEP]") ||
+                                line.startsWith("[REA_DONE]") ||
+                                line.startsWith("[REA_ERROR]")
+                            if (urgent || now - lastEmitMs >= 120L) {
+                                lastEmitMs = now
+                                val snap = liveGroupState
+                                _uiState.update { state ->
+                                    state.copy(
+                                        reaGroupStates = state.reaGroupStates.map { st ->
+                                            if (st.group == group) snap else st
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
                 )
-            }
-            val cmd = com.codegram.android.data.ReaLogic.buildSetupCommand(action, group).getOrThrow()
-            val (code, output) = app.prootLauncher.runGuestCommand(
-                shellCommand = cmd,
-                guestCwd = "/root/workspace",
-                inactivityTimeoutMs = 180_000L,
-                activityAware = action == "install"
-            )
-            val parsed = com.codegram.android.data.ReaLogic.parseStatusOutput(output)
-            val current = _uiState.value.reaGroupStates
-            val merged = com.codegram.android.data.ReaLogic.mergeStates(current, parsed).map { st ->
-                if (st.group == group && code != 0 && action == "install") {
-                    st.copy(
-                        status = com.codegram.android.data.ReaInstallStatus.ERROR,
-                        lastError = output.lines().takeLast(6).joinToString("\n").ifBlank { "Exit code $code" }
+
+                if (cancelToken.get() || code == -130) {
+                    val cancelledState = com.codegram.android.data.ReaLogic.markCancelled(liveGroupState)
+                    _uiState.update { state ->
+                        val updated = state.reaGroupStates.map { st ->
+                            if (st.group == group) cancelledState else st
+                        }
+                        settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(updated)
+                        state.copy(
+                            reaGroupStates = updated,
+                            isReaBusy = updated.any { it.status == com.codegram.android.data.ReaInstallStatus.INSTALLING }
+                        )
+                    }
+                    return@launch
+                }
+
+                val parsed = com.codegram.android.data.ReaLogic.parseStatusOutput(output)
+                val currentWithLive = _uiState.value.reaGroupStates.map { st ->
+                    if (st.group == group) liveGroupState else st
+                }
+                val merged = com.codegram.android.data.ReaLogic.mergeStates(currentWithLive, parsed).map { st ->
+                    if (st.group != group) return@map st
+                    when {
+                        code == 0 && action == "install" -> st.copy(
+                            status = if (parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED) {
+                                com.codegram.android.data.ReaInstallStatus.INSTALLED
+                            } else st.status,
+                            verified = parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED,
+                            currentStep = if (parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED) "Verified" else st.currentStep,
+                            progressPercent = 100,
+                            speedMbps = null,
+                            lastError = ""
+                        )
+                        code == 0 && action == "verify" -> st.copy(
+                            verified = parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED,
+                            currentStep = if (parsed[group]?.status == com.codegram.android.data.ReaInstallStatus.INSTALLED) "Verified" else "Not installed",
+                            progressPercent = null,
+                            speedMbps = null,
+                            lastError = ""
+                        )
+                        code == 0 && action == "remove" -> st.copy(
+                            verified = false,
+                            currentStep = "",
+                            progressPercent = null,
+                            downloadedMb = null,
+                            totalMb = null,
+                            speedMbps = null,
+                            lastError = ""
+                        )
+                        code != 0 && action == "install" -> {
+                            val fallbackErr = output.lines().lastOrNull { it.isNotBlank() && !it.startsWith("[REA_PROGRESS]") }
+                                ?.removePrefix("[REA_ERROR]")?.trim()
+                                .orEmpty()
+                            st.copy(
+                                status = com.codegram.android.data.ReaInstallStatus.ERROR,
+                                verified = false,
+                                currentStep = "Failed",
+                                progressPercent = null,
+                                speedMbps = null,
+                                lastError = st.lastError.ifBlank { fallbackErr.ifBlank { "Exit code $code" } }
+                            )
+                        }
+                        code != 0 && action == "verify" && st.status != com.codegram.android.data.ReaInstallStatus.INSTALLED -> st.copy(
+                            status = com.codegram.android.data.ReaInstallStatus.NOT_INSTALLED,
+                            verified = false,
+                            progressPercent = null,
+                            speedMbps = null,
+                            lastError = output.lines().lastOrNull { it.isNotBlank() && !it.startsWith("[REA_PROGRESS]") }.orEmpty()
+                        )
+                        else -> st
+                    }
+                }
+                settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(merged)
+                val toast = when {
+                    code == 0 && action == "install" -> "${group.title} installed & verified"
+                    code == 0 && action == "remove" -> "${group.title} removed"
+                    code == 0 && action == "verify" -> "${group.title} verified"
+                    else -> "${group.title} $action finished (exit $code)"
+                }
+                _uiState.update {
+                    it.copy(
+                        reaGroupStates = merged,
+                        isReaBusy = merged.any { st -> st.status == com.codegram.android.data.ReaInstallStatus.INSTALLING },
+                        statusToast = toast
                     )
-                } else if (st.group == group && code != 0 && action == "verify" && st.status != com.codegram.android.data.ReaInstallStatus.INSTALLED) {
-                    st.copy(
-                        status = com.codegram.android.data.ReaInstallStatus.NOT_INSTALLED,
-                        lastError = output.lines().lastOrNull { it.isNotBlank() }.orEmpty()
-                    )
-                } else st
+                }
+            } finally {
+                reaActiveProcs.remove(group)
+                reaCancelTokens.remove(group)
+                reaJobs.remove(group)
             }
-            settings.reaStatusJson = com.codegram.android.data.ReaLogic.encodeStatesJson(merged)
-            val toast = when {
-                code == 0 && action == "install" -> "${group.title} installed"
-                code == 0 && action == "remove" -> "${group.title} removed"
-                code == 0 && action == "verify" -> "${group.title} verified"
-                else -> "${group.title} $action finished (exit $code)"
-            }
-            _uiState.update { it.copy(reaGroupStates = merged, isReaBusy = false, statusToast = toast) }
         }
+        reaJobs[group] = job
     }
 
     fun setShowSectionTabs(enabled: Boolean) {

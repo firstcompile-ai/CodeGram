@@ -1,7 +1,9 @@
 package com.codegram.android.ui.settings
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,12 +23,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.data.ReaGroupState
 import com.codegram.android.data.ReaInstallStatus
+import com.codegram.android.data.ReaLogic
 import com.codegram.android.data.ReaToolGroup
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.theme.AmbientGlowBackground
@@ -46,6 +57,7 @@ fun ReaSettingsScreen(
     onInstall: (ReaToolGroup) -> Unit,
     onVerify: (ReaToolGroup) -> Unit,
     onRemove: (ReaToolGroup) -> Unit,
+    onCancel: (ReaToolGroup) -> Unit = {},
     onRefreshAll: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -114,111 +126,276 @@ fun ReaSettingsScreen(
                 }
 
                 states.forEach { state ->
-                    val (statusLabel, statusColor) = when (state.status) {
-                        ReaInstallStatus.INSTALLED -> "Installed" to Color(0xFF10B981)
-                        ReaInstallStatus.INSTALLING -> "Installing..." to c.accent
-                        ReaInstallStatus.ERROR -> "Error" to Color(0xFFEF4444)
-                        ReaInstallStatus.NOT_INSTALLED -> "Not installed" to c.textMuted
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = c.card,
-                        border = BorderStroke(
-                            1.dp,
-                            if (state.status == ReaInstallStatus.INSTALLED) Color(0xFF10B981).copy(alpha = 0.45f) else c.border
-                        ),
-                        modifier = Modifier.fillMaxWidth()
+                    ReaGroupCard(
+                        state = state,
+                        isBusy = isBusy,
+                        onInstall = onInstall,
+                        onVerify = onVerify,
+                        onRemove = onRemove,
+                        onCancel = onCancel
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaGroupCard(
+    state: ReaGroupState,
+    isBusy: Boolean,
+    onInstall: (ReaToolGroup) -> Unit,
+    onVerify: (ReaToolGroup) -> Unit,
+    onRemove: (ReaToolGroup) -> Unit,
+    onCancel: (ReaToolGroup) -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    var logExpanded by remember(state.group) { mutableStateOf(state.status == ReaInstallStatus.INSTALLING) }
+    LaunchedEffect(state.status) {
+        if (state.status == ReaInstallStatus.INSTALLING) {
+            logExpanded = true
+        }
+    }
+
+    val (statusLabel, statusColor) = when (state.status) {
+        ReaInstallStatus.INSTALLED -> (if (state.verified) "Verified" else "Installed") to Color(0xFF10B981)
+        ReaInstallStatus.INSTALLING -> "Installing..." to c.accent
+        ReaInstallStatus.CANCELLED -> "Cancelled" to Color(0xFFF59E0B)
+        ReaInstallStatus.ERROR -> "Error" to Color(0xFFEF4444)
+        ReaInstallStatus.NOT_INSTALLED -> "Not installed" to c.textMuted
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = c.card,
+        border = BorderStroke(
+            1.dp,
+            when (state.status) {
+                ReaInstallStatus.INSTALLED -> Color(0xFF10B981).copy(alpha = 0.45f)
+                ReaInstallStatus.INSTALLING -> c.accent.copy(alpha = 0.55f)
+                ReaInstallStatus.ERROR -> Color(0xFFEF4444).copy(alpha = 0.45f)
+                ReaInstallStatus.CANCELLED -> Color(0xFFF59E0B).copy(alpha = 0.45f)
+                ReaInstallStatus.NOT_INSTALLED -> c.border
+            }
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = state.group.title,
+                    color = c.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = statusColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        if (state.status == ReaInstallStatus.INSTALLED && state.verified) {
+                            CodeGramSvgIcon(R.drawable.ic_check, null, size = 12.dp, tint = statusColor)
+                        }
+                        Text(
+                            text = statusLabel,
+                            color = statusColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = state.group.summary,
+                color = c.textMuted,
+                fontSize = 12.5.sp
+            )
+
+            if (state.status == ReaInstallStatus.INSTALLING) {
+                val stepLabel = state.currentStep.ifBlank { "Preparing..." }
+                val transferStats = ReaLogic.formatTransferStats(state)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = stepLabel,
+                            color = c.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    val pct = state.progressPercent
+                    if (pct != null && pct in 0..100) {
+                        LinearProgressIndicator(
+                            progress = { pct / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = c.accent,
+                            trackColor = c.border.copy(alpha = 0.55f)
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = c.accent,
+                            trackColor = c.border.copy(alpha = 0.55f)
+                        )
+                    }
+                    if (transferStats.isNotBlank()) {
+                        Text(
+                            text = transferStats,
+                            color = c.accent,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+
+            if (state.status == ReaInstallStatus.CANCELLED) {
+                Text(
+                    text = state.currentStep.ifBlank { "Cancelled - tap Install to retry" },
+                    color = Color(0xFFF59E0B),
+                    fontSize = 12.sp
+                )
+            }
+
+            if (state.detectedVersion.isNotBlank()) {
+                Text(
+                    text = state.detectedVersion,
+                    color = c.accent,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (state.details.isNotBlank() && state.status != ReaInstallStatus.ERROR) {
+                Text(
+                    text = state.details,
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (state.lastError.isNotBlank()) {
+                Text(
+                    text = state.lastError,
+                    color = Color(0xFFEF4444),
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+
+            if (state.logLines.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (c.isDark) Color(0xFF050A18) else Color(0xFFF3F6FB),
+                    border = BorderStroke(1.dp, c.border.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { logExpanded = !logExpanded }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = state.group.title,
-                                    color = c.textPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = statusColor.copy(alpha = 0.14f),
-                                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f))
-                                ) {
-                                    Text(
-                                        text = statusLabel,
-                                        color = statusColor,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
                             Text(
-                                text = state.group.summary,
+                                text = "Live Log (${state.logLines.size})",
                                 color = c.textMuted,
-                                fontSize = 12.5.sp
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
                             )
-                            if (state.detectedVersion.isNotBlank()) {
-                                Text(
-                                    text = state.detectedVersion,
-                                    color = c.accent,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                            CodeGramSvgIcon(
+                                resId = if (logExpanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down,
+                                contentDescription = if (logExpanded) "Collapse log" else "Expand log",
+                                size = 15.dp,
+                                tint = c.textMuted
+                            )
+                        }
+                        AnimatedVisibility(visible = logExpanded) {
+                            val scrollState = rememberScrollState()
+                            LaunchedEffect(state.logLines.size, logExpanded) {
+                                if (logExpanded) {
+                                    scrollState.scrollTo(scrollState.maxValue)
+                                }
                             }
-                            if (state.details.isNotBlank() && state.status != ReaInstallStatus.ERROR) {
-                                Text(
-                                    text = state.details,
-                                    color = c.textMuted,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-                            if (state.lastError.isNotBlank()) {
-                                Text(
-                                    text = state.lastError,
-                                    color = Color(0xFFEF4444),
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 170.dp)
+                                    .background(if (c.isDark) Color(0xFF02040A) else Color(0xFFEAF0F9))
+                                    .verticalScroll(scrollState)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
                             ) {
-                                TextButton(
-                                    onClick = { onVerify(state.group) },
-                                    enabled = !isBusy && state.status != ReaInstallStatus.INSTALLING
-                                ) {
-                                    Text("Verify", color = c.textPrimary, fontSize = 12.5.sp)
-                                }
-                                if (state.status == ReaInstallStatus.INSTALLED) {
-                                    TextButton(
-                                        onClick = { onRemove(state.group) },
-                                        enabled = !isBusy
-                                    ) {
-                                        Text("Remove", color = Color(0xFFEF4444), fontSize = 12.5.sp)
-                                    }
-                                } else {
-                                    TextButton(
-                                        onClick = { onInstall(state.group) },
-                                        enabled = !isBusy && state.status != ReaInstallStatus.INSTALLING
-                                    ) {
-                                        if (state.status == ReaInstallStatus.INSTALLING) {
-                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), color = c.accent, strokeWidth = 2.dp)
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                        }
-                                        Text("Install", color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
+                                Text(
+                                    text = state.logLines.joinToString("\n"),
+                                    color = if (c.isDark) Color(0xFFC8D6F0) else Color(0xFF1A2540),
+                                    fontSize = 10.5.sp,
+                                    lineHeight = 14.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (state.status == ReaInstallStatus.INSTALLING) {
+                    TextButton(onClick = { onCancel(state.group) }) {
+                        CodeGramSvgIcon(R.drawable.ic_close, null, size = 14.dp, tint = Color(0xFFEF4444))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Cancel", color = Color(0xFFEF4444), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    TextButton(
+                        onClick = { onVerify(state.group) },
+                        enabled = !isBusy
+                    ) {
+                        Text("Verify", color = c.textPrimary, fontSize = 12.5.sp)
+                    }
+                    if (state.status == ReaInstallStatus.INSTALLED) {
+                        TextButton(
+                            onClick = { onRemove(state.group) },
+                            enabled = !isBusy
+                        ) {
+                            Text("Remove", color = Color(0xFFEF4444), fontSize = 12.5.sp)
+                        }
+                    } else {
+                        val actionLabel = if (state.status == ReaInstallStatus.ERROR) "Retry" else "Install"
+                        TextButton(
+                            onClick = { onInstall(state.group) },
+                            enabled = !isBusy
+                        ) {
+                            Text(actionLabel, color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }

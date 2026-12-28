@@ -569,6 +569,19 @@ class PRootLauncher(private val context: Context) {
         return m1 xor (m2 shl 16) xor m3
     }
 
+    fun cancelProcess(proc: Process?) {
+        if (proc == null) return
+        runCatching {
+            if (proc.isAlive) proc.destroy()
+            var waited = 0
+            while (proc.isAlive && waited < 1_000) {
+                Thread.sleep(50L)
+                waited += 50
+            }
+            if (proc.isAlive) proc.destroyForcibly()
+        }
+    }
+
     /**
      * Runs a shell command inside PRoot with a per-command inactivity watchdog.
      * When [activityAware] is true, every 15s the watchdog also checks /var/lib/dpkg/status
@@ -581,9 +594,14 @@ class PRootLauncher(private val context: Context) {
         extraEnv: Map<String, String> = emptyMap(),
         inactivityTimeoutMs: Long = 90_000L,
         activityAware: Boolean = false,
+        cancelSignal: AtomicBoolean? = null,
+        onProcessStarted: ((Process) -> Unit)? = null,
         onActivityHeartbeat: ((String) -> Unit)? = null,
         onLine: ((String) -> Unit)? = null
     ): Pair<Int, String> {
+        if (cancelSignal?.get() == true) {
+            return -130 to "Cancelled by user"
+        }
         val shellBin = if (File(rootfsDir, "bin/bash").exists()) "/bin/bash" else "/bin/sh"
         val shellFlag = if (shellBin.endsWith("bash")) "-lc" else "-c"
         val pb = buildProcessBuilder(
@@ -594,22 +612,34 @@ class PRootLauncher(private val context: Context) {
         )
         val proc = pb.start()
         activeCommandProcess = proc
+        onProcessStarted?.invoke(proc)
+        if (cancelSignal?.get() == true) {
+            cancelProcess(proc)
+            if (activeCommandProcess === proc) activeCommandProcess = null
+            return -130 to "Cancelled by user"
+        }
         val sb = StringBuilder()
         val lastActivityMs = AtomicLong(System.currentTimeMillis())
         val lastStamp = AtomicLong(if (activityAware) quickRootfsActivityStamp() else 0L)
         val timedOut = AtomicBoolean(false)
+        val cancelled = AtomicBoolean(false)
         val finished = AtomicBoolean(false)
 
         val watchdog = Thread {
             var ticks = 0
             while (!finished.get()) {
                 try {
-                    Thread.sleep(1_000L)
+                    Thread.sleep(250L)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
+                if (cancelSignal?.get() == true && !finished.get()) {
+                    cancelled.set(true)
+                    cancelProcess(proc)
+                    return@Thread
+                }
                 ticks++
-                if (activityAware && !finished.get() && ticks % 15 == 0) {
+                if (activityAware && !finished.get() && ticks % 60 == 0) {
                     val currentStamp = quickRootfsActivityStamp()
                     if (currentStamp != lastStamp.get()) {
                         lastStamp.set(currentStamp)
@@ -619,13 +649,7 @@ class PRootLauncher(private val context: Context) {
                 }
                 if (!finished.get() && System.currentTimeMillis() - lastActivityMs.get() > inactivityTimeoutMs) {
                     timedOut.set(true)
-                    proc.destroy()
-                    try {
-                        Thread.sleep(1_500L)
-                    } catch (_: InterruptedException) {
-                        // ignore
-                    }
-                    if (proc.isAlive) proc.destroyForcibly()
+                    cancelProcess(proc)
                     return@Thread
                 }
             }
@@ -639,6 +663,11 @@ class PRootLauncher(private val context: Context) {
             proc.inputStream.bufferedReader().use { reader ->
                 var line = reader.readLine()
                 while (line != null) {
+                    if (cancelSignal?.get() == true) {
+                        cancelled.set(true)
+                        cancelProcess(proc)
+                        break
+                    }
                     lastActivityMs.set(System.currentTimeMillis())
                     sb.appendLine(line)
                     onLine?.invoke(line)
@@ -646,11 +675,17 @@ class PRootLauncher(private val context: Context) {
                 }
             }
             val code = proc.waitFor()
+            if (cancelled.get() || cancelSignal?.get() == true) {
+                return -130 to "Cancelled by user"
+            }
             if (timedOut.get()) {
                 return -124 to "Timed out after ${inactivityTimeoutMs / 1000}s with no output. Tap Retry to resume."
             }
             return code to sb.toString().trim()
         } catch (e: Exception) {
+            if (cancelled.get() || cancelSignal?.get() == true) {
+                return -130 to "Cancelled by user"
+            }
             if (timedOut.get()) {
                 return -124 to "Timed out after ${inactivityTimeoutMs / 1000}s with no output. Tap Retry to resume."
             }
