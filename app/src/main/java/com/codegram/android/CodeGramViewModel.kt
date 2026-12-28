@@ -1882,8 +1882,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
     }
 
-    fun dismissBuiltApkCard() {
-        app.dismissDetectedApks()
+    fun dismissBuiltApkCard(apk: com.codegram.android.runtime.BuiltApkInfo? = null) {
+        app.dismissDetectedApks(chatId = _uiState.value.activeConversationId, apk = apk)
     }
 
     fun setThemeMode(mode: ThemeMode) {

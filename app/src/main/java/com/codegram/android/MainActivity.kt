@@ -1128,7 +1128,7 @@ class MainActivity : FragmentActivity() {
                                         BuiltApkInstallCard(
                                             apk = apk,
                                             onInstall = { viewModel.installBuiltApk(it) },
-                                            onDismiss = { viewModel.dismissBuiltApkCard() }
+                                            onDismiss = { viewModel.dismissBuiltApkCard(apk) }
                                         )
                                     }
                                 },
