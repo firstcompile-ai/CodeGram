@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -151,6 +152,7 @@ private fun ReaGroupCard(
 ) {
     val c = CodeGramThemeTokens.colors
     var logExpanded by remember(state.group) { mutableStateOf(state.status == ReaInstallStatus.INSTALLING) }
+    var confirmRemove by remember(state.group) { mutableStateOf(false) }
     LaunchedEffect(state.status) {
         if (state.status == ReaInstallStatus.INSTALLING) {
             logExpanded = true
@@ -364,42 +366,111 @@ private fun ReaGroupCard(
                 }
             }
 
+            val dangerColor = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626)
+            val disabledTint = c.textMuted.copy(alpha = 0.35f)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (state.status == ReaInstallStatus.INSTALLING) {
-                    TextButton(onClick = { onCancel(state.group) }) {
-                        CodeGramSvgIcon(R.drawable.ic_close, null, size = 14.dp, tint = Color(0xFFEF4444))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Cancel", color = Color(0xFFEF4444), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    IconButton(
+                        onClick = { onCancel(state.group) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        CodeGramSvgIcon(
+                            resId = R.drawable.ic_close,
+                            contentDescription = "Cancel ${state.group.title} install",
+                            size = 20.dp,
+                            tint = dangerColor
+                        )
                     }
                 } else {
-                    TextButton(
+                    IconButton(
                         onClick = { onVerify(state.group) },
-                        enabled = !isBusy
+                        enabled = !isBusy,
+                        modifier = Modifier.size(48.dp)
                     ) {
-                        Text("Verify", color = c.textPrimary, fontSize = 12.5.sp)
+                        CodeGramSvgIcon(
+                            resId = R.drawable.ic_permission_shield,
+                            contentDescription = "Verify ${state.group.title}",
+                            size = 20.dp,
+                            tint = if (!isBusy) c.textPrimary else disabledTint
+                        )
                     }
                     if (state.status == ReaInstallStatus.INSTALLED) {
-                        TextButton(
-                            onClick = { onRemove(state.group) },
-                            enabled = !isBusy
+                        IconButton(
+                            onClick = { confirmRemove = true },
+                            enabled = !isBusy,
+                            modifier = Modifier.size(48.dp)
                         ) {
-                            Text("Remove", color = Color(0xFFEF4444), fontSize = 12.5.sp)
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_trash,
+                                contentDescription = "Remove ${state.group.title}",
+                                size = 20.dp,
+                                tint = if (!isBusy) dangerColor else disabledTint
+                            )
                         }
                     } else {
-                        val actionLabel = if (state.status == ReaInstallStatus.ERROR) "Retry" else "Install"
-                        TextButton(
+                        val installDesc = if (state.status == ReaInstallStatus.ERROR) {
+                            "Retry install ${state.group.title}"
+                        } else {
+                            "Install ${state.group.title}"
+                        }
+                        IconButton(
                             onClick = { onInstall(state.group) },
-                            enabled = !isBusy
+                            enabled = !isBusy,
+                            modifier = Modifier.size(48.dp)
                         ) {
-                            Text(actionLabel, color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_download,
+                                contentDescription = installDesc,
+                                size = 20.dp,
+                                tint = if (!isBusy) c.accent else disabledTint
+                            )
                         }
                     }
                 }
             }
         }
+    }
+
+    if (confirmRemove) {
+        val dangerColor = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626)
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            containerColor = c.card,
+            title = {
+                Text(
+                    text = "Remove ${state.group.title}?",
+                    color = c.textPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes the ${state.group.title} tools from your PRoot environment. You can reinstall them anytime.",
+                    color = c.textMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 18.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmRemove = false
+                        onRemove(state.group)
+                    }
+                ) {
+                    Text("Remove", color = dangerColor, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemove = false }) {
+                    Text("Cancel", color = c.textPrimary)
+                }
+            }
+        )
     }
 }
