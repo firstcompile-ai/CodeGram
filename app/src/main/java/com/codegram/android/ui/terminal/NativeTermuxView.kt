@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.os.Build
 import android.os.SystemClock
 import android.text.InputType
 import android.view.GestureDetector
@@ -12,6 +14,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -20,6 +23,8 @@ import android.widget.OverScroller
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.codegram.android.pty.TerminalCursorPolicy
+import com.codegram.android.pty.TerminalEdgeSwipeTracker
 import com.codegram.android.pty.TerminalImeHandler
 import com.codegram.android.pty.TerminalKeyEncoder
 import com.codegram.android.pty.TerminalModifierState
@@ -65,6 +70,7 @@ class NativeTermuxView(context: Context) : View(context) {
     var onFontSizeChanged: (Float) -> Unit = {}
     var onScrollWheelAlt: (up: Boolean, col1Based: Int, row1Based: Int) -> Unit = { _, _, _ -> }
     var onSelectionChanged: (TerminalSelectionState) -> Unit = {}
+    var onOpenSessionsDrawer: () -> Unit = {}
     var getCtrlState: () -> TerminalModifierState = { TerminalModifierState.OFF }
     var getAltState: () -> TerminalModifierState = { TerminalModifierState.OFF }
 
@@ -97,14 +103,11 @@ class NativeTermuxView(context: Context) : View(context) {
     private var cellHeightPx: Float = 24f
     private var baselineOffsetPx: Float = 18f
 
-    private var cursorVisiblePhase = true
-    private val blinkRunnable = object : Runnable {
-        override fun run() {
-            cursorVisiblePhase = !cursorVisiblePhase
-            postInvalidateOnAnimation()
-            postDelayed(this, 530L)
-        }
-    }
+    private val edgeSwipeTracker = TerminalEdgeSwipeTracker(
+        edgeZonePx = 28f * resources.displayMetrics.density,
+        touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
+        triggerDistancePx = max(ViewConfiguration.get(context).scaledTouchSlop * 2f, 24f * resources.displayMetrics.density)
+    )
 
     private val scroller = OverScroller(context)
     private var lastFlingY = 0
@@ -241,16 +244,33 @@ class NativeTermuxView(context: Context) : View(context) {
         updateMetrics()
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        removeCallbacks(blinkRunnable)
-        postDelayed(blinkRunnable, 530L)
+    override fun onDetachedFromWindow() {
+        removeCallbacks(sigwinchRunnable)
+        clearSystemGestureExclusion()
+        super.onDetachedFromWindow()
     }
 
-    override fun onDetachedFromWindow() {
-        removeCallbacks(blinkRunnable)
-        removeCallbacks(sigwinchRunnable)
-        super.onDetachedFromWindow()
+    /** Restricts gesture exclusion strictly to a <=200dp left strip on API 29+. */
+    fun applyLeftEdgeGestureExclusion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val density = resources.displayMetrics.density
+        val bounds = TerminalEdgeSwipeTracker.computeLeftExclusionRectBounds(
+            viewWidthPx = width,
+            viewHeightPx = height,
+            stripWidthPx = (28f * density).toInt(),
+            maxStripHeightPx = (200f * density).toInt()
+        )
+        val rects = if (bounds != null) {
+            listOf(Rect(bounds[0], bounds[1], bounds[2], bounds[3]))
+        } else {
+            emptyList()
+        }
+        ViewCompat.setSystemGestureExclusionRects(this, rects)
+    }
+
+    fun clearSystemGestureExclusion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        ViewCompat.setSystemGestureExclusionRects(this, emptyList())
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -269,7 +289,6 @@ class NativeTermuxView(context: Context) : View(context) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 scrollOffsetRows = 0
                 val ok = imeHandler.handleCommitText(text)
-                cursorVisiblePhase = true
                 invalidate()
                 return ok
             }
@@ -277,7 +296,6 @@ class NativeTermuxView(context: Context) : View(context) {
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 scrollOffsetRows = 0
                 val ok = imeHandler.handleSetComposingText(text)
-                cursorVisiblePhase = true
                 invalidate()
                 return ok
             }
@@ -289,7 +307,6 @@ class NativeTermuxView(context: Context) : View(context) {
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 scrollOffsetRows = 0
                 val ok = imeHandler.handleDeleteSurroundingText(beforeLength, afterLength)
-                cursorVisiblePhase = true
                 invalidate()
                 return ok
             }
@@ -308,13 +325,11 @@ class NativeTermuxView(context: Context) : View(context) {
                         (event.keyCode == KeyEvent.KEYCODE_V && event.isCtrlPressed && event.isShiftPressed)
                     ) {
                         onRequestClipboardPaste()
-                        cursorVisiblePhase = true
                         invalidate()
                         return true
                     }
                     val handled = onKeyInput(event.keyCode, event)
                     if (handled) {
-                        cursorVisiblePhase = true
                         invalidate()
                         return true
                     }
@@ -325,7 +340,6 @@ class NativeTermuxView(context: Context) : View(context) {
             override fun performEditorAction(actionCode: Int): Boolean {
                 scrollOffsetRows = 0
                 val ok = imeHandler.handlePerformEditorAction()
-                cursorVisiblePhase = true
                 invalidate()
                 return ok
             }
@@ -337,7 +351,6 @@ class NativeTermuxView(context: Context) : View(context) {
             (keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_TAB)
         ) {
             if (onKeyInput(keyCode, event)) {
-                cursorVisiblePhase = true
                 invalidate()
                 return true
             }
@@ -351,12 +364,10 @@ class NativeTermuxView(context: Context) : View(context) {
             (keyCode == KeyEvent.KEYCODE_V && event.isCtrlPressed && event.isShiftPressed)
         ) {
             onRequestClipboardPaste()
-            cursorVisiblePhase = true
             invalidate()
             return true
         }
         if (onKeyInput(keyCode, event)) {
-            cursorVisiblePhase = true
             invalidate()
             return true
         }
@@ -506,16 +517,16 @@ class NativeTermuxView(context: Context) : View(context) {
         val fm = textPaint.fontMetrics
         cellHeightPx = (fm.descent - fm.ascent + fm.leading).coerceAtLeast(10f)
         baselineOffsetPx = -fm.ascent
-        handlePaint.color = if (isDark) 0xFF60A5FA.toInt() else 0xFF2563EB.toInt()
+        handlePaint.color = TerminalCursorPolicy.selectionHandleBlueArgb(isDark)
         selPaint.color = 0x4D3B82F6
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        emitResizeIfChanged(w, h)
+        emitResizeIfChanged(w, h, debouncePtySigwinch = (lastGridCols > 0 && lastGridRows > 0))
     }
 
-    private fun emitResizeIfChanged(w: Int, h: Int) {
+    private fun emitResizeIfChanged(w: Int, h: Int, debouncePtySigwinch: Boolean = false) {
         if (w <= 0 || h <= 0) return
         val (cols, rows) = TerminalKeyEncoder.computeGridSize(
             widthPx = w,
@@ -528,7 +539,16 @@ class NativeTermuxView(context: Context) : View(context) {
         if (cols != lastGridCols || rows != lastGridRows) {
             lastGridCols = cols
             lastGridRows = rows
-            onResizeGrid(cols, rows)
+            if (debouncePtySigwinch) {
+                val reflowed = onLocalResizeReflow(cols, rows, isDark)
+                if (reflowed != null) {
+                    snapshot = reflowed
+                }
+                scheduleDebouncedSigwinch(cols, rows)
+                invalidate()
+            } else {
+                onResizeGrid(cols, rows)
+            }
         }
     }
 
@@ -569,12 +589,36 @@ class NativeTermuxView(context: Context) : View(context) {
             parent?.requestDisallowInterceptTouchEvent(false)
         }
 
-        if (selection.active && !pinchAccumulator.shouldSuppressSingleFingerGestures(now, event.pointerCount)) {
+        val suppressSingle = pinchAccumulator.shouldSuppressSingleFingerGestures(now, event.pointerCount)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                edgeSwipeTracker.onDown(event.x, event.y, event.pointerCount, selection.active, suppressSingle)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                when (edgeSwipeTracker.onMove(event.x, event.y, event.pointerCount, selection.active, suppressSingle)) {
+                    TerminalEdgeSwipeTracker.Decision.OPEN_DRAWER -> {
+                        val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                        gestureDetector.onTouchEvent(cancel)
+                        cancel.recycle()
+                        onOpenSessionsDrawer()
+                        return true
+                    }
+                    TerminalEdgeSwipeTracker.Decision.CONSUMED_AFTER_TRIGGER -> return true
+                    TerminalEdgeSwipeTracker.Decision.CANCELLED,
+                    TerminalEdgeSwipeTracker.Decision.NONE -> Unit
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (edgeSwipeTracker.onUpOrCancel()) return true
+            }
+        }
+
+        if (selection.active && !suppressSingle) {
             val handled = handleSelectionTouch(event)
             if (handled) return true
         }
         scaleDetector.onTouchEvent(event)
-        if (!pinchAccumulator.shouldSuppressSingleFingerGestures(now, event.pointerCount)) {
+        if (!suppressSingle) {
             gestureDetector.onTouchEvent(event)
         }
         return true
@@ -689,27 +733,24 @@ class NativeTermuxView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        val defaultBg = if (isDark) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-        val defaultFg = if (isDark) 0xFFE6EDF3.toInt() else 0xFF111827.toInt()
-        val defaultCursor = if (isDark) 0xFF60A5FA.toInt() else 0xFF1D4ED8.toInt()
+        val defaultBg = TerminalCursorPolicy.defaultBackgroundArgb(isDark)
+        val defaultFg = TerminalCursorPolicy.defaultForegroundArgb(isDark)
 
         val snap = snapshot
         val bgDefault = snap?.defaultBgArgb?.takeIf { it != 0 } ?: defaultBg
         bgPaint.color = bgDefault
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
-        // Never leave a pure blank screen while PTY is initializing
+        // Never leave a pure blank screen while PTY is initializing; use same sharp solid block cursor.
         if (snap == null) {
             textPaint.typeface = Typeface.MONOSPACE
             textPaint.color = defaultFg
             textPaint.isUnderlineText = false
             textPaint.isStrikeThruText = false
             canvas.drawText("Starting CodeGram Terminal...", padHPx, padVPx + baselineOffsetPx, textPaint)
-            if (cursorVisiblePhase) {
-                cursorPaint.color = (defaultCursor and 0x00FFFFFF) or (0xCC shl 24)
-                val cy = padVPx + cellHeightPx
-                canvas.drawRect(padHPx, cy, padHPx + cellWidthPx.coerceAtLeast(8f), cy + cellHeightPx, cursorPaint)
-            }
+            cursorPaint.color = defaultFg
+            val cy = padVPx + cellHeightPx
+            canvas.drawRect(padHPx, cy, padHPx + cellWidthPx.coerceAtLeast(8f), cy + cellHeightPx, cursorPaint)
             return
         }
         canvas.save()
@@ -745,7 +786,7 @@ class NativeTermuxView(context: Context) : View(context) {
         textPaint.isUnderlineText = false
         textPaint.isStrikeThruText = false
 
-        // Draw selection highlight & Termux-style teardrop handles
+        // Draw selection highlight & Termux-style blue teardrop handles (never inherit cursor color)
         if (selection.active) {
             val (r1, c1, r2, c2) = normalizedSelection()
             for (row in r1..r2) {
@@ -756,14 +797,40 @@ class NativeTermuxView(context: Context) : View(context) {
                 val ex = padHPx + toCol * cellWidthPx
                 canvas.drawRect(sx, topY, ex, topY + cellHeightPx, selPaint)
             }
-            handlePaint.color = snap.cursorArgb
+            handlePaint.color = TerminalCursorPolicy.selectionHandleBlueArgb(isDark)
             drawTeardropHandle(canvas, padHPx + c1 * cellWidthPx, padVPx + (r1 + 1) * cellHeightPx, left = true)
             drawTeardropHandle(canvas, padHPx + (c2 + 1) * cellWidthPx, padVPx + (r2 + 1) * cellHeightPx, left = false)
-        } else if (snap.cursorVisible && cursorVisiblePhase && scrollOffsetRows == 0) {
-            val cx = padHPx + snap.cursorCol * cellWidthPx
-            val cy = padVPx + snap.cursorRow * cellHeightPx
-            cursorPaint.color = (snap.cursorArgb and 0x00FFFFFF) or (0xCC shl 24)
-            canvas.drawRect(cx, cy, cx + cellWidthPx.coerceAtLeast(6f), cy + cellHeightPx, cursorPaint)
+        } else {
+            val cursorSpec = TerminalCursorPolicy.compute(
+                snapshot = snap,
+                selectionActive = false,
+                liveScrollOffsetRows = scrollOffsetRows,
+                isDark = isDark
+            )
+            if (cursorSpec.draw) {
+                val cx = padHPx + cursorSpec.col * cellWidthPx
+                val cy = padVPx + cursorSpec.row * cellHeightPx
+                val blockW = (cellWidthPx * cursorSpec.colSpan).coerceAtLeast(6f)
+                cursorPaint.color = cursorSpec.blockColorArgb
+                canvas.drawRect(cx, cy, cx + blockW, cy + cellHeightPx, cursorPaint)
+                if (cursorSpec.glyphText.isNotEmpty()) {
+                    canvas.save()
+                    canvas.clipRect(cx, cy, cx + blockW, cy + cellHeightPx)
+                    val tfStyle = when {
+                        cursorSpec.bold && cursorSpec.italic -> Typeface.BOLD_ITALIC
+                        cursorSpec.bold -> Typeface.BOLD
+                        cursorSpec.italic -> Typeface.ITALIC
+                        else -> Typeface.NORMAL
+                    }
+                    textPaint.typeface = Typeface.create(Typeface.MONOSPACE, tfStyle)
+                    textPaint.color = cursorSpec.glyphColorArgb
+                    textPaint.isUnderlineText = false
+                    textPaint.isStrikeThruText = false
+                    canvas.drawText(cursorSpec.glyphText, cx, cy + baselineOffsetPx, textPaint)
+                    canvas.restore()
+                    textPaint.typeface = Typeface.MONOSPACE
+                }
+            }
         }
     }
 

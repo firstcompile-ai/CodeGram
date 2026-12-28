@@ -3,6 +3,7 @@ package com.codegram.android.ui.terminal
 import android.content.Intent
 import android.net.Uri
 import android.view.KeyEvent
+import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -33,7 +34,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -50,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -89,10 +91,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.codegram.android.R
 import com.codegram.android.data.TerminalTabState
 import com.codegram.android.data.ToolStep
+import com.codegram.android.pty.TerminalBadgeToastEvent
 import com.codegram.android.pty.TerminalKeyEncoder
 import com.codegram.android.pty.TerminalModifierState
 import com.codegram.android.pty.TerminalScreenSnapshot
 import com.codegram.android.pty.TerminalSelectionHelper
+import com.codegram.android.pty.TerminalSessionNumbering
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.WorkspaceTab
 import com.codegram.android.ui.components.WorkspaceTabBar
@@ -101,15 +105,16 @@ import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlinx.coroutines.launch
 
 /**
- * Ultra-Clean OLED-Black Cyberpunk Termux-Style Terminal:
- *  - Minimal top bar (#000000): hamburger sessions icon (left) and + new session icon (right)
+ * Real-Termux OLED-Black / Light Cyberpunk Terminal:
+ *  - ZERO top header bar; edge-to-edge #000000 / #FFFFFF background respecting status/nav/IME insets
  *  - Single-line edge-to-edge glowing CODEGRAM wordmark + 2.dp gradient hairline divider
  *    that collapses gracefully once output scrolls or alternate buffer opens
- *  - Full-bleed OLED Black (#000000) / crisp Light (#FFFFFF) direct-typing NativeTermuxView
+ *  - Full-bleed direct-typing NativeTermuxView with sharp solid non-blinking block cursor
  *  - Classic 2-Row Swipeable Termux Extra-Keys Bar (Page 1 & Page 2) above the IME keyboard
- *  - Left-edge swipe Drawer (exact Termux sessions drawer): Sessions list, Rename, Close,
- *    NEW SESSION, KEYBOARD, Copy/Paste/Clear/Reconnect/Keep Awake, Back to Chat, Files/Git/Preview
- *  - Long-press Selection teardrop handles + floating Copy | Paste | More pill
+ *  - Sessions drawer (MENU extra key + <=200dp left-edge rightward drag): [1], [2], [3] rows,
+ *    long-press Rename & Close/Kill, KEYBOARD | NEW SESSION, gear Terminal Settings holding
+ *    Copy/Paste/Clear/Reconnect/Awake and Chat/Files/Git/Preview
+ *  - Centered non-focusable [n] pill toast on switch/close
  *  - Optional WorkspaceTabBar only when user explicitly enables "Show section tabs"
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -141,6 +146,8 @@ fun FullTerminalScreen(
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onRenameTab: (tabId: String, newName: String) -> Unit = { _, _ -> },
+    badgeToast: TerminalBadgeToastEvent? = null,
+    onClearBadgeToast: () -> Unit = {},
     onReconnect: () -> Unit,
     onClear: () -> Unit,
     onResetTerminal: () -> Unit = onClear,
@@ -221,12 +228,46 @@ fun FullTerminalScreen(
         )
     }
 
-    // Close the Termux sessions drawer or exit selection cleanly on Back before returning to Chat.
+    // Back order (innermost / last enabled wins): dialog -> drawer -> selection -> leave Terminal.
+    BackHandler(enabled = selectionState.active) {
+        nativeViewRef?.clearSelection()
+    }
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
     }
-    BackHandler(enabled = selectionState.active && !drawerState.isOpen) {
-        nativeViewRef?.clearSelection()
+    val hasOpenOverlay = showMoreMenu || showTermSettingsDialog ||
+        sessionActionsTarget != null || renameTargetTab != null || detectedUrls != null
+    BackHandler(enabled = hasOpenOverlay) {
+        when {
+            showMoreMenu -> showMoreMenu = false
+            renameTargetTab != null -> renameTargetTab = null
+            sessionActionsTarget != null -> sessionActionsTarget = null
+            detectedUrls != null -> detectedUrls = null
+            showTermSettingsDialog -> showTermSettingsDialog = false
+        }
+    }
+
+    // Clear any in-flight [n] pill toast on leave so it never replays on re-entering Terminal.
+    DisposableEffect(Unit) {
+        onDispose { onClearBadgeToast() }
+    }
+
+    // Restrict Android 10+ gesture exclusion strictly to a <=200dp left strip while on Terminal.
+    DisposableEffect(nativeViewRef) {
+        val view = nativeViewRef
+        val layoutListener = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            (v as? NativeTermuxView)?.applyLeftEdgeGestureExclusion()
+        }
+        if (view != null) {
+            view.addOnLayoutChangeListener(layoutListener)
+            view.applyLeftEdgeGestureExclusion()
+        }
+        onDispose {
+            if (view != null) {
+                view.removeOnLayoutChangeListener(layoutListener)
+                view.clearSystemGestureExclusion()
+            }
+        }
     }
 
     // Always auto-start an active PTY session and open Gboard reliably when entering Terminal
@@ -238,7 +279,9 @@ fun FullTerminalScreen(
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = !selectionState.active,
+        // NativeTermuxView arbitrates left-edge open drag vs scroll/pinch/selection when closed;
+        // native drawer gestures handle swipe-to-close once open.
+        gesturesEnabled = drawerState.isOpen,
         drawerContent = {
             ModalDrawerSheet(
                 drawerContainerColor = drawerBg,
@@ -269,18 +312,12 @@ fun FullTerminalScreen(
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Sessions (${tabs.size})",
+                            text = "Sessions",
                             color = c.textPrimary,
                             fontSize = 14.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${fontSizeSp.toInt()}sp",
-                            color = c.textMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace
                         )
                     }
 
@@ -296,13 +333,13 @@ fun FullTerminalScreen(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        items(tabs, key = { it.id }) { tab ->
+                        itemsIndexed(tabs, key = { _, it -> it.id }) { index, tab ->
                             val selected = tab.id == activeTab?.id
-                            val cwdShort = tab.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "root" }
+                            val rowLabel = TerminalSessionNumbering.drawerRowLabel(index, tab.customTitle)
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = if (selected) (if (c.isDark) Color(0xFF0D1D52) else c.accent.copy(alpha = 0.14f)) else Color.Transparent,
-                                border = if (selected) BorderStroke(1.dp, if (c.isDark) Color(0xFF1A2B5C) else c.accent.copy(alpha = 0.55f)) else null,
+                                color = if (selected) c.accent.copy(alpha = if (c.isDark) 0.20f else 0.14f) else Color.Transparent,
+                                border = if (selected) BorderStroke(1.dp, c.accent.copy(alpha = 0.72f)) else null,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .combinedClickable(
@@ -319,7 +356,7 @@ fun FullTerminalScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Box(
@@ -328,36 +365,17 @@ fun FullTerminalScreen(
                                             .clip(CircleShape)
                                             .background(if (tab.isConnected) Color(0xFF22C55E) else c.textMuted.copy(alpha = 0.4f))
                                     )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = tab.displayTitle,
-                                            color = if (selected) c.textPrimary else c.textMuted,
-                                            fontSize = 13.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = cwdShort,
-                                            color = c.textMuted.copy(alpha = 0.75f),
-                                            fontSize = 10.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            maxLines = 1
-                                        )
-                                    }
-                                    if (tabs.size > 1) {
-                                        CodeGramSvgIcon(
-                                            resId = R.drawable.ic_close,
-                                            contentDescription = "Close session",
-                                            size = 14.dp,
-                                            tint = c.textMuted,
-                                            modifier = Modifier
-                                                .clickable { onCloseTab(tab.id) }
-                                                .padding(4.dp)
-                                        )
-                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = rowLabel,
+                                        color = if (selected) c.accent else c.textPrimary,
+                                        fontSize = 13.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
                             }
                         }
@@ -393,76 +411,11 @@ fun FullTerminalScreen(
                             scope.launch { drawerState.close() }
                         }
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Compact utilities moved out of the header
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        TermuxDrawerMiniAction("Copy", Modifier.weight(1f)) {
-                            if (tabId.isNotEmpty()) {
-                                clipboard.setText(AnnotatedString(getCopyText(tabId)))
-                            }
-                            scope.launch { drawerState.close() }
-                        }
-                        TermuxDrawerMiniAction("Paste", Modifier.weight(1f)) {
-                            val pasted = clipboard.getText()?.text.orEmpty()
-                            if (pasted.isNotEmpty()) onPaste(pasted)
-                            scope.launch { drawerState.close() }
-                        }
-                        TermuxDrawerMiniAction("Clear", Modifier.weight(1f)) {
-                            nativeViewRef?.resetScrollToBottom()
-                            onClear()
-                            scope.launch { drawerState.close() }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        TermuxDrawerMiniAction("Reconnect", Modifier.weight(1f)) {
-                            onReconnect()
-                            scope.launch { drawerState.close() }
-                        }
-                        TermuxDrawerMiniAction(
-                            label = if (keepScreenAwake) "Awake ON" else "Awake OFF",
-                            highlight = keepScreenAwake,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            onToggleKeepAwake(!keepScreenAwake)
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Navigation back to Chat / Files / Git / Preview
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        TermuxDrawerMiniAction("Chat", highlight = true, modifier = Modifier.weight(1f)) {
-                            scope.launch { drawerState.close() }
-                            onSwitchToChat()
-                        }
-                        TermuxDrawerMiniAction("Files", modifier = Modifier.weight(1f)) {
-                            scope.launch { drawerState.close() }
-                            onSelectWorkspaceTab(WorkspaceTab.FILES)
-                        }
-                        TermuxDrawerMiniAction("Git", modifier = Modifier.weight(1f)) {
-                            scope.launch { drawerState.close() }
-                            onSelectWorkspaceTab(WorkspaceTab.GIT)
-                        }
-                        TermuxDrawerMiniAction("Preview", modifier = Modifier.weight(1f)) {
-                            scope.launch { drawerState.close() }
-                            onSelectWorkspaceTab(WorkspaceTab.PREVIEW)
-                        }
-                    }
                 }
             }
         }
     ) {
-        // OLED-Black Cyberpunk Terminal Canvas with minimal top bar + collapsible wordmark banner
+        // Edge-to-edge OLED-Black / Light Terminal Canvas (ZERO top header bar!)
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -471,19 +424,6 @@ fun FullTerminalScreen(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            TerminalMinimalTopBar(
-                isDark = c.isDark,
-                onOpenDrawer = {
-                    scope.launch {
-                        if (drawerState.isOpen) drawerState.close() else drawerState.open()
-                    }
-                },
-                onNewSession = {
-                    nativeViewRef?.resetScrollToBottom()
-                    onNewTab()
-                }
-            )
-
             // Optional WorkspaceTabBar ONLY when user explicitly turns ON "Show section tabs"
             AnimatedVisibility(
                 visible = showSectionTabs,
@@ -541,6 +481,11 @@ fun FullTerminalScreen(
                         view.onFontSizeChanged = { sp -> onFontSizeChange(sp) }
                         view.onScrollWheelAlt = { up, col, row -> onScrollWheelAlt(up, col, row) }
                         view.onSelectionChanged = { st -> selectionState = st }
+                        view.onOpenSessionsDrawer = {
+                            scope.launch {
+                                if (!drawerState.isOpen) drawerState.open()
+                            }
+                        }
                         view.getCtrlState = { ctrlState }
                         view.getAltState = { altState }
                         val liveRev = revision
@@ -559,6 +504,37 @@ fun FullTerminalScreen(
                         )
                     }
                 )
+
+                // Centered non-focusable [n] pill toast shown for ~1s on session switch/close
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = badgeToast != null,
+                    enter = fadeIn(animationSpec = tween(120)),
+                    exit = fadeOut(animationSpec = tween(160)),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .focusProperties { canFocus = false }
+                ) {
+                    val label = badgeToast?.label.orEmpty()
+                    if (label.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (c.isDark) Color(0xE6141925) else Color(0xE6FFFFFF),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.focusProperties { canFocus = false }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (c.isDark) Color(0xFFE6EDF3) else Color(0xFF111827),
+                                fontSize = 18.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
 
                 // Never fail silently: show a 1-tap Restart Session pill if the active PTY exited
                 if (activeTab != null && !activeTab.isConnected && activeTab.outputRevision > 0) {
@@ -953,7 +929,7 @@ fun FullTerminalScreen(
             containerColor = if (c.isDark) Color(0xFF0C1222) else c.card,
             title = { Text("Terminal Settings", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -977,6 +953,86 @@ fun FullTerminalScreen(
                         Text("Keep screen awake", color = c.textPrimary, fontSize = 13.5.sp)
                         TextButton(onClick = { onToggleKeepAwake(!keepScreenAwake) }) {
                             Text(if (keepScreenAwake) "ON" else "OFF", color = if (keepScreenAwake) c.accent else c.textMuted, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(c.border.copy(alpha = 0.6f))
+                    )
+                    Text(
+                        text = "Session Actions",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TermuxDrawerMiniAction("Copy", Modifier.weight(1f)) {
+                            if (tabId.isNotEmpty()) {
+                                clipboard.setText(AnnotatedString(getCopyText(tabId)))
+                            }
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                        }
+                        TermuxDrawerMiniAction("Paste", Modifier.weight(1f)) {
+                            val pasted = clipboard.getText()?.text.orEmpty()
+                            if (pasted.isNotEmpty()) onPaste(pasted)
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                        }
+                        TermuxDrawerMiniAction("Clear", Modifier.weight(1f)) {
+                            nativeViewRef?.resetScrollToBottom()
+                            onClear()
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                        }
+                        TermuxDrawerMiniAction("Reconnect", Modifier.weight(1f)) {
+                            onReconnect()
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(c.border.copy(alpha = 0.6f))
+                    )
+                    Text(
+                        text = "Navigate",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TermuxDrawerMiniAction("Chat", highlight = true, modifier = Modifier.weight(1f)) {
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                            onSwitchToChat()
+                        }
+                        TermuxDrawerMiniAction("Files", modifier = Modifier.weight(1f)) {
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                            onSelectWorkspaceTab(WorkspaceTab.FILES)
+                        }
+                        TermuxDrawerMiniAction("Git", modifier = Modifier.weight(1f)) {
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                            onSelectWorkspaceTab(WorkspaceTab.GIT)
+                        }
+                        TermuxDrawerMiniAction("Preview", modifier = Modifier.weight(1f)) {
+                            showTermSettingsDialog = false
+                            scope.launch { drawerState.close() }
+                            onSelectWorkspaceTab(WorkspaceTab.PREVIEW)
                         }
                     }
                 }
@@ -1156,59 +1212,6 @@ internal fun computeShowCyberBanner(
         return cursorRow <= 1
     }
     return true
-}
-
-@Composable
-private fun TerminalMinimalTopBar(
-    isDark: Boolean,
-    onOpenDrawer: () -> Unit,
-    onNewSession: () -> Unit
-) {
-    val barBg = if (isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
-    val iconTint = if (isDark) Color(0xFFE6EDF3) else Color(0xFF111827)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .background(barBg)
-            .padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .focusProperties { canFocus = false }
-                .clip(CircleShape)
-                .pressScaleAnimation(pressedScale = 0.9f)
-                .clickable(onClick = onOpenDrawer),
-            contentAlignment = Alignment.Center
-        ) {
-            CodeGramSvgIcon(
-                resId = R.drawable.ic_terminal_menu,
-                contentDescription = "Sessions menu",
-                size = 20.dp,
-                tint = iconTint
-            )
-        }
-        Spacer(modifier = Modifier.weight(1f))
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .focusProperties { canFocus = false }
-                .clip(CircleShape)
-                .pressScaleAnimation(pressedScale = 0.9f)
-                .clickable(onClick = onNewSession),
-            contentAlignment = Alignment.Center
-        ) {
-            CodeGramSvgIcon(
-                resId = R.drawable.ic_plus,
-                contentDescription = "New session",
-                size = 21.dp,
-                tint = iconTint
-            )
-        }
-    }
 }
 
 @Composable

@@ -262,7 +262,36 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
     stdin_buf = b""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     exit_code = 0
+    signaled = False
+    child_reaped = False
     child_done = False
+
+    def _reap_child(blocking_budget_sec: float = 0.0) -> None:
+        nonlocal exit_code, signaled, child_reaped
+        if child_reaped:
+            return
+        import time as _time
+        deadline = _time.monotonic() + max(0.0, blocking_budget_sec)
+        while not child_reaped:
+            try:
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                child_reaped = True
+                return
+            except InterruptedError:
+                continue
+            if wpid == pid:
+                child_reaped = True
+                if os.WIFEXITED(status):
+                    exit_code = os.WEXITSTATUS(status)
+                    signaled = False
+                elif os.WIFSIGNALED(status):
+                    exit_code = 128 + os.WTERMSIG(status)
+                    signaled = True
+                return
+            if blocking_budget_sec <= 0.0 or _time.monotonic() >= deadline:
+                return
+            _time.sleep(0.025)
 
     try:
         while True:
@@ -350,29 +379,22 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
                             child_done = True
 
             # Non-blocking child status check
-            try:
-                wpid, status = os.waitpid(pid, os.WNOHANG)
-                if wpid == pid:
-                    if os.WIFEXITED(status):
-                        exit_code = os.WEXITSTATUS(status)
-                    elif os.WIFSIGNALED(status):
-                        exit_code = 128 + os.WTERMSIG(status)
-                    # Drain any remaining buffered PTY output
-                    while True:
-                        try:
-                            tail = os.read(master_fd, 8192)
-                        except OSError:
-                            break
-                        if not tail:
-                            break
-                        if framed:
-                            text = decoder.decode(tail, final=False)
-                            if text:
-                                emit({"type": "output", "data": text})
-                        else:
-                            os.write(sys.stdout.fileno(), tail)
-                    break
-            except ChildProcessError:
+            _reap_child(0.0)
+            if child_reaped:
+                # Drain any remaining buffered PTY output
+                while True:
+                    try:
+                        tail = os.read(master_fd, 8192)
+                    except OSError:
+                        break
+                    if not tail:
+                        break
+                    if framed:
+                        text = decoder.decode(tail, final=False)
+                        if text:
+                            emit({"type": "output", "data": text})
+                    else:
+                        os.write(sys.stdout.fileno(), tail)
                 break
     finally:
         if old_tty is not None:
@@ -381,11 +403,16 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
             os.close(master_fd)
         except OSError:
             pass
+        # Always reap after master-EOF so we never report a false exit code 0.
+        _reap_child(1.0)
+        if not child_reaped:
+            exit_code = -1
+            signaled = True
         if framed:
             tail_text = decoder.decode(b"", final=True)
             if tail_text:
                 emit({"type": "output", "data": tail_text})
-            emit({"type": "exit", "code": exit_code})
+            emit({"type": "exit", "code": exit_code, "signaled": signaled})
 
     return exit_code
 
