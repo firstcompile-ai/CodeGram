@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.SettingsStore
 import kotlinx.coroutines.CoroutineScope
@@ -40,10 +42,18 @@ data class LiveVoiceState(
     val errorMessage: String? = null
 ) {
     val combinedSpokenText: String
-        get() = LiveVoiceTranscriptMerger.combineFullTranscript("", committedText, livePartialText)
+        get() = LiveVoiceTranscriptMerger.combineDictationParts(
+            originalDraft = "",
+            committedParts = listOf(committedText),
+            currentPartial = livePartialText
+        )
 
     val combinedFullText: String
-        get() = LiveVoiceTranscriptMerger.combineFullTranscript(preVoiceDraft, committedText, livePartialText)
+        get() = LiveVoiceTranscriptMerger.combineDictationParts(
+            originalDraft = preVoiceDraft,
+            committedParts = listOf(committedText),
+            currentPartial = livePartialText
+        )
 }
 
 /**
@@ -127,6 +137,37 @@ object LiveVoiceTranscriptMerger {
         }
     }
 
+    /**
+     * Continuous dictation composition: original draft + committed segments +
+     * current partial, joined with clean single spacing. Intentionally performs
+     * NO word-overlap or text-comparison de-duplication so repeated speech such
+     * as "hello hello" is preserved exactly.
+     */
+    fun combineDictationParts(
+        originalDraft: String,
+        committedParts: List<String>,
+        currentPartial: String = ""
+    ): String {
+        val draft = originalDraft.trimEnd()
+        val speechParts = buildList {
+            for (part in committedParts) {
+                val clean = normalizeSpokenPart(part)
+                if (clean.isNotEmpty()) add(clean)
+            }
+            val partial = normalizeSpokenPart(currentPartial)
+            if (partial.isNotEmpty()) add(partial)
+        }
+        val spoken = speechParts.joinToString(" ")
+        return when {
+            draft.isEmpty() -> spoken
+            spoken.isEmpty() -> draft
+            else -> "$draft $spoken"
+        }
+    }
+
+    private fun normalizeSpokenPart(raw: String): String =
+        raw.trim().replace(Regex("\\s+"), " ")
+
     fun formatElapsed(seconds: Int): String {
         val s = seconds.coerceAtLeast(0)
         return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
@@ -190,6 +231,28 @@ class LiveVoiceSessionController(
             if (gen != generationCounter.get() || !cur.isListening) return@update cur
             cur.copy(livePartialText = clean)
         }
+    }
+
+    fun updateDictation(gen: Long, committedText: String, partialText: String) {
+        _state.update { cur ->
+            if (gen != generationCounter.get() || !cur.isListening) return@update cur
+            cur.copy(
+                committedText = committedText.trim(),
+                livePartialText = partialText.trim()
+            )
+        }
+    }
+
+    fun finishDictation(
+        gen: Long,
+        engine: VoiceEngineType,
+        languageMode: VoiceLanguageMode,
+        errorMessage: String? = null
+    ): Boolean {
+        if (gen != generationCounter.get()) return false
+        generationCounter.incrementAndGet()
+        _state.value = freshIdleState(engine, languageMode).copy(errorMessage = errorMessage)
+        return true
     }
 
     fun syncPreferences(engine: VoiceEngineType, languageMode: VoiceLanguageMode) {
@@ -285,6 +348,8 @@ class LiveVoiceTranscriber(
     context: Context,
     private val settings: SettingsStore,
     private val speechClient: DeviceSpeechClient = AndroidDeviceSpeechClient(context),
+    private val continuousRecognizer: ContinuousSpeechRecognizer =
+        (speechClient as? ContinuousSpeechRecognizer) ?: AndroidDeviceSpeechClient(context),
     private val onFatalError: (String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
@@ -320,23 +385,22 @@ class LiveVoiceTranscriber(
     @Volatile
     private var activeUsesDeviceSpeech = false
     @Volatile
-    private var activeDeviceFlow: DeviceSpeechSessionFlow? = null
+    private var activeContinuousController: ContinuousDictationController? = null
     @Volatile
     private var micTestFlow: DeviceSpeechSessionFlow? = null
-    @Volatile
-    private var activeDeviceFallbackUsed = false
     @Volatile
     private var pendingDeviceComplete: ((String, String) -> Unit)? = null
     @Volatile
     private var activePartialCallback: ((String) -> Unit)? = null
 
+    private val mainThreadScheduler = MainThreadDelayedScheduler()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val pcmLock = Any()
     private val pcmBufferStream = ByteArrayOutputStream(64 * 1024)
 
     private var captureJob: Job? = null
     private var transcribeJob: Job? = null
     private var timerJob: Job? = null
-    private var deviceFinalizeJob: Job? = null
     private var micTestJob: Job? = null
     private var micTestUsesDeviceSpeech = false
 
@@ -398,8 +462,6 @@ class LiveVoiceTranscriber(
         val langMode = settings.voiceLanguageMode
         activePartialCallback = onPartialCombined
         pendingDeviceComplete = onAutoComplete
-        activeDeviceFlow = null
-        activeDeviceFallbackUsed = resolved.usedMissingKeyFallback
 
         startedAtMs = System.currentTimeMillis()
         val generation = controller.beginSession(
@@ -510,130 +572,80 @@ class LiveVoiceTranscriber(
         langMode: VoiceLanguageMode,
         resolved: ResolvedVoiceEngine
     ) {
-        if (!speechClient.isAvailable()) {
-            pendingDeviceComplete = null
-            activePartialCallback = null
-            surfaceFatalError(generation, "Android SpeechRecognizer is unavailable on this device.")
-            return
-        }
         launchElapsedTimer(generation)
         val badge = if (resolved.usedMissingKeyFallback) {
             "Android SpeechRecognizer (fallback)"
         } else {
             "Android SpeechRecognizer"
         }
-        val flow = DeviceSpeechSessionFlow(initialDraft = initialDraft)
-        activeDeviceFlow = flow
-        speechClient.start(
+        lateinit var session: ContinuousDictationController
+        session = ContinuousDictationController(
+            recognizer = continuousRecognizer,
+            scheduler = mainThreadScheduler,
             languageTag = langMode.speechRecognizerLocale,
-            callbacks = object : DeviceSpeechCallbacks {
-                override fun onReady() = Unit
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    if (generation != controller.currentGeneration) return
+            onTextChanged = { combinedText, committedText, partialText ->
+                if (generation == controller.currentGeneration &&
+                    activeContinuousController === session
+                ) {
+                    controller.updateDictation(generation, committedText, partialText)
+                    activePartialCallback?.invoke(combinedText)
+                }
+            },
+            onRmsChanged = { rmsdB ->
+                if (generation == controller.currentGeneration &&
+                    activeContinuousController === session
+                ) {
                     controller.updateRms(generation, LiveVoiceTranscriptMerger.normalizeRms(rmsdB))
                 }
-
-                override fun onPartialResult(text: String) {
-                    if (generation != controller.currentGeneration) return
-                    val clean = flow.onPartialText(text) ?: return
-                    controller.updatePartial(generation, clean)
-                    activePartialCallback?.invoke(flow.combinePartial(clean))
-                }
-
-                override fun onFinalResult(text: String) {
-                    if (generation != controller.currentGeneration) return
-                    val outcome = flow.onFinalText(text)
-                    if (outcome.isDuplicate) return
-                    if (!outcome.errorMessage.isNullOrBlank()) {
-                        finalizeDeviceSpeechSession(
-                            generation,
-                            initialDraft,
-                            "",
-                            badge,
-                            outcome.errorMessage
-                        )
-                    } else {
-                        finalizeDeviceSpeechSession(
-                            generation,
-                            initialDraft,
-                            outcome.spokenText,
-                            badge,
-                            null
-                        )
-                    }
-                }
-
-                override fun onError(errorCode: Int, message: String) {
-                    if (generation != controller.currentGeneration) return
-                    val outcome = flow.onError(errorCode, message)
-                    if (outcome.isDuplicate) return
-                    finalizeDeviceSpeechSession(
-                        generation,
-                        initialDraft,
-                        "",
-                        badge,
-                        outcome.errorMessage ?: message
-                    )
-                }
+            },
+            onSessionEnded = { result ->
+                handleContinuousSessionEnded(session, generation, badge, result)
             }
         )
+        activeContinuousController = session
+        activeUsesDeviceSpeech = true
+        session.start(initialDraft)
     }
 
-    private fun finalizeDeviceSpeechSession(
+    private fun handleContinuousSessionEnded(
+        session: ContinuousDictationController,
         generation: Long,
-        initialDraft: String,
-        spokenText: String,
         engineBadge: String,
-        errorMessage: String?
+        result: DictationEndResult
     ) {
-        deviceFinalizeJob?.cancel()
-        deviceFinalizeJob = null
+        if (activeContinuousController !== session) return
+        activeContinuousController = null
+        activeUsesDeviceSpeech = false
         keepRecording = false
         timerJob?.cancel()
         timerJob = null
-        activeUsesDeviceSpeech = false
-        activeDeviceFlow = null
-        runCatching { speechClient.destroy() }
         val onComplete = pendingDeviceComplete
         val onPartial = activePartialCallback
         pendingDeviceComplete = null
         activePartialCallback = null
         val langMode = settings.voiceLanguageMode
         val resolvedEngine = resolveActiveEngine().engine
-
-        if (!errorMessage.isNullOrBlank()) {
-            controller.failSession(generation, errorMessage)
-            ioScope.launch(Dispatchers.Main) {
-                onPartial?.invoke(initialDraft)
-                onFatalError(errorMessage)
-                onComplete?.invoke(initialDraft, "")
-            }
-            return
-        }
-
-        if (spokenText.isBlank()) {
-            controller.cancel(resolvedEngine, langMode)
-            ioScope.launch(Dispatchers.Main) {
-                onPartial?.invoke(initialDraft)
-                onFatalError("Could not recognize speech. Try speaking clearly.")
-                onComplete?.invoke(initialDraft, "")
-            }
-            return
-        }
-
-        val combined = controller.completeWithTranscript(
-            gen = generation,
-            engine = resolvedEngine,
-            languageMode = langMode,
-            transcript = spokenText
-        )
-        ioScope.launch(Dispatchers.Main) {
+        val combined = result.combinedText
+        val error = result.errorMessage
+        val engineUsed = if (error.isNullOrBlank()) engineBadge else ""
+        controller.finishDictation(generation, resolvedEngine, langMode, error)
+        val deliver = Runnable {
+            // If a brand new session started before a posted fallback callback
+            // ran, drop this stale completion.
+            if (controller.state.value.isListening) return@Runnable
             if (onComplete != null) {
-                onComplete(combined, engineBadge)
+                onComplete(combined, engineUsed)
             } else {
                 onPartial?.invoke(combined)
             }
+            if (!error.isNullOrBlank()) {
+                onFatalError(error)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            deliver.run()
+        } else {
+            mainHandler.post(deliver)
         }
     }
 
@@ -660,52 +672,20 @@ class LiveVoiceTranscriber(
         val snap = state.value
         if (!snap.isListening || snap.isTranscribing) return
         val generation = activeGeneration
+        val continuous = activeContinuousController
+        if (activeUsesDeviceSpeech && continuous != null) {
+            if (continuous.isStopping) return
+            pendingDeviceComplete = onComplete
+            keepRecording = false
+            timerJob?.cancel()
+            timerJob = null
+            controller.setTranscribing(generation, "Finalizing speech...")
+            continuous.stop()
+            return
+        }
         keepRecording = false
         timerJob?.cancel()
         timerJob = null
-
-        if (activeUsesDeviceSpeech) {
-            pendingDeviceComplete = onComplete
-            controller.setTranscribing(generation, "Finalizing speech...")
-            val flow = activeDeviceFlow
-            flow?.onStopRequested()
-            speechClient.stop()
-            val badge = if (activeDeviceFallbackUsed) {
-                "Android SpeechRecognizer (fallback)"
-            } else {
-                "Android SpeechRecognizer"
-            }
-            deviceFinalizeJob?.cancel()
-            deviceFinalizeJob = ioScope.launch {
-                delay(DEVICE_SPEECH_STOP_GRACE_MS)
-                withContext(Dispatchers.Main) {
-                    if (generation == controller.currentGeneration && activeUsesDeviceSpeech) {
-                        val outcome = flow?.onGraceTimeout()
-                        if (outcome != null && !outcome.isDuplicate &&
-                            outcome.errorMessage.isNullOrBlank() &&
-                            outcome.spokenText.isNotBlank()
-                        ) {
-                            finalizeDeviceSpeechSession(
-                                generation,
-                                snap.preVoiceDraft,
-                                outcome.spokenText,
-                                badge,
-                                null
-                            )
-                        } else {
-                            finalizeDeviceSpeechSession(
-                                generation,
-                                snap.preVoiceDraft,
-                                "",
-                                badge,
-                                outcome?.errorMessage ?: "No speech heard before timeout."
-                            )
-                        }
-                    }
-                }
-            }
-            return
-        }
 
         val rec = activeRecorder
         activeRecorder = null
@@ -767,6 +747,29 @@ class LiveVoiceTranscriber(
         }
     }
 
+    /**
+     * Send is Stop followed by exactly one send completion callback. Repeat taps
+     * while finalizing or after completion are ignored by the continuous controller.
+     */
+    fun sendAndTranscribe(
+        onComplete: (combinedText: String, engineUsed: String) -> Unit
+    ) {
+        val snap = state.value
+        if (!snap.isListening || snap.isTranscribing) return
+        val continuous = activeContinuousController
+        if (!activeUsesDeviceSpeech || continuous == null) {
+            stopAndTranscribe(onComplete)
+            return
+        }
+        if (continuous.isStopping) return
+        pendingDeviceComplete = onComplete
+        keepRecording = false
+        timerJob?.cancel()
+        timerJob = null
+        controller.setTranscribing(activeGeneration, "Finalizing speech...")
+        continuous.send()
+    }
+
     fun cancel(): String {
         val restored = controller.cancel(resolveActiveEngine().engine, settings.voiceLanguageMode)
         stopStreamsOnly(cancelTranscribe = true)
@@ -774,6 +777,50 @@ class LiveVoiceTranscriber(
             pcmBufferStream.reset()
         }
         return restored
+    }
+
+    /**
+     * Stops the microphone immediately on ON_STOP / screen dispose / thread switch,
+     * preserves all captured dictation text, and never auto-sends.
+     */
+    fun endForBackground(): String? {
+        val continuous = activeContinuousController
+        if (continuous != null) {
+            val preserved = continuous.endForBackground()
+            activeContinuousController = null
+            activeUsesDeviceSpeech = false
+            pendingDeviceComplete = null
+            activePartialCallback = null
+            stopStreamsOnly(cancelTranscribe = true)
+            controller.reset(resolveActiveEngine().engine, settings.voiceLanguageMode)
+            return preserved
+        }
+        val snap = state.value
+        if (snap.isListening && !snap.isTranscribing) {
+            return cancel()
+        }
+        return null
+    }
+
+    /**
+     * Manual composer typing ends dictation immediately and keeps the edited text.
+     */
+    fun endForManualEdit(editedText: String): String {
+        val continuous = activeContinuousController
+        if (continuous != null) {
+            val kept = continuous.endForManualEdit(editedText)
+            activeContinuousController = null
+            activeUsesDeviceSpeech = false
+            pendingDeviceComplete = null
+            activePartialCallback = null
+            stopStreamsOnly(cancelTranscribe = true)
+            controller.reset(resolveActiveEngine().engine, settings.voiceLanguageMode)
+            return kept
+        }
+        if (state.value.isListening) {
+            cancel()
+        }
+        return editedText
     }
 
     fun testConnection(targetEngine: VoiceEngineType = resolveActiveEngine().engine) {
@@ -1117,21 +1164,24 @@ class LiveVoiceTranscriber(
         keepRecording = false
         timerJob?.cancel()
         timerJob = null
-        deviceFinalizeJob?.cancel()
-        deviceFinalizeJob = null
         captureJob?.cancel()
         captureJob = null
         if (cancelTranscribe) {
             transcribeJob?.cancel()
             transcribeJob = null
         }
-        if (activeUsesDeviceSpeech) {
+        val continuous = activeContinuousController
+        activeContinuousController = null
+        if (continuous != null) {
+            runCatching { continuous.cancel() }
+        }
+        if (activeUsesDeviceSpeech || continuous != null) {
             activeUsesDeviceSpeech = false
-            speechClient.destroy()
+            runCatching { continuousRecognizer.destroy() }
+            runCatching { speechClient.destroy() }
         }
         pendingDeviceComplete = null
         activePartialCallback = null
-        activeDeviceFlow = null
         val rec = activeRecorder
         activeRecorder = null
         if (rec != null) {
@@ -1159,5 +1209,22 @@ class LiveVoiceTranscriber(
         const val MIN_PCM_BYTES = 12_800
         // Cap cloud recording buffer at 5 minutes (~9.6 MB PCM) for 4 GB RAM safety
         const val MAX_PCM_BYTES = 16_000 * 2 * 300
+    }
+}
+
+/**
+ * Main-looper scheduler for the pure continuous dictation controller.
+ */
+private class MainThreadDelayedScheduler : VoiceDelayedScheduler {
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun schedule(delayMs: Long, action: () -> Unit): ScheduledVoiceTask {
+        val runnable = Runnable { action() }
+        handler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+        return object : ScheduledVoiceTask {
+            override fun cancel() {
+                handler.removeCallbacks(runnable)
+            }
+        }
     }
 }

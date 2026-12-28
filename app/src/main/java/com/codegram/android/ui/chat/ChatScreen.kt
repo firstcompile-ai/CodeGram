@@ -107,6 +107,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -114,6 +115,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -204,6 +206,7 @@ fun ChatScreen(
     onCancelVoice: () -> Unit = {},
     onStopVoice: () -> Unit = {},
     onSendVoice: () -> Unit = {},
+    onVoiceScreenDispose: () -> Unit = {},
     activeConversationPinned: Boolean = false,
     activeConversationArchived: Boolean = false,
     statusToast: String?,
@@ -303,6 +306,12 @@ fun ChatScreen(
     val c = CodeGramThemeTokens.colors
     val haptics = LocalHapticFeedback.current
     val isActiveConversation = messages.isNotEmpty() || !activeConversationTitle.isNullOrBlank()
+    val latestOnVoiceScreenDispose by rememberUpdatedState(onVoiceScreenDispose)
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnVoiceScreenDispose()
+        }
+    }
     val uniqueMessages = remember(messages) { messages.distinctBy { it.id } }
     val scrollSessionKey = activeConversationId ?: uniqueMessages.firstOrNull()?.conversationId
     // Initialize LazyListState directly at the bottom item on frame 1 so opening any long thread

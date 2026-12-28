@@ -9,7 +9,6 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
 
 interface DeviceSpeechCallbacks {
     fun onReady()
@@ -233,11 +232,14 @@ class DeviceSpeechSessionFlow(
  *   explicit `destroy()`
  * - Safe guards when recognition service is unavailable or throws on OEM builds
  */
-class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient {
+class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient, ContinuousSpeechRecognizer {
+    private enum class Mode { NONE, SINGLE_SHOT, CONTINUOUS }
+
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val sessionSeq = AtomicLong(0L)
+    private var callbackToken = 0L
     private var recognizer: SpeechRecognizer? = null
+    private var mode: Mode = Mode.NONE
     private var lastPartial = ""
 
     override fun isAvailable(): Boolean =
@@ -245,39 +247,43 @@ class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient {
 
     override fun start(languageTag: String, callbacks: DeviceSpeechCallbacks) {
         runOnMain {
-            destroyInternal(cancelActive = true)
-            val resolvedLanguage = sanitizeLanguageTag(languageTag)
-            startInternal(resolvedLanguage, callbacks, allowLocaleRetry = true)
+            destroyRecognizerInternal(cancelActive = true)
+            mode = Mode.SINGLE_SHOT
+            startSingleShotInternal(sanitizeLanguageTag(languageTag), callbacks, allowLocaleRetry = true)
         }
     }
 
-    private fun startInternal(
+    private fun startSingleShotInternal(
         languageTag: String,
         callbacks: DeviceSpeechCallbacks,
         allowLocaleRetry: Boolean
     ) {
         lastPartial = ""
-        val mySession = sessionSeq.incrementAndGet()
+        mode = Mode.SINGLE_SHOT
+        val myToken = ++callbackToken
         if (!isAvailable()) {
             callbacks.onError(-1, "Android SpeechRecognizer is unavailable on this device.")
             return
         }
         val sr = try {
-            SpeechRecognizer.createSpeechRecognizer(appContext)
+            recognizer ?: SpeechRecognizer.createSpeechRecognizer(appContext).also {
+                recognizer = it
+            }
         } catch (t: Throwable) {
             callbacks.onError(-2, "Could not start phone speech service: ${t.message ?: t.javaClass.simpleName}")
             return
         }
-        recognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
+            private fun isCurrent(): Boolean = myToken == callbackToken && mode == Mode.SINGLE_SHOT
+
             override fun onReadyForSpeech(params: Bundle?) {
-                if (mySession == sessionSeq.get()) callbacks.onReady()
+                if (isCurrent()) callbacks.onReady()
             }
 
             override fun onBeginningOfSpeech() = Unit
 
             override fun onRmsChanged(rmsdB: Float) {
-                if (mySession == sessionSeq.get()) callbacks.onRmsChanged(rmsdB)
+                if (isCurrent()) callbacks.onRmsChanged(rmsdB)
             }
 
             override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -285,29 +291,29 @@ class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient {
             override fun onEndOfSpeech() = Unit
 
             override fun onError(error: Int) {
-                if (mySession != sessionSeq.get()) return
+                if (!isCurrent()) return
                 if (allowLocaleRetry && isLanguageError(error)) {
                     val deviceDefault = defaultLocaleTag()
                     if (!deviceDefault.equals(languageTag, ignoreCase = true)) {
-                        destroyInternal(cancelActive = true)
-                        startInternal(deviceDefault, callbacks, allowLocaleRetry = false)
+                        destroyRecognizerInternal(cancelActive = true)
+                        startSingleShotInternal(deviceDefault, callbacks, allowLocaleRetry = false)
                         return
                     }
                 }
-                destroyInternal(cancelActive = true)
+                destroyRecognizerInternal(cancelActive = true)
                 callbacks.onError(error, SpeechRecognizerErrorMapper.mapMessage(error))
             }
 
             override fun onResults(results: Bundle?) {
-                if (mySession != sessionSeq.get()) return
+                if (!isCurrent()) return
                 val payload = extractPayload(results)
                 val text = SpeechTranscriptExtractor.extractTranscript(payload, lastPartial)
-                destroyInternal(cancelActive = false)
+                destroyRecognizerInternal(cancelActive = false)
                 callbacks.onFinalResult(text)
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
-                if (mySession != sessionSeq.get()) return
+                if (!isCurrent()) return
                 val payload = extractPayload(partialResults)
                 val text = SpeechTranscriptExtractor.extractTranscript(payload, lastPartial)
                 if (text.isNotBlank()) {
@@ -319,37 +325,162 @@ class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient {
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
         })
 
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
-        }
         try {
-            sr.startListening(intent)
+            sr.startListening(buildRecognizerIntent(languageTag))
         } catch (t: Throwable) {
-            destroyInternal(cancelActive = true)
+            destroyRecognizerInternal(cancelActive = true)
             callbacks.onError(-3, "Could not start listening: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
-    override fun stop() {
+    /**
+     * Continuous dictation start. Reuses the existing `SpeechRecognizer` across
+     * segments/results/transient errors; only creates one when none exists (for
+     * example after an explicit destroy/recreate following CLIENT/RECOGNIZER_BUSY).
+     */
+    override fun startListening(
+        segmentId: Long,
+        languageTag: String,
+        listener: ContinuousSpeechListener
+    ) {
         runOnMain {
-            // Keep the session and recognizer alive: Google Speech Services
-            // delivers onResults() asynchronously after stopListening().
-            runCatching { recognizer?.stopListening() }
+            if (mode != Mode.CONTINUOUS) {
+                destroyRecognizerInternal(cancelActive = true)
+                mode = Mode.CONTINUOUS
+            }
+            startContinuousInternal(
+                segmentId = segmentId,
+                languageTag = sanitizeLanguageTag(languageTag),
+                listener = listener,
+                allowLocaleRetry = true
+            )
+        }
+    }
+
+    private fun startContinuousInternal(
+        segmentId: Long,
+        languageTag: String,
+        listener: ContinuousSpeechListener,
+        allowLocaleRetry: Boolean
+    ) {
+        lastPartial = ""
+        mode = Mode.CONTINUOUS
+        val myToken = ++callbackToken
+        if (!isAvailable()) {
+            listener.onError(segmentId, -1, "Android SpeechRecognizer is unavailable on this device.")
+            return
+        }
+        val sr = try {
+            recognizer ?: SpeechRecognizer.createSpeechRecognizer(appContext).also {
+                recognizer = it
+            }
+        } catch (t: Throwable) {
+            listener.onError(
+                segmentId,
+                -2,
+                "Could not start phone speech service: ${t.message ?: t.javaClass.simpleName}"
+            )
+            return
+        }
+        sr.setRecognitionListener(object : RecognitionListener {
+            private fun isCurrent(): Boolean = myToken == callbackToken && mode == Mode.CONTINUOUS
+
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (isCurrent()) listener.onReady(segmentId)
+            }
+
+            override fun onBeginningOfSpeech() = Unit
+
+            override fun onRmsChanged(rmsdB: Float) {
+                if (isCurrent()) listener.onRmsChanged(segmentId, rmsdB)
+            }
+
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+            override fun onEndOfSpeech() = Unit
+
+            override fun onError(error: Int) {
+                if (!isCurrent()) return
+                if (allowLocaleRetry && isLanguageError(error)) {
+                    val deviceDefault = defaultLocaleTag()
+                    if (!deviceDefault.equals(languageTag, ignoreCase = true)) {
+                        startContinuousInternal(
+                            segmentId = segmentId,
+                            languageTag = deviceDefault,
+                            listener = listener,
+                            allowLocaleRetry = false
+                        )
+                        return
+                    }
+                }
+                callbackToken += 1
+                listener.onError(segmentId, error, SpeechRecognizerErrorMapper.mapMessage(error))
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (!isCurrent()) return
+                val payload = extractPayload(results)
+                callbackToken += 1
+                // Keep the recognizer alive for reuse by the next continuous segment.
+                listener.onFinalResult(segmentId, payload)
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (!isCurrent()) return
+                val payload = extractPayload(partialResults)
+                val text = SpeechTranscriptExtractor.extractTranscript(payload, "")
+                if (text.isNotBlank()) {
+                    lastPartial = text
+                    listener.onPartialResult(segmentId, text)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+
+        try {
+            sr.startListening(buildRecognizerIntent(languageTag))
+        } catch (t: Throwable) {
+            destroyRecognizerInternal(cancelActive = true)
+            mode = Mode.NONE
+            listener.onError(
+                segmentId,
+                -3,
+                "Could not start listening: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    override fun stop() {
+        runOnMain { stopListeningOnMain() }
+    }
+
+    override fun stopListening() {
+        runOnMain { stopListeningOnMain() }
+    }
+
+    private fun stopListeningOnMain() {
+        // Keep the session and recognizer alive: Google Speech Services
+        // delivers onResults() asynchronously after stopListening().
+        runCatching { recognizer?.stopListening() }
+    }
+
+    override fun cancelAndDestroy() {
+        runOnMain {
+            mode = Mode.NONE
+            destroyRecognizerInternal(cancelActive = true)
         }
     }
 
     override fun destroy() {
         runOnMain {
-            destroyInternal(cancelActive = true)
+            mode = Mode.NONE
+            destroyRecognizerInternal(cancelActive = true)
         }
     }
 
-    private fun destroyInternal(cancelActive: Boolean) {
-        sessionSeq.incrementAndGet()
+    private fun destroyRecognizerInternal(cancelActive: Boolean) {
+        callbackToken += 1
         lastPartial = ""
         val old = recognizer
         recognizer = null
@@ -358,6 +489,15 @@ class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient {
             runCatching { old.destroy() }
         }
     }
+
+    private fun buildRecognizerIntent(languageTag: String): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+        }
 
     private fun extractPayload(bundle: Bundle?): SpeechResultPayload {
         if (bundle == null) return SpeechResultPayload()

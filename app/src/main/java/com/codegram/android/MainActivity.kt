@@ -361,6 +361,29 @@ class MainActivity : FragmentActivity() {
         )
     }
 
+    /**
+     * Ends dictation immediately (background / screen dispose / thread switch),
+     * keeps captured text in the original thread draft, and never auto-sends.
+     */
+    private fun endVoicePreservingDraft(): String? {
+        val preserved = liveVoiceTranscriber.endForBackground() ?: return null
+        viewModel.setVoiceListening(false)
+        viewModel.updateDraft(preserved, hydrateComposer = true)
+        return preserved
+    }
+
+    private fun endVoiceBeforeThreadChange() {
+        val preserved = endVoicePreservingDraft()
+        if (preserved != null) {
+            viewModel.flushCurrentDraftNow()
+        }
+    }
+
+    private fun navigateStoppingVoice(screen: AppScreen) {
+        endVoiceBeforeThreadChange()
+        viewModel.navigateTo(screen)
+    }
+
     private fun requestBatteryOptimizationExemption() {
         runCatching {
             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
@@ -567,11 +590,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        if (liveVoiceTranscriber.state.value.isListening && !liveVoiceTranscriber.state.value.isTranscribing) {
-            val restored = liveVoiceTranscriber.cancel()
-            viewModel.setVoiceListening(false)
-            viewModel.updateDraft(restored, hydrateComposer = true)
-        }
+        endVoicePreservingDraft()
         viewModel.flushCurrentDraftNow()
         // Re-lock on background without interrupting foreground-service background builds.
         biometricGuardController.onAppBackgrounded()
@@ -601,6 +620,7 @@ class MainActivity : FragmentActivity() {
         }
         val chatId = incoming.getStringExtra(com.codegram.android.pty.CodeGramWorkspaceService.EXTRA_CHAT_ID)
         if (!chatId.isNullOrBlank()) {
+            endVoiceBeforeThreadChange()
             viewModel.openConversationById(chatId)
         }
     }
@@ -953,7 +973,10 @@ class MainActivity : FragmentActivity() {
                                 initialScrollOffset = state.initialScrollOffset,
                                 onScrollPositionChanged = { idx, off -> viewModel.onChatScrollPositionChanged(idx, off) },
                                 sessionMode = state.sessionMode,
-                                onSelectSessionMode = { viewModel.setSessionMode(it) },
+                                onSelectSessionMode = {
+                                    endVoiceBeforeThreadChange()
+                                    viewModel.setSessionMode(it)
+                                },
                                 messages = state.messages,
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
@@ -975,7 +998,7 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 onSendVoice = {
-                                    liveVoiceTranscriber.stopAndTranscribe { combined, engineUsed ->
+                                    liveVoiceTranscriber.sendAndTranscribe { combined, engineUsed ->
                                         viewModel.setVoiceListening(false)
                                         val clean = combined.trim()
                                         if (clean.isNotBlank() && engineUsed.isNotBlank()) {
@@ -986,6 +1009,7 @@ class MainActivity : FragmentActivity() {
                                         }
                                     }
                                 },
+                                onVoiceScreenDispose = { endVoiceBeforeThreadChange() },
                                 activeConversationPinned = activeConv?.pinned == true,
                                 activeConversationArchived = activeConv?.archived == true,
                                 statusToast = state.statusToast,
@@ -1007,13 +1031,24 @@ class MainActivity : FragmentActivity() {
                                 isRefreshingModels = state.isRefreshingModels,
                                 modelDiscoveryError = state.modelDiscoveryError,
                                 workspaceFiles = state.workspaceFiles,
-                                onDraftChange = { viewModel.updateDraft(it) },
+                                onDraftChange = { editedText ->
+                                    if (liveVoiceTranscriber.state.value.isListening) {
+                                        val kept = liveVoiceTranscriber.endForManualEdit(editedText)
+                                        viewModel.setVoiceListening(false)
+                                        viewModel.updateDraft(kept, hydrateComposer = true)
+                                    } else {
+                                        viewModel.updateDraft(editedText)
+                                    }
+                                },
                                 onOpenDrawer = { if (biometricState.drawerGesturesEnabled) isMenuOpen = true },
-                                onNewChat = { viewModel.startNewChat() },
-                                onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
-                                onOpenFilesSection = { viewModel.navigateTo(AppScreen.FILES) },
-                                onOpenGitSection = { viewModel.navigateTo(AppScreen.GIT) },
-                                onOpenPreviewSection = { viewModel.navigateTo(AppScreen.PREVIEW) },
+                                onNewChat = {
+                                    endVoiceBeforeThreadChange()
+                                    viewModel.startNewChat()
+                                },
+                                onOpenTerminal = { navigateStoppingVoice(AppScreen.TERMINAL) },
+                                onOpenFilesSection = { navigateStoppingVoice(AppScreen.FILES) },
+                                onOpenGitSection = { navigateStoppingVoice(AppScreen.GIT) },
+                                onOpenPreviewSection = { navigateStoppingVoice(AppScreen.PREVIEW) },
                                 isCurrentProjectGitRepo = state.isCurrentProjectGitRepo,
                                 isPreviewReady = state.isPreviewReady,
                                 runningTerminalJobs = state.runningTerminalJobs,
@@ -1056,6 +1091,7 @@ class MainActivity : FragmentActivity() {
                                 liveStatusFlow = viewModel.liveStatusFlow,
                                 activeTurnStartedAtFlow = viewModel.turnStartedAtFlow,
                                 onOpenTaskFileInEditor = { path ->
+                                    endVoiceBeforeThreadChange()
                                     viewModel.openEditorFile(path, null)
                                     viewModel.navigateTo(AppScreen.FILES)
                                 },
@@ -1117,7 +1153,10 @@ class MainActivity : FragmentActivity() {
                                         com.codegram.android.ui.components.WorkspaceTabBar(
                                             activeTab = com.codegram.android.ui.components.WorkspaceTab.CHAT,
                                             terminalTabCount = state.runningTerminalJobs,
-                                            onSelectTab = { tab -> viewModel.selectWorkspaceTab(tab) }
+                                            onSelectTab = { tab ->
+                                                endVoiceBeforeThreadChange()
+                                                viewModel.selectWorkspaceTab(tab)
+                                            }
                                         )
                                     }
                                 },
@@ -1133,11 +1172,11 @@ class MainActivity : FragmentActivity() {
                                             sessionMode = state.sessionMode,
                                             activeRepoFullName = state.githubRepoSlug,
                                             liveBuildSnapshot = state.liveBuildSnapshot,
-                                            onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
-                                            onOpenPreview = { viewModel.navigateTo(AppScreen.PREVIEW) },
+                                            onOpenTerminal = { navigateStoppingVoice(AppScreen.TERMINAL) },
+                                            onOpenPreview = { navigateStoppingVoice(AppScreen.PREVIEW) },
                                             onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
-                                            onOpenGit = { viewModel.navigateTo(AppScreen.GIT) },
-                                            onOpenFiles = { viewModel.navigateTo(AppScreen.FILES) }
+                                            onOpenGit = { navigateStoppingVoice(AppScreen.GIT) },
+                                            onOpenFiles = { navigateStoppingVoice(AppScreen.FILES) }
                                         )
                                     }
                                 },
@@ -1180,10 +1219,12 @@ class MainActivity : FragmentActivity() {
                                     onFilterChange = { viewModel.setConversationFilter(it) },
                                     onNewChat = {
                                         isMenuOpen = false
+                                        endVoiceBeforeThreadChange()
                                         viewModel.startNewChat()
                                     },
                                     onOpenConversation = { conv ->
                                         isMenuOpen = false
+                                        endVoiceBeforeThreadChange()
                                         viewModel.openConversation(conv)
                                     },
                                     onConversationLongPress = { conv ->
@@ -1191,18 +1232,19 @@ class MainActivity : FragmentActivity() {
                                     },
                                     onOpenFiles = {
                                         isMenuOpen = false
-                                        viewModel.navigateTo(AppScreen.FILES)
+                                        navigateStoppingVoice(AppScreen.FILES)
                                     },
                                     onOpenGit = {
                                         isMenuOpen = false
-                                        viewModel.navigateTo(AppScreen.GIT)
+                                        navigateStoppingVoice(AppScreen.GIT)
                                     },
                                     onOpenPreview = {
                                         isMenuOpen = false
-                                        viewModel.navigateTo(AppScreen.PREVIEW)
+                                        navigateStoppingVoice(AppScreen.PREVIEW)
                                     },
                                     onNavigate = { target ->
                                         isMenuOpen = false
+                                        endVoiceBeforeThreadChange()
                                         when (target) {
                                             AppScreen.GITHUB_BUILDER -> viewModel.openGitCiSheet()
                                             AppScreen.MCP_PLUGINS -> viewModel.openMcpAgentsSheet()
