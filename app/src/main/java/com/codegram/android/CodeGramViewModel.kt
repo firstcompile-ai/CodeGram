@@ -1677,17 +1677,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             val res = app.pluginSecretStore.upsertSecret(pluginId, key, value)
             val list = app.pluginsDiskManager.listPlugins()
-            _uiState.update {
+            _uiState.update { state ->
                 res.fold(
                     onSuccess = {
-                        it.copy(
+                        state.copy(
                             installedPlugins = list,
                             pluginsErrorMessage = "",
                             statusToast = "Encrypted secret saved (${key.trim()})"
                         )
                     },
                     onFailure = { err ->
-                        it.copy(pluginsErrorMessage = err.message ?: "Failed to save secret.")
+                        state.copy(pluginsErrorMessage = err.message ?: "Failed to save secret.")
                     }
                 )
             }
@@ -1721,10 +1721,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
             val res = app.pluginsDiskManager.installPreset(preset)
             val list = app.pluginsDiskManager.listPlugins()
-            _uiState.update {
+            _uiState.update { state ->
                 res.fold(
                     onSuccess = { out ->
-                        it.copy(
+                        state.copy(
                             installedPlugins = list,
                             isPluginsBusy = false,
                             pluginInstallProgress = "",
@@ -1733,7 +1733,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         )
                     },
                     onFailure = { err ->
-                        it.copy(
+                        state.copy(
                             installedPlugins = list,
                             isPluginsBusy = false,
                             pluginInstallProgress = "",
@@ -1905,10 +1905,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             clearPendingGitHubStaging()
             val list = app.pluginsDiskManager.listPlugins()
             val skills = app.skillsDiskManager.listSkills()
-            _uiState.update {
+            _uiState.update { state ->
                 res.fold(
                     onSuccess = { out ->
-                        it.copy(
+                        state.copy(
                             installedPlugins = list,
                             skills = skills,
                             isPluginsBusy = false,
@@ -1918,7 +1918,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         )
                     },
                     onFailure = { err ->
-                        it.copy(
+                        state.copy(
                             installedPlugins = list,
                             isPluginsBusy = false,
                             pluginInstallProgress = "",
