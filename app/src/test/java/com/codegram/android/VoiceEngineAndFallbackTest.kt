@@ -567,9 +567,9 @@ class VoiceEngineAndFallbackTest {
         h.scheduler.advanceBy(250)
         assertTrue(h.controller.isActive)
 
-        h.scheduler.advanceBy(59_750)
+        h.scheduler.advanceBy(59_749)
         assertTrue(h.controller.isActive)
-        h.scheduler.advanceBy(250)
+        h.scheduler.advanceBy(1)
 
         assertFalse(h.controller.isActive)
         val result = h.ended.single()
