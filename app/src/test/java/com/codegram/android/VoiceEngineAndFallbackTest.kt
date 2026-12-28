@@ -480,17 +480,28 @@ class VoiceEngineAndFallbackTest {
         h.final("kept")
         h.scheduler.advanceBy(250)
         val seg2 = h.segment()
+        val startsBeforeMatchError = h.recognizer.startCalls
 
         h.error(SpeechRecognizerErrorMapper.ERROR_NO_MATCH, seg = seg2)
         assertEquals("kept", h.controller.combinedText)
         assertTrue(h.controller.isActive)
-        h.scheduler.advanceBy(0)
+        assertTrue(h.ended.isEmpty())
+        h.scheduler.advanceBy(ContinuousDictationController.SILENCE_ERROR_RESTART_DELAY_MS - 1)
+        assertEquals(startsBeforeMatchError, h.recognizer.startCalls)
+        h.scheduler.advanceBy(1)
+        assertEquals(startsBeforeMatchError + 1, h.recognizer.startCalls)
         val seg3 = h.segment()
         assertTrue(seg3 > seg2)
 
+        val startsBeforeTimeoutError = h.recognizer.startCalls
         h.error(SpeechRecognizerErrorMapper.ERROR_SPEECH_TIMEOUT, seg = seg3)
         assertEquals("kept", h.controller.combinedText)
-        h.scheduler.advanceBy(0)
+        assertTrue(h.controller.isActive)
+        assertTrue(h.ended.isEmpty())
+        h.scheduler.advanceBy(ContinuousDictationController.SILENCE_ERROR_RESTART_DELAY_MS - 1)
+        assertEquals(startsBeforeTimeoutError, h.recognizer.startCalls)
+        h.scheduler.advanceBy(1)
+        assertEquals(startsBeforeTimeoutError + 1, h.recognizer.startCalls)
         val seg4 = h.segment()
         h.final("still talking", seg4)
         assertEquals("kept still talking", h.controller.combinedText)
@@ -527,9 +538,11 @@ class VoiceEngineAndFallbackTest {
         val h = newDictationHarness()
         h.error(SpeechRecognizerErrorMapper.ERROR_SERVER)
         assertTrue(h.controller.isActive)
+        assertTrue(h.ended.isEmpty())
         h.scheduler.advanceBy(250)
         h.error(SpeechRecognizerErrorMapper.ERROR_SERVER)
         assertTrue(h.controller.isActive)
+        assertTrue(h.ended.isEmpty())
         h.scheduler.advanceBy(500)
         h.error(SpeechRecognizerErrorMapper.ERROR_SERVER)
 
@@ -615,7 +628,8 @@ class VoiceEngineAndFallbackTest {
         assertTrue(h.controller.isStopping)
         assertEquals(1, h.recognizer.stopListeningCalls)
         assertFalse(h.controller.stop())
-        h.scheduler.advanceBy(2_999)
+        assertEquals(1_000L, ContinuousDictationController.DEFAULT_STOP_WAIT_MS)
+        h.scheduler.advanceBy(ContinuousDictationController.DEFAULT_STOP_WAIT_MS - 1)
         assertTrue(h.ended.isEmpty())
 
         h.final("hello world", seg)
@@ -633,7 +647,7 @@ class VoiceEngineAndFallbackTest {
         val timeoutSeg = timeout.segment()
         timeout.partial("last partial", timeoutSeg)
         assertTrue(timeout.controller.stop())
-        timeout.scheduler.advanceBy(2_999)
+        timeout.scheduler.advanceBy(ContinuousDictationController.DEFAULT_STOP_WAIT_MS - 1)
         assertTrue(timeout.ended.isEmpty())
         timeout.scheduler.advanceBy(1)
         val timeoutResult = timeout.ended.single()
@@ -674,7 +688,9 @@ class VoiceEngineAndFallbackTest {
         val timeoutSeg = timeoutSend.segment()
         timeoutSend.partial("partial send", timeoutSeg)
         assertTrue(timeoutSend.controller.send())
-        timeoutSend.scheduler.advanceBy(3_000)
+        timeoutSend.scheduler.advanceBy(ContinuousDictationController.DEFAULT_STOP_WAIT_MS - 1)
+        assertTrue(timeoutSend.ended.isEmpty())
+        timeoutSend.scheduler.advanceBy(1)
         assertEquals(1, timeoutSend.ended.size)
         assertTrue(timeoutSend.ended.single().sendRequested)
         assertEquals("Draft partial send", timeoutSend.ended.single().combinedText)
@@ -685,8 +701,10 @@ class VoiceEngineAndFallbackTest {
     @Test
     fun cancelRestoresOriginalDraftAndKillsPendingRestartsAndPendingSend() {
         val h = newDictationHarness(initialDraft = "Original typed draft")
-        h.partial("spoken", h.segment())
-        h.error(SpeechRecognizerErrorMapper.ERROR_SERVER)
+        val seg = h.segment()
+        val listener = h.recognizer.activeListener!!
+        h.partial("spoken", seg)
+        h.error(SpeechRecognizerErrorMapper.ERROR_SERVER, seg = seg)
         assertEquals("Original typed draft spoken", h.controller.combinedText)
         assertTrue(h.controller.isActive)
 
@@ -696,9 +714,24 @@ class VoiceEngineAndFallbackTest {
         assertFalse(h.controller.isActive)
         assertEquals(1, h.recognizer.destroyCalls)
         val startsAfterCancel = h.recognizer.startCalls
+        listener.onPartialResult(seg, "late partial")
+        listener.onFinalResult(seg, SpeechResultPayload(recognitionResults = listOf("late final")))
+        listener.onError(seg, SpeechRecognizerErrorMapper.ERROR_NETWORK, "late error")
         h.scheduler.advanceBy(5_000)
+        assertEquals("Original typed draft", h.controller.combinedText)
         assertEquals(startsAfterCancel, h.recognizer.startCalls)
         assertTrue(h.ended.isEmpty())
+
+        val pendingStop = newDictationHarness(initialDraft = "Stop draft")
+        pendingStop.partial("pending stop", pendingStop.segment())
+        assertTrue(pendingStop.controller.stop())
+        assertTrue(pendingStop.controller.isStopping)
+        val restoredStop = pendingStop.controller.cancel()
+        assertEquals("Stop draft", restoredStop)
+        assertEquals("Stop draft", pendingStop.controller.combinedText)
+        pendingStop.scheduler.advanceBy(5_000)
+        assertTrue(pendingStop.ended.isEmpty())
+        assertEquals(1, pendingStop.recognizer.destroyCalls)
 
         val pendingSend = newDictationHarness(initialDraft = "Draft")
         pendingSend.partial("pending send", pendingSend.segment())
@@ -796,6 +829,151 @@ class VoiceEngineAndFallbackTest {
         assertEquals("mic done", finalOutcome.spokenText)
         assertTrue(finalFlow.onFinalText("again").isDuplicate)
         assertTrue(finalFlow.onGraceTimeout().isDuplicate)
+    }
+
+    @Test
+    fun stopAndSendDuringRestartGapFinishImmediatelyWithoutWaiting() {
+        val stopGap = newDictationHarness(initialDraft = "Draft")
+        val stopSeg = stopGap.segment()
+        stopGap.partial("gap words", stopSeg)
+        stopGap.final("gap words", stopSeg)
+        val stopStarts = stopGap.recognizer.startCalls
+        assertTrue(stopGap.controller.stop())
+        assertFalse(stopGap.controller.isActive)
+        assertEquals(1, stopGap.ended.size)
+        val stopResult = stopGap.ended.single()
+        assertEquals(DictationEndReason.STOPPED, stopResult.reason)
+        assertNull(stopResult.errorMessage)
+        assertFalse(stopResult.sendRequested)
+        assertEquals("Draft gap words", stopResult.combinedText)
+        assertEquals(0, stopGap.recognizer.stopListeningCalls)
+        assertEquals(1, stopGap.recognizer.destroyCalls)
+        stopGap.scheduler.advanceBy(5_000)
+        assertEquals(stopStarts, stopGap.recognizer.startCalls)
+        assertEquals(1, stopGap.ended.size)
+
+        val sendGap = newDictationHarness(initialDraft = "Draft")
+        val sendSeg = sendGap.segment()
+        sendGap.partial("send gap", sendSeg)
+        sendGap.final("send gap", sendSeg)
+        val sendStarts = sendGap.recognizer.startCalls
+        assertTrue(sendGap.controller.send())
+        assertFalse(sendGap.controller.send())
+        assertFalse(sendGap.controller.stop())
+        assertFalse(sendGap.controller.isActive)
+        assertEquals(1, sendGap.ended.size)
+        val sendResult = sendGap.ended.single()
+        assertEquals(DictationEndReason.SENT, sendResult.reason)
+        assertTrue(sendResult.sendRequested)
+        assertNull(sendResult.errorMessage)
+        assertEquals("Draft send gap", sendResult.combinedText)
+        assertEquals(0, sendGap.recognizer.stopListeningCalls)
+        sendGap.scheduler.advanceBy(5_000)
+        assertEquals(sendStarts, sendGap.recognizer.startCalls)
+        assertEquals(1, sendGap.ended.size)
+    }
+
+    @Test
+    fun recoverableErrorsDuringStopOrSendFinishNormallyWithoutErrorOrDroppedSend() {
+        val recoverableCodes = listOf(
+            SpeechRecognizerErrorMapper.ERROR_NO_MATCH,
+            SpeechRecognizerErrorMapper.ERROR_SPEECH_TIMEOUT,
+            SpeechRecognizerErrorMapper.ERROR_RECOGNIZER_BUSY,
+            SpeechRecognizerErrorMapper.ERROR_CLIENT
+        )
+        for (code in recoverableCodes) {
+            val stopH = newDictationHarness(initialDraft = "Draft")
+            val stopSeg = stopH.segment()
+            stopH.partial("stop words", stopSeg)
+            assertTrue(stopH.controller.stop())
+            stopH.error(code, seg = stopSeg)
+            assertFalse(stopH.controller.isActive)
+            val stopResult = stopH.ended.single()
+            assertEquals(DictationEndReason.STOPPED, stopResult.reason)
+            assertNull(stopResult.errorMessage)
+            assertFalse(stopResult.sendRequested)
+            assertEquals("Draft stop words", stopResult.combinedText)
+            assertEquals(1, stopH.recognizer.destroyCalls)
+            assertEquals(0, stopH.recognizer.cancelAndDestroyCalls)
+            stopH.scheduler.advanceBy(5_000)
+            assertEquals(1, stopH.ended.size)
+
+            val sendH = newDictationHarness(initialDraft = "Draft")
+            val sendSeg = sendH.segment()
+            sendH.partial("send words", sendSeg)
+            assertTrue(sendH.controller.send())
+            sendH.error(code, seg = sendSeg)
+            assertFalse(sendH.controller.isActive)
+            val sendResult = sendH.ended.single()
+            assertEquals(DictationEndReason.SENT, sendResult.reason)
+            assertTrue(sendResult.sendRequested)
+            assertNull(sendResult.errorMessage)
+            assertEquals("Draft send words", sendResult.combinedText)
+            assertEquals(1, sendH.recognizer.destroyCalls)
+            sendH.scheduler.advanceBy(5_000)
+            assertEquals(1, sendH.ended.size)
+        }
+    }
+
+    @Test
+    fun fatalErrorDuringPendingSendAbortsSendKeepsTextAndShowsCodedError() {
+        val h = newDictationHarness(initialDraft = "Draft")
+        val seg = h.segment()
+        h.partial("saved words", seg)
+        assertTrue(h.controller.send())
+        h.error(SpeechRecognizerErrorMapper.ERROR_NETWORK, seg = seg)
+
+        assertFalse(h.controller.isActive)
+        val result = h.ended.single()
+        assertEquals(DictationEndReason.ERROR, result.reason)
+        assertFalse(result.sendRequested)
+        assertTrue(result.errorMessage!!.contains("code 2"))
+        assertEquals("Draft saved words", result.combinedText)
+        assertTrue(h.recognizer.destroyCalls >= 1)
+        h.scheduler.advanceBy(5_000)
+        assertEquals(1, h.ended.size)
+    }
+
+    @Test
+    fun transientBusyIsSilentRecreatesRecognizerAndOnlySurfacesAtFailureCap() {
+        val h = newDictationHarness(initialDraft = "Draft")
+        val seg1 = h.segment()
+        h.partial("keep", seg1)
+        h.error(SpeechRecognizerErrorMapper.ERROR_RECOGNIZER_BUSY, seg = seg1)
+        assertTrue(h.controller.isActive)
+        assertTrue(h.ended.isEmpty())
+        assertEquals("Draft keep", h.controller.combinedText)
+        assertEquals(1, h.recognizer.cancelAndDestroyCalls)
+        val startsAfterFirst = h.recognizer.startCalls
+        h.scheduler.advanceBy(249)
+        assertEquals(startsAfterFirst, h.recognizer.startCalls)
+        h.scheduler.advanceBy(1)
+        assertEquals(startsAfterFirst + 1, h.recognizer.startCalls)
+
+        val seg2 = h.segment()
+        h.partial("more", seg2)
+        h.error(SpeechRecognizerErrorMapper.ERROR_RECOGNIZER_BUSY, seg = seg2)
+        assertTrue(h.controller.isActive)
+        assertTrue(h.ended.isEmpty())
+        assertEquals("Draft keep more", h.controller.combinedText)
+        assertEquals(2, h.recognizer.cancelAndDestroyCalls)
+        val startsAfterSecond = h.recognizer.startCalls
+        h.scheduler.advanceBy(499)
+        assertEquals(startsAfterSecond, h.recognizer.startCalls)
+        h.scheduler.advanceBy(1)
+        assertEquals(startsAfterSecond + 1, h.recognizer.startCalls)
+
+        val seg3 = h.segment()
+        h.partial("last", seg3)
+        h.error(SpeechRecognizerErrorMapper.ERROR_RECOGNIZER_BUSY, seg = seg3)
+        assertFalse(h.controller.isActive)
+        val result = h.ended.single()
+        assertEquals(DictationEndReason.ERROR, result.reason)
+        assertTrue(result.errorMessage!!.contains("code 8"))
+        assertEquals("Draft keep more last", result.combinedText)
+        assertTrue(h.recognizer.destroyCalls >= 1)
+        h.scheduler.advanceBy(5_000)
+        assertEquals(1, h.ended.size)
     }
 }
 

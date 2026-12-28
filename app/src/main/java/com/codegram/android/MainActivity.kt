@@ -984,9 +984,12 @@ class MainActivity : FragmentActivity() {
                                 isListeningVoice = state.isListeningVoice,
                                 liveVoiceState = liveVoiceTranscriber.state.collectAsState().value,
                                 onCancelVoice = {
-                                    val restored = liveVoiceTranscriber.cancel()
-                                    viewModel.setVoiceListening(false)
-                                    viewModel.updateDraft(restored, hydrateComposer = true)
+                                    // Guard double-taps / stale taps after a Stop or Send already completed.
+                                    if (liveVoiceTranscriber.state.value.isListening) {
+                                        val restored = liveVoiceTranscriber.cancel()
+                                        viewModel.setVoiceListening(false)
+                                        viewModel.updateDraft(restored, hydrateComposer = true)
+                                    }
                                 },
                                 onStopVoice = {
                                     liveVoiceTranscriber.stopAndTranscribe { combined, engineUsed ->

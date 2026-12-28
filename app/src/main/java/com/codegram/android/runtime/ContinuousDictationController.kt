@@ -341,9 +341,13 @@ class ContinuousDictationController(
         }
 
         val readable = readableErrorWithCode(errorCode, message)
+        val recoverable = isRecoverableError(errorCode)
 
         if (stoppingInternal) {
-            finishStopLocked(errorMessage = readable)
+            // Errors such as NO_MATCH/SPEECH_TIMEOUT/BUSY are normal when
+            // stopListening() is called. Finish as a regular Stop/Send with the
+            // best available text instead of flashing an error or dropping Send.
+            finishStopLocked(errorMessage = if (recoverable) null else readable)
             return
         }
 
@@ -351,7 +355,7 @@ class ContinuousDictationController(
             SpeechRecognizerErrorMapper.ERROR_NO_MATCH,
             SpeechRecognizerErrorMapper.ERROR_SPEECH_TIMEOUT -> {
                 lastSilenceErrorCode = errorCode
-                scheduleRestartLocked(0L)
+                scheduleRestartLocked(SILENCE_ERROR_RESTART_DELAY_MS)
             }
 
             SpeechRecognizerErrorMapper.ERROR_CLIENT,
@@ -380,6 +384,17 @@ class ContinuousDictationController(
                 finishErrorLocked(readable, DictationEndReason.ERROR)
             }
         }
+    }
+
+    private fun isRecoverableError(errorCode: Int): Boolean = when (errorCode) {
+        SpeechRecognizerErrorMapper.ERROR_NO_MATCH,
+        SpeechRecognizerErrorMapper.ERROR_SPEECH_TIMEOUT,
+        SpeechRecognizerErrorMapper.ERROR_CLIENT,
+        SpeechRecognizerErrorMapper.ERROR_RECOGNIZER_BUSY,
+        SpeechRecognizerErrorMapper.ERROR_SERVER,
+        SpeechRecognizerErrorMapper.ERROR_SERVER_DISCONNECTED,
+        SpeechRecognizerErrorMapper.ERROR_NETWORK_TIMEOUT -> true
+        else -> false
     }
 
     private fun startNextSegmentLocked() {
@@ -444,7 +459,7 @@ class ContinuousDictationController(
         activeInternal = false
         stoppingInternal = false
         endedInternal = true
-        val requestedSend = sendRequestedInternal
+        val requestedSend = if (errorMessage.isNullOrBlank()) sendRequestedInternal else false
         sendRequestedInternal = false
         recognizer.destroy()
         val reason = when {
@@ -468,7 +483,6 @@ class ContinuousDictationController(
         activeInternal = false
         stoppingInternal = false
         endedInternal = true
-        val requestedSend = sendRequestedInternal
         sendRequestedInternal = false
         recognizer.destroy()
         onSessionEnded(
@@ -476,7 +490,7 @@ class ContinuousDictationController(
                 combinedText = composeTextLocked(),
                 errorMessage = message,
                 reason = reason,
-                sendRequested = requestedSend
+                sendRequested = false
             )
         )
     }
@@ -529,8 +543,9 @@ class ContinuousDictationController(
 
     companion object {
         const val DEFAULT_SILENCE_TIMEOUT_MS = 60_000L
-        const val DEFAULT_STOP_WAIT_MS = 3_000L
+        const val DEFAULT_STOP_WAIT_MS = 1_000L
         const val RESULT_RESTART_DELAY_MS = 250L
+        const val SILENCE_ERROR_RESTART_DELAY_MS = 150L
         const val MAX_CONSECUTIVE_TRANSIENT_ERRORS = 3
         val TRANSIENT_BACKOFF_MS = longArrayOf(250L, 500L, 1000L)
     }

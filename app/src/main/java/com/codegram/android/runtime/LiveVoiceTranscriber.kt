@@ -628,11 +628,17 @@ class LiveVoiceTranscriber(
         val combined = result.combinedText
         val error = result.errorMessage
         val engineUsed = if (error.isNullOrBlank()) engineBadge else ""
-        controller.finishDictation(generation, resolvedEngine, langMode, error)
+        val finished = controller.finishDictation(generation, resolvedEngine, langMode, error)
+        if (!finished) return
+        val completionGeneration = controller.currentGeneration
         val deliver = Runnable {
-            // If a brand new session started before a posted fallback callback
-            // ran, drop this stale completion.
-            if (controller.state.value.isListening) return@Runnable
+            // Drop stale completions if Cancel/background/new session advanced
+            // the generation before a posted fallback callback could run.
+            if (controller.currentGeneration != completionGeneration ||
+                controller.state.value.isListening
+            ) {
+                return@Runnable
+            }
             if (onComplete != null) {
                 onComplete(combined, engineUsed)
             } else {
