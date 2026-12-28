@@ -1071,8 +1071,17 @@ class CodeGramApp : Application() {
         com.codegram.android.data.SkillsDiskManager(prootLauncher.rootfsDir, settings)
     }
 
+    val pluginSecretStore: com.codegram.android.data.PluginSecretStore by lazy {
+        com.codegram.android.data.PluginSecretStore(File(filesDir, "plugin_secrets"))
+    }
+
     val pluginsDiskManager: com.codegram.android.data.PluginsDiskManager by lazy {
-        com.codegram.android.data.PluginsDiskManager(prootLauncher.rootfsDir, settings, skillsDiskManager)
+        com.codegram.android.data.PluginsDiskManager(
+            rootfsDir = prootLauncher.rootfsDir,
+            settings = settings,
+            skillsManager = skillsDiskManager,
+            secretStore = pluginSecretStore
+        )
     }
 
     private val apkBannerRegistry = com.codegram.android.data.ThreadScopedApkRegistry()
@@ -2255,6 +2264,12 @@ class CodeGramApp : Application() {
         try {
             val selectedModel = settings.getSelectedModelId(handle.agentId)
             val selectedEffort = settings.selectedEffortLevel
+            // Scope-filtered active MCP plugins with in-memory decrypted secrets (never persisted to disk/CLI).
+            val turnMcpPayload = com.codegram.android.data.PluginsLogic.buildTurnMcpPayload(
+                plugins = pluginsDiskManager.listPlugins(),
+                sessionMode = sessionMode,
+                secretProvider = { pluginId -> pluginSecretStore.loadForSpawn(pluginId).secrets }
+            )
             bridge.sendChat(
                 sessionId = handle.chatId,
                 agentId = handle.agentId,
@@ -2269,6 +2284,7 @@ class CodeGramApp : Application() {
                 cliSessionId = cliSessionId,
                 authActive = ptyAuthManager.isLiveSessionRunning(),
                 policySeq = globalPolicySeq.get(),
+                mcpPluginsPayload = turnMcpPayload,
                 extraEnv = buildAgentEnv()
             )
             shouldRetryAfterBypass = turnDone.await()

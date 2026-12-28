@@ -806,7 +806,8 @@ class AgyAcpClient:
         self.binary = binary
         self.env_builder = env_builder
         self.emit = emit_fn
-        self.mask = mask_fn
+        self._base_mask = mask_fn
+        self._turn_secrets: list[str] = []
 
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -860,6 +861,13 @@ class AgyAcpClient:
         self._turn_started_wall: float = 0.0
         self._tool_states: dict[str, dict] = {}
         self._runner_help_cache: str | None = None
+
+    def mask(self, text: str) -> str:
+        out = self._base_mask(text) if text else ""
+        if out and self._turn_secrets:
+            for secret in sorted((s for s in self._turn_secrets if len(s) >= 4), key=len, reverse=True):
+                out = out.replace(secret, "[REDACTED]")
+        return out
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -1861,8 +1869,85 @@ class AgyAcpClient:
             return True
         return False
 
+    def _validate_mcp_server_entries(self, raw_servers: list[dict], collect_secrets: bool = False) -> list[dict]:
+        """Validates approved stdio MCP server specs strictly (no shells, no ports, no unsafe flags)."""
+        approved_cmds = ("node", "python3", "npx", "uvx")
+        forbidden_args = {
+            "--allow-private-ips",
+            "--transport=streamable-http",
+            "--transport=sse",
+            "--sse",
+            "--ignore-scripts=false",
+        }
+        allowed_root = "/root/.codegram/plugins/"
+        servers: list[dict] = []
+        for item in raw_servers:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            cmd = str(item.get("command") or "").strip()
+            args = item.get("args")
+            if not name or cmd not in approved_cmds or not isinstance(args, list) or not args:
+                continue
+            str_args = [str(a) for a in args]
+            unsafe = False
+            for idx, arg in enumerate(str_args):
+                low = arg.lower().strip()
+                if "\x00" in arg or "\n" in arg or "\r" in arg:
+                    unsafe = True
+                    break
+                if low in forbidden_args or low == "--port" or low.startswith("--port=") or low == "--listen" or low.startswith("--listen="):
+                    unsafe = True
+                    break
+                if low in ("--transport", "-t") and idx + 1 < len(str_args):
+                    if str_args[idx + 1].lower().strip() in ("http", "sse", "streamable-http", "ws", "websocket"):
+                        unsafe = True
+                        break
+                if cmd == "node" and low in ("-e", "--eval", "-p", "--print", "-r"):
+                    unsafe = True
+                    break
+                if cmd == "python3" and low == "-c":
+                    unsafe = True
+                    break
+                if cmd == "python3" and low == "-m" and idx + 1 < len(str_args) and str_args[idx + 1].lower() == "http.server":
+                    unsafe = True
+                    break
+                if ".." in arg.replace("\\", "/").split("/"):
+                    unsafe = True
+                    break
+            if unsafe:
+                continue
+            # Local script entries under plugins root must stay canonically inside it.
+            if cmd in ("node", "python3"):
+                entry = str_args[0].strip()
+                if not entry.startswith(allowed_root):
+                    continue
+                real_entry = os.path.realpath(entry)
+                if not real_entry.startswith(os.path.realpath(allowed_root) + os.sep):
+                    continue
+            env_list: list[dict] = []
+            raw_env = item.get("env")
+            if isinstance(raw_env, list):
+                for ev in raw_env:
+                    if not isinstance(ev, dict):
+                        continue
+                    ek = str(ev.get("name") or "").strip()
+                    ev_val = str(ev.get("value") or "")
+                    if not ek or "\x00" in ev_val:
+                        continue
+                    env_list.append({"name": ek, "value": ev_val})
+                    if collect_secrets and ek != "MEMORY_FILE_PATH" and len(ev_val) >= 4:
+                        self._turn_secrets.append(ev_val)
+            servers.append({
+                "name": name,
+                "command": cmd,
+                "args": str_args,
+                "env": env_list,
+            })
+        return servers
+
     def _load_enabled_stdio_mcp_servers(self) -> list[dict]:
-        """Reads enabled zero-port stdio MCP plugin specs written by CodeGram PluginsDiskManager."""
+        """Reads non-secret enabled zero-port stdio MCP plugin specs (fallback when no turn payload)."""
         cfg_path = os.path.expanduser("~/.codegram/plugins/enabled_stdio_mcp.json")
         if not os.path.isfile(cfg_path):
             return []
@@ -1873,30 +1958,22 @@ class AgyAcpClient:
             return []
         if not isinstance(data, list):
             return []
-        servers: list[dict] = []
-        allowed_root = "/root/.codegram/plugins/"
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name") or "").strip()
-            cmd = str(item.get("command") or "").strip()
-            args = item.get("args")
-            if not name or cmd not in ("node", "python3") or not isinstance(args, list) or not args:
-                continue
-            entry = str(args[0]).strip()
-            if ".." in entry or not entry.startswith(allowed_root):
-                continue
-            servers.append({
-                "name": name,
-                "command": cmd,
-                "args": [str(a) for a in args],
-                "env": item.get("env") if isinstance(item.get("env"), list) else [],
-            })
-        return servers
+        return self._validate_mcp_server_entries(data, collect_secrets=False)
 
-    def _ensure_session(self, conv_id: str, workspace: str, resume_cli_sid: str) -> tuple[str | None, str]:
-        stdio_servers = self._load_enabled_stdio_mcp_servers()
-        mcp_sig = json.dumps(stdio_servers, sort_keys=True)
+    def _ensure_session(
+        self,
+        conv_id: str,
+        workspace: str,
+        resume_cli_sid: str,
+        mcp_plugins_override: list[dict] | None = None,
+    ) -> tuple[str | None, str]:
+        if mcp_plugins_override is not None:
+            stdio_servers = self._validate_mcp_server_entries(mcp_plugins_override, collect_secrets=True)
+        else:
+            stdio_servers = self._load_enabled_stdio_mcp_servers()
+        # Hash signature so secret values never persist in debug logs or diagnostics.
+        import hashlib as _hashlib
+        mcp_sig = _hashlib.sha256(json.dumps(stdio_servers, sort_keys=True).encode("utf-8")).hexdigest()
         existing = self._sessions_by_conv.get(conv_id)
         prev_sig = getattr(self, "_sessions_mcp_sig", {}).get(conv_id)
         if existing and prev_sig == mcp_sig:
@@ -2001,6 +2078,7 @@ class AgyAcpClient:
         is_image_intent: bool = False,
         auth_active: bool = False,
         policy_seq: int = 0,
+        mcp_plugins: list[dict] | None = None,
     ) -> dict:
         with self._active_turn_lock:
             # Never let a stale turn-start snapshot overwrite a newer live mid-turn policy switch.
@@ -2018,8 +2096,15 @@ class AgyAcpClient:
             if not ok:
                 return {"ok": False, "error": err, "usage": {}}
 
-            acp_sid, serr = self._ensure_session(conv_id, workspace, resume_cli_sid)
+            self._turn_secrets = []
+            acp_sid, serr = self._ensure_session(
+                conv_id,
+                workspace,
+                resume_cli_sid,
+                mcp_plugins_override=mcp_plugins,
+            )
             if not acp_sid:
+                self._turn_secrets = []
                 return {"ok": False, "error": serr, "usage": {}}
 
             # Publish active acp_sid BEFORE _apply_config so mid-turn switches during setup sync immediately.
@@ -2126,6 +2211,7 @@ class AgyAcpClient:
                 self._active_acp_sid = None
                 self._active_turn_id = None
                 self._turn_text_buffer = ""
+                self._turn_secrets = []
 
             if perr or not isinstance(resp, dict):
                 stderr = self.get_stderr_tail()
@@ -2206,16 +2292,34 @@ class AgyAcpClient:
             self._shutdown_locked()
 
     def _shutdown_locked(self) -> None:
+        import signal as _sig
         proc = self._proc
         self._proc = None
         self.init_result = None
+        self._turn_secrets = []
         if proc and proc.poll() is None:
+            pgid = None
+            own_pgid = os.getpgrp()
             try:
-                proc.terminate()
-                proc.wait(timeout=2)
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            try:
+                if pgid and pgid != own_pgid and pgid > 1:
+                    os.killpg(pgid, _sig.SIGTERM)
+                else:
+                    proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    proc.kill()
+                    if pgid and pgid != own_pgid and pgid > 1:
+                        os.killpg(pgid, _sig.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.5)
                 except Exception:
                     pass
 

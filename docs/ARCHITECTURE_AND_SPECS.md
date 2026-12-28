@@ -3,6 +3,21 @@
 - **App Name:** `CodeGram`
 - **Repository:** `firstcompile-ai/CodeGram`
 - **Package ID:** `com.codegram.android`
+- **Zero-Backend / Zero-Port Policy:** Direct PTY / stdio pipes only, zero localhost HTTP servers, zero Firebase SDKs, zero cloud backends. See `scripts/check_forbidden_patterns.py`.
+
+---
+
+## Plugins Manager V2 Architecture & Security Model
+
+- **Trust Boundary Notice:** Arbitrary third-party GitHub MCP repositories run inside PRoot, which is NOT a complete security sandbox. Shallow clone (`--depth 1`, no hooks/submodules/LFS), static zero-port scanning, review dialogs, and runtime `/proc` listener checks reduce risk but do not replace user trust decisions. Plugins always install **OFF**.
+- **Modules:**
+  - `PluginsSecurityDetector.kt`: `GitHubRepoUrlValidator` (`java.net.URI`), `CommandSafetyValidator` (direct executable allowlist + shell/eval/port flag rejection), `ZeroPortSecurityScanner`, `TomlMiniParser`, and `GitHubPluginAutoDetector` (`manifest.json -> mcp.json -> package.json -> pyproject.toml`).
+  - `PluginsPresets.kt`: Verified pinned presets (`firebase-tools@16.0.1` using `--only auth,firestore,database,crashlytics`, `mcp-server-fetch==2026.12.25`, `@modelcontextprotocol/server-memory@2.2.4`) and `RuntimeCompatibilityChecker`.
+  - `PluginSecretStore.kt`: Dedicated per-plugin Android Keystore AES-256-GCM aliases, private encrypted storage (`filesDir/plugin_secrets/`), masked UI, `FLAG_SECURE`, and full key/record removal on uninstall.
+  - `McpStdioClient.kt`: Pure UTF-8 newline-delimited JSON-RPC client supporting Modern `2026-07-28` (`server/discover` + `_meta`) and Legacy `2025-11-25` (`initialize` + `notifications/initialized`) fallback, `tools/list` pagination, bounded 64 KB stderr drain, secret redaction, and `10s / 5s / 20s` timeouts.
+  - `plugin_mcp_supervisor.py`: Runs inside PRoot with `start_new_session=True`, receives secrets only via stdin launch frame, checks `/proc/<pid>/fd` + `/proc/net/tcp{,6}` for listening sockets (exit `97` on violation), and tears down the full process group and owned descendants (`SIGTERM -> SIGKILL`).
+- **Turn Lifecycle:** `CodeGramApp.runSingleBridgeTurn` filters enabled plugins by `SessionMode` (`CHAT` vs `TASK`), loads decrypted secrets strictly in memory, passes them over NDJSON stdin to `agent_stdio_runner.py` -> `agy_acp_client.py` (which masks secrets, hashes `mcp_sig`, validates commands, and kills its process group in `_shutdown_locked()`). Disabled plugins spawn zero child processes (zero idle plugin-process RAM).
+- **Tests:** Run via CI (`gh workflow run android-debug.yml --ref feat/plugins-mcp-v2`), executing `PluginsV2SecurityTest.kt`, `PluginsManagerTest.kt`, `scripts/check_zero_emoji.py`, and `scripts/check_forbidden_patterns.py`.
 - **Architecture:** 100% On-Device Zero-Backend / Zero-Firebase + Official Termux ARM64 PRoot + Direct PTY / Stdio Pipe + Choose & Download Multi-Agent CLI
 
 ---

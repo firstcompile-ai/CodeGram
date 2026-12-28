@@ -1787,12 +1787,23 @@ class MainActivity : FragmentActivity() {
                         com.codegram.android.ui.settings.PluginsManagerScreen(
                             plugins = state.installedPlugins,
                             cliTools = state.pluginTools,
+                            runtimeInfo = state.pluginRuntimeInfo,
                             isBusy = state.isPluginsBusy || state.isLoadingPlugins,
+                            installProgress = state.pluginInstallProgress,
                             errorMessage = state.pluginsErrorMessage,
+                            pendingReview = state.pendingGitHubPluginReview,
+                            lastHealthCheck = state.lastPluginHealthCheck,
                             isGitHubConnected = state.isGitHubAuthorized,
-                            onInstallZip = { runCatching { importPluginZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) } },
+                            onInstallFromGitHub = { viewModel.prepareGitHubPluginInstall(it) },
+                            onConfirmGitHubInstall = { viewModel.confirmGitHubPluginInstall() },
+                            onCancelGitHubReview = { viewModel.cancelGitHubPluginReview() },
+                            onInstallPreset = { viewModel.installOfficialPreset(it) },
                             onToggleEnabled = { id, enabled -> viewModel.toggleInstalledPlugin(id, enabled) },
+                            onScopeChange = { id, chatOn, taskOn -> viewModel.setInstalledPluginScope(id, chatOn, taskOn) },
                             onProbePlugin = { viewModel.probeInstalledPlugin(it) },
+                            onDismissHealthCheck = { viewModel.clearPluginHealthCheckDialog() },
+                            onSaveSecret = { id, k, v -> viewModel.savePluginSecret(id, k, v) },
+                            onDeleteSecret = { id, k -> viewModel.removePluginSecret(id, k) },
                             onUninstallPlugin = { viewModel.uninstallInstalledPlugin(it) },
                             onConnectGitHub = {
                                 viewModel.navigateTo(AppScreen.MAIN_CHAT)
@@ -1800,6 +1811,7 @@ class MainActivity : FragmentActivity() {
                             },
                             onRefresh = {
                                 viewModel.refreshInstalledPlugins()
+                                viewModel.refreshPluginRuntime()
                                 viewModel.refreshPluginTools()
                             },
                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
