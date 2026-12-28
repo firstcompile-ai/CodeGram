@@ -1371,12 +1371,26 @@ class MainActivity : FragmentActivity() {
                         }
 
                         state.actionMenuMessage?.let { targetMsg ->
+                            val isOnlineNow by (application as CodeGramApp).networkMonitor.isOnline.collectAsState()
+                            val cleanCopyText = remember(targetMsg.id, targetMsg.content) {
+                                val noMem = com.codegram.android.data.MemoryMarkerLogic.stripMemoryMarkers(targetMsg.content, isStreaming = false)
+                                com.codegram.android.data.ChatTitleMarkerLogic.stripTitleMarkers(noMem, isStreaming = false).trim()
+                                    .ifBlank { targetMsg.content }
+                            }
+                            val canRegenerate = !state.isGenerating && isOnlineNow
+                            val regenReason = when {
+                                state.isGenerating -> "Unavailable while running"
+                                !isOnlineNow -> "Offline"
+                                else -> ""
+                            }
                             MessageActionsBottomSheet(
                                 message = targetMsg,
+                                isRegenerateEnabled = canRegenerate,
+                                regenerateDisabledReason = regenReason,
                                 onDismiss = { viewModel.closeMessageMenu() },
                                 onCopyFull = {
                                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Message", targetMsg.content))
+                                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Message", cleanCopyText))
                                     viewModel.showToast("Message copied")
                                 },
                                 onCopyCodeOnly = { code ->
@@ -1384,8 +1398,18 @@ class MainActivity : FragmentActivity() {
                                     cm.setPrimaryClip(ClipData.newPlainText("CodeGram Code", code))
                                     viewModel.showToast("Code copied")
                                 },
-                                onEditAndResend = { prompt -> viewModel.updateDraft(prompt) },
+                                onEditAndResend = { prompt -> viewModel.updateDraft(prompt, hydrateComposer = true) },
                                 onRetry = { viewModel.retryMessage(targetMsg) },
+                                onBranchChat = { viewModel.branchChatFromMessage(targetMsg) },
+                                onShare = {
+                                    runCatching {
+                                        val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(android.content.Intent.EXTRA_TEXT, cleanCopyText)
+                                        }
+                                        startActivity(android.content.Intent.createChooser(shareIntent, "Share message"))
+                                    }
+                                },
                                 onDelete = { viewModel.deleteMessage(targetMsg.id) }
                             )
                         }

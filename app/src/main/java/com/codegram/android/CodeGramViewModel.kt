@@ -3722,11 +3722,66 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(statusToast = "Image deleted") }
     }
     fun retryMessage(msg: ChatMessage) {
+        if (_uiState.value.isGenerating) return
         val targetPrompt = com.codegram.android.data.GeneratedImageExtractor.findPromptForRegenerate(
             messages = _uiState.value.messages,
             target = msg
         )
         if (targetPrompt.isNotBlank()) sendPrompt(targetPrompt)
+    }
+
+    fun branchChatFromMessage(targetMsg: ChatMessage) {
+        val state = _uiState.value
+        val sourceConvId = state.activeConversationId ?: targetMsg.conversationId
+        val sourceMsgs = state.messages
+        viewModelScope.launch(Dispatchers.IO) {
+            val sourceConv = runCatching { db.getConversation(sourceConvId) }.getOrNull()
+            val fullMsgs = if (sourceMsgs.any { it.id == targetMsg.id }) {
+                sourceMsgs
+            } else {
+                runCatching { db.listMessages(sourceConvId) }.getOrDefault(sourceMsgs)
+            }
+            val newConvId = UUID.randomUUID().toString()
+            val cloned = com.codegram.android.data.ChatBranchHelper.sliceUpThroughMessage(
+                messages = fullMsgs,
+                targetMessageId = targetMsg.id,
+                newConversationId = newConvId
+            )
+            if (cloned.isEmpty()) {
+                _uiState.update { it.copy(statusToast = "Could not branch from this message") }
+                return@launch
+            }
+            val now = System.currentTimeMillis()
+            val newTitle = com.codegram.android.data.ChatBranchHelper.buildBranchTitle(
+                sourceConv?.displayTitle ?: state.conversations.firstOrNull { it.id == sourceConvId }?.displayTitle ?: "Chat"
+            )
+            val newConv = Conversation(
+                id = newConvId,
+                title = newTitle,
+                agentId = sourceConv?.agentId ?: state.activeAgentId,
+                workspacePath = sourceConv?.workspacePath ?: state.workspacePath,
+                pinned = false,
+                createdAt = now,
+                updatedAt = now,
+                cliSessionId = "",
+                sessionMode = sourceConv?.sessionMode ?: state.sessionMode,
+                repoFullName = sourceConv?.repoFullName,
+                repoBranch = sourceConv?.repoBranch,
+                repoLocked = sourceConv?.repoLocked == true
+            )
+            runCatching {
+                db.upsertConversation(newConv)
+                cloned.forEach { db.upsertMessage(it) }
+            }.onSuccess {
+                val updatedList = runCatching { db.listConversations(_uiState.value.searchQuery) }.getOrDefault(_uiState.value.conversations)
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(conversations = updatedList, statusToast = "Branched chat created") }
+                    openConversation(newConv)
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusToast = err.message ?: "Failed to branch chat") }
+            }
+        }
     }
     fun openTurnActivity(steps: List<ToolStep>) {
         _uiState.update { it.copy(turnActivitySteps = steps) }

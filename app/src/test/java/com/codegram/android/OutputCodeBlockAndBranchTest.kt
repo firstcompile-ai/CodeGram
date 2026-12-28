@@ -1,0 +1,141 @@
+package com.codegram.android
+
+import com.codegram.android.agents.CodingAgentSystemPromptEngine
+import com.codegram.android.data.AgentId
+import com.codegram.android.data.ChatBranchHelper
+import com.codegram.android.data.ChatMessage
+import com.codegram.android.data.SessionMode
+import com.codegram.android.ui.chat.CodeBlockLanguageFormatter
+import com.codegram.android.ui.chat.SyntaxHighlighter
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class OutputCodeBlockAndBranchTest {
+
+    private fun resolveSource(relPath: String): File = listOf(
+        File("src/main/java/$relPath"),
+        File("app/src/main/java/$relPath")
+    ).first { it.exists() }
+
+    @Test
+    fun syntaxHighlighterHandlesEmptyUnknownUnclosedQuotesAndCommentsAndSql() {
+        // Empty input
+        assertEquals("", SyntaxHighlighter.highlight("", "kotlin", isDark = true).text)
+
+        // Unknown / empty language falls back cleanly to plain monospace preserving exact text
+        val unknown = SyntaxHighlighter.highlight("foo bar 123", "brainfuck", isDark = true)
+        assertEquals("foo bar 123", unknown.text)
+        val blankLang = SyntaxHighlighter.highlight("plain text", "", isDark = false)
+        assertEquals("plain text", blankLang.text)
+
+        // Unclosed double quote, single quote, and template literal never crash and preserve text
+        val unclosedQuote = SyntaxHighlighter.highlight("val s = \"hello world", "kotlin", isDark = true)
+        assertEquals("val s = \"hello world", unclosedQuote.text)
+        assertTrue(unclosedQuote.spanStyles.any { it.start == 8 && it.end == unclosedQuote.length })
+
+        val unclosedSingle = SyntaxHighlighter.highlight("x = 'unterminated\ny = 42", "python", isDark = false)
+        assertEquals("x = 'unterminated\ny = 42", unclosedSingle.text)
+
+        // Unclosed block comment and HTML comment highlight safely through EOF
+        val unclosedBlock = SyntaxHighlighter.highlight("val a = 1 /* unclosed comment", "kotlin", isDark = true)
+        assertEquals("val a = 1 /* unclosed comment", unclosedBlock.text)
+        assertTrue(unclosedBlock.spanStyles.any { it.start == 10 && it.end == unclosedBlock.length })
+
+        val unclosedHtml = SyntaxHighlighter.highlight("<div><!-- open comment", "html", isDark = true)
+        assertEquals("<div><!-- open comment", unclosedHtml.text)
+        assertTrue(unclosedHtml.spanStyles.any { it.start == 5 && it.end == unclosedHtml.length })
+
+        // Unclosed JSON string
+        val unclosedJson = SyntaxHighlighter.highlight("{\"key\": \"val", "json", isDark = true)
+        assertEquals("{\"key\": \"val", unclosedJson.text)
+
+        // SQL case-insensitive keywords + `--` line comments
+        val sql = SyntaxHighlighter.highlight("select id from users -- note", "sql", isDark = true)
+        assertEquals("select id from users -- note", sql.text)
+        assertTrue(sql.spanStyles.size >= 3)
+
+        // Canonical language labels
+        assertEquals("KOTLIN", CodeBlockLanguageFormatter.canonicalLabel("kt"))
+        assertEquals("PYTHON", CodeBlockLanguageFormatter.canonicalLabel("py"))
+        assertEquals("BASH", CodeBlockLanguageFormatter.canonicalLabel("sh"))
+        assertEquals("JAVASCRIPT", CodeBlockLanguageFormatter.canonicalLabel("js"))
+        assertEquals("TYPESCRIPT", CodeBlockLanguageFormatter.canonicalLabel("ts"))
+        assertEquals("SQL", CodeBlockLanguageFormatter.canonicalLabel("sqlite"))
+        assertEquals("HTML", CodeBlockLanguageFormatter.canonicalLabel("htm"))
+        assertEquals("TEXT", CodeBlockLanguageFormatter.canonicalLabel(""))
+        assertEquals("MASTER PROMPT", CodeBlockLanguageFormatter.canonicalLabel("master-prompt"))
+    }
+
+    @Test
+    fun branchHelperSlicesInclusivelyClonesIdsAndLeavesSourceUntouched() {
+        val m1 = ChatMessage("m1", "old", "user", "First prompt", createdAt = 1L)
+        val m2 = ChatMessage("m2", "old", "assistant", "First reply", createdAt = 2L)
+        val m3 = ChatMessage("m3", "old", "user", "Second prompt", createdAt = 3L)
+        val m4 = ChatMessage("m4", "old", "assistant", "Second reply", createdAt = 4L)
+        val source = listOf(m1, m2, m3, m4)
+
+        var counter = 0
+        val branched = ChatBranchHelper.sliceUpThroughMessage(
+            messages = source,
+            targetMessageId = "m2",
+            newConversationId = "new-chat",
+            idFactory = { "clone-${++counter}" }
+        )
+        assertEquals(2, branched.size)
+        assertEquals(listOf("clone-1", "clone-2"), branched.map { it.id })
+        assertTrue(branched.all { it.conversationId == "new-chat" })
+        assertEquals(listOf("First prompt", "First reply"), branched.map { it.content })
+        // Source messages remain intact
+        assertEquals(listOf("m1", "m2", "m3", "m4"), source.map { it.id })
+        assertTrue(source.all { it.conversationId == "old" })
+
+        // Missing ID or blank target yields empty list safely
+        assertTrue(ChatBranchHelper.sliceUpThroughMessage(source, "missing", "new-chat").isEmpty())
+        assertTrue(ChatBranchHelper.sliceUpThroughMessage(source, "", "new-chat").isEmpty())
+        assertTrue(ChatBranchHelper.sliceUpThroughMessage(emptyList(), "m1", "new-chat").isEmpty())
+
+        // Duplicate source IDs are deduplicated safely
+        val withDup = listOf(m1, m1, m2)
+        assertEquals(2, ChatBranchHelper.sliceUpThroughMessage(withDup, "m2", "c2").size)
+
+        // Branch title helper avoids double prefix and respects length limit
+        assertEquals("Branch: My Chat", ChatBranchHelper.buildBranchTitle("My Chat"))
+        assertEquals("Branch: My Chat", ChatBranchHelper.buildBranchTitle("Branch: My Chat"))
+        assertTrue(ChatBranchHelper.buildBranchTitle("A".repeat(80)).length <= 48)
+    }
+
+    @Test
+    fun formattingTypographyCodeBlockAndActionSheetContracts() {
+        val prompt = CodingAgentSystemPromptEngine.buildSystemPrompt(
+            agentId = AgentId.AGY,
+            workspacePath = "/root/workspace",
+            sessionMode = SessionMode.CHAT
+        )
+        assertTrue(prompt.contains("detail mein batao"))
+        assertTrue(prompt.contains("###"))
+        assertTrue(prompt.contains("Custom Instructions"))
+
+        val mdSrc = resolveSource("com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
+        assertTrue(mdSrc.contains("lineHeight = 24.sp"))
+        assertTrue(mdSrc.contains("remember(code, language, c.isDark)"))
+        assertTrue(mdSrc.contains("0xFF060E26"))
+        assertTrue(mdSrc.contains("0xFF0B1944"))
+        assertTrue(mdSrc.contains("0xFFF4F7FB"))
+        assertTrue(mdSrc.contains("0xFFE8EEF7"))
+        assertTrue(mdSrc.contains("R.drawable.ic_line_numbers"))
+        assertTrue(mdSrc.contains("R.drawable.ic_text_wrap"))
+        assertTrue(mdSrc.contains("var showLineNumbers by remember { mutableStateOf(false) }"))
+        assertTrue(mdSrc.contains("var wrapLines by remember { mutableStateOf(false) }"))
+        assertTrue(mdSrc.contains("delay(1_800L)"))
+
+        val sheetSrc = resolveSource("com/codegram/android/ui/chat/CodePreviewSheet.kt").readText()
+        assertTrue(sheetSrc.contains("BottomSheetDefaults.DragHandle"))
+        assertTrue(sheetSrc.contains("\"Branch Chat Here\""))
+        assertTrue(sheetSrc.contains("\"Share\""))
+        assertTrue(sheetSrc.contains("\"Regenerate\""))
+        assertFalse(sheetSrc.contains("moveTaskToBack("))
+    }
+}

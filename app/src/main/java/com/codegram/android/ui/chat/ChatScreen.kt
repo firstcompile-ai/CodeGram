@@ -1634,6 +1634,7 @@ fun ChatScreen(
                                 maxLines = 6,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(onSend = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     if (isRunningOrHandoff) {
                                         stopTapGuard.recordEnqueueSend(System.currentTimeMillis())
                                     }
@@ -1841,6 +1842,7 @@ fun ChatScreen(
                                                 .clip(CircleShape)
                                                 .clickable {
                                                     if (stopTapGuard.allowStopTap(System.currentTimeMillis())) {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                         onStop()
                                                     }
                                                 },
@@ -1869,6 +1871,7 @@ fun ChatScreen(
                                                 .pressScaleAnimation(pressedScale = 0.90f)
                                                 .clip(CircleShape)
                                                 .clickable {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     stopTapGuard.recordEnqueueSend(System.currentTimeMillis())
                                                     submitComposerPayload()
                                                 },
@@ -1897,6 +1900,7 @@ fun ChatScreen(
                                                 .pressScaleAnimation(enabled = canSend, pressedScale = 0.90f)
                                                 .clip(CircleShape)
                                                 .clickable(enabled = canSend) {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     submitComposerPayload()
                                                 },
                                             contentAlignment = Alignment.Center
@@ -2658,6 +2662,7 @@ private fun UserBubble(
             )
             val bubbleFill = Color(if (c.isDark) UserBubbleTokens.DARK_FILL_HEX else UserBubbleTokens.LIGHT_FILL_HEX)
             val bubbleBorder = Color(if (c.isDark) UserBubbleTokens.DARK_BORDER_HEX else UserBubbleTokens.LIGHT_BORDER_HEX)
+            val bubbleHaptics = LocalHapticFeedback.current
             val surfaceModifier = Modifier
                 .widthIn(max = maxBubbleWidth)
                 .then(
@@ -2667,7 +2672,13 @@ private fun UserBubble(
                             onLongClick = onLongPress
                         )
                     } else {
-                        Modifier
+                        Modifier.combinedClickable(
+                            onClick = {},
+                            onLongClick = {
+                                bubbleHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onLongPress()
+                            }
+                        )
                     }
                 )
             Surface(
@@ -3246,8 +3257,19 @@ private fun AssistantTurnBlock(
         taskExecutionTree != null &&
         (isStreaming || taskExecutionTree.hasAnyRealData)
 
+    val assistantHaptics = LocalHapticFeedback.current
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+                onLongClick = {
+                    assistantHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongPress()
+                }
+            ),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Style 5: Split-Header Pro IDE HUD strictly in Task mode (single source of truth)
@@ -3384,14 +3406,13 @@ private fun AssistantTurnBlock(
                 cleanDisplayContent
             }
             if (bodyWithoutWarning.isNotBlank()) {
-                // Per-message SelectionContainer: native Android drag handles, Copy / Select all / Share
-                SelectionContainer {
-                    RichMarkdownView(
-                        text = bodyWithoutWarning,
-                        isStreaming = isStreaming,
-                        onOpenFile = onOpenFile
-                    )
-                }
+                // Assistant long-press opens the rounded M3 Action Sheet (Copy / Regenerate / Branch / Share / Delete)
+                // without intercepting taps on links or code block action chips.
+                RichMarkdownView(
+                    text = bodyWithoutWarning,
+                    isStreaming = isStreaming,
+                    onOpenFile = onOpenFile
+                )
             }
             if (hasNetworkWarning) {
                 Text(
