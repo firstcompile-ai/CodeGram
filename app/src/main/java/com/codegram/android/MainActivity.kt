@@ -1620,6 +1620,18 @@ class MainActivity : FragmentActivity() {
 
                     AppScreen.SETTINGS_SKILLS -> RenderSkillsScreen(state)
 
+                    AppScreen.SETTINGS_REA -> {
+                        com.codegram.android.ui.settings.ReaSettingsScreen(
+                            states = state.reaGroupStates,
+                            isBusy = state.isReaBusy,
+                            onInstall = { viewModel.installReaGroup(it) },
+                            onVerify = { viewModel.verifyReaGroup(it) },
+                            onRemove = { viewModel.removeReaGroup(it) },
+                            onRefreshAll = { viewModel.refreshReaStatus() },
+                            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+                        )
+                    }
+
                     AppScreen.SETTINGS_VOICE -> RenderVoiceSettingsScreen()
 
                     AppScreen.SETTINGS_ABOUT -> RenderAboutScreen(
@@ -1875,6 +1887,7 @@ class MainActivity : FragmentActivity() {
             onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
             onOpenCustomInstructions = { viewModel.navigateTo(AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) },
             onOpenSkills = { viewModel.navigateTo(AppScreen.SETTINGS_SKILLS) },
+            onOpenRea = { viewModel.navigateTo(AppScreen.SETTINGS_REA) },
             onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
             onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },

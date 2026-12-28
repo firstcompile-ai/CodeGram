@@ -251,6 +251,12 @@ class CodeGramApp : Application() {
                         promptForCli = "${ChatModeClutterFilter.buildChatModeDeliverableDirective()}\n\n$promptForCli"
                     } else {
                         // Task mode only: auto-emit real X/Y plan checklist via update_plan/update_steps/todo before editing.
+                        val reaSection = com.codegram.android.data.ReaLogic.buildTaskPromptSection(
+                            com.codegram.android.data.ReaLogic.decodeStatesJson(settings.reaStatusJson)
+                        )
+                        if (reaSection.isNotEmpty()) {
+                            promptForCli = "$reaSection\n\n$promptForCli"
+                        }
                         promptForCli = "${CodingAgentSystemPromptEngine.buildTaskPlanChecklistDirective()}\n\n$promptForCli"
                     }
                     if (request.isTurn1) {

@@ -260,6 +260,13 @@ class SettingsStore(context: Context) {
             else prefs.edit().putString("plugins_metadata_json", value).apply()
         }
 
+    var reaStatusJson: String
+        get() = prefs.getString("rea_status_json", "") ?: ""
+        set(value) {
+            if (value.isBlank()) prefs.edit().remove("rea_status_json").apply()
+            else prefs.edit().putString("rea_status_json", value).apply()
+        }
+
     var voiceEngine: com.codegram.android.runtime.VoiceEngineType
         get() = com.codegram.android.runtime.VoiceEngineType.fromId(
             prefs.getString(KEY_VOICE_ENGINE, com.codegram.android.runtime.VoiceEngineType.OFFLINE_WHISPER.id)

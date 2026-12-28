@@ -283,6 +283,7 @@ class PRootLauncher(private val context: Context) {
         val usrLocalBin = File(rootfsDir, "usr/local/bin").apply { mkdirs() }
         val helperScripts = listOf(
             "codegram-install-android-sdk",
+            "rea-setup.sh",
             "pkg",
             "termux-clipboard-set",
             "termux-clipboard-get",
