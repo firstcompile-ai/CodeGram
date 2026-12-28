@@ -19,11 +19,17 @@ import com.codegram.android.pty.SessionLifecycleCallbacks
 import com.codegram.android.pty.SessionPersistence
 import com.codegram.android.pty.SessionTurnRequest
 import com.codegram.android.pty.SessionTurnRunner
+import com.codegram.android.data.CommandRunRecord
+import com.codegram.android.data.ExecutionTimelineEntry
+import com.codegram.android.data.TaskRunStatus
+import com.codegram.android.data.ThoughtRecord
+import com.codegram.android.ui.chat.ActiveTurnContentPolicy
 import com.codegram.android.ui.chat.ChatTimelineItem
 import com.codegram.android.ui.chat.ComposerActionButtonLogic
 import com.codegram.android.ui.chat.ComposerActionMode
 import com.codegram.android.ui.chat.PromptQueueTimelineMerger
 import com.codegram.android.ui.chat.QueuedPromptEditMerger
+import com.codegram.android.ui.chat.TurnContentLatch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -614,5 +620,228 @@ class PromptQueueTest {
         assertEquals(queued.id, promotedMsgId)
         assertNull(manager.promotingQueuedPrompt("chat-handoff").value)
         assertTrue(manager.promptQueueState("chat-handoff").value.items.isEmpty())
+    }
+
+    @Test
+    fun timelineOrderBeforeContentPlacesQueuedAboveStatusRowAtBottom() {
+        val hUser = ChatMessage("u0", "c1", "user", "earlier", createdAt = 1L)
+        val hAsst = ChatMessage("a0", "c1", "assistant", "earlier reply", createdAt = 2L)
+        val u1 = ChatMessage("u1", "c1", "user", "turn 1", createdAt = 3L)
+        val a1Empty = ChatMessage("a1", "c1", "assistant", "", createdAt = 4L)
+        val q1 = QueuedPrompt("q1", "follow up 1")
+        val q2 = QueuedPrompt("q2", "follow up 2")
+
+        val items = PromptQueueTimelineMerger.merge(
+            messages = listOf(hUser, hAsst, u1, a1Empty),
+            queueItems = listOf(q1, q2),
+            activeTurnId = "u1",
+            isActiveTurnRunning = true,
+            hasActiveTurnContent = false
+        )
+        assertEquals(listOf("u0", "a0", "u1", "q1", "q2", "status-u1"), items.map { it.stableKey })
+        assertTrue(items.last() is ChatTimelineItem.StatusRowItem)
+        assertEquals(0, PromptQueueTimelineMerger.trailingQueuedCount(items))
+        // List end (bottom spacer = items.size + 1) when status row sits at bottom.
+        assertEquals(items.size + 1, PromptQueueTimelineMerger.activeScrollTargetIndex(items))
+    }
+
+    @Test
+    fun timelineOrderAfterReplyTextPlacesContentAndStatusAboveQueued() {
+        val hUser = ChatMessage("u0", "c1", "user", "earlier", createdAt = 1L)
+        val hAsst = ChatMessage("a0", "c1", "assistant", "earlier reply", createdAt = 2L)
+        val u1 = ChatMessage("u1", "c1", "user", "turn 1", createdAt = 3L)
+        val a1Text = ChatMessage("a1", "c1", "assistant", "partial reply", createdAt = 4L)
+        val q1 = QueuedPrompt("q1", "follow up 1")
+        val q2 = QueuedPrompt("q2", "follow up 2")
+
+        val items = PromptQueueTimelineMerger.merge(
+            messages = listOf(hUser, hAsst, u1, a1Text),
+            queueItems = listOf(q1, q2),
+            activeTurnId = "u1",
+            isActiveTurnRunning = true,
+            hasActiveTurnContent = true
+        )
+        assertEquals(listOf("u0", "a0", "u1", "a1", "status-u1", "q1", "q2"), items.map { it.stableKey })
+        assertEquals(2, PromptQueueTimelineMerger.trailingQueuedCount(items))
+        // Scroll target stops at status row (1-based LazyColumn index = 4 + 1 = 5), never past queued items.
+        assertEquals(5, PromptQueueTimelineMerger.activeScrollTargetIndex(items))
+    }
+
+    @Test
+    fun timelineOrderAfterToolOrApprovalCardWithoutTextCountsAsContent() {
+        val u1 = ChatMessage("u1", "c1", "user", "run build", createdAt = 1L)
+        val a1Blank = ChatMessage("a1", "c1", "assistant", "", createdAt = 2L)
+        val q1 = QueuedPrompt("q1", "next prompt")
+
+        val treeWithCommand = TaskExecutionTreeState(
+            chatId = "c1",
+            messageId = "a1",
+            status = TaskRunStatus.RUNNING,
+            entries = listOf(
+                ExecutionTimelineEntry.Command(
+                    CommandRunRecord(id = "cmd-1", command = "ls -la", isRunning = true)
+                )
+            )
+        )
+        assertTrue(ActiveTurnContentPolicy.hasTaskTreeContent(treeWithCommand))
+        val withTool = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1Blank),
+            queueItems = listOf(q1),
+            activeTurnId = "u1",
+            isActiveTurnRunning = true,
+            hasActiveTurnContent = ActiveTurnContentPolicy.evaluateRaw(
+                displayContent = "",
+                hasTaskExecutionContent = ActiveTurnContentPolicy.hasTaskTreeContent(treeWithCommand)
+            )
+        )
+        assertEquals(listOf("u1", "a1", "status-u1", "q1"), withTool.map { it.stableKey })
+        assertEquals(3, PromptQueueTimelineMerger.activeScrollTargetIndex(withTool))
+
+        // Approval card with blank text and no assistant body yet still sits under the prompt that caused it.
+        val withApproval = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1Blank),
+            queueItems = listOf(q1),
+            activeTurnId = "u1",
+            isActiveTurnRunning = true,
+            hasActiveTurnContent = false,
+            hasPendingApproval = true,
+            hasVisibleActiveAssistantBody = false
+        )
+        assertEquals(listOf("u1", "approval-u1", "status-u1", "q1"), withApproval.map { it.stableKey })
+        assertEquals(3, PromptQueueTimelineMerger.activeScrollTargetIndex(withApproval))
+
+        // Even if not running, an approval card still stays visible and becomes the scroll target.
+        val approvalPaused = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1Blank),
+            queueItems = listOf(q1),
+            activeTurnId = "u1",
+            isActiveTurnRunning = false,
+            hasActiveTurnContent = true,
+            hasPendingApproval = true,
+            hasVisibleActiveAssistantBody = false
+        )
+        assertEquals(listOf("u1", "a1", "approval-u1", "q1"), approvalPaused.map { it.stableKey })
+        assertEquals(3, PromptQueueTimelineMerger.activeScrollTargetIndex(approvalPaused))
+    }
+
+    @Test
+    fun turnContentLatchStaysTrueWhenTextPausesAndIgnoresThoughtAndStatus() {
+        val thoughtOnlyTree = TaskExecutionTreeState(
+            chatId = "c1",
+            messageId = "a1",
+            status = TaskRunStatus.RUNNING,
+            thought = ThoughtRecord(text = "Planning next edit"),
+            liveStatusText = "Thinking..."
+        )
+        assertFalse(ActiveTurnContentPolicy.hasTaskTreeContent(thoughtOnlyTree))
+        assertFalse(ActiveTurnContentPolicy.evaluateRaw(displayContent = "   "))
+
+        val latch = TurnContentLatch()
+        assertFalse(latch.resolveAndLatch("u1", rawHasContent = false))
+        assertTrue(latch.resolveAndLatch("u1", rawHasContent = true))
+        // Text goes blank between tools -> stays latched true for u1.
+        assertTrue(latch.resolveAndLatch("u1", rawHasContent = false))
+        // Next turn starts unlatched.
+        assertFalse(latch.resolveAndLatch("u2", rawHasContent = false))
+        assertFalse(latch.isLatched("u2"))
+    }
+
+    @Test
+    fun promotionKeepsSameUserKeyAndStatusKeyWithZeroDuplicates() {
+        val u1 = ChatMessage("u1", "c1", "user", "first", createdAt = 1L)
+        val a1 = ChatMessage("a1", "c1", "assistant", "reply 1", createdAt = 2L)
+        val q1 = QueuedPrompt("q-next", "second")
+        val q2 = QueuedPrompt("q-later", "third")
+
+        // Turn 1 finished, q1 promoting (not yet inserted in messages).
+        val handoff = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1),
+            queueItems = listOf(q2),
+            promotingItem = q1,
+            activeTurnId = q1.id,
+            isActiveTurnRunning = true,
+            hasActiveTurnContent = false
+        )
+        assertEquals(listOf("u1", "a1", "q-next", "q-later", "status-q-next"), handoff.map { it.stableKey })
+        assertEquals(1, handoff.count { it.stableKey == "q-next" })
+        assertTrue((handoff[2] as ChatTimelineItem.QueuedItem).isPromoting)
+
+        // q1 inserted as MessageItem and empty a2 created -> same keys, no duplicates, no blank gap.
+        val u2 = ChatMessage("q-next", "c1", "user", "second", createdAt = 3L)
+        val a2Empty = ChatMessage("a2", "c1", "assistant", "", createdAt = 4L)
+        val started = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1, u2, a2Empty),
+            queueItems = listOf(q2),
+            promotingItem = q1,
+            activeTurnId = q1.id,
+            isActiveTurnRunning = true,
+            hasActiveTurnContent = false
+        )
+        assertEquals(listOf("u1", "a1", "q-next", "q-later", "status-q-next"), started.map { it.stableKey })
+        assertEquals(1, started.count { it.stableKey == "q-next" })
+        assertTrue(started[2] is ChatTimelineItem.MessageItem)
+
+        // Turn 2 emits reply -> content and same status key move above q2.
+        val a2Text = a2Empty.copy(content = "reply 2")
+        val streaming = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1, u2, a2Text),
+            queueItems = listOf(q2),
+            promotingItem = null,
+            activeTurnId = q1.id,
+            isActiveTurnRunning = true,
+            hasActiveTurnContent = true
+        )
+        assertEquals(listOf("u1", "a1", "q-next", "a2", "status-q-next", "q-later"), streaming.map { it.stableKey })
+        assertEquals(1, streaming.count { it.stableKey == "q-next" })
+    }
+
+    @Test
+    fun stoppedAndErrorClearStatusRowAndPreserveContentWithOwnTurn() {
+        val u1 = ChatMessage("u1", "c1", "user", "build", createdAt = 1L)
+        val a1Partial = ChatMessage("a1", "c1", "assistant", "partial output", createdAt = 2L)
+        val q1 = QueuedPrompt("q1", "queued after stop")
+
+        val stopped = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1Partial),
+            queueItems = listOf(q1),
+            activeTurnId = "u1",
+            isActiveTurnRunning = false,
+            hasActiveTurnContent = true
+        )
+        assertEquals(listOf("u1", "a1", "q1"), stopped.map { it.stableKey })
+        assertTrue(stopped.none { it is ChatTimelineItem.StatusRowItem })
+
+        // Even when stopped before any text arrived, empty/terminal message stays with its turn and status row clears.
+        val a1Empty = ChatMessage("a1", "c1", "assistant", "", createdAt = 2L)
+        val failedBeforeText = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1Empty),
+            queueItems = listOf(q1),
+            activeTurnId = "u1",
+            isActiveTurnRunning = false,
+            hasActiveTurnContent = false
+        )
+        assertEquals(listOf("u1", "a1", "q1"), failedBeforeText.map { it.stableKey })
+        assertTrue(failedBeforeText.none { it is ChatTimelineItem.StatusRowItem })
+    }
+
+    @Test
+    fun emptyQueueOrderRemainsUnchanged() {
+        val u1 = ChatMessage("u1", "c1", "user", "hello", createdAt = 1L)
+        val a1 = ChatMessage("a1", "c1", "assistant", "hi", createdAt = 2L)
+        val u2 = ChatMessage("u2", "c1", "user", "bye", createdAt = 3L)
+        val a2 = ChatMessage("a2", "c1", "assistant", "see ya", createdAt = 4L)
+
+        val merged = PromptQueueTimelineMerger.merge(
+            messages = listOf(u1, a1, u2, a2),
+            queueItems = emptyList(),
+            promotingItem = null,
+            activeTurnId = "u2",
+            isActiveTurnRunning = false,
+            hasActiveTurnContent = true
+        )
+        assertEquals(listOf("u1", "a1", "u2", "a2"), merged.map { it.stableKey })
+        assertTrue(merged.all { it is ChatTimelineItem.MessageItem })
+        assertEquals(0, PromptQueueTimelineMerger.trailingQueuedCount(merged))
+        assertEquals(merged.size + 1, PromptQueueTimelineMerger.activeScrollTargetIndex(merged))
     }
 }

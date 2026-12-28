@@ -318,6 +318,7 @@ fun ChatScreen(
     workspaceSwitcherSlot: @Composable () -> Unit = {},
     contextualWorkspaceSlot: @Composable () -> Unit = {},
     builtApkSlot: @Composable () -> Unit = {},
+    hasPendingApproval: Boolean = false,
     pendingApprovalSlot: @Composable () -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
@@ -333,12 +334,167 @@ fun ChatScreen(
     val queueState = queueStateFlow?.collectAsState()?.value ?: PromptQueueState()
     val promotingItem = promotingPromptFlow?.collectAsState()?.value
     val isRunningOrHandoff = isGenerating || promotingItem != null
-    val timelineItems = remember(uniqueMessages, queueState.items, promotingItem) {
-        PromptQueueTimelineMerger.merge(uniqueMessages, queueState.items, promotingItem)
-    }
-    val queuedCount = (timelineItems.size - uniqueMessages.size).coerceAtLeast(0)
     val stopTapGuard = remember { ComposerActionButtonLogic.StopTapGuard() }
     val scrollSessionKey = activeConversationId ?: uniqueMessages.firstOrNull()?.conversationId
+    val turnContentLatch = remember(scrollSessionKey) { TurnContentLatch() }
+    val promotedMessageIds = remember(scrollSessionKey) { mutableSetOf<String>() }
+    if (promotingItem != null) {
+        promotedMessageIds.add(promotingItem.id)
+    }
+    queueState.items.forEach { promotedMessageIds.add(it.id) }
+    val isPromotingUninserted = promotingItem != null && uniqueMessages.none { it.id == promotingItem.id }
+    val lastMsgForTurn = uniqueMessages.lastOrNull()
+    val activeAssistantMsg = if (isPromotingUninserted) null else lastMsgForTurn?.takeIf { it.role == "assistant" }
+    val activeUserForTurn = if (isPromotingUninserted) {
+        null
+    } else if (activeAssistantMsg != null) {
+        uniqueMessages.lastOrNull { it.role == "user" }
+    } else {
+        lastMsgForTurn?.takeIf { it.role == "user" }
+    }
+    val activeTurnId = when {
+        isPromotingUninserted -> promotingItem!!.id
+        activeUserForTurn != null -> activeUserForTurn.id
+        activeAssistantMsg != null -> activeAssistantMsg.id
+        else -> null
+    }
+    val activeTaskTree = if (sessionMode == SessionMode.TASK && activeAssistantMsg != null) {
+        taskExecutionTrees[activeAssistantMsg.id]
+    } else null
+    val isTaskTerminal = activeTaskTree != null &&
+        activeTaskTree.status != com.codegram.android.data.TaskRunStatus.RUNNING
+    val isActiveTurnRunning = isPromotingUninserted || (isGenerating && !isTaskTerminal)
+    val activeUserPromptForTurn = remember(uniqueMessages, activeAssistantMsg?.id) {
+        if (activeAssistantMsg != null) GeneratedImageExtractor.findPromptForRegenerate(uniqueMessages, activeAssistantMsg) else ""
+    }
+    val activeDisplayContent = remember(activeAssistantMsg?.id, activeAssistantMsg?.content, isActiveTurnRunning, sessionMode) {
+        val msg = activeAssistantMsg ?: return@remember ""
+        val strippedTitle = com.codegram.android.data.ChatTitleMarkerLogic.stripTitleMarkers(msg.content, isStreaming = isActiveTurnRunning)
+        val strippedImages = GeneratedImageExtractor.stripImageLinks(strippedTitle)
+        val sanitized = com.codegram.android.data.InterviewBlockSanitizer.sanitizeForDisplay(strippedImages)
+        LinkSanitizer.stripBrokenFileLinks(
+            ChatModeClutterFilter.stripChatModePathsAndNoise(sanitized, sessionMode)
+        )
+    }
+    val activeLiveImageState = remember(
+        activeAssistantMsg?.id,
+        activeAssistantMsg?.toolSteps,
+        activeAssistantMsg?.attachments,
+        activeAssistantMsg?.currentThoughtHeading,
+        activeAssistantMsg?.content,
+        activeUserPromptForTurn,
+        isActiveTurnRunning
+    ) {
+        activeAssistantMsg?.let { GeneratedImageExtractor.resolveLiveImageState(it, isActiveTurnRunning, activeUserPromptForTurn) }
+    }
+    val activeHasInProgressInterview = remember(activeAssistantMsg?.id, activeAssistantMsg?.content, isActiveTurnRunning) {
+        activeAssistantMsg != null && isActiveTurnRunning &&
+            com.codegram.android.data.InterviewBlockSanitizer.containsInProgressInterviewBlock(activeAssistantMsg.content)
+    }
+    val activeHasUnparsedInterview = remember(activeAssistantMsg?.id, activeAssistantMsg?.content, isActiveTurnRunning) {
+        activeAssistantMsg != null && !isActiveTurnRunning &&
+            com.codegram.android.data.InterviewBlockSanitizer.containsUnparsedInterviewBlock(activeAssistantMsg.content)
+    }
+    val activeHasGeneratedImages = remember(activeAssistantMsg?.id, activeAssistantMsg?.attachments, activeAssistantMsg?.createdAt) {
+        val msg = activeAssistantMsg ?: return@remember false
+        GeneratedImageExtractor.deduplicateImageAttachments(msg.attachments).any { att ->
+            if (!att.isImage || att.hostPath.isBlank()) return@any false
+            val srcFile = att.guestPath.takeIf { it.isNotBlank() }?.let { resolveHostFile(it) }
+            val checkFile = if (srcFile != null && srcFile.isFile) srcFile else java.io.File(att.hostPath)
+            checkFile.isFile && TurnReplayDedupLogic.isFileFromCurrentTurn(checkFile.lastModified(), msg.createdAt)
+        }
+    }
+    val activeCardState = remember(
+        sessionMode,
+        isActiveTurnRunning,
+        activeUserPromptForTurn,
+        activeAssistantMsg?.toolSteps,
+        activeAssistantMsg?.deliverables
+    ) {
+        val msg = activeAssistantMsg ?: return@remember DeliverableCardState.Hidden
+        DeliverableCardTransitionLogic.resolveCardState(
+            sessionMode = sessionMode,
+            isStreaming = isActiveTurnRunning,
+            userPrompt = activeUserPromptForTurn,
+            toolSteps = msg.toolSteps,
+            readyArtifact = msg.deliverables.firstOrNull()
+        )
+    }
+    val activeHasTaskTreeContent = sessionMode == SessionMode.TASK &&
+        ActiveTurnContentPolicy.hasTaskTreeContent(activeTaskTree)
+    val activeHasDiffCard = activeAssistantMsg != null &&
+        sessionMode == SessionMode.TASK &&
+        ChatModeClutterFilter.shouldShowDiffCard(sessionMode, activeAssistantMsg.diffs.size)
+    val activeHasLegacyToolCard = activeAssistantMsg != null &&
+        !(sessionMode == SessionMode.TASK && activeTaskTree != null && (isActiveTurnRunning || activeTaskTree.hasAnyRealData)) &&
+        ChatModeClutterFilter.shouldShowCollapsedActivityHeader(
+            sessionMode = sessionMode,
+            hasActivitySteps = ChatDisplayGuards.shouldShowActivityCard(activeAssistantMsg.toolSteps),
+            isStreaming = isActiveTurnRunning || isBackgroundBuildActive
+        )
+    val activeHasVisibleAssistantBody = !isPromotingUninserted && activeAssistantMsg != null && (
+        activeDisplayContent.isNotBlank() ||
+            activeCardState !is DeliverableCardState.Hidden ||
+            activeAssistantMsg.deliverables.isNotEmpty() ||
+            activeHasGeneratedImages ||
+            activeLiveImageState?.showErrorOrCancelled == true ||
+            activeHasUnparsedInterview ||
+            activeHasTaskTreeContent ||
+            activeHasDiffCard ||
+            activeHasLegacyToolCard ||
+            activeAssistantMsg.buildMilestones.isNotEmpty()
+    )
+    val activeRawHasContent = if (isPromotingUninserted) {
+        false
+    } else {
+        ActiveTurnContentPolicy.evaluateRaw(
+            displayContent = activeDisplayContent,
+            hasDeliverableCard = activeCardState !is DeliverableCardState.Hidden || activeAssistantMsg?.deliverables?.isNotEmpty() == true,
+            hasGeneratedImage = activeHasGeneratedImages,
+            hasImageErrorOrCancelled = activeLiveImageState?.showErrorOrCancelled == true,
+            hasImagePlaceholder = activeLiveImageState?.showPlaceholder == true,
+            hasInProgressInterview = activeHasInProgressInterview,
+            hasUnparsedInterview = activeHasUnparsedInterview,
+            hasPendingApproval = hasPendingApproval,
+            hasRealToolSteps = activeHasLegacyToolCard,
+            hasTaskExecutionContent = activeHasTaskTreeContent,
+            hasDiffCard = activeHasDiffCard,
+            hasBuildMilestones = activeAssistantMsg?.buildMilestones?.isNotEmpty() == true
+        )
+    }
+    val hasActiveTurnContent = remember(activeTurnId, activeRawHasContent, turnContentLatch) {
+        turnContentLatch.resolveAndLatch(activeTurnId, activeRawHasContent)
+    }
+    val timelineItems = remember(
+        uniqueMessages,
+        queueState.items,
+        promotingItem,
+        activeTurnId,
+        isActiveTurnRunning,
+        hasActiveTurnContent,
+        hasPendingApproval,
+        activeHasVisibleAssistantBody
+    ) {
+        PromptQueueTimelineMerger.merge(
+            messages = uniqueMessages,
+            queueItems = queueState.items,
+            promotingItem = promotingItem,
+            activeTurnId = activeTurnId,
+            isActiveTurnRunning = isActiveTurnRunning,
+            hasActiveTurnContent = hasActiveTurnContent,
+            hasPendingApproval = hasPendingApproval,
+            hasVisibleActiveAssistantBody = activeHasVisibleAssistantBody
+        )
+    }
+    val trailingQueuedCount = remember(timelineItems) {
+        PromptQueueTimelineMerger.trailingQueuedCount(timelineItems)
+    }
+    val activeStatusRowItem = remember(timelineItems) {
+        timelineItems.firstOrNull { it is ChatTimelineItem.StatusRowItem } as? ChatTimelineItem.StatusRowItem
+    }
+    val activeStatusIdx = remember(timelineItems) {
+        timelineItems.indexOfFirst { it is ChatTimelineItem.StatusRowItem }
+    }
     // Initialize LazyListState directly at the bottom item on frame 1 so opening any long thread
     // has ZERO slow animation and ZERO top-to-bottom flash.
     val listState = remember(scrollSessionKey) {
@@ -458,16 +614,17 @@ fun ChatScreen(
         GreetingFormatter.format(hour, profileDisplayName)
     }
 
-    // 1. Restore saved scroll position when resuming an active/prior thread, otherwise jump to bottom.
+    // 1. Restore saved scroll position when resuming an active/prior thread, otherwise jump to active target.
     LaunchedEffect(scrollSessionKey, uniqueMessages.isNotEmpty()) {
         if (uniqueMessages.isNotEmpty() && !hasDoneInitialJump) {
-            val bottomIdx = SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
-            val savedIdx = initialScrollIndex?.takeIf { it > 0 }?.coerceIn(0, bottomIdx)
+            val activeTargetIdx = PromptQueueTimelineMerger.activeScrollTargetIndex(timelineItems)
+            val maxRestoreIdx = SmartScrollLogic.bottomItemIndex(timelineItems.size.coerceAtLeast(uniqueMessages.size))
+            val savedIdx = initialScrollIndex?.takeIf { it > 0 }?.coerceIn(0, maxRestoreIdx)
             if (savedIdx != null) {
                 runCatching { listState.scrollToItem(savedIdx, initialScrollOffset.coerceAtLeast(0)) }
-                autoFollowEnabled = savedIdx >= (bottomIdx - 1).coerceAtLeast(0)
+                autoFollowEnabled = savedIdx >= (activeTargetIdx - 1).coerceAtLeast(0)
             } else {
-                listState.scrollToItem(index = SmartScrollLogic.bottomItemIndex(uniqueMessages.size))
+                listState.scrollToItem(index = activeTargetIdx)
                 autoFollowEnabled = true
             }
             hasDoneInitialJump = true
@@ -476,8 +633,8 @@ fun ChatScreen(
     }
 
     // 2. Pause live auto-follow cleanly when the user manually scrolls up; resume when back near bottom.
-    //    When queued bubbles sit below the active response, near-bottom anchors to the active response row.
-    LaunchedEffect(listState, scrollSessionKey, queuedCount) {
+    //    When queued bubbles sit below the active response, near-bottom anchors to the active response/status row.
+    LaunchedEffect(listState, scrollSessionKey, trailingQueuedCount) {
         snapshotFlow {
             Triple(
                 listState.isScrollInProgress,
@@ -486,8 +643,8 @@ fun ChatScreen(
             ) to listState.layoutInfo.totalItemsCount
         }.collect { (scrollState, totalLayoutItems) ->
             val (scrolling, canScrollFwd, lastVisibleIdx) = scrollState
-            val effectiveTotalItems = (totalLayoutItems - queuedCount).coerceAtLeast(1)
-            val effectiveCanScrollFwd = if (queuedCount > 0) lastVisibleIdx < effectiveTotalItems - 1 else canScrollFwd
+            val effectiveTotalItems = (totalLayoutItems - trailingQueuedCount).coerceAtLeast(1)
+            val effectiveCanScrollFwd = if (trailingQueuedCount > 0) lastVisibleIdx < effectiveTotalItems - 1 else canScrollFwd
             val nearBottom = SmartScrollLogic.isNearBottom(
                 lastVisibleIndex = lastVisibleIdx,
                 totalLayoutItems = effectiveTotalItems,
@@ -501,30 +658,33 @@ fun ChatScreen(
         }
     }
 
-    // 3. Follow live streaming tokens, new messages, thoughts, and Task execution steps only when near bottom;
-    //    always re-anchor to the active response/status row (never the last queued bubble).
+    // 3. Follow live streaming tokens, new messages, approval cards, and Task execution steps only when near bottom;
+    //    follows the list end while hasContent == false (status row at bottom), and active content/status row once content starts.
     val lastMsg = uniqueMessages.lastOrNull()
     val lastTree = if (sessionMode == SessionMode.TASK && lastMsg != null) taskExecutionTrees[lastMsg.id] else null
-    val liveTailKey = Triple(
+    val liveTailKey = listOf(
         uniqueMessages.size,
         (lastMsg?.content?.length ?: 0) + (lastMsg?.thoughtsText?.length ?: 0) + (lastMsg?.toolSteps?.size ?: 0),
-        (lastTree?.entries?.size ?: 0) + (lastTree?.planSteps?.size ?: 0) + (lastTree?.thought?.text?.length ?: 0)
+        (lastTree?.entries?.size ?: 0) + (lastTree?.planSteps?.size ?: 0) + (lastTree?.thought?.text?.length ?: 0) + (lastTree?.interimUpdates?.size ?: 0),
+        if (hasPendingApproval) 1 else 0,
+        if (hasActiveTurnContent) 1 else 0,
+        activeStatusIdx,
+        timelineItems.size
     )
     LaunchedEffect(liveTailKey, scrollSessionKey) {
         if (uniqueMessages.isEmpty()) return@LaunchedEffect
-        val activeTargetIdx = if (queuedCount > 0) {
-            uniqueMessages.size
-        } else {
-            SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
-        }
+        val activeTargetIdx = PromptQueueTimelineMerger.activeScrollTargetIndex(timelineItems)
         if (lastMsg != null && lastMsg.role == "user" && lastMsg.id != lastUserMessageIdSeen) {
+            val wasQueuedPromotion = lastMsg.id in promotedMessageIds
             lastUserMessageIdSeen = lastMsg.id
-            autoFollowEnabled = true
-            isProgrammaticScroll = true
-            try {
-                listState.animateScrollToItem(index = activeTargetIdx)
-            } finally {
-                isProgrammaticScroll = false
+            if (!wasQueuedPromotion || autoFollowEnabled) {
+                autoFollowEnabled = true
+                isProgrammaticScroll = true
+                try {
+                    listState.animateScrollToItem(index = activeTargetIdx)
+                } finally {
+                    isProgrammaticScroll = false
+                }
             }
             return@LaunchedEffect
         }
@@ -547,11 +707,7 @@ fun ChatScreen(
     var prevImeBottomPx by remember(scrollSessionKey) { mutableStateOf(imeBottomPx) }
     LaunchedEffect(imeBottomPx) {
         if (imeBottomPx > prevImeBottomPx && imeBottomPx > 0 && autoFollowEnabled && uniqueMessages.isNotEmpty()) {
-            val activeTargetIdx = if (queuedCount > 0) {
-                uniqueMessages.size
-            } else {
-                SmartScrollLogic.bottomItemIndex(uniqueMessages.size)
-            }
+            val activeTargetIdx = PromptQueueTimelineMerger.activeScrollTargetIndex(timelineItems)
             isProgrammaticScroll = true
             try {
                 listState.animateScrollToItem(index = activeTargetIdx)
@@ -796,8 +952,81 @@ fun ChatScreen(
                         ) {
                             item { Spacer(modifier = Modifier.height(4.dp)) }
                             // Single stable key per prompt across queued -> promoted -> real message.
+                            // Motion uses animateItem(tween(200)) for insert/move only (zero streaming size animation).
                             items(timelineItems, key = { it.stableKey }) { entry ->
+                                val itemMotionModifier = if (reduceMotion) {
+                                    Modifier
+                                } else {
+                                    Modifier.animateItem(
+                                        fadeInSpec = tween(200),
+                                        placementSpec = tween(200),
+                                        fadeOutSpec = tween(200)
+                                    )
+                                }
                                 when (entry) {
+                                    is ChatTimelineItem.ApprovalCardItem -> {
+                                        Box(
+                                            modifier = itemMotionModifier.fillMaxWidth()
+                                        ) {
+                                            pendingApprovalSlot()
+                                        }
+                                    }
+                                    is ChatTimelineItem.StatusRowItem -> {
+                                        Box(
+                                            modifier = itemMotionModifier.fillMaxWidth()
+                                        ) {
+                                            if (sessionMode == SessionMode.TASK) {
+                                                val fallbackStartedAt = activeTurnStartedAtFlow?.collectAsState()?.value ?: 0L
+                                                val rememberedStartMs = remember(entry.turnId) { System.currentTimeMillis() }
+                                                val hudState = activeTaskTree ?: com.codegram.android.data.TaskExecutionTreeState(
+                                                    chatId = activeConversationId.orEmpty(),
+                                                    messageId = entry.turnId,
+                                                    status = com.codegram.android.data.TaskRunStatus.RUNNING,
+                                                    startedAtMs = if (fallbackStartedAt > 0L) fallbackStartedAt else rememberedStartMs
+                                                )
+                                                com.codegram.android.ui.components.TaskExecutionTreeHud(
+                                                    state = hudState,
+                                                    onStop = onStop,
+                                                    onOpenFile = onOpenTaskFileInEditor,
+                                                    onNotify = { note ->
+                                                        scrollScope.launch { snackbarHostState.showSnackbar(note) }
+                                                    },
+                                                    liveStatusFlow = liveStatusFlow,
+                                                    showStatusHeader = true,
+                                                    showThoughtRow = true,
+                                                    showBodyContent = false
+                                                )
+                                            } else {
+                                                var heldRealThought by remember(entry.turnId) { mutableStateOf("") }
+                                                val activeRealThought = RealThoughtHoldTracker.resolveDisplayedThought(
+                                                    isStreaming = isActiveTurnRunning,
+                                                    hasFinalAnswerContent = activeDisplayContent.isNotBlank(),
+                                                    hasDeliverableCard = activeCardState !is DeliverableCardState.Hidden,
+                                                    rawThoughtText = activeAssistantMsg?.thoughtsText.orEmpty(),
+                                                    heldThoughtText = heldRealThought
+                                                )
+                                                if (activeRealThought.isNotBlank()) {
+                                                    heldRealThought = activeRealThought
+                                                }
+                                                val overrideStatusLabel = when {
+                                                    hasPendingApproval -> ""
+                                                    activeHasInProgressInterview -> com.codegram.android.data.InterviewBlockSanitizer.PREPARING_QUESTIONS_LABEL
+                                                    activeLiveImageState?.showPlaceholder == true -> activeLiveImageState.statusText
+                                                    else -> ""
+                                                }
+                                                val rememberedStartMs = remember(entry.turnId) { System.currentTimeMillis() }
+                                                val statusStartedAt = activeAssistantMsg?.createdAt?.takeIf { it > 0L } ?: rememberedStartMs
+                                                MatrixNeonGlintThoughtRow(
+                                                    realThoughtText = activeRealThought,
+                                                    liveStatusText = overrideStatusLabel,
+                                                    startedAtMs = statusStartedAt,
+                                                    liveStatusFlow = if (overrideStatusLabel.isNotBlank()) null else liveStatusFlow,
+                                                    startedAtMsFlow = activeTurnStartedAtFlow,
+                                                    modifier = Modifier.padding(top = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                     is ChatTimelineItem.QueuedItem -> {
                                         val queued = entry.item
                                         animatedMessageIds.add(queued.id)
@@ -812,7 +1041,7 @@ fun ChatScreen(
                                             !isSendNextBlocked &&
                                             !entry.isPromoting
                                         Box(
-                                            modifier = Modifier
+                                            modifier = itemMotionModifier
                                                 .fillMaxWidth()
                                                 .semantics {
                                                     contentDescription = if (entry.isPromoting) {
@@ -824,12 +1053,10 @@ fun ChatScreen(
                                             contentAlignment = Alignment.CenterEnd
                                         ) {
                                             Box(
-                                                modifier = Modifier
-                                                    .graphicsLayer { alpha = if (entry.isPromoting) 0.78f else 0.62f }
-                                                    .combinedClickable(
-                                                        onClick = { if (!entry.isPromoting) menuExpanded = true },
-                                                        onLongClick = { if (!entry.isPromoting) menuExpanded = true }
-                                                    )
+                                                modifier = Modifier.combinedClickable(
+                                                    onClick = { if (!entry.isPromoting) menuExpanded = true },
+                                                    onLongClick = { if (!entry.isPromoting) menuExpanded = true }
+                                                )
                                             ) {
                                                 UserBubble(
                                                     text = queued.text,
@@ -878,6 +1105,9 @@ fun ChatScreen(
                                     }
                                     is ChatTimelineItem.MessageItem -> {
                                         val msg = entry.message
+                                        val isSplitActiveAssistant = activeStatusRowItem != null &&
+                                            msg.role == "assistant" &&
+                                            msg.id == activeAssistantMsg?.id
                                         val shouldAnimate = remember(msg.id) {
                                             !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
                                         }
@@ -890,7 +1120,7 @@ fun ChatScreen(
                                             }
                                         }
                                         Box(
-                                            modifier = Modifier.graphicsLayer {
+                                            modifier = itemMotionModifier.graphicsLayer {
                                                 val p = entryProgress.value
                                                 alpha = p.coerceIn(0f, 1f)
                                                 translationY = (1f - p) * 24.dp.toPx()
@@ -930,6 +1160,8 @@ fun ChatScreen(
                                                     userPrompt = userPrompt,
                                                     sessionMode = sessionMode,
                                                     isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
+                                                    showInlineStatusRow = !isSplitActiveAssistant,
+                                                    splitTaskHudHeader = isSplitActiveAssistant && sessionMode == SessionMode.TASK,
                                                     onUndo = { onUndo(msg) },
                                                     onOpenFile = onOpenFilePreview,
                                                     onOpenImage = { att -> previewImageAttachment = att },
@@ -1240,8 +1472,7 @@ fun ChatScreen(
                     }
                 }
 
-                // Inline ACP permission card (survives screen changes, uses exact server options)
-                pendingApprovalSlot()
+                // Approval card now renders inline inside the LazyColumn directly beneath the prompt that caused it.
 
                 // Centered Chat | Task segmented sliding pill above composer on empty Home screen
                 AnimatedVisibility(
@@ -2820,6 +3051,8 @@ private fun AssistantTurnBlock(
     userPrompt: String = "",
     sessionMode: SessionMode = SessionMode.CHAT,
     isStreaming: Boolean,
+    showInlineStatusRow: Boolean = true,
+    splitTaskHudHeader: Boolean = false,
     onUndo: () -> Unit,
     onOpenFile: (String) -> Unit,
     onOpenImage: (ChatAttachment) -> Unit = {},
@@ -2970,7 +3203,10 @@ private fun AssistantTurnBlock(
                 onStop = onStopTask,
                 onOpenFile = onOpenTaskFile,
                 onNotify = onNotify,
-                liveStatusFlow = if (isStreaming) liveStatusFlow else null
+                liveStatusFlow = if (isStreaming) liveStatusFlow else null,
+                showStatusHeader = !splitTaskHudHeader,
+                showThoughtRow = !splitTaskHudHeader,
+                showBodyContent = true
             )
         }
 
@@ -3170,7 +3406,8 @@ private fun AssistantTurnBlock(
             lastActiveIndicator = indicatorState
         }
         val hasDeliverableCardNow = primaryDeliverableCardState !is DeliverableCardState.Hidden
-        val showMatrixThoughtRow = isStreaming &&
+        val showMatrixThoughtRow = showInlineStatusRow &&
+            isStreaming &&
             sessionMode == SessionMode.CHAT &&
             (liveStatusFlow != null || cleanDisplayContent.isBlank()) &&
             !hasDeliverableCardNow &&
@@ -3178,7 +3415,7 @@ private fun AssistantTurnBlock(
             !hasInProgressInterview
         AnimatedVisibility(
             visible = indicatorState !is StreamingIndicatorState.Idle &&
-                (!showTaskHud || isBackgroundBuildActive) &&
+                ((showInlineStatusRow && !showTaskHud) || isBackgroundBuildActive) &&
                 !(showMatrixThoughtRow && liveStatusFlow != null),
             enter = fadeIn() + expandVertically(),
             exit = fadeOut(tween(180)) + shrinkVertically()

@@ -76,6 +76,14 @@ sealed interface ChatTimelineItem {
         override val stableKey: String get() = message.id
     }
 
+    data class ApprovalCardItem(val turnId: String) : ChatTimelineItem {
+        override val stableKey: String get() = "approval-$turnId"
+    }
+
+    data class StatusRowItem(val turnId: String) : ChatTimelineItem {
+        override val stableKey: String get() = "status-$turnId"
+    }
+
     data class QueuedItem(
         val item: QueuedPrompt,
         val isHead: Boolean,
@@ -86,23 +94,90 @@ sealed interface ChatTimelineItem {
 }
 
 /**
+ * Pure evaluator determining whether the active turn has produced visible content.
+ * Thought previews and live status labels belong to the status row and NEVER count.
+ */
+object ActiveTurnContentPolicy {
+    fun evaluateRaw(
+        displayContent: String,
+        hasDeliverableCard: Boolean = false,
+        hasGeneratedImage: Boolean = false,
+        hasImageErrorOrCancelled: Boolean = false,
+        hasImagePlaceholder: Boolean = false,
+        hasInProgressInterview: Boolean = false,
+        hasUnparsedInterview: Boolean = false,
+        hasPendingApproval: Boolean = false,
+        hasRealToolSteps: Boolean = false,
+        hasTaskExecutionContent: Boolean = false,
+        hasDiffCard: Boolean = false,
+        hasBuildMilestones: Boolean = false
+    ): Boolean =
+        displayContent.isNotBlank() ||
+            hasDeliverableCard ||
+            hasGeneratedImage ||
+            hasImageErrorOrCancelled ||
+            hasImagePlaceholder ||
+            hasInProgressInterview ||
+            hasUnparsedInterview ||
+            hasPendingApproval ||
+            hasRealToolSteps ||
+            hasTaskExecutionContent ||
+            hasDiffCard ||
+            hasBuildMilestones
+
+    fun hasTaskTreeContent(tree: com.codegram.android.data.TaskExecutionTreeState?): Boolean {
+        if (tree == null) return false
+        return tree.entries.isNotEmpty() ||
+            tree.planSteps.isNotEmpty() ||
+            tree.interimUpdates.isNotEmpty()
+    }
+}
+
+/**
+ * Per-turn latch ensuring hasContent never flips back to false mid-turn (e.g. when text pauses between tools).
+ */
+class TurnContentLatch {
+    private val latchedTurnIds = HashSet<String>()
+
+    fun resolveAndLatch(turnId: String?, rawHasContent: Boolean): Boolean {
+        if (turnId.isNullOrBlank()) return rawHasContent
+        if (rawHasContent) {
+            latchedTurnIds.add(turnId)
+            return true
+        }
+        return turnId in latchedTurnIds
+    }
+
+    fun isLatched(turnId: String?): Boolean = !turnId.isNullOrBlank() && turnId in latchedTurnIds
+}
+
+/**
  * Pure JVM-testable timeline merger guaranteeing:
  * - One stable LazyColumn key (`item.id`) both before and after promotion.
  * - Never zero copies and never two copies of a prompt during handoff.
- * - Queued bubbles stay strictly in FIFO order below real messages (including the active response).
- * - Manual messages sent while paused sit above queued bubbles.
+ * - When `isActiveTurnRunning && !hasActiveTurnContent`: history, active user bubble, queued bubbles, status row at bottom.
+ * - When `isActiveTurnRunning && hasActiveTurnContent`: history, active user bubble, active content, approval card, status row, queued bubbles.
+ * - Stopped/Error/Completed omits the status row; content stays with its own turn.
+ * - Approval cards always count as content and sit directly beneath the prompt that caused them.
+ * - Empty queue with no running turn preserves the exact message order.
  */
 object PromptQueueTimelineMerger {
     fun merge(
         messages: List<ChatMessage>,
         queueItems: List<QueuedPrompt>,
-        promotingItem: QueuedPrompt? = null
+        promotingItem: QueuedPrompt? = null,
+        activeTurnId: String? = null,
+        isActiveTurnRunning: Boolean = false,
+        hasActiveTurnContent: Boolean = false,
+        hasPendingApproval: Boolean = false,
+        hasVisibleActiveAssistantBody: Boolean = hasActiveTurnContent
     ): List<ChatTimelineItem> {
         val uniqueMessages = messages.distinctBy { it.id }
         val messageIds = uniqueMessages.mapTo(HashSet(uniqueMessages.size)) { it.id }
         val pending = ArrayList<Pair<QueuedPrompt, Boolean>>(queueItems.size + 1)
         val seenPending = HashSet<String>(queueItems.size + 1)
-        if (promotingItem != null && promotingItem.id !in messageIds && seenPending.add(promotingItem.id)) {
+        val isPromotingUninserted = promotingItem != null && promotingItem.id !in messageIds
+        if (isPromotingUninserted && seenPending.add(promotingItem!!.id)) {
             pending += promotingItem to true
         }
         for (q in queueItems) {
@@ -110,18 +185,111 @@ object PromptQueueTimelineMerger {
                 pending += q to false
             }
         }
-        val out = ArrayList<ChatTimelineItem>(uniqueMessages.size + pending.size)
-        for (msg in uniqueMessages) {
+
+        val effectiveTurnId = activeTurnId?.takeIf { it.isNotBlank() }
+            ?: if (isPromotingUninserted) {
+                promotingItem!!.id
+            } else {
+                uniqueMessages.lastOrNull { it.role == "user" }?.id
+                    ?: uniqueMessages.lastOrNull()?.id
+            }
+
+        val effectiveHasContent = if (isPromotingUninserted) {
+            false
+        } else {
+            hasActiveTurnContent || hasPendingApproval
+        }
+
+        val lastMsg = uniqueMessages.lastOrNull()
+        val shouldOmitEmptyActiveAssistant = !isPromotingUninserted &&
+            isActiveTurnRunning &&
+            lastMsg?.role == "assistant" &&
+            (!effectiveHasContent || !hasVisibleActiveAssistantBody)
+
+        val visibleMessages = if (shouldOmitEmptyActiveAssistant) {
+            uniqueMessages.dropLast(1)
+        } else {
+            uniqueMessages
+        }
+
+        val showStatusRow = isActiveTurnRunning && !effectiveTurnId.isNullOrBlank()
+        val showApprovalCard = hasPendingApproval && !effectiveTurnId.isNullOrBlank()
+
+        val out = ArrayList<ChatTimelineItem>(visibleMessages.size + pending.size + 2)
+        for (msg in visibleMessages) {
             out += ChatTimelineItem.MessageItem(msg)
         }
-        for ((idx, pair) in pending.withIndex()) {
-            out += ChatTimelineItem.QueuedItem(
-                item = pair.first,
-                isHead = idx == 0,
-                isPromoting = pair.second
-            )
+
+        if (effectiveHasContent) {
+            if (showApprovalCard) {
+                out += ChatTimelineItem.ApprovalCardItem(effectiveTurnId!!)
+            }
+            if (showStatusRow) {
+                out += ChatTimelineItem.StatusRowItem(effectiveTurnId!!)
+            }
+            for ((idx, pair) in pending.withIndex()) {
+                out += ChatTimelineItem.QueuedItem(
+                    item = pair.first,
+                    isHead = idx == 0,
+                    isPromoting = pair.second
+                )
+            }
+        } else {
+            for ((idx, pair) in pending.withIndex()) {
+                out += ChatTimelineItem.QueuedItem(
+                    item = pair.first,
+                    isHead = idx == 0,
+                    isPromoting = pair.second
+                )
+            }
+            if (showApprovalCard) {
+                out += ChatTimelineItem.ApprovalCardItem(effectiveTurnId!!)
+            }
+            if (showStatusRow) {
+                out += ChatTimelineItem.StatusRowItem(effectiveTurnId!!)
+            }
         }
         return out
+    }
+
+    /**
+     * Number of queued items sitting below the last non-queued item (active content / approval / status row).
+     * Zero when the status row is pinned at the bottom (`hasContent == false`).
+     */
+    fun trailingQueuedCount(timelineItems: List<ChatTimelineItem>): Int {
+        var count = 0
+        for (i in timelineItems.lastIndex downTo 0) {
+            if (timelineItems[i] is ChatTimelineItem.QueuedItem) {
+                count++
+            } else {
+                break
+            }
+        }
+        return count
+    }
+
+    /**
+     * Target LazyColumn index (accounting for index 0 = top spacer, 1..N = timelineItems, N+1 = bottom spacer):
+     * - When StatusRowItem is present: follows it (bottom spacer when it is the last item, else exact status index).
+     * - When ApprovalCardItem is present without StatusRowItem: scrolls the approval card into view.
+     * - Otherwise follows the last non-queued item (or bottom spacer when no trailing queued items exist).
+     */
+    fun activeScrollTargetIndex(timelineItems: List<ChatTimelineItem>): Int {
+        if (timelineItems.isEmpty()) return 0
+        val statusIdx = timelineItems.indexOfLast { it is ChatTimelineItem.StatusRowItem }
+        if (statusIdx >= 0) {
+            return if (statusIdx == timelineItems.lastIndex) timelineItems.size + 1 else statusIdx + 1
+        }
+        val approvalIdx = timelineItems.indexOfLast { it is ChatTimelineItem.ApprovalCardItem }
+        if (approvalIdx >= 0) {
+            return if (approvalIdx == timelineItems.lastIndex) timelineItems.size + 1 else approvalIdx + 1
+        }
+        val trailing = trailingQueuedCount(timelineItems)
+        if (trailing == 0) {
+            return timelineItems.size + 1
+        }
+        val lastNonQueuedIdx = timelineItems.size - trailing - 1
+        return if (lastNonQueuedIdx >= 0) lastNonQueuedIdx + 1 else 0
     }
 }
 
@@ -191,7 +359,7 @@ fun PausedPromptQueuePill(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Paused",
+                    text = "Paused \u00b7 ${queueState.items.size} not sent",
                     color = amber,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,

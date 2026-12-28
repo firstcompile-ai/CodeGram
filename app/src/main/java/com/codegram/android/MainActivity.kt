@@ -1200,6 +1200,7 @@ class MainActivity : FragmentActivity() {
                                         )
                                     }
                                 },
+                                hasPendingApproval = state.pendingApproval != null,
                                 pendingApprovalSlot = {
                                     androidx.compose.animation.AnimatedVisibility(
                                         visible = state.pendingApproval != null,
