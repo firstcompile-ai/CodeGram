@@ -1698,6 +1698,8 @@ class MainActivity : FragmentActivity() {
                             onSelectTab = { viewModel.selectTerminalTab(it) },
                             onCloseTab = { viewModel.closeTerminalTab(it) },
                             onRenameTab = { tabId, name -> viewModel.renameTerminalTab(tabId, name) },
+                            badgeToast = state.terminalBadgeToast,
+                            onClearBadgeToast = { viewModel.clearTerminalBadgeToast() },
                             onReconnect = { viewModel.reconnectTerminal() },
                             onClear = { viewModel.clearTerminal() },
                             onResetTerminal = { viewModel.resetTerminal() },

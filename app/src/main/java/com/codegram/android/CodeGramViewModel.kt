@@ -137,6 +137,7 @@ data class MainUiState(
     val oauthUrlDetected: String? = null,
     val terminalTabs: List<TerminalTabState> = emptyList(),
     val activeTerminalTabId: String? = null,
+    val terminalBadgeToast: com.codegram.android.pty.TerminalBadgeToastEvent? = null,
     val repairReport: RepairReport? = null,
     val isRepairRunning: Boolean = false,
     val statusToast: String? = null,
@@ -596,6 +597,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.activeTerminalTabId.collect { id ->
                 _uiState.update { it.copy(activeTerminalTabId = id) }
+            }
+        }
+        viewModelScope.launch {
+            app.terminalBadgeToast.collect { toast ->
+                _uiState.update { it.copy(terminalBadgeToast = toast) }
             }
         }
         viewModelScope.launch {
@@ -4387,6 +4393,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun selectTerminalTab(tabId: String) = app.selectTerminalTab(tabId)
     fun closeTerminalTab(tabId: String) = app.closeTerminalTab(tabId)
     fun renameTerminalTab(tabId: String, newName: String) = app.renameTerminalTab(tabId, newName)
+    fun clearTerminalBadgeToast() = app.clearTerminalBadgeToast()
     fun reconnectTerminal() = app.reconnectActiveTerminal()
     fun clearTerminal() = app.clearActiveTerminal()
     fun resetTerminal() = app.resetActiveTerminal()

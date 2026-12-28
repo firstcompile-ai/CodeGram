@@ -12,11 +12,16 @@ import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.OutputStreamWriter
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface PtyEvent {
     data class Ready(val pid: Int) : PtyEvent
     data class Output(val data: String) : PtyEvent
-    data class Exited(val code: Int) : PtyEvent
+    data class Exited(
+        val code: Int,
+        val fromExitFrame: Boolean = false,
+        val signaled: Boolean = false
+    ) : PtyEvent
     data class Error(val message: String) : PtyEvent
 }
 
@@ -60,6 +65,8 @@ class DirectPtySession(
 
     @Volatile
     private var _starting: Boolean = false
+
+    private val exitEmitted = AtomicBoolean(false)
 
     private val _events = MutableSharedFlow<PtyEvent>(extraBufferCapacity = 256)
     override val events: SharedFlow<PtyEvent> = _events.asSharedFlow()
@@ -118,7 +125,13 @@ class DirectPtySession(
                         _starting = false
                     }
                 }
-                _events.emit(PtyEvent.Exited(code))
+                emitExitOnce(
+                    PtyEvent.Exited(
+                        code = code,
+                        fromExitFrame = false,
+                        signaled = code > 128
+                    )
+                )
             } catch (e: Exception) {
                 synchronized(writeLock) {
                     if (localProc == null || process === localProc) {
@@ -139,7 +152,17 @@ class DirectPtySession(
             when (json.optString("type")) {
                 "ready" -> _events.emit(PtyEvent.Ready(json.optInt("pid", -1)))
                 "output" -> _events.emit(PtyEvent.Output(json.optString("data", "")))
-                "exit" -> _events.emit(PtyEvent.Exited(json.optInt("code", 0)))
+                "exit" -> {
+                    val hasSignaled = json.has("signaled")
+                    emitExitOnce(
+                        PtyEvent.Exited(
+                            code = json.optInt("code", 0),
+                            fromExitFrame = true,
+                            // Fail-safe: if an older pty_shell.py omitted "signaled", do not auto-close.
+                            signaled = if (hasSignaled) json.optBoolean("signaled", false) else true
+                        )
+                    )
+                }
             }
         } catch (_: Exception) {
             // Raw diagnostic output emitted before framing began (e.g. PRoot stderr).
@@ -187,6 +210,12 @@ class DirectPtySession(
         scope.launch {
             runCatching { oldWriter?.close() }
             runCatching { oldProc?.destroy() }
+        }
+    }
+
+    private suspend fun emitExitOnce(event: PtyEvent.Exited) {
+        if (exitEmitted.compareAndSet(false, true)) {
+            _events.emit(event)
         }
     }
 

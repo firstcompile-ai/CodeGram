@@ -408,7 +408,7 @@ class PtyTerminalEmulatorController(
             return (0xFF shl 24) or (v shl 16) or (v shl 8) or v
         }
 
-        private fun isWideCodePoint(cp: Int): Boolean {
+        internal fun isWideCodePoint(cp: Int): Boolean {
             return (cp in 0x1100..0x115F) ||
                 (cp in 0x2E80..0xA4CF) ||
                 (cp in 0xAC00..0xD7A3) ||

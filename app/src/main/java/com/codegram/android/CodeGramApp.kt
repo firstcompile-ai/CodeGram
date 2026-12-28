@@ -113,12 +113,24 @@ class CodeGramApp : Application() {
         }
     }
 
+    private class ManagedTerminalSession(
+        val session: DirectPtySession,
+        val userSentInput: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
+        val exitHandled: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false)
+    )
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var baseSetupJob: Job? = null
     private val agentInstallJobs = mutableMapOf<AgentId, Job>()
-    private val terminalSessions = java.util.concurrent.ConcurrentHashMap<String, DirectPtySession>()
+    private val terminalStateLock = Any()
+    private val bridgeAssetsSyncedForProcess = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val terminalSessions = java.util.concurrent.ConcurrentHashMap<String, ManagedTerminalSession>()
     private val terminalEmulators = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.PtyTerminalEmulatorController>()
     private val terminalOscInterceptors = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.TermuxOscInterceptor>()
+    private val _terminalBadgeToast = MutableStateFlow<com.codegram.android.pty.TerminalBadgeToastEvent?>(null)
+    val terminalBadgeToast: StateFlow<com.codegram.android.pty.TerminalBadgeToastEvent?> = _terminalBadgeToast.asStateFlow()
+    private var terminalBadgeToastSeq = 0L
+    private var terminalBadgeToastJob: Job? = null
     private val perChatBridges = java.util.concurrent.ConcurrentHashMap<String, StdioAgentBridge>()
     private val uiObserverLock = Any()
     private var activeViewObserverJob: Job? = null
@@ -1096,7 +1108,7 @@ class CodeGramApp : Application() {
     @Volatile
     private var isWorkspaceBuildRunning: Boolean = false
 
-    fun hasActiveTerminalSessions(): Boolean = terminalSessions.values.any { it.isRunning }
+    fun hasActiveTerminalSessions(): Boolean = terminalSessions.values.any { it.session.isRunning }
 
     fun mostRecentRunningChatId(): String? = sessionManager.mostRecentActiveChatId()
 
@@ -1111,7 +1123,7 @@ class CodeGramApp : Application() {
             _isGenerating.value ||
             isAnyDownloadRunning() ||
             isWorkspaceBuildRunning ||
-            terminalSessions.values.any { it.isRunning }
+            terminalSessions.values.any { it.session.isRunning }
     }
 
     fun stopActiveWorkspaceWork() {
@@ -1121,7 +1133,7 @@ class CodeGramApp : Application() {
             cancelActiveDownloadsAndCleanup(userInitiated = true)
         }
         isWorkspaceBuildRunning = false
-        terminalSessions.values.forEach { runCatching { it.sendInput("\u0003") } }
+        terminalSessions.values.forEach { runCatching { it.session.sendInput("\u0003") } }
         CodeGramWorkspaceService.stop(this)
     }
 
@@ -3335,14 +3347,22 @@ class CodeGramApp : Application() {
     // --- App-Scoped Multi-Tab Interactive PTY Terminal + Auto-Reconnect ---
 
     fun ensureTerminalTabExists() {
-        if (_terminalTabs.value.isEmpty()) {
+        val activeToSpawn = synchronized(terminalStateLock) {
+            if (_terminalTabs.value.isEmpty()) {
+                null
+            } else {
+                val activeId = _activeTerminalTabId.value ?: _terminalTabs.value.first().id
+                _activeTerminalTabId.value = activeId
+                val managed = terminalSessions[activeId]
+                if (managed == null || !managed.session.isRunning) activeId to (managed != null) else activeId to null
+            }
+        }
+        if (activeToSpawn == null) {
             openNewTerminalTab()
         } else {
-            val activeId = _activeTerminalTabId.value ?: _terminalTabs.value.first().id
-            _activeTerminalTabId.value = activeId
-            val sess = terminalSessions[activeId]
-            if (sess == null || !sess.isRunning) {
-                spawnPtyForTab(activeId, isReconnect = sess != null)
+            val (activeId, isReconnect) = activeToSpawn
+            if (isReconnect != null) {
+                spawnPtyForTab(activeId, isReconnect = isReconnect)
             }
         }
     }
@@ -3352,9 +3372,36 @@ class CodeGramApp : Application() {
         val tabNum = terminalTabCounter++
         val startDir = resolveTerminalStartDir()
         val tab = TerminalTabState(id = tabId, title = "bash $tabNum", cwd = startDir)
-        _terminalTabs.update { it + tab }
-        _activeTerminalTabId.value = tabId
+        synchronized(terminalStateLock) {
+            _terminalTabs.update { it + tab }
+            _activeTerminalTabId.value = tabId
+        }
         spawnPtyForTab(tabId, isReconnect = false, overrideCwd = startDir)
+    }
+
+    private fun showTerminalBadgeToast(label: String) {
+        val seq: Long
+        synchronized(terminalStateLock) {
+            terminalBadgeToastJob?.cancel()
+            seq = ++terminalBadgeToastSeq
+            _terminalBadgeToast.value = com.codegram.android.pty.TerminalBadgeToastEvent(seq = seq, label = label)
+            terminalBadgeToastJob = appScope.launch {
+                kotlinx.coroutines.delay(1_000L)
+                synchronized(terminalStateLock) {
+                    if (_terminalBadgeToast.value?.seq == seq) {
+                        _terminalBadgeToast.value = null
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearTerminalBadgeToast() {
+        synchronized(terminalStateLock) {
+            terminalBadgeToastJob?.cancel()
+            terminalBadgeToastJob = null
+            _terminalBadgeToast.value = null
+        }
     }
 
     private fun resolveTerminalStartDir(): String =
@@ -3396,12 +3443,19 @@ class CodeGramApp : Application() {
     }
 
     fun exitAllTerminalSessions() {
-        terminalSessions.values.forEach { runCatching { it.close() } }
-        terminalSessions.clear()
-        terminalEmulators.clear()
-        terminalOscInterceptors.clear()
-        _terminalTabs.value = emptyList()
-        _activeTerminalTabId.value = null
+        val toClose = synchronized(terminalStateLock) {
+            val list = terminalSessions.values.toList()
+            terminalSessions.clear()
+            terminalEmulators.clear()
+            terminalOscInterceptors.clear()
+            _terminalTabs.value = emptyList()
+            _activeTerminalTabId.value = null
+            terminalBadgeToastJob?.cancel()
+            terminalBadgeToastJob = null
+            _terminalBadgeToast.value = null
+            list
+        }
+        toClose.forEach { runCatching { it.session.close() } }
         CodeGramWorkspaceService.stop(this)
     }
 
@@ -3420,8 +3474,8 @@ class CodeGramApp : Application() {
     fun pasteIntoActiveTerminal(text: String) {
         if (text.isEmpty()) return
         val id = _activeTerminalTabId.value ?: return
-        val session = terminalSessions[id]
-        if (session == null || !session.isRunning) {
+        val managed = terminalSessions[id]
+        if (managed == null || !managed.session.isRunning) {
             spawnPtyForTab(id, isReconnect = true)
             return
         }
@@ -3435,6 +3489,7 @@ class CodeGramApp : Application() {
             )
         }
         if (payload.isEmpty()) return
+        managed.userSentInput.set(true)
         val chunks = com.codegram.android.pty.PtyTerminalEmulatorController.chunkUtf8Strings(
             payload,
             com.codegram.android.pty.PtyTerminalEmulatorController.MAX_PASTE_CHUNK_BYTES
@@ -3443,7 +3498,7 @@ class CodeGramApp : Application() {
         // multi-line pastes (50-500+ lines) never overflow the kernel PTY buffer.
         appScope.launch(Dispatchers.IO) {
             for (chunk in chunks) {
-                if (!session.sendInputAndFlush(chunk)) break
+                if (!managed.session.sendInputAndFlush(chunk)) break
             }
         }
     }
@@ -3453,7 +3508,7 @@ class CodeGramApp : Application() {
         val safeRows = rows.coerceIn(6, 200)
         val changed = terminalEmulators[tabId]?.resize(safeCols, safeRows) ?: false
         if (changed) {
-            terminalSessions[tabId]?.resize(safeCols, safeRows)
+            terminalSessions[tabId]?.session?.resize(safeCols, safeRows)
             bumpTerminalRevision(tabId)
         }
     }
@@ -3471,32 +3526,57 @@ class CodeGramApp : Application() {
     fun sendTerminalSigwinch(tabId: String, cols: Int, rows: Int) {
         val safeCols = cols.coerceIn(20, 300)
         val safeRows = rows.coerceIn(6, 200)
-        terminalSessions[tabId]?.resize(safeCols, safeRows)
+        terminalSessions[tabId]?.session?.resize(safeCols, safeRows)
         bumpTerminalRevision(tabId)
     }
 
     fun selectTerminalTab(tabId: String) {
-        if (_terminalTabs.value.any { it.id == tabId }) {
+        val selectedIndex: Int
+        val needsSpawn: Boolean
+        synchronized(terminalStateLock) {
+            val idx = _terminalTabs.value.indexOfFirst { it.id == tabId }
+            if (idx < 0) return
+            selectedIndex = idx
             _activeTerminalTabId.value = tabId
-            val sess = terminalSessions[tabId]
-            if (sess == null || !sess.isRunning) {
-                spawnPtyForTab(tabId, isReconnect = true)
-            }
+            val managed = terminalSessions[tabId]
+            needsSpawn = managed == null || !managed.session.isRunning
+        }
+        showTerminalBadgeToast(com.codegram.android.pty.TerminalSessionNumbering.badgeLabelForIndex(selectedIndex))
+        if (needsSpawn) {
+            spawnPtyForTab(tabId, isReconnect = true)
         }
     }
 
     fun closeTerminalTab(tabId: String) {
-        terminalSessions.remove(tabId)?.close()
-        terminalEmulators.remove(tabId)
-        terminalOscInterceptors.remove(tabId)
-        val remaining = _terminalTabs.value.filterNot { it.id == tabId }
-        _terminalTabs.value = remaining
-        if (remaining.isEmpty()) {
-            _activeTerminalTabId.value = null
-            openNewTerminalTab()
-        } else if (_activeTerminalTabId.value == tabId) {
-            _activeTerminalTabId.value = remaining.last().id
+        removeTerminalTabAndReconcile(tabId = tabId, expectedManaged = null)
+    }
+
+    private fun removeTerminalTabAndReconcile(tabId: String, expectedManaged: ManagedTerminalSession?) {
+        val removedManaged: ManagedTerminalSession?
+        val resolution: com.codegram.android.pty.TerminalCloseResolution
+        synchronized(terminalStateLock) {
+            if (expectedManaged != null && terminalSessions[tabId] !== expectedManaged) {
+                return
+            }
+            resolution = com.codegram.android.pty.TerminalExitPolicy.resolveTabRemoval(
+                tabs = _terminalTabs.value,
+                currentActiveTabId = _activeTerminalTabId.value,
+                closingTabId = tabId
+            )
+            if (resolution.tabs.size == _terminalTabs.value.size && !resolution.spawnFreshOnlyTab) {
+                return
+            }
+            removedManaged = terminalSessions.remove(tabId)
+            terminalEmulators.remove(tabId)
+            terminalOscInterceptors.remove(tabId)
+            _terminalTabs.value = resolution.tabs
+            _activeTerminalTabId.value = resolution.activeTabId
         }
+        removedManaged?.session?.close()
+        if (resolution.spawnFreshOnlyTab) {
+            openNewTerminalTab()
+        }
+        resolution.toastLabel?.let { showTerminalBadgeToast(it) }
         refreshTerminalForegroundNotification()
     }
 
@@ -3505,7 +3585,8 @@ class CodeGramApp : Application() {
             openNewTerminalTab()
             return
         }
-        terminalSessions.remove(id)?.close()
+        val old = synchronized(terminalStateLock) { terminalSessions.remove(id) }
+        old?.session?.close()
         spawnPtyForTab(id, isReconnect = true)
     }
 
@@ -3523,10 +3604,10 @@ class CodeGramApp : Application() {
         _terminalTabs.update { list ->
             list.map { if (it.id == id) it.copy(output = "", outputRevision = it.outputRevision + 1) else it }
         }
-        val session = terminalSessions[id]
-        if (session != null && session.isRunning) {
+        val managed = terminalSessions[id]
+        if (managed != null && managed.session.isRunning) {
             // Send real RIS / clear + Enter to redraw a crisp prompt cleanly
-            session.sendInput("\u0003\rclear\r")
+            managed.session.sendInput("\u0003\rclear\r")
         } else {
             spawnPtyForTab(id, isReconnect = true)
         }
@@ -3534,10 +3615,10 @@ class CodeGramApp : Application() {
 
     fun killActiveTerminalProcess() {
         val id = _activeTerminalTabId.value ?: return
-        val session = terminalSessions[id]
-        if (session != null && session.isRunning) {
-            session.sendSignal(2) // SIGINT
-            session.sendInput("\u0003")
+        val managed = terminalSessions[id]
+        if (managed != null && managed.session.isRunning) {
+            managed.session.sendSignal(2) // SIGINT
+            managed.session.sendInput("\u0003")
         } else {
             spawnPtyForTab(id, isReconnect = true)
         }
@@ -3557,7 +3638,7 @@ class CodeGramApp : Application() {
                 initialCols = initialCols,
                 initialRows = initialRows,
                 maxTranscriptRows = com.codegram.android.pty.PtyTerminalEmulatorController.DEFAULT_TRANSCRIPT_ROWS,
-                onSendToPty = { reply -> terminalSessions[tabId]?.sendInput(reply) },
+                onSendToPty = { reply -> terminalSessions[tabId]?.session?.sendInput(reply) },
                 onTitleChanged = { title ->
                     val shortTitle = title.trim().take(24)
                     if (shortTitle.isNotEmpty()) {
@@ -3589,6 +3670,14 @@ class CodeGramApp : Application() {
             return
         }
 
+        // Guarantee updated pty_shell.py is deployed into rootfs after an app upgrade,
+        // even if the user opens Terminal before runSafeStartup() finishes.
+        if (bridgeAssetsSyncedForProcess.compareAndSet(false, true) ||
+            !File(prootLauncher.rootfsDir, "opt/codegram/pty_shell.py").exists()
+        ) {
+            prootLauncher.ensureBridgeAssets()
+        }
+
         ForegroundRuntimeService.start(this, acquireWakeLock = false)
         refreshTerminalForegroundNotification()
         val tabCwd = _terminalTabs.value.firstOrNull { it.id == tabId }?.cwd.orEmpty()
@@ -3599,31 +3688,53 @@ class CodeGramApp : Application() {
             cwd = targetCwd,
             extraEnv = buildAgentEnv()
         )
-        terminalSessions[tabId] = session
+        val managed = ManagedTerminalSession(session = session)
+        val replaced = synchronized(terminalStateLock) {
+            if (_terminalTabs.value.none { it.id == tabId }) {
+                return
+            }
+            terminalSessions.put(tabId, managed)
+        }
+        replaced?.session?.close()
         if (isReconnect) {
-            appendTerminalOutput(tabId, "\r\n[Reconnecting PTY session...]\r\n")
+            appendTerminalOutput(tabId, "\r\n[Reconnecting PTY session...]\r\n", managed)
         }
 
         appScope.launch {
             session.events.collect { ev ->
+                // Ignore events/output from sessions that were removed or replaced.
+                if (terminalSessions[tabId] !== managed) return@collect
                 when (ev) {
                     is PtyEvent.Ready -> {
                         _terminalTabs.update { list ->
                             list.map { if (it.id == tabId) it.copy(isConnected = true) else it }
                         }
                     }
-                    is PtyEvent.Output -> appendTerminalOutput(tabId, ev.data)
+                    is PtyEvent.Output -> appendTerminalOutput(tabId, ev.data, managed)
                     is PtyEvent.Exited -> {
-                        _terminalTabs.update { list ->
-                            list.map { if (it.id == tabId) it.copy(isConnected = false) else it }
+                        if (!managed.exitHandled.compareAndSet(false, true)) return@collect
+                        if (com.codegram.android.pty.TerminalExitPolicy.shouldAutoCloseOnExit(
+                                event = ev,
+                                userSentInput = managed.userSentInput.get()
+                            )
+                        ) {
+                            removeTerminalTabAndReconcile(tabId = tabId, expectedManaged = managed)
+                        } else {
+                            _terminalTabs.update { list ->
+                                list.map { if (it.id == tabId) it.copy(isConnected = false) else it }
+                            }
+                            appendTerminalOutput(
+                                tabId,
+                                "\r\n[Session exited (${ev.code}). Tap Restart Session to reconnect.]\r\n",
+                                managed
+                            )
                         }
-                        appendTerminalOutput(tabId, "\r\n[Session exited (${ev.code}). Tap refresh to reconnect.]\r\n")
                     }
                     is PtyEvent.Error -> {
                         _terminalTabs.update { list ->
                             list.map { if (it.id == tabId) it.copy(isConnected = false) else it }
                         }
-                        appendTerminalOutput(tabId, "\r\n[PTY error: ${ev.message}]\r\n")
+                        appendTerminalOutput(tabId, "\r\n[PTY error: ${ev.message}]\r\n", managed)
                     }
                 }
             }
@@ -3651,7 +3762,7 @@ class CodeGramApp : Application() {
                         }.getOrDefault("")
                         val reply = com.codegram.android.pty.TerminalKeyEncoder.encodeOsc52ReplyLine(clip)
                         appScope.launch(Dispatchers.IO) {
-                            terminalSessions[tabId]?.sendInput(reply)
+                            terminalSessions[tabId]?.session?.sendInput(reply)
                         }
                     }
                 },
@@ -3662,9 +3773,11 @@ class CodeGramApp : Application() {
         }
     }
 
-    private fun appendTerminalOutput(tabId: String, chunk: String) {
+    private fun appendTerminalOutput(tabId: String, chunk: String, expectedManaged: ManagedTerminalSession? = null) {
+        if (expectedManaged != null && terminalSessions[tabId] !== expectedManaged) return
         val cleanChunk = getOrCreateOscInterceptor(tabId).filter(chunk)
         if (cleanChunk.isEmpty()) return
+        if (expectedManaged != null && terminalSessions[tabId] !== expectedManaged) return
         terminalEmulators[tabId]?.appendOutput(cleanChunk)
         _terminalTabs.update { list ->
             list.map { tab ->
@@ -3707,8 +3820,8 @@ class CodeGramApp : Application() {
     fun sendTerminalInput(text: String) {
         val id = _activeTerminalTabId.value ?: return
         val tab = _terminalTabs.value.firstOrNull { it.id == id } ?: return
-        val session = terminalSessions[id]
-        if (session == null || !session.isRunning) {
+        val managed = terminalSessions[id]
+        if (managed == null || !managed.session.isRunning) {
             spawnPtyForTab(id, isReconnect = true)
             return
         }
@@ -3719,14 +3832,17 @@ class CodeGramApp : Application() {
         ) {
             consumeArmedModifiers(id)
         }
-        if (transformed.isNotEmpty()) session.sendInput(transformed)
+        if (transformed.isNotEmpty()) {
+            managed.userSentInput.set(true)
+            managed.session.sendInput(transformed)
+        }
     }
 
     fun sendTerminalKeyEvent(keyCode: Int, event: android.view.KeyEvent): Boolean {
         val id = _activeTerminalTabId.value ?: return false
         val tab = _terminalTabs.value.firstOrNull { it.id == id } ?: return false
-        val session = terminalSessions[id] ?: return false
-        if (!session.isRunning) return false
+        val managed = terminalSessions[id] ?: return false
+        if (!managed.session.isRunning) return false
         val appCursor = terminalEmulators[id]?.isCursorKeysApplicationMode() == true
         val (ctrl, alt) = tabModifiers(tab)
         val seq = com.codegram.android.pty.TerminalKeyEncoder.encodeKeyEvent(keyCode, event, appCursor, ctrl, alt)
@@ -3736,28 +3852,29 @@ class CodeGramApp : Application() {
         ) {
             consumeArmedModifiers(id)
         }
-        session.sendInput(seq)
+        managed.userSentInput.set(true)
+        managed.session.sendInput(seq)
         return true
     }
 
     fun sendTerminalScrollWheelAlt(up: Boolean, col1Based: Int, row1Based: Int) {
         val id = _activeTerminalTabId.value ?: return
-        val session = terminalSessions[id] ?: return
+        val managed = terminalSessions[id] ?: return
         val emu = terminalEmulators[id] ?: return
         if (emu.isMouseTrackingActive()) {
-            session.sendInput(
+            managed.session.sendInput(
                 com.codegram.android.pty.TerminalKeyEncoder.encodeSgrMouseWheel(up, col1Based, row1Based)
             )
         } else {
             val appCursor = emu.isCursorKeysApplicationMode()
             val seq = com.codegram.android.pty.TerminalKeyEncoder.encodeExtraKey(if (up) "UP" else "DOWN", appCursor)
-            if (seq != null) session.sendInput(seq)
+            if (seq != null) managed.session.sendInput(seq)
         }
     }
 
     fun sendTerminalExtraKey(key: String) {
         val id = _activeTerminalTabId.value ?: return
-        val session = terminalSessions[id]
+        val managed = terminalSessions[id]
         val appCursor = terminalEmulators[id]?.isCursorKeysApplicationMode() == true
         when (key) {
             "CTRL" -> _terminalTabs.update { list ->
@@ -3780,7 +3897,10 @@ class CodeGramApp : Application() {
             }
             else -> {
                 val seq = com.codegram.android.pty.TerminalKeyEncoder.encodeExtraKey(key, appCursor) ?: return
-                session?.sendInput(seq)
+                if (managed != null) {
+                    managed.userSentInput.set(true)
+                    managed.session.sendInput(seq)
+                }
                 consumeArmedModifiers(id)
             }
         }
