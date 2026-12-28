@@ -252,6 +252,11 @@ data class MainUiState(
     val isLoadingUsage: Boolean = false,
     val customInstructionsEnabled: Boolean = false,
     val customInstructionsText: String = "",
+    val skills: List<com.codegram.android.data.SkillItem> = emptyList(),
+    val isSkillsBusy: Boolean = false,
+    val skillsErrorMessage: String = "",
+    val skillPreviewTitle: String = "",
+    val skillPreviewContent: String = "",
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
     val isLoadingPlugins: Boolean = false,
     // Unified Workspace: Files/Editor + rg Search + Git Control + Web Preview + Built APKs
@@ -928,6 +933,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             hasAllFilesAccess = hasAllFiles,
                             customInstructionsEnabled = settings.customInstructionsEnabled,
                             customInstructionsText = settings.customInstructionsText,
+                            skills = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList()),
                             isGitHubAuthorized = hasGhToken,
                             githubOAuthClientId = oauthClientId,
                             githubAuthState = initialGhAuthState
@@ -1059,6 +1065,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (screen == AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) {
             refreshCustomInstructions()
         }
+        if (screen == AppScreen.SETTINGS_SKILLS) {
+            refreshSkills()
+        }
         if (screen == AppScreen.SETTINGS_USAGE) {
             refreshUsageMetrics(fetchLiveQuota = true)
         }
@@ -1092,6 +1101,140 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     "Custom instructions updated"
                 }
             )
+        }
+    }
+
+    // --- Real Skills Manager (~/.codegram/skills/<id>/SKILL.md) ---
+
+    fun refreshSkills() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val items = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(skills = items) }
+        }
+    }
+
+    fun toggleSkillEnabled(skillId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.skillsDiskManager.setSkillEnabled(skillId, enabled)
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update { it.copy(skills = items) }
+        }
+    }
+
+    fun previewSkill(skill: com.codegram.android.data.SkillItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val md = app.skillsDiskManager.readSkillMarkdown(skill.id)
+            _uiState.update {
+                it.copy(
+                    skillPreviewTitle = "${skill.name} (/${skill.id})",
+                    skillPreviewContent = md
+                )
+            }
+        }
+    }
+
+    fun dismissSkillPreview() {
+        _uiState.update { it.copy(skillPreviewTitle = "", skillPreviewContent = "") }
+    }
+
+    fun deleteSkill(skillId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.skillsDiskManager.deleteSkill(skillId)
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update { it.copy(skills = items, statusToast = "Skill deleted") }
+        }
+    }
+
+    fun importSkillZipFromUri(uri: Uri, displayName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isSkillsBusy = true, skillsErrorMessage = "") }
+            val res = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    app.skillsDiskManager.importFromZipStream(stream, displayName).getOrThrow()
+                } ?: error("Could not read selected ZIP file.")
+            }
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update {
+                res.fold(
+                    onSuccess = { ids ->
+                        it.copy(
+                            skills = items,
+                            isSkillsBusy = false,
+                            skillsErrorMessage = "",
+                            statusToast = "Installed ${ids.size} skill(s): ${ids.joinToString(", ")}"
+                        )
+                    },
+                    onFailure = { err ->
+                        it.copy(
+                            skills = items,
+                            isSkillsBusy = false,
+                            skillsErrorMessage = err.message ?: "Skill ZIP import failed."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun importSkillFromGitHub(url: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isSkillsBusy = true, skillsErrorMessage = "") }
+            val cmdRes = com.codegram.android.data.SkillsLogic.buildGitHubImportShellCommand(url)
+            if (cmdRes.isFailure) {
+                _uiState.update {
+                    it.copy(
+                        isSkillsBusy = false,
+                        skillsErrorMessage = cmdRes.exceptionOrNull()?.message ?: "Invalid GitHub URL."
+                    )
+                }
+                return@launch
+            }
+            if (!app.prootLauncher.isRootfsReady()) {
+                _uiState.update {
+                    it.copy(
+                        isSkillsBusy = false,
+                        skillsErrorMessage = "Linux runtime is not ready. Finish setup before importing from GitHub."
+                    )
+                }
+                return@launch
+            }
+            val (code, output) = app.prootLauncher.runGuestCommand(
+                shellCommand = cmdRes.getOrThrow(),
+                guestCwd = "/root/workspace",
+                inactivityTimeoutMs = 90_000L
+            )
+            if (code == 0) {
+                val installedId = output.lines()
+                    .firstOrNull { it.startsWith("CODEGRAM_SKILL_INSTALLED:") }
+                    ?.removePrefix("CODEGRAM_SKILL_INSTALLED:")
+                    ?.trim()
+                    .orEmpty()
+                if (installedId.isNotEmpty()) {
+                    app.skillsDiskManager.markSkillInstalled(installedId, "github")
+                }
+                val items = app.skillsDiskManager.listSkills()
+                _uiState.update {
+                    it.copy(
+                        skills = items,
+                        isSkillsBusy = false,
+                        skillsErrorMessage = "",
+                        statusToast = if (installedId.isNotEmpty()) "Installed skill /$installedId" else "Skill imported"
+                    )
+                }
+            } else {
+                val errLine = output.lines()
+                    .firstOrNull { it.startsWith("CODEGRAM_SKILL_ERROR:") }
+                    ?.removePrefix("CODEGRAM_SKILL_ERROR:")
+                    ?.trim()
+                    ?: output.lines().lastOrNull { it.isNotBlank() }
+                    ?: "GitHub import failed (exit $code)."
+                _uiState.update {
+                    it.copy(
+                        isSkillsBusy = false,
+                        skillsErrorMessage = errLine.take(240)
+                    )
+                }
+            }
         }
     }
 

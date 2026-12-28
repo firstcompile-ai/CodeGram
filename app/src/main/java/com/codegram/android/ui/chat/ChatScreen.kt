@@ -225,6 +225,7 @@ fun ChatScreen(
     isRefreshingModels: Boolean,
     modelDiscoveryError: String? = null,
     workspaceFiles: List<String>,
+    enabledSkills: List<com.codegram.android.data.SkillItem> = emptyList(),
     onDraftChange: (String) -> Unit,
     onOpenDrawer: () -> Unit,
     onNewChat: () -> Unit,
@@ -918,6 +919,58 @@ fun ChatScreen(
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
                     )
+                }
+
+                // Lightweight `/` Skill Picker popup (only when typing `/<query>` with enabled skills)
+                val slashSkillMatch = remember(composerFieldValue.text, enabledSkills) {
+                    com.codegram.android.data.SkillsLogic.matchSlashQuery(composerFieldValue.text, enabledSkills)
+                }
+                if (slashSkillMatch != null && slashSkillMatch.second.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = c.card,
+                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .heightIn(max = 180.dp)
+                    ) {
+                        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                            slashSkillMatch.second.take(8).forEachIndexed { idx, skill ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            val updated = com.codegram.android.data.SkillsLogic.applySlashPick(composerFieldValue.text, skill.id)
+                                            composerFieldValue = TextFieldValue(text = updated, selection = TextRange(updated.length))
+                                            onDraftChange(updated)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "/${skill.id}",
+                                        color = c.accent,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = skill.description,
+                                        color = c.textMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (idx < slashSkillMatch.second.take(8).lastIndex) {
+                                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.55f)))
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Unified Horizontal Scrollable Attachment & Pasted-Prompt Card Strip (directly above input bar)

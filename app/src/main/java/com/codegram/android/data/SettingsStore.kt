@@ -246,6 +246,13 @@ class SettingsStore(context: Context) {
     fun activeCustomInstructions(): String =
         if (customInstructionsEnabled) customInstructionsText.trim() else ""
 
+    var skillsMetadataJson: String
+        get() = prefs.getString("skills_metadata_json", "") ?: ""
+        set(value) {
+            if (value.isBlank()) prefs.edit().remove("skills_metadata_json").apply()
+            else prefs.edit().putString("skills_metadata_json", value).apply()
+        }
+
     var voiceEngine: com.codegram.android.runtime.VoiceEngineType
         get() = com.codegram.android.runtime.VoiceEngineType.fromId(
             prefs.getString(KEY_VOICE_ENGINE, com.codegram.android.runtime.VoiceEngineType.OFFLINE_WHISPER.id)

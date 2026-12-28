@@ -256,6 +256,16 @@ class CodeGramApp : Application() {
                     if (request.isTurn1) {
                         promptForCli = "${CodingAgentSystemPromptEngine.buildTurn1TitleDirective()}\n\n$promptForCli"
                     }
+                    val enabledSkills = runCatching { skillsDiskManager.listSkills().filter { it.enabled } }.getOrDefault(emptyList())
+                    val referencedSkills = com.codegram.android.data.SkillsLogic.detectReferencedSkills(request.visibleUserText, enabledSkills)
+                    val requestedSkillBlock = com.codegram.android.data.SkillsLogic.buildRequestedSkillDirective(referencedSkills)
+                    if (requestedSkillBlock.isNotEmpty()) {
+                        promptForCli = "$requestedSkillBlock\n\n$promptForCli"
+                    }
+                    val skillsIndex = com.codegram.android.data.SkillsLogic.buildProgressiveIndex(enabledSkills)
+                    if (skillsIndex.isNotEmpty()) {
+                        promptForCli = "$skillsIndex\n\n$promptForCli"
+                    }
                     val customBlock = CodingAgentSystemPromptEngine.buildCustomInstructionsSection(settings.activeCustomInstructions())
                     if (customBlock.isNotEmpty()) {
                         promptForCli = "$customBlock\n\n$promptForCli"
@@ -905,6 +915,10 @@ class CodeGramApp : Application() {
         if (clean.contains("/")) {
             _pendingDeleteRepoSlug.value = clean
         }
+    }
+
+    val skillsDiskManager: com.codegram.android.data.SkillsDiskManager by lazy {
+        com.codegram.android.data.SkillsDiskManager(prootLauncher.rootfsDir, settings)
     }
 
     private val apkBannerRegistry = com.codegram.android.data.ThreadScopedApkRegistry()

@@ -254,6 +254,15 @@ class MainActivity : FragmentActivity() {
         if (uri != null) viewModel.importBackupFromUri(uri)
     }
 
+    private val importSkillZipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val name = queryDisplayName(uri) ?: "skill.zip"
+            viewModel.importSkillZipFromUri(uri, name)
+        }
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         return runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -1074,6 +1083,7 @@ class MainActivity : FragmentActivity() {
                                     viewModel.setApprovalPolicy(policy)
                                     viewModel.showToast("Mode: ${policy.label}")
                                 },
+                                enabledSkills = state.skills.filter { it.enabled },
                                 workspaceSwitcherSlot = {
                                     androidx.compose.animation.AnimatedVisibility(
                                         visible = state.showSectionTabs,
@@ -1602,6 +1612,8 @@ class MainActivity : FragmentActivity() {
 
                     AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS -> RenderCustomInstructionsScreen(state)
 
+                    AppScreen.SETTINGS_SKILLS -> RenderSkillsScreen(state)
+
                     AppScreen.SETTINGS_VOICE -> RenderVoiceSettingsScreen()
 
                     AppScreen.SETTINGS_ABOUT -> RenderAboutScreen(
@@ -1847,6 +1859,7 @@ class MainActivity : FragmentActivity() {
             onSoftRepair = { viewModel.runSoftRepair() },
             onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
             onOpenCustomInstructions = { viewModel.navigateTo(AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) },
+            onOpenSkills = { viewModel.navigateTo(AppScreen.SETTINGS_SKILLS) },
             onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
             onOpenPlugins = { viewModel.navigateTo(AppScreen.SETTINGS_PLUGINS) },
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
@@ -1990,6 +2003,25 @@ class MainActivity : FragmentActivity() {
             initialEnabled = state.customInstructionsEnabled,
             initialText = state.customInstructionsText,
             onSave = { enabled, text -> viewModel.saveCustomInstructions(enabled, text) },
+            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+        )
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderSkillsScreen(state: MainUiState) {
+        com.codegram.android.ui.settings.SkillsManagerScreen(
+            skills = state.skills,
+            isBusy = state.isSkillsBusy,
+            errorMessage = state.skillsErrorMessage,
+            previewTitle = state.skillPreviewTitle,
+            previewContent = state.skillPreviewContent,
+            onDismissPreview = { viewModel.dismissSkillPreview() },
+            onImportZip = { runCatching { importSkillZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) } },
+            onImportGitHub = { viewModel.importSkillFromGitHub(it) },
+            onToggleEnabled = { id, enabled -> viewModel.toggleSkillEnabled(id, enabled) },
+            onPreviewSkill = { viewModel.previewSkill(it) },
+            onDeleteSkill = { viewModel.deleteSkill(it) },
+            onRefresh = { viewModel.refreshSkills() },
             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
         )
     }
