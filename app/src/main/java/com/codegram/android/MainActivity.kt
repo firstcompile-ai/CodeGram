@@ -263,6 +263,12 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private val importPluginZipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.installPluginZipFromUri(uri)
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         return runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -1657,15 +1663,24 @@ class MainActivity : FragmentActivity() {
                     }
 
                     AppScreen.SETTINGS_PLUGINS -> {
-                        ManagePluginsScreen(
-                            tools = state.pluginTools,
-                            isLoading = state.isLoadingPlugins,
+                        com.codegram.android.ui.settings.PluginsManagerScreen(
+                            plugins = state.installedPlugins,
+                            cliTools = state.pluginTools,
+                            isBusy = state.isPluginsBusy || state.isLoadingPlugins,
+                            errorMessage = state.pluginsErrorMessage,
                             isGitHubConnected = state.isGitHubAuthorized,
+                            onInstallZip = { runCatching { importPluginZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) } },
+                            onToggleEnabled = { id, enabled -> viewModel.toggleInstalledPlugin(id, enabled) },
+                            onProbePlugin = { viewModel.probeInstalledPlugin(it) },
+                            onUninstallPlugin = { viewModel.uninstallInstalledPlugin(it) },
                             onConnectGitHub = {
                                 viewModel.navigateTo(AppScreen.MAIN_CHAT)
                                 viewModel.openProjectSheet()
                             },
-                            onRefresh = { viewModel.refreshPluginTools() },
+                            onRefresh = {
+                                viewModel.refreshInstalledPlugins()
+                                viewModel.refreshPluginTools()
+                            },
                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )

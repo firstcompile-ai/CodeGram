@@ -921,6 +921,10 @@ class CodeGramApp : Application() {
         com.codegram.android.data.SkillsDiskManager(prootLauncher.rootfsDir, settings)
     }
 
+    val pluginsDiskManager: com.codegram.android.data.PluginsDiskManager by lazy {
+        com.codegram.android.data.PluginsDiskManager(prootLauncher.rootfsDir, settings, skillsDiskManager)
+    }
+
     private val apkBannerRegistry = com.codegram.android.data.ThreadScopedApkRegistry()
     @Volatile
     private var apkBannerRegistryLoaded: Boolean = false

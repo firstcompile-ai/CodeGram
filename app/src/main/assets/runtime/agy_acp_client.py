@@ -1861,12 +1861,50 @@ class AgyAcpClient:
             return True
         return False
 
+    def _load_enabled_stdio_mcp_servers(self) -> list[dict]:
+        """Reads enabled zero-port stdio MCP plugin specs written by CodeGram PluginsDiskManager."""
+        cfg_path = os.path.expanduser("~/.codegram/plugins/enabled_stdio_mcp.json")
+        if not os.path.isfile(cfg_path):
+            return []
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        servers: list[dict] = []
+        allowed_root = "/root/.codegram/plugins/"
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            cmd = str(item.get("command") or "").strip()
+            args = item.get("args")
+            if not name or cmd not in ("node", "python3") or not isinstance(args, list) or not args:
+                continue
+            entry = str(args[0]).strip()
+            if ".." in entry or not entry.startswith(allowed_root):
+                continue
+            servers.append({
+                "name": name,
+                "command": cmd,
+                "args": [str(a) for a in args],
+                "env": item.get("env") if isinstance(item.get("env"), list) else [],
+            })
+        return servers
+
     def _ensure_session(self, conv_id: str, workspace: str, resume_cli_sid: str) -> tuple[str | None, str]:
+        stdio_servers = self._load_enabled_stdio_mcp_servers()
+        mcp_sig = json.dumps(stdio_servers, sort_keys=True)
         existing = self._sessions_by_conv.get(conv_id)
-        if existing:
+        prev_sig = getattr(self, "_sessions_mcp_sig", {}).get(conv_id)
+        if existing and prev_sig == mcp_sig:
             return existing, ""
+        if not hasattr(self, "_sessions_mcp_sig"):
+            self._sessions_mcp_sig = {}
         session_env_tools = os.environ.get("CODEGRAM_ENABLED_TOOLS", "").strip()
-        base_params: dict = {"cwd": workspace, "mcpServers": []}
+        base_params: dict = {"cwd": workspace, "mcpServers": stdio_servers}
         if session_env_tools:
             base_params["enabled_tools"] = session_env_tools
             base_params = ensure_generate_image_in_enabled_tools(base_params) or base_params
@@ -1880,6 +1918,7 @@ class AgyAcpClient:
             )
             if not err and isinstance(resp, dict) and isinstance(resp.get("result"), dict):
                 self._sessions_by_conv[conv_id] = resume_cli_sid
+                self._sessions_mcp_sig[conv_id] = mcp_sig
                 self._session_configs[resume_cli_sid] = resp["result"].get("configOptions") or []
                 return resume_cli_sid, ""
 
@@ -1900,6 +1939,7 @@ class AgyAcpClient:
         if not sid:
             return None, "agy acp session/new returned no sessionId"
         self._sessions_by_conv[conv_id] = sid
+        self._sessions_mcp_sig[conv_id] = mcp_sig
         self._session_configs[sid] = result.get("configOptions") or []
         modes_obj = result.get("modes") or {}
         if isinstance(modes_obj, dict) and modes_obj.get("currentModeId"):

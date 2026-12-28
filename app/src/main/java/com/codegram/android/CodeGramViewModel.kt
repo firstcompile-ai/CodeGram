@@ -257,6 +257,9 @@ data class MainUiState(
     val skillsErrorMessage: String = "",
     val skillPreviewTitle: String = "",
     val skillPreviewContent: String = "",
+    val installedPlugins: List<com.codegram.android.data.InstalledPlugin> = emptyList(),
+    val isPluginsBusy: Boolean = false,
+    val pluginsErrorMessage: String = "",
     val pluginTools: List<PluginToolItem> = RealPluginsCatalog.baseTools(),
     val isLoadingPlugins: Boolean = false,
     // Unified Workspace: Files/Editor + rg Search + Git Control + Web Preview + Built APKs
@@ -1072,6 +1075,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             refreshUsageMetrics(fetchLiveQuota = true)
         }
         if (screen == AppScreen.SETTINGS_PLUGINS) {
+            refreshInstalledPlugins()
             refreshPluginTools()
         }
     }
@@ -1234,6 +1238,128 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         skillsErrorMessage = errLine.take(240)
                     )
                 }
+            }
+        }
+    }
+
+    // --- Real Zero-Port stdio MCP Plugins Manager (~/.codegram/plugins/) ---
+
+    fun refreshInstalledPlugins() {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginsDiskManager.syncEnabledStdioConfig()
+            val list = runCatching { app.pluginsDiskManager.listPlugins() }.getOrDefault(emptyList())
+            val skills = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(installedPlugins = list, skills = skills) }
+        }
+    }
+
+    fun toggleInstalledPlugin(pluginId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginsDiskManager.setPluginEnabled(pluginId, enabled)
+            val list = app.pluginsDiskManager.listPlugins()
+            _uiState.update {
+                it.copy(
+                    installedPlugins = list,
+                    statusToast = if (enabled) "Plugin enabled (active on next turn)" else "Plugin disabled (0 MB RAM)"
+                )
+            }
+        }
+    }
+
+    fun installPluginZipFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isPluginsBusy = true, pluginsErrorMessage = "") }
+            val res = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { stream ->
+                    app.pluginsDiskManager.installFromZipStream(stream).getOrThrow()
+                } ?: error("Could not read selected plugin ZIP.")
+            }
+            val list = app.pluginsDiskManager.listPlugins()
+            val skills = app.skillsDiskManager.listSkills()
+            _uiState.update {
+                res.fold(
+                    onSuccess = { out ->
+                        val verNote = if (out.previousVersion != null) {
+                            "${out.action} ${out.pluginId} (${out.previousVersion} -> ${out.version})"
+                        } else {
+                            "Installed ${out.pluginId} v${out.version}"
+                        }
+                        it.copy(
+                            installedPlugins = list,
+                            skills = skills,
+                            isPluginsBusy = false,
+                            pluginsErrorMessage = "",
+                            statusToast = verNote
+                        )
+                    },
+                    onFailure = { err ->
+                        it.copy(
+                            installedPlugins = list,
+                            isPluginsBusy = false,
+                            pluginsErrorMessage = err.message ?: "Plugin install failed."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun probeInstalledPlugin(plugin: com.codegram.android.data.InstalledPlugin) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!app.prootLauncher.isRootfsReady()) {
+                _uiState.update { it.copy(pluginsErrorMessage = "Linux runtime is not ready.") }
+                return@launch
+            }
+            _uiState.update { it.copy(isPluginsBusy = true, pluginsErrorMessage = "") }
+            val guestEntry = "${com.codegram.android.data.PluginsLogic.GUEST_PLUGINS_ROOT}/${plugin.manifest.id}/${plugin.manifest.entry.trimStart('/')}"
+            val runtime = plugin.manifest.runtime
+            val cmd = """
+                printf '%s\n%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"codegram","version":"1.0"}}}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+                  | $runtime "$guestEntry"
+            """.trimIndent()
+            val (code, output) = app.prootLauncher.runGuestCommand(
+                shellCommand = cmd,
+                guestCwd = plugin.guestDir,
+                inactivityTimeoutMs = 15_000L
+            )
+            if (code == 0) {
+                app.pluginsDiskManager.recordPluginError(plugin.manifest.id, "")
+                val list = app.pluginsDiskManager.listPlugins()
+                _uiState.update {
+                    it.copy(
+                        installedPlugins = list,
+                        isPluginsBusy = false,
+                        statusToast = "stdio probe OK: ${plugin.manifest.name}"
+                    )
+                }
+            } else {
+                val errLog = output.ifBlank { "Exit code $code" }
+                app.pluginsDiskManager.recordPluginError(plugin.manifest.id, errLog)
+                val list = app.pluginsDiskManager.listPlugins()
+                _uiState.update {
+                    it.copy(
+                        installedPlugins = list,
+                        isPluginsBusy = false,
+                        pluginsErrorMessage = "${plugin.manifest.id}: probe failed (exit $code). Open Error Log."
+                    )
+                }
+            }
+        }
+    }
+
+    fun uninstallInstalledPlugin(pluginId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.pluginsDiskManager.uninstallPlugin(pluginId)
+            val list = app.pluginsDiskManager.listPlugins()
+            val skills = app.skillsDiskManager.listSkills()
+            _uiState.update {
+                it.copy(
+                    installedPlugins = list,
+                    skills = skills,
+                    statusToast = "Plugin uninstalled"
+                )
             }
         }
     }
