@@ -38,9 +38,9 @@ data class McpHealthCheckResult(
 object McpStdioClient {
     const val PROTOCOL_MODERN = "2026-07-28"
     const val PROTOCOL_LEGACY = "2025-11-25"
-    const val STARTUP_TIMEOUT_MS = 10_000L
-    const val RESPONSE_TIMEOUT_MS = 5_000L
-    const val TOTAL_TIMEOUT_MS = 20_000L
+    const val STARTUP_TIMEOUT_MS = 15_000L
+    const val RESPONSE_TIMEOUT_MS = 15_000L
+    const val TOTAL_TIMEOUT_MS = 35_000L
     const val MAX_FRAME_BYTES = 1024 * 1024 // 1 MB
     const val MAX_STDERR_BYTES = 64 * 1024 // 64 KB
     const val MAX_PAGES = 50
@@ -137,7 +137,8 @@ object McpStdioClient {
         secretValuesToRedact: Collection<String> = emptyList(),
         startupTimeoutMs: Long = STARTUP_TIMEOUT_MS,
         responseTimeoutMs: Long = RESPONSE_TIMEOUT_MS,
-        totalTimeoutMs: Long = TOTAL_TIMEOUT_MS
+        totalTimeoutMs: Long = TOTAL_TIMEOUT_MS,
+        onProgress: (String) -> Unit = {}
     ): McpHealthCheckResult {
         val startedAt = System.currentTimeMillis()
         val deadlineMs = startedAt + totalTimeoutMs
@@ -251,6 +252,7 @@ object McpStdioClient {
             var nextId = 1
             // 1) Try Modern MCP (2026-07-28) server/discover first.
             val discoverId = nextId++
+            onProgress("Discovering MCP protocol (id=$discoverId)...")
             if (!sendFrame(buildDiscoverRequest(discoverId))) {
                 return fail("Failed to send server/discover (stdin closed).")
             }
@@ -280,10 +282,11 @@ object McpStdioClient {
                 }
                 // Fall back to Legacy MCP (2025-11-25) initialize handshake.
                 val initId = nextId++
+                onProgress("Initializing stdio MCP server (id=$initId)...")
                 if (!sendFrame(buildInitializeRequest(initId))) {
                     return fail("Failed to send initialize fallback (stdin closed).")
                 }
-                val (initResp, initErr) = awaitResponse(initId, minOf(responseTimeoutMs, startupTimeoutMs))
+                val (initResp, initErr) = awaitResponse(initId, responseTimeoutMs)
                 if (initResp == null || initResp.has("error")) {
                     val rpcErr = initResp?.optJSONObject("error")?.optString("message").orEmpty()
                     return fail(rpcErr.ifBlank { initErr ?: discoverErr ?: "MCP initialize failed." })
@@ -311,6 +314,7 @@ object McpStdioClient {
                     break
                 }
                 val reqId = nextId++
+                onProgress("Listing MCP tools (page $pages, id=$reqId)...")
                 if (!sendFrame(buildToolsListRequest(reqId, negotiatedProtocol, cursor))) {
                     return fail("Failed to send tools/list request.")
                 }

@@ -5,11 +5,13 @@ import com.codegram.android.data.EncryptedPayload
 import com.codegram.android.data.GitHubPluginAutoDetector
 import com.codegram.android.data.GitHubRepoUrlValidator
 import com.codegram.android.data.InstalledPlugin
+import com.codegram.android.data.IsolatedRuntimes
 import com.codegram.android.data.OfficialPluginPresets
 import com.codegram.android.data.PluginKeyCipherBackend
 import com.codegram.android.data.PluginManifest
 import com.codegram.android.data.PluginSecretStore
 import com.codegram.android.data.PluginsLogic
+import com.codegram.android.data.PresetInstallState
 import com.codegram.android.data.RuntimeCompatibilityChecker
 import com.codegram.android.data.RuntimeToolchainInfo
 import com.codegram.android.data.SecretLoadStatus
@@ -382,5 +384,161 @@ class PluginsV2SecurityTest {
         assertTrue(pmFile.contains("if (skillMeta[sid]?.source == ownerTag)"))
         assertTrue(pmFile.contains("existingOwner != ownerTag"))
         assertTrue(pmFile.contains("secretStore?.deletePluginSecrets(pluginId)"))
+    }
+
+    @Test
+    fun directBinaryInvocationExtendedTimeoutsAndSharedAuthEnv() {
+        assertEquals(15_000L, McpStdioClient.STARTUP_TIMEOUT_MS)
+        assertEquals(15_000L, McpStdioClient.RESPONSE_TIMEOUT_MS)
+        assertEquals(35_000L, McpStdioClient.TOTAL_TIMEOUT_MS)
+
+        val rootfs = Files.createTempDirectory("cg_rt_").toFile()
+        try {
+            // Isolated runtime binaries are approved; arbitrary paths remain rejected
+            assertTrue(CommandSafetyValidator.validate(IsolatedRuntimes.NODE24_GUEST_BIN, listOf(IsolatedRuntimes.MEMORY_JS_GUEST_PATH)).allowed)
+            assertTrue(CommandSafetyValidator.validate(IsolatedRuntimes.UVX_GUEST_BIN, listOf("--from", "mcp-server-fetch==2026.12.25", "mcp-server-fetch")).allowed)
+            assertFalse(CommandSafetyValidator.validate("/tmp/evil-node", listOf("x.js")).allowed)
+
+            // Fallback to npx before cached JS exists
+            val fbFallback = IsolatedRuntimes.resolveDirectLaunch(
+                presetId = "firebase-mcp",
+                fallbackCommand = "npx",
+                fallbackArgs = listOf("-y", "firebase-tools@16.0.1", "mcp", "--only", "auth,firestore,database,crashlytics"),
+                rootfsDir = rootfs
+            )
+            assertEquals("npx", fbFallback.first)
+            assertTrue(IsolatedRuntimes.buildFirebaseLoginCommand(rootfs).contains("login --no-localhost"))
+
+            // Direct cached firebase.js invocation once installed
+            val fbJs = File(rootfs, IsolatedRuntimes.FIREBASE_JS_GUEST_PATH.removePrefix("/"))
+            fbJs.parentFile?.mkdirs()
+            fbJs.writeText("// stub")
+            val fbDirect = IsolatedRuntimes.resolveDirectLaunch(
+                presetId = "firebase-mcp",
+                fallbackCommand = "npx",
+                fallbackArgs = listOf("-y", "firebase-tools@16.0.1"),
+                rootfsDir = rootfs
+            )
+            assertEquals("node", fbDirect.first)
+            assertEquals(IsolatedRuntimes.FIREBASE_JS_GUEST_PATH, fbDirect.second[0])
+            assertTrue(fbDirect.second.contains("auth,firestore,database,crashlytics"))
+            assertTrue(IsolatedRuntimes.buildFirebaseLoginCommand(rootfs).startsWith("node "))
+
+            // Isolated uvx & Node 24 direct resolution
+            val uvxFile = File(rootfs, IsolatedRuntimes.UVX_GUEST_BIN.removePrefix("/"))
+            uvxFile.parentFile?.mkdirs(); uvxFile.writeText("#!/bin/sh")
+            val fetchDirect = IsolatedRuntimes.resolveDirectLaunch(
+                presetId = "mcp-server-fetch",
+                fallbackCommand = "uvx",
+                fallbackArgs = emptyList(),
+                rootfsDir = rootfs
+            )
+            assertEquals(IsolatedRuntimes.UVX_GUEST_BIN, fetchDirect.first)
+            assertFalse(fetchDirect.second.contains("--allow-private-ips"))
+
+            val node24File = File(rootfs, IsolatedRuntimes.NODE24_GUEST_BIN.removePrefix("/"))
+            node24File.parentFile?.mkdirs(); node24File.writeText("")
+            val memJsFile = File(rootfs, IsolatedRuntimes.MEMORY_JS_GUEST_PATH.removePrefix("/"))
+            memJsFile.parentFile?.mkdirs(); memJsFile.writeText("// mem")
+            val memDirect = IsolatedRuntimes.resolveDirectLaunch(
+                presetId = "mcp-server-memory",
+                fallbackCommand = "npx",
+                fallbackArgs = emptyList(),
+                rootfsDir = rootfs,
+                runtimeInfo = RuntimeToolchainInfo(nodeVersion = "v22.14.0", probed = true)
+            )
+            assertEquals(IsolatedRuntimes.NODE24_GUEST_BIN, memDirect.first)
+            assertEquals(listOf(IsolatedRuntimes.MEMORY_JS_GUEST_PATH), memDirect.second)
+
+            // Live turn MCP payload always includes HOME + XDG_CONFIG_HOME + MEMORY_FILE_PATH
+            val memPlugin = InstalledPlugin(
+                manifest = PluginManifest("mcp-server-memory", "Memory MCP", "2.2.4", runtime = "node", entry = "preset_entry.json"),
+                enabled = true,
+                chatEnabled = true,
+                taskEnabled = true,
+                command = IsolatedRuntimes.NODE24_GUEST_BIN,
+                args = listOf(IsolatedRuntimes.MEMORY_JS_GUEST_PATH),
+                persistentDataDir = OfficialPluginPresets.MEMORY_DATA_GUEST_PATH
+            )
+            val payload = PluginsLogic.buildTurnMcpPayload(
+                plugins = listOf(memPlugin),
+                sessionMode = SessionMode.CHAT,
+                secretProvider = { emptyMap() }
+            )
+            assertEquals(1, payload.length())
+            val envArr = payload.getJSONObject(0).getJSONArray("env")
+            val envMap = (0 until envArr.length()).associate {
+                val o = envArr.getJSONObject(it)
+                o.getString("name") to o.getString("value")
+            }
+            assertEquals("/root", envMap["HOME"])
+            assertEquals("/root/.config", envMap["XDG_CONFIG_HOME"])
+            assertEquals(OfficialPluginPresets.MEMORY_DATA_GUEST_PATH, envMap["MEMORY_FILE_PATH"])
+        } finally {
+            rootfs.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runtimeChecksumsUrlsPresetStatesAndPermissionContracts() {
+        // Strict HTTPS host allowlist
+        assertTrue(IsolatedRuntimes.isApprovedDownloadUrl(IsolatedRuntimes.UV_TARBALL_URL))
+        assertTrue(IsolatedRuntimes.isApprovedDownloadUrl(IsolatedRuntimes.NODE24_TARBALL_URL))
+        assertFalse(IsolatedRuntimes.isApprovedDownloadUrl("http://nodejs.org/dist/v24.24.0/node.tar.xz"))
+        assertFalse(IsolatedRuntimes.isApprovedDownloadUrl("https://evil.example/uv.tar.gz"))
+
+        // Checksum parsing & mismatch rejection
+        val validSha = "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
+        val nodeSums = """
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  node-v24.24.0-linux-x64.tar.xz
+            $validSha  node-v24.24.0-linux-arm64.tar.xz
+        """.trimIndent()
+        assertEquals(
+            validSha,
+            IsolatedRuntimes.parseExpectedSha256(nodeSums, IsolatedRuntimes.NODE24_ARCHIVE_NAME).getOrThrow()
+        )
+        assertEquals(
+            validSha,
+            IsolatedRuntimes.parseExpectedSha256("$validSha *${IsolatedRuntimes.UV_ARCHIVE_NAME}", IsolatedRuntimes.UV_ARCHIVE_NAME).getOrThrow()
+        )
+        assertTrue(IsolatedRuntimes.parseExpectedSha256("not-a-hash file.tar.gz", "file.tar.gz").isFailure)
+        assertTrue(IsolatedRuntimes.parseExpectedSha256(nodeSums, "missing-file.tar.xz").isFailure)
+
+        val tmpFile = Files.createTempFile("cg_sha_", ".bin").toFile()
+        try {
+            tmpFile.writeText("hello-checksum")
+            val realHash = IsolatedRuntimes.computeSha256Hex(tmpFile)
+            assertTrue(IsolatedRuntimes.verifyFileSha256(tmpFile, realHash))
+            assertFalse(IsolatedRuntimes.verifyFileSha256(tmpFile, "0".repeat(64)))
+        } finally {
+            tmpFile.delete()
+        }
+
+        // PresetInstallState model checks
+        assertTrue(PresetInstallState.Idle is PresetInstallState)
+        assertEquals(45, PresetInstallState.Installing("Downloading...", 45).percent)
+        assertEquals("HTTP 404", PresetInstallState.Failed("HTTP 404").errorMessage)
+
+        // ACP permission routing & factual denial contract checks
+        val acpPy = listOf(
+            File("src/main/assets/runtime/agy_acp_client.py"),
+            File("app/src/main/assets/runtime/agy_acp_client.py")
+        ).first { it.exists() }.readText()
+        assertTrue(acpPy.contains("def is_safe_skill_read_path"))
+        assertTrue(acpPy.contains("def is_mcp_tool_call"))
+        assertTrue(acpPy.contains("def format_permission_denied_message"))
+        assertTrue(acpPy.contains("XDG_CONFIG_HOME"))
+        assertFalse(acpPy.contains("Permission denied — the command or action was not executed."))
+
+        // Clean preset card contract: 48dp vector icon buttons, zero dead disabled Install text
+        val screenKt = listOf(
+            File("src/main/java/com/codegram/android/ui/settings/PluginsManagerScreen.kt"),
+            File("app/src/main/java/com/codegram/android/ui/settings/PluginsManagerScreen.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(screenKt.contains("R.drawable.ic_download"))
+        assertTrue(screenKt.contains("R.drawable.ic_refresh"))
+        assertTrue(screenKt.contains("R.drawable.ic_login"))
+        assertTrue(screenKt.contains("Modifier.size(48.dp)"))
+        assertFalse(screenKt.contains("compat.warningMessage"))
     }
 }

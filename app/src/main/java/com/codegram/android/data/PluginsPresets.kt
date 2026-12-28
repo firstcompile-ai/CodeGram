@@ -5,7 +5,13 @@ data class RuntimeToolchainInfo(
     val pythonVersion: String = "",
     val hasNpx: Boolean = false,
     val hasUvx: Boolean = false,
-    val probed: Boolean = false
+    val probed: Boolean = false,
+    val isolatedNode24Version: String = "",
+    val hasIsolatedUvx: Boolean = false,
+    val hasFirebaseCached: Boolean = false,
+    val firebaseCachedJs: String = "",
+    val hasMemoryCached: Boolean = false,
+    val memoryCachedJs: String = ""
 )
 
 data class PresetCompatibility(

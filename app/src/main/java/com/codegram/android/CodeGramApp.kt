@@ -1276,6 +1276,34 @@ class CodeGramApp : Application() {
         spawnPtyForTab(tabId, isReconnect = false, overrideCwd = guestPath)
     }
 
+    /** Opens a fresh Terminal tab and runs [command] directly once its PTY shell is ready. */
+    fun openTerminalAndRunCommand(command: String) {
+        val clean = command.trim()
+        if (clean.isEmpty()) return
+        val startDir = resolveTerminalStartDir()
+        val tabId = "term-${UUID.randomUUID().toString().take(8)}"
+        val tabNum = terminalTabCounter++
+        val tab = TerminalTabState(id = tabId, title = "auth $tabNum", cwd = startDir)
+        synchronized(terminalStateLock) {
+            _terminalTabs.update { it + tab }
+            _activeTerminalTabId.value = tabId
+        }
+        spawnPtyForTab(tabId, isReconnect = false, overrideCwd = startDir)
+        appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            var waited = 0
+            while (waited < 4_000) {
+                val managed = terminalSessions[tabId]
+                if (managed != null && managed.session.isRunning) {
+                    kotlinx.coroutines.delay(350L)
+                    managed.session.sendInput("$clean\r")
+                    break
+                }
+                kotlinx.coroutines.delay(100L)
+                waited += 100
+            }
+        }
+    }
+
     private var currentAssistantMsgId: String? = null
     private var currentCodingAgentId: AgentId = AgentId.AGY
 
@@ -2268,7 +2296,8 @@ class CodeGramApp : Application() {
             val turnMcpPayload = com.codegram.android.data.PluginsLogic.buildTurnMcpPayload(
                 plugins = pluginsDiskManager.listPlugins(),
                 sessionMode = sessionMode,
-                secretProvider = { pluginId -> pluginSecretStore.loadForSpawn(pluginId).secrets }
+                secretProvider = { pluginId -> pluginSecretStore.loadForSpawn(pluginId).secrets },
+                launchResolver = { plugin -> pluginsDiskManager.resolveLaunch(plugin) }
             )
             bridge.sendChat(
                 sessionId = handle.chatId,

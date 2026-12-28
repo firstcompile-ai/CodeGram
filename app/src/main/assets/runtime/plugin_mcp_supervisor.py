@@ -22,7 +22,20 @@ import sys
 import threading
 import time
 
-APPROVED_RUNTIMES = {"node", "python3", "npx", "uvx"}
+APPROVED_RUNTIMES = {
+    "node",
+    "python3",
+    "npx",
+    "uvx",
+    "/root/.codegram/runtimes/node24/bin/node",
+    "/root/.codegram/runtimes/node24/bin/npx",
+    "/root/.codegram/runtimes/uv/uvx",
+}
+ALLOWED_SCRIPT_ROOTS = (
+    "/root/.codegram/plugins/",
+    "/root/.codegram/runtimes/",
+)
+MAX_EXTRACT_BYTES = 400 * 1024 * 1024
 FORBIDDEN_ARGS = {
     "--allow-private-ips",
     "--transport=streamable-http",
@@ -43,16 +56,40 @@ def _run_version_cmd(cmd: list[str]) -> str:
         return ""
 
 
+def _find_cached_firebase_js() -> str:
+    primary = "/root/.codegram/runtimes/firebase/node_modules/firebase-tools/lib/bin/firebase.js"
+    if os.path.isfile(primary):
+        return primary
+    npx_dir = os.path.expanduser("~/.npm/_npx")
+    if os.path.isdir(npx_dir):
+        for entry in os.listdir(npx_dir):
+            cand = os.path.join(npx_dir, entry, "node_modules", "firebase-tools", "lib", "bin", "firebase.js")
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
 def probe_runtime() -> int:
     node_ver = _run_version_cmd(["node", "-v"]) if shutil.which("node") else ""
     py_ver = _run_version_cmd(["python3", "-V"]) if shutil.which("python3") else ""
     if py_ver.lower().startswith("python "):
         py_ver = py_ver.split(" ", 1)[1].strip()
+    iso_node_bin = "/root/.codegram/runtimes/node24/bin/node"
+    iso_node_ver = _run_version_cmd([iso_node_bin, "-v"]) if os.path.isfile(iso_node_bin) else ""
+    iso_uvx_bin = "/root/.codegram/runtimes/uv/uvx"
+    fb_js = _find_cached_firebase_js()
+    mem_js = "/root/.codegram/runtimes/memory/node_modules/@modelcontextprotocol/server-memory/dist/index.js"
     payload = {
         "node_version": node_ver,
         "python_version": py_ver,
         "has_npx": shutil.which("npx") is not None,
         "has_uvx": shutil.which("uvx") is not None,
+        "isolated_node24_version": iso_node_ver,
+        "has_isolated_uvx": os.path.isfile(iso_uvx_bin),
+        "has_firebase_cached": bool(fb_js),
+        "firebase_cached_js": fb_js,
+        "has_memory_cached": os.path.isfile(mem_js),
+        "memory_cached_js": mem_js if os.path.isfile(mem_js) else "",
     }
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
@@ -63,6 +100,7 @@ def _validate_launch(command: str, args: list[str], cwd: str) -> tuple[bool, str
     cmd = command.strip()
     if cmd not in APPROVED_RUNTIMES:
         return False, f"Disallowed executable '{cmd}'"
+    base = os.path.basename(cmd)
     if any("\x00" in a or "\n" in a or "\r" in a for a in args):
         return False, "Control characters in args"
     i = 0
@@ -74,20 +112,101 @@ def _validate_launch(command: str, args: list[str], cwd: str) -> tuple[bool, str
         if low in ("--transport", "-t") and i + 1 < len(args):
             if args[i + 1].lower().strip() in ("http", "sse", "streamable-http", "ws", "websocket"):
                 return False, f"Blocked transport '{args[i + 1]}'"
-        if cmd == "node" and low in ("-e", "--eval", "-p", "--print", "-r"):
+        if base == "node" and low in ("-e", "--eval", "-p", "--print", "-r"):
             return False, f"Inline eval flag '{arg}' blocked"
-        if cmd == "python3" and low == "-c":
+        if base == "python3" and low == "-c":
             return False, "Inline python -c blocked"
-        if cmd == "python3" and low == "-m" and i + 1 < len(args) and args[i + 1].lower() == "http.server":
+        if base == "python3" and low == "-m" and i + 1 < len(args) and args[i + 1].lower() == "http.server":
             return False, "http.server blocked"
         if low == "--port" or low.startswith("--port=") or low == "--listen" or low.startswith("--listen="):
             return False, f"Port listener flag '{arg}' blocked"
         if ".." in arg.replace("\\", "/").split("/"):
             return False, "Path traversal '..' blocked"
         i += 1
+    if base in ("node", "python3") and args:
+        first_arg = args[0].strip()
+        if first_arg.startswith("/"):
+            real_entry = os.path.realpath(first_arg)
+            if not any(real_entry.startswith(os.path.realpath(root) + os.sep) for root in ALLOWED_SCRIPT_ROOTS):
+                return False, f"Script path outside allowed plugin/runtime dirs: {first_arg}"
     if cwd and not os.path.isdir(cwd):
         return False, f"Working directory missing: {cwd}"
     return True, ""
+
+
+def extract_tar_safely(archive_path: str, dest_dir: str, strip_components: int = 0) -> int:
+    """Safely extracts .tar.gz or .tar.xz with path-traversal, symlink, and size guards."""
+    import tarfile
+
+    if not os.path.isfile(archive_path):
+        sys.stderr.write(f"Archive not found: {archive_path}\n")
+        return 2
+    dest_abs = os.path.realpath(dest_dir)
+    stage_dir = f"{dest_abs}.staging_{os.getpid()}"
+    if os.path.exists(stage_dir):
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    os.makedirs(stage_dir, exist_ok=True)
+    stage_real = os.path.realpath(stage_dir)
+    total_bytes = 0
+    try:
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                raw_name = member.name.replace("\\", "/")
+                if raw_name.startswith("/") or ".." in raw_name.split("/") or "\x00" in raw_name:
+                    raise ValueError(f"Unsafe archive entry path: {member.name}")
+                parts = [p for p in raw_name.split("/") if p and p != "."]
+                if len(parts) <= strip_components:
+                    continue
+                rel = os.path.join(*parts[strip_components:])
+                target = os.path.normpath(os.path.join(stage_real, rel))
+                if not (target == stage_real or target.startswith(stage_real + os.sep)):
+                    raise ValueError(f"Archive entry escapes destination: {member.name}")
+                if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+                    raise ValueError(f"Unsupported special archive entry: {member.name}")
+                if member.issym() or member.islnk():
+                    link_target = member.linkname.replace("\\", "/")
+                    if link_target.startswith("/") or ".." in link_target.split("/"):
+                        raise ValueError(f"Blocked escaping symlink/hardlink: {member.name} -> {member.linkname}")
+                    # Resolve relative to member's parent dir inside stage_real
+                    parent_dir = os.path.dirname(target)
+                    resolved_link = os.path.normpath(
+                        os.path.join(parent_dir if member.issym() else stage_real, link_target)
+                    )
+                    if not (resolved_link == stage_real or resolved_link.startswith(stage_real + os.sep)):
+                        raise ValueError(f"Symlink escapes staging root: {member.name} -> {member.linkname}")
+                    os.makedirs(parent_dir, exist_ok=True)
+                    if os.path.lexists(target):
+                        os.remove(target)
+                    if member.issym():
+                        os.symlink(link_target, target)
+                    else:
+                        if os.path.exists(resolved_link):
+                            os.link(resolved_link, target)
+                    continue
+                if member.isdir():
+                    os.makedirs(target, exist_ok=True)
+                elif member.isfile():
+                    total_bytes += int(member.size or 0)
+                    if total_bytes > MAX_EXTRACT_BYTES:
+                        raise ValueError("Archive exceeds 400 MB safety limit.")
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    with src, open(target, "wb") as out:
+                        shutil.copyfileobj(src, out, length=65536)
+                    mode = (member.mode or 0o644) & 0o755
+                    os.chmod(target, mode)
+        # Swap atomically into destination
+        if os.path.exists(dest_abs):
+            shutil.rmtree(dest_abs, ignore_errors=True)
+        os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
+        os.replace(stage_dir, dest_abs)
+        return 0
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        sys.stderr.write(f"Safe tar extraction failed: {exc}\n")
+        return 3
 
 
 def _collect_descendants(root_pid: int) -> set[int]:
@@ -239,9 +358,13 @@ def run_supervised() -> int:
         sys.stderr.write(f"Blocked unsafe launch: {reason}\n")
         return 3
 
+    home_dir = os.environ.get("HOME") or "/root"
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home_dir, ".config")
+    base_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     child_env = {
-        "HOME": os.environ.get("HOME", "/root"),
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": home_dir,
+        "XDG_CONFIG_HOME": xdg_cfg,
+        "PATH": base_path,
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "TERM": "dumb",
@@ -369,7 +492,9 @@ def main() -> int:
         return probe_runtime()
     if len(sys.argv) >= 2 and sys.argv[1] == "--run":
         return run_supervised()
-    sys.stderr.write("Usage: plugin_mcp_supervisor.py [--probe-runtime | --run]\n")
+    if len(sys.argv) >= 5 and sys.argv[1] == "--extract-tar":
+        return extract_tar_safely(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    sys.stderr.write("Usage: plugin_mcp_supervisor.py [--probe-runtime | --run | --extract-tar <archive> <dest> <strip>]\n")
     return 2
 
 

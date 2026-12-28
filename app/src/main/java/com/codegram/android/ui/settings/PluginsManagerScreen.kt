@@ -58,6 +58,7 @@ import com.codegram.android.data.OfficialPluginPresets
 import com.codegram.android.data.ParsedGitHubRepo
 import com.codegram.android.data.PluginInstallPlan
 import com.codegram.android.data.PluginToolItem
+import com.codegram.android.data.PresetInstallState
 import com.codegram.android.data.RuntimeCompatibilityChecker
 import com.codegram.android.data.RuntimeToolchainInfo
 import com.codegram.android.data.SecurityVerdict
@@ -73,6 +74,7 @@ fun PluginsManagerScreen(
     plugins: List<InstalledPlugin>,
     cliTools: List<PluginToolItem>,
     runtimeInfo: RuntimeToolchainInfo,
+    presetInstallStates: Map<String, PresetInstallState> = emptyMap(),
     isBusy: Boolean,
     installProgress: String,
     errorMessage: String,
@@ -83,6 +85,8 @@ fun PluginsManagerScreen(
     onConfirmGitHubInstall: () -> Unit,
     onCancelGitHubReview: () -> Unit,
     onInstallPreset: (OfficialPluginPreset) -> Unit,
+    onCancelPresetInstall: (String) -> Unit = {},
+    onSignInFirebase: () -> Unit = {},
     onToggleEnabled: (String, Boolean) -> Unit,
     onScopeChange: (pluginId: String, chatEnabled: Boolean, taskEnabled: Boolean) -> Unit,
     onProbePlugin: (InstalledPlugin) -> Unit,
@@ -281,7 +285,9 @@ fun PluginsManagerScreen(
                         val rtText = if (!runtimeInfo.probed) {
                             "Probing runtime..."
                         } else {
-                            "Node ${runtimeInfo.nodeVersion.ifBlank { "missing" }} · Py ${runtimeInfo.pythonVersion.ifBlank { "missing" }}"
+                            val n24 = if (runtimeInfo.isolatedNode24Version.isNotBlank()) " · N24" else ""
+                            val uv = if (runtimeInfo.hasUvx || runtimeInfo.hasIsolatedUvx) " · uv" else ""
+                            "Node ${runtimeInfo.nodeVersion.ifBlank { "missing" }}$n24 · Py ${runtimeInfo.pythonVersion.ifBlank { "missing" }}$uv"
                         }
                         Text(
                             text = rtText,
@@ -292,105 +298,204 @@ fun PluginsManagerScreen(
                     }
 
                     OfficialPluginPresets.ALL.forEach { preset ->
-                        val compat = RuntimeCompatibilityChecker.checkPreset(preset, runtimeInfo)
                         val existing = installedById[preset.id]
+                        val pState = presetInstallStates[preset.id] ?: PresetInstallState.Idle
+                        val isInstallingPreset = pState is PresetInstallState.Installing
                         val updateWarn = existing?.let {
                             RuntimeCompatibilityChecker.buildUpdateWarning(it.manifest.version, preset.pinnedVersion)
                         }.orEmpty()
-                        val badgeColor = when {
-                            compat.compatible -> Color(0xFF10B981)
-                            runtimeInfo.probed -> Color(0xFFF59E0B)
-                            else -> c.textMuted
-                        }
 
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = c.card,
-                            border = BorderStroke(1.dp, c.border),
+                            border = BorderStroke(1.dp, if (isInstallingPreset) c.accent.copy(alpha = 0.5f) else c.border),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
                                         Text(
                                             text = preset.name,
                                             color = c.textPrimary,
                                             fontSize = 14.5.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Text(
-                                            text = "${preset.packageName}@${preset.pinnedVersion} · ${preset.license}",
-                                            color = c.accent,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        // Unclipped version + license pill next to ellipsized package name
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = preset.packageName,
+                                                color = c.textMuted,
+                                                fontSize = 10.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = c.chip,
+                                                border = BorderStroke(0.5.dp, c.border)
+                                            ) {
+                                                Text(
+                                                    text = "v${preset.pinnedVersion} · ${preset.license}",
+                                                    color = c.accent,
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
                                     }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    TextButton(
-                                        onClick = { onInstallPreset(preset) },
-                                        enabled = !isBusy && compat.compatible
-                                    ) {
-                                        Text(
-                                            text = if (existing != null) "Reinstall" else "Install",
-                                            color = if (compat.compatible && !isBusy) c.accent else c.textMuted,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+
+                                    when {
+                                        isInstallingPreset -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.padding(horizontal = 6.dp).size(18.dp),
+                                                color = c.accent,
+                                                strokeWidth = 2.dp
+                                            )
+                                            IconButton(
+                                                onClick = { onCancelPresetInstall(preset.id) },
+                                                modifier = Modifier.size(48.dp)
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_close,
+                                                    contentDescription = "Cancel ${preset.name} install",
+                                                    size = 20.dp,
+                                                    tint = c.textMuted
+                                                )
+                                            }
+                                        }
+                                        existing != null -> {
+                                            if (preset.id == "firebase-mcp") {
+                                                IconButton(
+                                                    onClick = onSignInFirebase,
+                                                    modifier = Modifier.size(48.dp)
+                                                ) {
+                                                    CodeGramSvgIcon(
+                                                        resId = R.drawable.ic_login,
+                                                        contentDescription = "Sign in to Firebase in Terminal",
+                                                        size = 20.dp,
+                                                        tint = c.accent
+                                                    )
+                                                }
+                                            }
+                                            IconButton(
+                                                onClick = { onInstallPreset(preset) },
+                                                modifier = Modifier.size(48.dp)
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_refresh,
+                                                    contentDescription = "Reinstall ${preset.name}",
+                                                    size = 20.dp,
+                                                    tint = c.accent
+                                                )
+                                            }
+                                        }
+                                        else -> {
+                                            IconButton(
+                                                onClick = { onInstallPreset(preset) },
+                                                modifier = Modifier.size(48.dp)
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    resId = R.drawable.ic_download,
+                                                    contentDescription = "Install ${preset.name}",
+                                                    size = 21.dp,
+                                                    tint = c.accent
+                                                )
+                                            }
+                                        }
                                     }
                                 }
+
                                 Text(
                                     text = preset.description,
                                     color = c.textMuted,
                                     fontSize = 12.sp,
-                                    lineHeight = 16.sp
+                                    lineHeight = 16.sp,
+                                    modifier = Modifier.padding(end = 8.dp)
                                 )
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    CodeGramSvgIcon(
-                                        resId = if (compat.compatible) R.drawable.ic_check_circle else R.drawable.ic_warning,
-                                        contentDescription = null,
-                                        size = 13.dp,
-                                        tint = badgeColor
-                                    )
-                                    Text(
-                                        text = compat.statusBadge + if (existing != null) " · Installed v${existing.manifest.version}" else "",
-                                        color = badgeColor,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
+
+                                if (existing != null && !isInstallingPreset) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .background(Color(0xFF10B981), RoundedCornerShape(4.dp))
+                                        )
+                                        Text(
+                                            text = "Installed v${existing.manifest.version}",
+                                            color = Color(0xFF10B981),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
                                 }
-                                if (compat.warningMessage.isNotBlank()) {
-                                    Text(
-                                        text = compat.warningMessage,
-                                        color = Color(0xFFF59E0B),
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 15.sp
-                                    )
+
+                                if (pState is PresetInstallState.Installing) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(end = 8.dp, top = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = pState.progressText,
+                                            color = c.accent,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { onCancelPresetInstall(preset.id) }) {
+                                            Text("Cancel", color = c.textMuted, fontSize = 11.5.sp)
+                                        }
+                                    }
                                 }
+
+                                if (pState is PresetInstallState.Failed) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(end = 8.dp, top = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = pState.errorMessage,
+                                            color = Color(0xFFEF4444),
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 15.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { onInstallPreset(preset) }) {
+                                            Text("Retry", color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+
                                 if (updateWarn.isNotBlank()) {
                                     Text(
                                         text = updateWarn,
-                                        color = Color(0xFFF59E0B),
-                                        fontSize = 11.5.sp
-                                    )
-                                }
-                                if (preset.loginHint.isNotBlank()) {
-                                    Text(
-                                        text = "Login: ${preset.loginHint}",
                                         color = c.textMuted,
                                         fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        maxLines = 2
+                                        modifier = Modifier.padding(end = 8.dp)
                                     )
                                 }
                             }

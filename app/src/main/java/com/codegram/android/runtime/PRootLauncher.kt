@@ -502,6 +502,7 @@ class PRootLauncher(private val context: Context) {
         cmd += listOf("-w", guestCwd, "/usr/bin/env", "-i")
         cmd += listOf(
             "HOME=/root",
+            "XDG_CONFIG_HOME=/root/.config",
             "USER=root",
             "LOGNAME=root",
             "TERM=xterm-256color",

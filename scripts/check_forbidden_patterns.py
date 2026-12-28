@@ -28,11 +28,21 @@ LISTENER_PATTERN = re.compile(r"http\.createServer|ServerSocket")
 
 FIREBASE_PRESET_ALLOWLIST = {
     "app/src/main/java/com/codegram/android/data/PluginsPresets.kt",
+    "app/src/main/java/com/codegram/android/data/IsolatedRuntimeInstaller.kt",
+    "app/src/main/java/com/codegram/android/data/PluginsManager.kt",
+    "app/src/main/java/com/codegram/android/CodeGramViewModel.kt",
+    "app/src/main/java/com/codegram/android/MainActivity.kt",
+    "app/src/main/java/com/codegram/android/ui/settings/PluginsManagerScreen.kt",
+    "app/src/main/assets/runtime/plugin_mcp_supervisor.py",
     "app/src/test/java/com/codegram/android/PluginsV2SecurityTest.kt",
 }
 FIREBASE_TOKEN = re.compile(r"firebase")
 ALLOWED_FIREBASE_PRESET_LINE = re.compile(
-    r"firebase-tools|firebase-mcp|Firebase MCP|Firebase CLI|firebase login --no-localhost|FIREBASE_TOOLS_VERSION|\"firebase-tools\"",
+    r"firebase-tools|firebase-mcp|Firebase MCP|Firebase CLI|firebase login --no-localhost|"
+    r"FIREBASE_TOOLS_VERSION|\"firebase-tools\"|runtimes/firebase|RUNTIMES_GUEST_ROOT/firebase|"
+    r"firebase\.js|_find_cached_firebase_js|has_firebase_cached|firebase_cached_js|"
+    r"hasFirebaseCached|firebaseCachedJs|findCachedFirebaseJs|buildFirebaseLoginCommand|"
+    r"launchFirebaseLogin|onSignInFirebase|Sign in to Firebase",
     re.IGNORECASE,
 )
 

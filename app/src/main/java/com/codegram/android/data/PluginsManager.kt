@@ -285,15 +285,20 @@ object PluginsLogic {
      * Generates ACP stdio-only `mcpServers` JSON for ENABLED plugins exclusively (no secrets!).
      * Disabled plugins are omitted completely (0 processes spawned, 0 idle plugin RAM).
      */
-    fun buildEnabledStdioMcpConfigJson(plugins: List<InstalledPlugin>): String {
+    fun buildEnabledStdioMcpConfigJson(
+        plugins: List<InstalledPlugin>,
+        launchResolver: (InstalledPlugin) -> Pair<String, List<String>> = { it.effectiveCommand to it.effectiveArgs }
+    ): String {
         val arr = JSONArray()
         plugins.filter { it.enabled && !it.manualReviewRequired && it.healthStatus != "blocked_port" }.forEach { plugin ->
             val m = plugin.manifest
-            val cmd = plugin.effectiveCommand
-            val args = plugin.effectiveArgs
+            val (cmd, args) = launchResolver(plugin)
             if (!CommandSafetyValidator.validate(cmd, args).allowed) return@forEach
             val argsJson = JSONArray()
             args.forEach { argsJson.put(it) }
+            val envJson = JSONArray()
+                .put(JSONObject().put("name", "HOME").put("value", "/root"))
+                .put(JSONObject().put("name", "XDG_CONFIG_HOME").put("value", "/root/.config"))
             arr.put(
                 JSONObject().apply {
                     put("name", m.id)
@@ -301,7 +306,7 @@ object PluginsLogic {
                     put("args", argsJson)
                     put("chatEnabled", plugin.chatEnabled)
                     put("taskEnabled", plugin.taskEnabled)
-                    put("env", JSONArray())
+                    put("env", envJson)
                 }
             )
         }
@@ -333,17 +338,22 @@ object PluginsLogic {
 
     /**
      * Builds the in-memory per-turn NDJSON `mcp_plugins` array including decrypted secrets
-     * (never written to disk, never passed as CLI arguments).
+     * (never written to disk, never passed as CLI arguments). Always includes shared HOME
+     * and XDG_CONFIG_HOME matching CodeGram Terminal so CLI logins work seamlessly.
      */
     fun buildTurnMcpPayload(
         plugins: List<InstalledPlugin>,
         sessionMode: SessionMode,
-        secretProvider: (pluginId: String) -> Map<String, String>
+        secretProvider: (pluginId: String) -> Map<String, String>,
+        launchResolver: (InstalledPlugin) -> Pair<String, List<String>> = { it.effectiveCommand to it.effectiveArgs }
     ): JSONArray {
         val arr = JSONArray()
         filterActiveForTurn(plugins, sessionMode).forEach { plugin ->
             val envArr = JSONArray()
-            val mergedEnv = linkedMapOf<String, String>()
+            val mergedEnv = linkedMapOf<String, String>(
+                "HOME" to "/root",
+                "XDG_CONFIG_HOME" to "/root/.config"
+            )
             if (plugin.persistentDataDir.isNotBlank() && plugin.manifest.id == "mcp-server-memory") {
                 mergedEnv["MEMORY_FILE_PATH"] = plugin.persistentDataDir
             }
@@ -353,12 +363,18 @@ object PluginsLogic {
             mergedEnv.forEach { (k, v) ->
                 envArr.put(JSONObject().put("name", k).put("value", v))
             }
+            val (resolvedCmd, resolvedArgs) = launchResolver(plugin)
+            val safePair = if (CommandSafetyValidator.validate(resolvedCmd, resolvedArgs).allowed) {
+                resolvedCmd to resolvedArgs
+            } else {
+                plugin.effectiveCommand to plugin.effectiveArgs
+            }
             val argsArr = JSONArray()
-            plugin.effectiveArgs.forEach { argsArr.put(it) }
+            safePair.second.forEach { argsArr.put(it) }
             arr.put(
                 JSONObject()
                     .put("name", plugin.manifest.id)
-                    .put("command", plugin.effectiveCommand)
+                    .put("command", safePair.first)
                     .put("args", argsArr)
                     .put("env", envArr)
                     .put("scope", sessionMode.name.lowercase(Locale.US))
@@ -547,11 +563,22 @@ class PluginsDiskManager(
             .sortedBy { it.manifest.name.lowercase(Locale.US) }
     }
 
+    fun resolveLaunch(plugin: InstalledPlugin): Pair<String, List<String>> =
+        IsolatedRuntimes.resolveDirectLaunch(
+            presetId = plugin.manifest.id,
+            fallbackCommand = plugin.effectiveCommand,
+            fallbackArgs = plugin.effectiveArgs,
+            rootfsDir = rootfsDir
+        )
+
     fun syncEnabledStdioConfig() {
         val plugins = listPlugins()
         pluginsRootHostDir.mkdirs()
         runCatching {
-            enabledConfigFile.writeText(PluginsLogic.buildEnabledStdioMcpConfigJson(plugins), Charsets.UTF_8)
+            enabledConfigFile.writeText(
+                PluginsLogic.buildEnabledStdioMcpConfigJson(plugins) { resolveLaunch(it) },
+                Charsets.UTF_8
+            )
         }
     }
 

@@ -180,7 +180,7 @@ object CommandSafetyValidator {
             return CommandValidationResult(false, "Forbidden executable '$cmd'.")
         }
 
-        val isApprovedRuntime = cmd in APPROVED_RUNTIMES
+        val isApprovedRuntime = cmd in APPROVED_RUNTIMES || cmd in IsolatedRuntimes.APPROVED_ISOLATED_BINARIES
         val isLocalCanonical = if (!isApprovedRuntime && canonicalPluginDir != null) {
             val candidate = File(canonicalPluginDir, cmd)
             val root = runCatching { canonicalPluginDir.canonicalPath }.getOrNull()
