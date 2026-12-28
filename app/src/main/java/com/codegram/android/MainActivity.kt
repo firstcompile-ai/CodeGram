@@ -1005,7 +1005,9 @@ class MainActivity : FragmentActivity() {
                                         viewModel.setVoiceListening(false)
                                         val clean = combined.trim()
                                         if (clean.isNotBlank() && engineUsed.isNotBlank()) {
-                                            viewModel.updateDraft("", hydrateComposer = true)
+                                            // Put the transcript in composer state first so a running
+                                            // thread enqueue or validation failure never drops dictated text.
+                                            viewModel.updateDraft(combined, hydrateComposer = true)
                                             viewModel.sendPrompt(clean)
                                         } else {
                                             viewModel.updateDraft(combined, hydrateComposer = true)
@@ -1024,6 +1026,10 @@ class MainActivity : FragmentActivity() {
                                 draftText = state.draftText,
                                 pastedBlocks = state.pastedBlocks,
                                 draftHydrationVersion = state.draftHydrationVersion,
+                                queueStateFlow = viewModel.promptQueueState(state.activeConversationId),
+                                onEditQueuedPrompt = { viewModel.editQueuedPrompt(it) },
+                                onRemoveQueuedPrompt = { viewModel.removeQueuedPrompt(it) },
+                                onSendNextQueuedPrompt = { viewModel.sendNextQueuedPrompt() },
                                 onAddPastedBlock = { viewModel.addPastedBlock(it) },
                                 onRemovePastedBlock = { viewModel.removePastedBlock(it) },
                                 selectedModelLabel = selectedModelLabel,

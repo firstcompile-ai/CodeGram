@@ -93,12 +93,15 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -179,6 +182,8 @@ import com.codegram.android.ui.theme.sapphireCardShimmer
 import com.codegram.android.ui.theme.sapphireTextShimmer
 import kotlinx.coroutines.launch
 import java.util.Calendar
+import kotlinx.coroutines.flow.StateFlow
+import com.codegram.android.pty.PromptQueueState
 
 /**
  * Flagship clean mobile Chat screen:
@@ -218,6 +223,10 @@ fun ChatScreen(
     draftText: String,
     pastedBlocks: List<PastedPromptBlock> = emptyList(),
     draftHydrationVersion: Int = 0,
+    queueStateFlow: StateFlow<PromptQueueState>? = null,
+    onEditQueuedPrompt: (String) -> Unit = {},
+    onRemoveQueuedPrompt: (String) -> Unit = {},
+    onSendNextQueuedPrompt: () -> Unit = {},
     onAddPastedBlock: (PastedPromptBlock) -> Unit = {},
     onRemovePastedBlock: (String) -> Unit = {},
     selectedModelLabel: String,
@@ -346,6 +355,16 @@ fun ChatScreen(
     var previewPastedBlock by remember { mutableStateOf<PastedPromptBlock?>(null) }
     var composerFieldValue by remember(draftHydrationVersion) {
         mutableStateOf(TextFieldValue(text = draftText, selection = TextRange(draftText.length)))
+    }
+
+    fun submitComposerPayload() {
+        val hasPayload = composerFieldValue.text.isNotBlank() ||
+            pastedBlocks.isNotEmpty() ||
+            attachments.isNotEmpty()
+        if (!hasPayload) return
+        // Keep the local field intact until ViewModel accepts the send/enqueue and bumps
+        // draftHydrationVersion; early validation failures then preserve the user's draft.
+        onSendPrompt(composerFieldValue.text)
     }
     var overflowExpanded by remember { mutableStateOf(false) }
     val animatedMessageIds = remember { mutableSetOf<String>() }
@@ -1199,6 +1218,16 @@ fun ChatScreen(
                     }
                 }
 
+                // Compact queued prompt strip (paused label + Send next + editable rows)
+                PromptQueueStrip(
+                    queueStateFlow = queueStateFlow,
+                    isGenerating = isGenerating,
+                    isStopping = isStopping,
+                    onEditQueuedPrompt = onEditQueuedPrompt,
+                    onRemoveQueuedPrompt = onRemoveQueuedPrompt,
+                    onSendNextQueuedPrompt = onSendNextQueuedPrompt
+                )
+
                 // 2-Row Rounded OLED Composer Card (swaps seamlessly into 2C Prism Halo Voice Composer when listening)
                 if (liveVoiceState.isListening) {
                     com.codegram.android.ui.components.PrismHaloVoiceComposer(
@@ -1256,6 +1285,8 @@ fun ChatScreen(
                                     }
                                 },
                                 maxLines = 6,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { submitComposerPayload() }),
                                 textStyle = TextStyle(
                                     color = c.textPrimary,
                                     fontSize = 15.sp,
@@ -1429,44 +1460,75 @@ fun ChatScreen(
 
                             Spacer(modifier = Modifier.width(6.dp))
 
-                            // Circular Send -> Stop animated morph button (muted when composer empty)
+                            // Running: Queue icon (48dp) when composer has payload + Stop always visible.
+                            // Idle: circular Send arrow (muted when composer empty).
                             val canSend = composerFieldValue.text.isNotBlank() || pastedBlocks.isNotEmpty() || attachments.isNotEmpty()
-                            val sendBg = when {
-                                isGenerating -> c.danger
-                                canSend -> c.ctaFill
-                                else -> c.chip
-                            }
-                            val sendTint = when {
-                                isGenerating || canSend -> Color.White
-                                else -> c.textMuted
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .pressScaleAnimation(enabled = isGenerating || canSend)
-                                    .clip(CircleShape)
-                                    .background(sendBg)
-                                    .clickable(enabled = isGenerating || canSend) {
-                                        if (isGenerating) {
-                                            onStop()
-                                        } else if (canSend) {
-                                            val toSend = composerFieldValue.text
-                                            composerFieldValue = TextFieldValue("")
-                                            onSendPrompt(toSend)
+                            if (isGenerating) {
+                                if (canSend) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .pressScaleAnimation(pressedScale = 0.90f)
+                                            .clip(CircleShape)
+                                            .clickable { submitComposerPayload() },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .background(c.chip),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CodeGramSvgIcon(
+                                                resId = R.drawable.ic_queue,
+                                                contentDescription = "Queue",
+                                                size = 19.dp,
+                                                tint = c.accent
+                                            )
                                         }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                AnimatedContent(
-                                    targetState = isGenerating,
-                                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
-                                    label = "sendStopMorph"
-                                ) { running ->
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .pressScaleAnimation(pressedScale = 0.90f)
+                                        .clip(CircleShape)
+                                        .clickable { onStop() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(c.danger),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_stop_square,
+                                            contentDescription = "Stop",
+                                            size = 18.dp,
+                                            tint = Color.White
+                                        )
+                                    }
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .pressScaleAnimation(enabled = canSend)
+                                        .clip(CircleShape)
+                                        .background(if (canSend) c.ctaFill else c.chip)
+                                        .clickable(enabled = canSend) {
+                                            submitComposerPayload()
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     CodeGramSvgIcon(
-                                        resId = if (running) R.drawable.ic_stop_square else R.drawable.ic_send_up,
-                                        contentDescription = if (running) "Stop" else "Send",
+                                        resId = R.drawable.ic_send_up,
+                                        contentDescription = "Send",
                                         size = 18.dp,
-                                        tint = sendTint
+                                        tint = if (canSend) Color.White else c.textMuted
                                     )
                                 }
                             }

@@ -3227,7 +3227,125 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         return runCatching { launcher.authVault.hasExistingCredentials(agentId) }.getOrDefault(false)
     }
 
+    fun promptQueueState(threadId: String?): StateFlow<com.codegram.android.pty.PromptQueueState> =
+        app.sessionManager.promptQueueState(threadId.orEmpty())
+
+    fun enqueuePrompt(rawPrompt: String) {
+        if (!_uiState.value.baseRuntimeReady && _uiState.value.isBaseSetupRunning) {
+            val pct = _uiState.value.setupProgress.percent
+            _uiState.update {
+                it.copy(statusToast = "Linux runtime is still installing ($pct%). Try again once ready.")
+            }
+            return
+        }
+        val attached = _uiState.value.attachments
+        val pasted = _uiState.value.pastedBlocks
+        if (rawPrompt.isBlank() && attached.isEmpty() && pasted.isEmpty()) return
+        if (!hasAuthenticatedActiveAgent()) {
+            _uiState.update { it.copy(statusToast = "Sign in to Antigravity CLI to send prompts.") }
+            openAgentSignIn(AppScreen.MAIN_CHAT)
+            return
+        }
+        val threadId = _uiState.value.activeConversationId?.takeIf { it.isNotBlank() }
+            ?: app.activeConversationId.value?.takeIf { it.isNotBlank() }
+        if (threadId == null) {
+            sendPrompt(rawPrompt)
+            return
+        }
+        when (app.sessionManager.enqueueQueuedPrompt(threadId, rawPrompt, attached, pasted)) {
+            is com.codegram.android.pty.QueueEnqueueResult.Enqueued -> {
+                val outgoingKey = _uiState.value.activeDraftKey
+                val legacyKey = _uiState.value.activeConversationId ?: "new"
+                draftSaveJob?.cancel()
+                draftSaveJob = null
+                isDraftDirty = false
+                settings.saveDraft(legacyKey, "")
+                val shouldLockRepo = com.codegram.android.data.TaskRepoLockPolicy.shouldLockOnPromptDispatch(
+                    sessionMode = _uiState.value.sessionMode,
+                    repoFullName = _uiState.value.githubRepoSlug,
+                    localWorkspacePath = _uiState.value.workspacePath
+                )
+                _uiState.update {
+                    it.copy(
+                        attachments = emptyList(),
+                        pastedBlocks = emptyList(),
+                        draftText = "",
+                        repoLocked = it.repoLocked || shouldLockRepo,
+                        draftHydrationVersion = it.draftHydrationVersion + 1,
+                        currentScreen = AppScreen.MAIN_CHAT
+                    )
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { db.deleteComposerDraft(outgoingKey) }
+                    val ids = runCatching { db.listDraftChatIds() }.getOrDefault(emptySet())
+                    _uiState.update { it.copy(draftChatIds = ids) }
+                }
+            }
+            is com.codegram.android.pty.QueueEnqueueResult.RejectedFull -> {
+                _uiState.update {
+                    it.copy(
+                        statusToast = "Queue is full (max 10 prompts).",
+                        draftHydrationVersion = it.draftHydrationVersion + 1
+                    )
+                }
+            }
+            com.codegram.android.pty.QueueEnqueueResult.RejectedEmpty -> Unit
+        }
+    }
+
+    fun removeQueuedPrompt(itemId: String) {
+        val threadId = _uiState.value.activeConversationId ?: return
+        app.sessionManager.removeQueuedPrompt(threadId, itemId)
+    }
+
+    fun editQueuedPrompt(itemId: String) {
+        val state = _uiState.value
+        val threadId = state.activeConversationId ?: return
+        val item = app.sessionManager.popQueuedPromptForEdit(threadId, itemId) ?: return
+        val hasExistingDraft = state.draftText.isNotBlank() ||
+            state.attachments.isNotEmpty() ||
+            state.pastedBlocks.isNotEmpty()
+        val combinedText = when {
+            state.draftText.isBlank() -> item.text
+            item.text.isBlank() -> state.draftText
+            else -> state.draftText.trimEnd() + "\n\n" + item.text.trim()
+        }
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        _uiState.update {
+            it.copy(
+                draftText = combinedText,
+                attachments = state.attachments + item.attachments,
+                pastedBlocks = state.pastedBlocks + item.pastedBlocks,
+                draftHydrationVersion = it.draftHydrationVersion + 1,
+                statusToast = if (hasExistingDraft) "Draft kept - queued prompt added" else it.statusToast
+            )
+        }
+        val legacyKey = threadId.ifBlank { "new" }
+        settings.saveDraft(legacyKey, combinedText)
+        scheduleDraftAutoSave()
+    }
+
+    fun sendNextQueuedPrompt() {
+        val threadId = _uiState.value.activeConversationId ?: return
+        app.sessionManager.requestSendNextQueuedPrompt(threadId)
+    }
+
     fun sendPrompt(rawPrompt: String) {
+        val state = _uiState.value
+        val appActiveId = app.activeConversationId.value
+        val activeId = state.activeConversationId?.takeIf { it.isNotBlank() }
+            ?: appActiveId?.takeIf { it.isNotBlank() }
+        val threadRunning = activeId != null && (
+            (state.activeConversationId == activeId && state.isGenerating) ||
+                state.runningConversationIds.contains(activeId) ||
+                app.sessionManager.isRunning(activeId) ||
+                (appActiveId == activeId && app.isGenerating.value)
+            )
+        if (threadRunning) {
+            enqueuePrompt(rawPrompt)
+            return
+        }
         if (!_uiState.value.baseRuntimeReady && _uiState.value.isBaseSetupRunning) {
             val pct = _uiState.value.setupProgress.percent
             _uiState.update {
@@ -5000,6 +5118,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deleteConversation(id: String) {
+        app.sessionManager.deletePromptQueue(id)
         viewModelScope.launch(Dispatchers.IO) {
             db.deleteConversation(id)
             settings.saveDraft(id, "")
