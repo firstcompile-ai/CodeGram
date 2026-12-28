@@ -60,6 +60,7 @@ import com.codegram.android.pty.CodeGramWorkspaceService
 import com.codegram.android.pty.DirectPtySession
 import com.codegram.android.pty.ForegroundRuntimeService
 import com.codegram.android.pty.PtyEvent
+import com.codegram.android.pty.QueuedPrompt
 import com.codegram.android.pty.SessionExecutionManager
 import com.codegram.android.pty.SessionLifecycleCallbacks
 import com.codegram.android.pty.SessionPersistence
@@ -120,6 +121,7 @@ class CodeGramApp : Application() {
     private val terminalEmulators = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.PtyTerminalEmulatorController>()
     private val terminalOscInterceptors = java.util.concurrent.ConcurrentHashMap<String, com.codegram.android.pty.TermuxOscInterceptor>()
     private val perChatBridges = java.util.concurrent.ConcurrentHashMap<String, StdioAgentBridge>()
+    private val uiObserverLock = Any()
     private var activeViewObserverJob: Job? = null
     private var terminalTabCounter = 1
     private var bridgeObserverStarted = false
@@ -415,7 +417,9 @@ class CodeGramApp : Application() {
                     _runtimeToast.value = message
                 }
             },
-            scope = appScope
+            scope = appScope,
+            queueDispatchAllowed = { threadId -> canDispatchQueuedPrompt(threadId) },
+            dispatchQueuedPrompt = { threadId, item -> dispatchQueuedPromptToThread(threadId, item) }
         )
     }
 
@@ -1577,128 +1581,133 @@ class CodeGramApp : Application() {
     }
 
     private fun attachUiObserverToChat(chatId: String) {
-        activeViewObserverJob?.cancel()
-        val liveHandle = sessionManager.getHandle(chatId)
-        if (liveHandle != null) {
-            _activeMessages.value = liveHandle.messages.value
-            _isGenerating.value = liveHandle.isGenerating.value
-            _isStopping.value = liveHandle.isStopping.value
-            _pendingApproval.value = liveHandle.pendingApproval.value
-            _activePlanItems.value = liveHandle.activePlanItems.value
-            _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) liveHandle.executionTrees.value else emptyMap()
-            _activeLiveStatusText.value = liveHandle.liveStatusText.value
-            _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
-            _activeCiStatus.value = liveHandle.ciStatusText.value
-            activeViewObserverJob = appScope.launch {
-                launch {
-                    liveHandle.messages.collect { msgs ->
-                        if (_activeConversationId.value == chatId) {
-                            _activeMessages.value = msgs
+        synchronized(uiObserverLock) {
+            if (_activeConversationId.value != chatId) return
+            activeViewObserverJob?.cancel()
+            val liveHandle = sessionManager.getHandle(chatId)
+            if (liveHandle != null) {
+                _activeMessages.value = liveHandle.messages.value
+                _isGenerating.value = liveHandle.isGenerating.value
+                _isStopping.value = liveHandle.isStopping.value
+                _pendingApproval.value = liveHandle.pendingApproval.value
+                _activePlanItems.value = liveHandle.activePlanItems.value
+                _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) liveHandle.executionTrees.value else emptyMap()
+                _activeLiveStatusText.value = liveHandle.liveStatusText.value
+                _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
+                _activeCiStatus.value = liveHandle.ciStatusText.value
+                activeViewObserverJob = appScope.launch {
+                    launch {
+                        liveHandle.messages.collect { msgs ->
+                            if (_activeConversationId.value == chatId) {
+                                _activeMessages.value = msgs
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.isGenerating.collect { gen ->
+                            if (_activeConversationId.value == chatId) {
+                                _isGenerating.value = gen
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.isStopping.collect { stopping ->
+                            if (_activeConversationId.value == chatId) {
+                                _isStopping.value = stopping
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.pendingApproval.collect { req ->
+                            if (_activeConversationId.value == chatId) {
+                                _pendingApproval.value = req
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.activePlanItems.collect { plan ->
+                            if (_activeConversationId.value == chatId) {
+                                _activePlanItems.value = plan
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.executionTrees.collect { trees ->
+                            if (_activeConversationId.value == chatId) {
+                                _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) trees else emptyMap()
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.liveContextPercent.collect { pct ->
+                            if (_activeConversationId.value == chatId && pct > 0) {
+                                _liveContextPercent.value = pct
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.ciStatusText.collect { status ->
+                            if (_activeConversationId.value == chatId) {
+                                _activeCiStatus.value = status
+                            }
+                        }
+                    }
+                    launch {
+                        liveHandle.liveStatusText.collect { status ->
+                            if (_activeConversationId.value == chatId) {
+                                _activeLiveStatusText.value = status
+                                _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
+                            }
                         }
                     }
                 }
-                launch {
-                    liveHandle.isGenerating.collect { gen ->
-                        if (_activeConversationId.value == chatId) {
-                            _isGenerating.value = gen
-                        }
-                    }
-                }
-                launch {
-                    liveHandle.isStopping.collect { stopping ->
-                        if (_activeConversationId.value == chatId) {
-                            _isStopping.value = stopping
-                        }
-                    }
-                }
-                launch {
-                    liveHandle.pendingApproval.collect { req ->
-                        if (_activeConversationId.value == chatId) {
-                            _pendingApproval.value = req
-                        }
-                    }
-                }
-                launch {
-                    liveHandle.activePlanItems.collect { plan ->
-                        if (_activeConversationId.value == chatId) {
-                            _activePlanItems.value = plan
-                        }
-                    }
-                }
-                launch {
-                    liveHandle.executionTrees.collect { trees ->
-                        if (_activeConversationId.value == chatId) {
-                            _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) trees else emptyMap()
-                        }
-                    }
-                }
-                launch {
-                    liveHandle.liveContextPercent.collect { pct ->
-                        if (_activeConversationId.value == chatId && pct > 0) {
-                            _liveContextPercent.value = pct
-                        }
-                    }
-                }
-                launch {
-                    liveHandle.ciStatusText.collect { status ->
-                        if (_activeConversationId.value == chatId) {
-                            _activeCiStatus.value = status
-                        }
-                    }
-                }
-                launch {
-                    liveHandle.liveStatusText.collect { status ->
-                        if (_activeConversationId.value == chatId) {
-                            _activeLiveStatusText.value = status
-                            _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
-                        }
-                    }
-                }
+                return
             }
-            return
-        }
 
-        // Not currently running: load full SQLite history immediately with ZERO blocking from other chats.
-        _isGenerating.value = false
-        _isStopping.value = false
-        _pendingApproval.value = null
-        _activePlanItems.value = emptyList()
-        _activeTaskExecutionTrees.value = emptyMap()
-        _activeLiveStatusText.value = ""
-        _activeTurnStartedAtMs.value = 0L
-        _activeCiStatus.value = ""
-        activeViewObserverJob = appScope.launch {
-            val convMode = runCatching { database.getConversation(chatId)?.sessionMode }.getOrNull() ?: _activeSessionMode.value
-            val restoredTrees = if (convMode == SessionMode.TASK) {
-                runCatching { database.listTaskExecutionTreesForChat(chatId) }.getOrDefault(emptyMap())
-            } else {
-                emptyMap()
-            }
-            val rawLoaded = database.listMessages(chatId)
-            val repaired = rawLoaded.mapNotNull { msg ->
-                if (msg.role == "assistant") {
-                    // Invalid interview JSON stays hidden from UI and keeps its inline Retry error card.
-                    if (InterviewBlockSanitizer.containsUnparsedInterviewBlock(msg.content)) {
-                        repairAssistantImageRefs(msg)
-                    } else {
-                        val sanitized = InterviewBlockSanitizer.sanitizeForDisplay(msg.content)
-                        val updated = if (sanitized != msg.content) msg.copy(content = sanitized) else msg
-                        if (sanitized != msg.content && updated.content.isBlank() &&
-                            updated.attachments.isEmpty() && updated.diffs.isEmpty() &&
-                            updated.buildMilestones.isEmpty()
-                        ) {
-                            null
-                        } else {
-                            repairAssistantImageRefs(updated)
-                        }
-                    }
+            // Not currently running: load full SQLite history immediately with ZERO blocking from other chats.
+            _isGenerating.value = false
+            _isStopping.value = false
+            _pendingApproval.value = null
+            _activePlanItems.value = emptyList()
+            _activeTaskExecutionTrees.value = emptyMap()
+            _activeLiveStatusText.value = ""
+            _activeTurnStartedAtMs.value = 0L
+            _activeCiStatus.value = ""
+            activeViewObserverJob = appScope.launch {
+                val convMode = runCatching { database.getConversation(chatId)?.sessionMode }.getOrNull() ?: _activeSessionMode.value
+                val restoredTrees = if (convMode == SessionMode.TASK) {
+                    runCatching { database.listTaskExecutionTreesForChat(chatId) }.getOrDefault(emptyMap())
                 } else {
-                    msg
+                    emptyMap()
                 }
-            }
-            if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
-                _activeMessages.value = repaired
-                _activeTaskExecutionTrees.value = restoredTrees
+                val rawLoaded = database.listMessages(chatId)
+                val repaired = rawLoaded.mapNotNull { msg ->
+                    if (msg.role == "assistant") {
+                        // Invalid interview JSON stays hidden from UI and keeps its inline Retry error card.
+                        if (InterviewBlockSanitizer.containsUnparsedInterviewBlock(msg.content)) {
+                            repairAssistantImageRefs(msg)
+                        } else {
+                            val sanitized = InterviewBlockSanitizer.sanitizeForDisplay(msg.content)
+                            val updated = if (sanitized != msg.content) msg.copy(content = sanitized) else msg
+                            if (sanitized != msg.content && updated.content.isBlank() &&
+                                updated.attachments.isEmpty() && updated.diffs.isEmpty() &&
+                                updated.buildMilestones.isEmpty()
+                            ) {
+                                null
+                            } else {
+                                repairAssistantImageRefs(updated)
+                            }
+                        }
+                    } else {
+                        msg
+                    }
+                }
+                synchronized(uiObserverLock) {
+                    if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
+                        _activeMessages.value = repaired
+                        _activeTaskExecutionTrees.value = restoredTrees
+                    }
+                }
             }
         }
     }
@@ -2433,6 +2442,110 @@ class CodeGramApp : Application() {
         }
 
         appScope.launch {
+            runCatching {
+                startCodingTurnSession(
+                    convId = convId,
+                    trimmed = trimmed,
+                    attachments = attachments,
+                    pastedBlocks = pastedBlocks,
+                    agentId = agentId,
+                    effectiveMode = effectiveMode,
+                    promotedToTask = promotedToTask,
+                    cliPromptText = cliPromptText,
+                    now = now,
+                    turnApprovalPolicy = turnApprovalPolicy,
+                    existingMessagesSnap = existingMessagesSnap,
+                    hiddenBackendPrompt = hiddenBackendPrompt,
+                    bypassInterviewGate = bypassInterviewGate,
+                    skipUserMessageInsert = skipUserMessageInsert,
+                    onUserMessagePersisted = onUserMessagePersisted
+                )
+            }
+        }
+    }
+
+    fun isQueueDispatchBlocked(threadId: String): Boolean = !canDispatchQueuedPrompt(threadId)
+
+    private fun canDispatchQueuedPrompt(threadId: String): Boolean {
+        if (threadId.isBlank()) return false
+        if (sessionManager.isRunning(threadId)) return false
+        if (_activeInterview.value != null || _pendingInterviewConfirmation.value != null) return false
+        if (!networkMonitor.isCurrentlyOnline()) return false
+        if (sessionManager.getHandle(threadId)?.pendingApproval?.value != null) return false
+        return true
+    }
+
+    private suspend fun dispatchQueuedPromptToThread(threadId: String, item: QueuedPrompt): Boolean {
+        if (threadId.isBlank() || item.isEmpty) return false
+        if (!canDispatchQueuedPrompt(threadId)) return false
+        val existing = runCatching { database.getConversation(threadId) }.getOrNull()
+        val targetMode = existing?.sessionMode
+            ?: if (_activeConversationId.value == threadId) _activeSessionMode.value else SessionMode.CHAT
+        val agentId = existing?.agentId
+            ?: if (_activeConversationId.value == threadId) currentCodingAgentId else settings.activeAgentId
+        val trimmed = item.text.trim()
+        val attachments = item.attachments
+        val pastedBlocks = item.pastedBlocks
+        if (trimmed.isEmpty() && attachments.isEmpty() && pastedBlocks.isEmpty()) return false
+        val combinedPrompt = SentPromptAssembly.combineForCli(trimmed, pastedBlocks)
+        val cliPromptText = combinedPrompt.ifBlank {
+            if (attachments.any { it.isImage }) {
+                "Inspect and deeply analyze the attached image(s) directly using your file/image reading tool. Describe exact visible text, UI layout, errors, code, colors, and actionable details."
+            } else {
+                "Inspect and analyze the attached file(s) directly from disk."
+            }
+        }
+        val now = System.currentTimeMillis()
+        val turnApprovalPolicy = settings.approvalPolicy
+        val effectiveMode = SessionModeLogic.resolveModeForPrompt(targetMode, combinedPrompt)
+        val promotedToTask = effectiveMode == SessionMode.TASK && targetMode == SessionMode.CHAT
+        sessionManager.clearAutoFixSuppression(threadId)
+        val existingMessagesSnap = runCatching { database.listMessages(threadId) }.getOrDefault(emptyList())
+        if (!canDispatchQueuedPrompt(threadId)) return false
+        ensureAgentBridgeObserver()
+        networkMonitor.start()
+        return runCatching {
+            startCodingTurnSession(
+                convId = threadId,
+                trimmed = trimmed,
+                attachments = attachments,
+                pastedBlocks = pastedBlocks,
+                agentId = agentId,
+                effectiveMode = effectiveMode,
+                promotedToTask = promotedToTask,
+                cliPromptText = cliPromptText,
+                now = now,
+                turnApprovalPolicy = turnApprovalPolicy,
+                existingMessagesSnap = existingMessagesSnap,
+                hiddenBackendPrompt = null,
+                bypassInterviewGate = false,
+                skipUserMessageInsert = false,
+                onUserMessagePersisted = null,
+                preStartGuard = { canDispatchQueuedPrompt(threadId) },
+                userMessageId = item.id
+            )
+        }.getOrDefault(false)
+    }
+
+    private suspend fun startCodingTurnSession(
+        convId: String,
+        trimmed: String,
+        attachments: List<ChatAttachment>,
+        pastedBlocks: List<PastedPromptBlock>,
+        agentId: AgentId,
+        effectiveMode: SessionMode,
+        promotedToTask: Boolean,
+        cliPromptText: String,
+        now: Long,
+        turnApprovalPolicy: ApprovalPolicy,
+        existingMessagesSnap: List<ChatMessage>,
+        hiddenBackendPrompt: String?,
+        bypassInterviewGate: Boolean,
+        skipUserMessageInsert: Boolean,
+        onUserMessagePersisted: (() -> Unit)?,
+        preStartGuard: (() -> Boolean)? = null,
+        userMessageId: String? = null
+    ): Boolean {
             val existing = database.getConversation(convId)
             // Strict per-conversation isolation: resolve repo/branch/workspace from SQLite row FIRST
             // whenever the thread is locked or has a saved repo/custom local workspace.
@@ -2533,10 +2646,15 @@ class CodeGramApp : Application() {
                 createdAt = now,
                 isExistingLockedProject = isExistingLockedProject,
                 isTurn1 = isTurn1 && existing?.titleUserRenamed != true,
+                userMessageId = userMessageId,
                 onUserMessagePersisted = onUserMessagePersisted
             )
             if (bypassInterviewGate) {
                 interviewDispatchGuard.reset()
+            }
+
+            if (preStartGuard != null && !preStartGuard()) {
+                return false
             }
 
             val handle = sessionManager.startSession(
@@ -2652,10 +2770,21 @@ class CodeGramApp : Application() {
                     }
                 } else null
             )
+            if (preStartGuard != null && handle.turnStartedAtMs != now) {
+                return false
+            }
             if (_activeConversationId.value == handle.chatId) {
+                if (preStartGuard != null) {
+                    currentCodingAgentId = agentId
+                    _activeSessionMode.value = effectiveMode
+                    settings.lastActiveMode = effectiveMode
+                    settings.lastActiveChatId = handle.chatId
+                    settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
+                    settings.explicitExitToHome = false
+                }
                 attachUiObserverToChat(handle.chatId)
             }
-        }
+        return true
     }
 
     fun requestModelDiscovery(agentId: AgentId) {

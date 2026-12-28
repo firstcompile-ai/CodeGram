@@ -88,6 +88,9 @@ fun TaskExecutionTreeHud(
     onNotify: (String) -> Unit = {},
     liveStatusText: String = "",
     liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
+    showStatusHeader: Boolean = true,
+    showThoughtRow: Boolean = true,
+    showBodyContent: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
@@ -100,9 +103,10 @@ fun TaskExecutionTreeHud(
     val amber = if (c.isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
     val red = if (c.isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
 
-    // Real-time ticking clock ONLY while status == RUNNING; freezes on completion/stop/fail.
+    // Real-time ticking clock ONLY while status == RUNNING and header is shown; freezes on completion/stop/fail.
     var nowMs by remember(state.messageId) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(state.status, state.startedAtMs) {
+    LaunchedEffect(showStatusHeader, state.status, state.startedAtMs) {
+        if (!showStatusHeader) return@LaunchedEffect
         if (state.status == TaskRunStatus.RUNNING) {
             while (true) {
                 nowMs = System.currentTimeMillis()
@@ -121,6 +125,9 @@ fun TaskExecutionTreeHud(
     val hasThought = state.thought.text.isNotBlank() || state.thought.heading.isNotBlank()
     val hasInterimUpdates = state.interimUpdates.isNotEmpty()
     var interimExpanded by remember(state.messageId) { mutableStateOf(false) }
+    val hasVisibleBody = (showThoughtRow && hasThought) ||
+        (showBodyContent && (hasInterimUpdates || groups.isNotEmpty() || state.planSteps.isNotEmpty()))
+    if (!showStatusHeader && !hasVisibleBody) return
 
     // Borderless, cardless layout directly on the OLED background
     Column(
@@ -130,54 +137,56 @@ fun TaskExecutionTreeHud(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         // 1. Minimal Borderless Top Status Row (Chat-style 3x3 Matrix + real live thought + timer)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            when (state.status) {
-                TaskRunStatus.RUNNING -> DotMatrix3x3Pulse(color = sapphireBright)
-                TaskRunStatus.COMPLETED -> CodeGramSvgIcon(R.drawable.ic_check_circle, "Completed", size = 15.dp, tint = emerald)
-                TaskRunStatus.STOPPED -> CodeGramSvgIcon(R.drawable.ic_stop_square, "Stopped", size = 14.dp, tint = amber)
-                TaskRunStatus.FAILED -> CodeGramSvgIcon(R.drawable.ic_error_circle, "Failed", size = 15.dp, tint = red)
-            }
+        if (showStatusHeader) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (state.status) {
+                    TaskRunStatus.RUNNING -> DotMatrix3x3Pulse(color = sapphireBright)
+                    TaskRunStatus.COMPLETED -> CodeGramSvgIcon(R.drawable.ic_check_circle, "Completed", size = 15.dp, tint = emerald)
+                    TaskRunStatus.STOPPED -> CodeGramSvgIcon(R.drawable.ic_stop_square, "Stopped", size = 14.dp, tint = amber)
+                    TaskRunStatus.FAILED -> CodeGramSvgIcon(R.drawable.ic_error_circle, "Failed", size = 15.dp, tint = red)
+                }
 
-            val statusTint = when (state.status) {
-                TaskRunStatus.RUNNING -> c.textMuted
-                TaskRunStatus.COMPLETED -> c.textMuted
-                TaskRunStatus.STOPPED -> amber
-                TaskRunStatus.FAILED -> red
-            }
-            TaskHudStatusText(
-                state = state,
-                statusTint = statusTint,
-                staticLiveStatus = liveStatusText,
-                liveStatusFlow = liveStatusFlow,
-                modifier = Modifier.weight(1f)
-            )
+                val statusTint = when (state.status) {
+                    TaskRunStatus.RUNNING -> c.textMuted
+                    TaskRunStatus.COMPLETED -> c.textMuted
+                    TaskRunStatus.STOPPED -> amber
+                    TaskRunStatus.FAILED -> red
+                }
+                TaskHudStatusText(
+                    state = state,
+                    statusTint = statusTint,
+                    staticLiveStatus = liveStatusText,
+                    liveStatusFlow = liveStatusFlow,
+                    modifier = Modifier.weight(1f)
+                )
 
-            Text(
-                text = elapsedText,
-                color = c.textMuted,
-                fontSize = 11.5.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                softWrap = false
-            )
+                Text(
+                    text = elapsedText,
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
 
         // 2. Borderless Real Activity Stream (tap-to-expand Thought, Updates, Explored, Ran, Edited, Checklist)
-        if (hasThought || hasInterimUpdates || groups.isNotEmpty() || state.planSteps.isNotEmpty()) {
+        if (hasVisibleBody) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                if (hasThought) {
+                if (showThoughtRow && hasThought) {
                     ThoughtHudRow(
                         thoughtText = state.thought.text,
                         preview = if (state.status == TaskRunStatus.RUNNING) {
@@ -198,7 +207,7 @@ fun TaskExecutionTreeHud(
                     )
                 }
 
-                if (hasInterimUpdates) {
+                if (showBodyContent && hasInterimUpdates) {
                     InterimUpdatesHudRow(
                         updates = state.interimUpdates,
                         expanded = interimExpanded,
@@ -208,7 +217,7 @@ fun TaskExecutionTreeHud(
                     )
                 }
 
-                groups.forEach { group ->
+                if (showBodyContent) groups.forEach { group ->
                     val isOpen = expandedKeys[group.key] == true
                     when (group) {
                         is ExecutionEventGroup.ExploredFiles -> {
@@ -258,7 +267,7 @@ fun TaskExecutionTreeHud(
                     }
                 }
 
-                if (state.planSteps.isNotEmpty()) {
+                if (showBodyContent && state.planSteps.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(2.dp))
                     val livePlanStatus = state.planSteps
                         .firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }?.title

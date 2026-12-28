@@ -240,6 +240,9 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                     }
                 }
                 proc.waitFor()
+                if (myGen == generation) {
+                    _events.emit(AgentEvent.Error("Agent stdio runner process exited unexpectedly."))
+                }
             } catch (e: Exception) {
                 if (myGen == generation) {
                     _events.emit(AgentEvent.Error(e.message ?: "Agent stdio runner failed"))
