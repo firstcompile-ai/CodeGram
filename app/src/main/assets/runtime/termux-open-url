@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Termux-compatible URL opener bridged via PTY OSC 777 (direct stdio IPC).
+# Termux-compatible URL opener bridged to the Android host via an atomic
+# request file in /tmp/codegram-open-url (zero network ports). Falls back to
+# OSC 777 on the controlling terminal if the spool is unavailable.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -8,8 +10,27 @@ if [ "$#" -lt 1 ]; then
 fi
 
 url="$1"
+case "$url" in
+  http://*|https://*) ;;
+  *) echo "termux-open-url: only http and https URLs are allowed" >&2; exit 2 ;;
+esac
+if printf '%s' "$url" | LC_ALL=C grep -q '[[:cntrl:][:space:]]'; then
+  echo "termux-open-url: invalid URL" >&2
+  exit 2
+fi
+
+spool="/tmp/codegram-open-url"
+if mkdir -p "$spool" 2>/dev/null; then
+  tmpfile="$spool/.req.$$.tmp"
+  final="$spool/req-$$-${RANDOM:-0}.url"
+  if printf '%s\n' "$url" > "$tmpfile" 2>/dev/null && mv -f "$tmpfile" "$final" 2>/dev/null; then
+    exit 0
+  fi
+  rm -f "$tmpfile" 2>/dev/null || true
+fi
+
 if [ -w /dev/tty ]; then
-  printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty
+  printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty || true
 else
-  printf '\033]777;codegram-open-url;%s\007' "$url"
+  printf '\033]777;codegram-open-url;%s\007' "$url" || true
 fi

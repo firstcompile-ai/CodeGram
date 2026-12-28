@@ -267,6 +267,7 @@ class PRootLauncher(private val context: Context) {
     fun ensureBridgeAssets() {
         val targetDir = File(rootfsDir, "opt/codegram")
         targetDir.mkdirs()
+        File(rootfsDir, com.codegram.android.data.TerminalUrlBridge.RELATIVE_SPOOL_PATH).mkdirs()
         val assets = listOf("pty_shell.py", "agent_stdio_runner.py", "agy_acp_client.py", "plugin_mcp_supervisor.py")
         for (name in assets) {
             val outFile = File(targetDir, name)

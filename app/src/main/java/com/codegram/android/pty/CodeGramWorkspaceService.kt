@@ -43,6 +43,7 @@ class CodeGramWorkspaceService : Service() {
         super.onCreate()
         exitHandled.set(false)
         ensureChannel(this)
+        (application as? CodeGramApp)?.ensureUrlBridgePollerStarted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -84,10 +85,10 @@ class CodeGramWorkspaceService : Service() {
             }
             else -> {
                 // Restore persisted WakeLock preference cleanly (default ON) without duplicates.
-                val wantLock = intent?.getBooleanExtra(
-                    EXTRA_HOLD_WAKELOCK,
-                    app?.settings?.keepCpuWakeLockEnabled ?: true
-                ) ?: (app?.settings?.keepCpuWakeLockEnabled ?: true)
+                // A persisted user OFF must never be overridden by a default UPDATE extra.
+                val wantLock = app?.settings?.keepCpuWakeLockEnabled
+                    ?: intent?.getBooleanExtra(EXTRA_HOLD_WAKELOCK, true)
+                    ?: true
                 if (wantLock) acquireWakeLock() else releaseWakeLock()
             }
         }
@@ -105,9 +106,10 @@ class CodeGramWorkspaceService : Service() {
             }
 
         isWakeLockHeld = isWakeLockCurrentlyHeld()
-        val statusDetail = intent?.getStringExtra(EXTRA_STATUS_DETAIL)
-            ?.takeIf { it.isNotBlank() }
-            ?: formatWakeLockDetail(isWakeLockHeld)
+        val rawDetail = intent?.getStringExtra(EXTRA_STATUS_DETAIL)?.takeIf { it.isNotBlank() }
+        val statusDetail = if (rawDetail == null || rawDetail.startsWith("WakeLock:")) {
+            formatWakeLockDetail(isWakeLockHeld)
+        } else rawDetail
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
 
         val notification = buildWorkspaceNotification(
@@ -395,7 +397,7 @@ class CodeGramWorkspaceService : Service() {
                 .setContentIntent(openAppIntent(context))
                 .addAction(
                     R.drawable.ic_battery,
-                    if (wakeLockHeld) "Release Wakelock" else "Acquire Wakelock",
+                    if (wakeLockHeld) "WakeLock ON" else "WakeLock OFF",
                     wakeLockToggleIntent(context, wakeLockHeld)
                 )
                 .addAction(
@@ -448,14 +450,20 @@ class CodeGramWorkspaceService : Service() {
             }
         }
 
+        private fun persistedWakeLockEnabled(context: Context, fallback: Boolean): Boolean {
+            val app = context.applicationContext as? CodeGramApp
+            return app?.settings?.keepCpuWakeLockEnabled ?: fallback
+        }
+
         fun updateTerminalNotification(
             context: Context,
             sessionCount: Int,
             wakeLockHeld: Boolean = isWakeLockHeld
         ) {
             ensureChannel(context)
+            val effectiveWakeLock = persistedWakeLockEnabled(context, wakeLockHeld)
             val title = formatTerminalNotificationTitle(sessionCount)
-            val detail = formatWakeLockDetail(wakeLockHeld)
+            val detail = formatWakeLockDetail(effectiveWakeLock)
             lastTerminalSessionCount = sessionCount.coerceAtLeast(0)
             lastStatusTitle = title
             lastStatusDetail = detail
@@ -465,7 +473,7 @@ class CodeGramWorkspaceService : Service() {
                 putExtra(EXTRA_STATUS_DETAIL, detail)
                 putExtra(EXTRA_PROGRESS, -1)
                 putExtra(EXTRA_TERMINAL_SESSION_COUNT, sessionCount.coerceAtLeast(1))
-                putExtra(EXTRA_HOLD_WAKELOCK, wakeLockHeld)
+                putExtra(EXTRA_HOLD_WAKELOCK, effectiveWakeLock)
             }
             runCatching {
                 if (isRunning) {
@@ -477,7 +485,7 @@ class CodeGramWorkspaceService : Service() {
                             title = title,
                             detail = detail,
                             progressPercent = -1,
-                            wakeLockHeld = wakeLockHeld,
+                            wakeLockHeld = isWakeLockHeld,
                             terminalMode = true
                         )
                     )
@@ -497,14 +505,18 @@ class CodeGramWorkspaceService : Service() {
             holdWakeLock: Boolean = true
         ) {
             ensureChannel(context)
+            val effectiveWakeLock = persistedWakeLockEnabled(context, holdWakeLock)
+            val effectiveDetail = if (detail.startsWith("WakeLock:")) {
+                formatWakeLockDetail(isWakeLockHeld)
+            } else detail
             lastStatusTitle = title
-            lastStatusDetail = detail
+            lastStatusDetail = effectiveDetail
             val intent = Intent(context, CodeGramWorkspaceService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_STATUS_TITLE, title)
-                putExtra(EXTRA_STATUS_DETAIL, detail)
+                putExtra(EXTRA_STATUS_DETAIL, effectiveDetail)
                 putExtra(EXTRA_PROGRESS, progressPercent)
-                putExtra(EXTRA_HOLD_WAKELOCK, holdWakeLock)
+                putExtra(EXTRA_HOLD_WAKELOCK, effectiveWakeLock)
             }
             runCatching {
                 if (isRunning) {
@@ -514,7 +526,7 @@ class CodeGramWorkspaceService : Service() {
                         buildWorkspaceNotification(
                             context = context,
                             title = title,
-                            detail = detail,
+                            detail = effectiveDetail,
                             progressPercent = progressPercent,
                             wakeLockHeld = isWakeLockHeld,
                             terminalMode = true

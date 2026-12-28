@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.os.PowerManager
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.codegram.android.agents.AgentRegistry
@@ -123,6 +122,7 @@ data class MainUiState(
     val searchQuery: String = "",
     val activeConversationId: String? = null,
     val messages: List<ChatMessage> = emptyList(),
+    val isLoadingMessages: Boolean = false,
     val attachments: List<ChatAttachment> = emptyList(),
     val isGenerating: Boolean = false,
     val runningConversationIds: Set<String> = emptySet(),
@@ -322,6 +322,13 @@ data class SavedResumeSnapshot(
     val scrollOffset: Int = 0
 )
 
+private data class StartupLoadResult(
+    val state: MainUiState,
+    val resumeConv: Conversation?,
+    val resumeMessages: List<ChatMessage>,
+    val resumeTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState>
+)
+
 object NotificationDeepLinkRouter {
     fun resolveScreen(
         target: String?,
@@ -366,6 +373,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private var postPushGraceUntilMs: Long = 0L
     private var graceBaselineRunId: Long = 0L
     private var draftSaveJob: Job? = null
+    private var threadSelectionJob: Job? = null
+    private var threadSelectionSeq: Long = 0L
     private var isDraftDirty: Boolean = false
     private var pendingDeepLinkTarget: String? = null
     private var hasPendingDeepLink: Boolean = false
@@ -685,7 +694,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.activeWorkspacePath.collect { path ->
                 _uiState.update { it.copy(workspacePath = path) }
                 refreshContextualProjectSignals(path)
-                val syncedSlug = settings.githubRepoSlug.trim()
+                val syncedSlug = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(settings.githubRepoSlug)
                 if (syncedSlug.isNotBlank() &&
                     _uiState.value.activeConversationId != null &&
                     _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK
@@ -704,11 +713,33 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 if (st.sessionMode != com.codegram.android.data.SessionMode.TASK) return@collect
                 val activeId = st.activeConversationId
                 if (activeId != null && activeId != signal.chatId) return@collect
-                val slug = signal.repoSlug.trim()
+                val slug = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(signal.repoSlug)
                 if (slug.isBlank()) return@collect
-                if (!st.githubRepoSlug.equals(slug, ignoreCase = true)) {
+                val branch = com.codegram.android.data.RepoBindingPolicy.resolveBranch(null, signal.branch)
+                val workspace = signal.workspacePath.trim().ifBlank { st.workspacePath }
+                val locked = signal.locked
+                if (!settings.githubRepoSlug.equals(slug, ignoreCase = true)) {
                     settings.githubRepoSlug = slug
-                    _uiState.update { it.copy(githubRepoSlug = slug) }
+                }
+                settings.activeBranch = branch
+                settings.activeWorkspacePath = workspace
+                app.setActiveWorkspacePath(workspace, repoSlug = slug, branch = branch)
+                _uiState.update { state ->
+                    val updatedConvs = state.conversations.map { conv ->
+                        if (conv.id == signal.chatId) conv.copy(
+                            repoFullName = slug,
+                            repoBranch = branch,
+                            workspacePath = workspace,
+                            repoLocked = conv.repoLocked || locked
+                        ) else conv
+                    }
+                    state.copy(
+                        githubRepoSlug = slug,
+                        workspacePath = workspace,
+                        activeBranch = branch,
+                        repoLocked = state.repoLocked || locked,
+                        conversations = updatedConvs
+                    )
                 }
                 if (signal.isPushOrCi || liveBuildPollJob?.isActive != true) {
                     startLiveBuildPolling(slug, extendGraceWindow = signal.isPushOrCi)
@@ -879,7 +910,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             !savedState?.chatId.isNullOrBlank() -> savedState?.chatId
                             !activeRunningChatId.isNullOrBlank() -> activeRunningChatId
                             hasLiveWork -> settings.lastActiveChatId
-                            !settings.explicitExitToHome -> settings.lastActiveChatId
+                            // Genuine OS process death with no live work/pending OAuth -> clean Home.
                             else -> null
                         }
                         val resumeConv = candidateChatId?.let { cid -> runCatching { db.getConversation(cid) }.getOrNull() }
@@ -895,6 +926,43 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             savedState?.modeValue != null -> com.codegram.android.data.SessionMode.fromValue(savedState.modeValue)
                             hasLiveWork -> settings.lastActiveMode
                             else -> com.codegram.android.data.SessionMode.CHAT
+                        }
+                        val resumeLiveHandle = resumeChatId?.let { app.sessionManager.getHandle(it) }
+                        val resumeMessages: List<ChatMessage> = when {
+                            resumeChatId == null -> emptyList()
+                            resumeLiveHandle != null -> resumeLiveHandle.messages.value
+                            else -> runCatching { db.listMessages(resumeChatId) }.getOrDefault(emptyList())
+                        }
+                        val resumeTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState> = when {
+                            resumeChatId == null -> emptyMap()
+                            resumeMode != com.codegram.android.data.SessionMode.TASK -> emptyMap()
+                            resumeLiveHandle != null -> resumeLiveHandle.executionTrees.value
+                            else -> runCatching { db.listTaskExecutionTreesForChat(resumeChatId) }.getOrDefault(emptyMap())
+                        }
+                        val resumeWorkspace = when {
+                            resumeChatId == null -> com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
+                            resumeConv != null -> resumeConv.workspacePath.ifBlank {
+                                com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
+                            }
+                            else -> resumeLiveHandle?.workspacePath?.ifBlank { workspace } ?: workspace
+                        }
+                        val resumeRepoRaw = when {
+                            resumeChatId == null -> ""
+                            resumeConv?.repoFullName.isNullOrBlank() -> resumeLiveHandle?.repoSlug.orEmpty()
+                            else -> resumeConv?.repoFullName.orEmpty()
+                        }
+                        val resumeRepo = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(resumeRepoRaw)
+                        val resumeBranch = resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch
+                        val resumeLocked = resumeChatId != null && com.codegram.android.data.TaskRepoLockPolicy.resolveLockedOnRestore(
+                            sessionMode = resumeMode,
+                            storedLocked = resumeConv?.repoLocked == true,
+                            repoFullName = resumeRepo
+                        )
+                        if (resumeChatId == null) {
+                            settings.githubRepoSlug = ""
+                            settings.activeBranch = activeBranch
+                            settings.activeWorkspacePath = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
+                            app.syncActiveWorkspaceFromSettings()
                         }
                         val resumeDraftKey = resumeChatId ?: com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
                         val savedComposerDraft = runCatching { db.getComposerDraft(resumeDraftKey) }.getOrNull()
@@ -946,7 +1014,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             else -> AppScreen.ONBOARDING_WELCOME
                         }
 
-                        MainUiState(
+                        val startupState = MainUiState(
                             isBootstrapping = false,
                             needsSetupRecovery = interrupted && !runningNow,
                             currentScreen = firstScreen,
@@ -984,20 +1052,26 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             availableModels = cachedModels,
                             rawModels = rawCached,
                             approvalRules = rules,
-                            workspacePath = if (resumeChatId == null) com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE else resumeConv?.workspacePath?.ifBlank { workspace } ?: workspace,
+                            workspacePath = resumeWorkspace,
                             conversations = convs,
                             activeConversationId = resumeChatId,
-                            messages = emptyList(),
+                            messages = resumeMessages,
+                            isLoadingMessages = false,
+                            activeTaskExecutionTrees = resumeTrees,
                             initialScrollIndex = resumeScrollIndex,
                             initialScrollOffset = resumeScrollOffset,
-                            isGenerating = app.isGenerating.value,
-                            pendingApproval = app.pendingApproval.value,
+                            isGenerating = resumeLiveHandle?.isGenerating?.value ?: app.isGenerating.value,
+                            isStopping = resumeLiveHandle?.isStopping?.value ?: false,
+                            pendingApproval = resumeLiveHandle?.pendingApproval?.value,
+                            activePlanItems = resumeLiveHandle?.activePlanItems?.value.orEmpty(),
+                            liveContextPercent = resumeLiveHandle?.liveContextPercent?.value ?: 0,
+                            activeCiStatus = resumeLiveHandle?.ciStatusText?.value.orEmpty(),
                             terminalTabs = app.terminalTabs.value,
                             activeTerminalTabId = app.activeTerminalTabId.value,
-                            githubRepoSlug = if (resumeChatId == null) "" else resumeConv?.repoFullName.orEmpty().ifBlank { repoSlug },
+                            githubRepoSlug = resumeRepo,
                             detectedBuiltApks = app.apksForConversation(resumeChatId),
-                            activeBranch = if (resumeChatId == null) "Default" else resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch,
-                            repoLocked = resumeChatId != null && resumeConv?.repoLocked == true,
+                            activeBranch = resumeBranch,
+                            repoLocked = resumeLocked,
                             hasAllFilesAccess = hasAllFiles,
                             customInstructionsEnabled = settings.customInstructionsEnabled,
                             customInstructionsText = settings.customInstructionsText,
@@ -1006,23 +1080,38 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             githubOAuthClientId = oauthClientId,
                             githubAuthState = initialGhAuthState
                         )
+                        StartupLoadResult(
+                            state = startupState,
+                            resumeConv = resumeConv,
+                            resumeMessages = resumeMessages,
+                            resumeTrees = resumeTrees
+                        )
                     }.getOrNull()
                 }
             }
 
             if (loaded != null) {
-                _uiState.value = loaded
+                val state = loaded.state
+                _uiState.value = state
                 pendingSavedResumeState = null
-                loaded.activeConversationId?.let { resumeId ->
-                    runCatching { app.reattachToActiveChatIfPresent(resumeId) }
+                val resumeId = state.activeConversationId
+                if (resumeId != null) {
+                    val conv = loaded.resumeConv
+                    if (conv != null) {
+                        runCatching {
+                            app.openConversationHydrated(conv, loaded.resumeMessages, loaded.resumeTrees)
+                        }
+                    } else {
+                        runCatching { app.reattachToActiveChatIfPresent(resumeId) }
+                    }
                 }
-                if (loaded.currentScreen == AppScreen.TERMINAL) {
+                if (state.currentScreen == AppScreen.TERMINAL) {
                     runCatching { app.ensureTerminalTabExists() }
                 }
-                if (loaded.isGitHubAuthorized) {
+                if (state.isGitHubAuthorized) {
                     syncAndRefreshGitHubSessionOnStartup()
                 }
-                if (loaded.githubRepoSlug.isNotBlank()) {
+                if (state.githubRepoSlug.isNotBlank()) {
                     startLiveBuildPolling()
                 }
             } else {
@@ -3856,9 +3945,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             authStatusMessage = "Complete sign-in in browser, then paste the authorization code below."
                         )
                     }
-                    runCatching {
-                        CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
-                    }.onFailure {
+                    val launched = com.codegram.android.runtime.ExternalUrlLauncher.launch(context, url)
+                    if (!launched) {
                         _uiState.update { state ->
                             state.copy(
                                 authStatusMessage = "Open this URL in your browser to sign in, then paste the authorization code below."
@@ -4208,52 +4296,164 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private data class ThreadHydration(
+        val conv: Conversation,
+        val messages: List<ChatMessage>,
+        val taskTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState>,
+        val draft: com.codegram.android.data.ComposerDraft?,
+        val legacyDraft: String,
+        val modelId: String,
+        val models: List<ModelOption>,
+        val repoLocked: Boolean,
+        val isGenerating: Boolean,
+        val isStopping: Boolean,
+        val pendingApproval: ApprovalRequest?,
+        val activePlanItems: List<com.codegram.android.data.TaskChecklistItem>,
+        val activeCiStatus: String,
+        val liveContextPercent: Int
+    )
+
     fun openConversationById(chatId: String) {
-        if (chatId.isBlank()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val conv = db.getConversation(chatId) ?: return@launch
-            withContext(Dispatchers.Main) {
-                openConversation(conv)
-            }
-        }
+        selectThread(chatId)
     }
 
     fun openConversation(conv: Conversation) {
+        selectThread(conv.id, conv)
+    }
+
+    /**
+     * Single atomic thread activation path used by drawer taps, notification deep links,
+     * and startup resume. Loads conversation header + repo lock chip + SQLite/live messages
+     * off the main thread and swaps them into UI state in one update, never half-restored.
+     */
+    fun selectThread(threadId: String, conversationOverride: Conversation? = null) {
+        val cleanId = threadId.trim()
+        if (cleanId.isEmpty()) return
         flushCurrentDraftNow()
-        app.openConversation(conv)
-        val loaded = runCatching { db.getComposerDraft(conv.id) }.getOrNull()
-        val legacyDraft = if (loaded == null) settings.getDraft(conv.id) else ""
-        val modelId = settings.getSelectedModelId(conv.agentId)
-        val models = buildModelOptions(settings.getCachedModels(conv.agentId))
-        _uiState.update {
-            it.copy(
+        val seq = ++threadSelectionSeq
+        threadSelectionJob?.cancel()
+        _uiState.update { it.copy(isLoadingMessages = true) }
+        threadSelectionJob = viewModelScope.launch {
+            val hydration = withContext(Dispatchers.IO) {
+                runCatching {
+                    // Always read the fresh SQLite row first so header, lock chip and repo
+                    // metadata are never stale relative to messages; fall back to the caller
+                    // only for transient unsaved rows.
+                    val conv = runCatching { db.getConversation(cleanId) }.getOrNull()
+                        ?: conversationOverride
+                        ?: return@withContext null
+                    val handle = app.sessionManager.getHandle(conv.id)
+                    val messages = if (handle != null) {
+                        handle.messages.value
+                    } else {
+                        db.listMessages(conv.id)
+                    }
+                    val trees = if (conv.sessionMode == com.codegram.android.data.SessionMode.TASK) {
+                        if (handle != null) {
+                            handle.executionTrees.value
+                        } else {
+                            runCatching { db.listTaskExecutionTreesForChat(conv.id) }.getOrDefault(emptyMap())
+                        }
+                    } else {
+                        emptyMap()
+                    }
+                    val draft = runCatching { db.getComposerDraft(conv.id) }.getOrNull()
+                    val legacyDraft = if (draft == null) settings.getDraft(conv.id) else ""
+                    val modelId = settings.getSelectedModelId(conv.agentId)
+                    val models = buildModelOptions(settings.getCachedModels(conv.agentId))
+                    val cleanRepo = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(conv.repoFullName)
+                    if (!conv.repoFullName.isNullOrBlank() && cleanRepo.isBlank()) {
+                        runCatching {
+                            db.updateConversationRepoLock(
+                                id = conv.id,
+                                repoFullName = null,
+                                branch = conv.repoBranch,
+                                workspacePath = conv.workspacePath,
+                                locked = conv.repoLocked
+                            )
+                        }
+                    }
+                    val hydratedConv = if (cleanRepo.isBlank()) {
+                        conv.copy(repoFullName = null)
+                    } else {
+                        conv.copy(repoFullName = cleanRepo)
+                    }
+                    val locked = com.codegram.android.data.TaskRepoLockPolicy.resolveLockedOnRestore(
+                        sessionMode = hydratedConv.sessionMode,
+                        storedLocked = hydratedConv.repoLocked,
+                        repoFullName = hydratedConv.repoFullName
+                    )
+                    ThreadHydration(
+                        conv = hydratedConv,
+                        messages = messages,
+                        taskTrees = trees,
+                        draft = draft,
+                        legacyDraft = legacyDraft,
+                        modelId = modelId,
+                        models = models,
+                        repoLocked = locked,
+                        isGenerating = handle?.isGenerating?.value ?: false,
+                        isStopping = handle?.isStopping?.value ?: false,
+                        pendingApproval = handle?.pendingApproval?.value,
+                        activePlanItems = handle?.activePlanItems?.value.orEmpty(),
+                        activeCiStatus = handle?.ciStatusText?.value.orEmpty(),
+                        liveContextPercent = handle?.liveContextPercent?.value ?: 0
+                    )
+                }.getOrNull()
+            }
+            if (seq != threadSelectionSeq) return@launch
+            if (hydration == null) {
+                _uiState.update { if (threadSelectionSeq == seq) it.copy(isLoadingMessages = false) else it }
+                return@launch
+            }
+            applyThreadHydration(hydration)
+        }
+    }
+
+    private fun applyThreadHydration(h: ThreadHydration) {
+        val conv = h.conv
+        // Keep app-scope active thread + messages synchronized in the same main-thread turn
+        // as the UI update so observers never publish a partial header/empty body.
+        app.openConversationHydrated(conv, h.messages, h.taskTrees)
+        _uiState.update { st ->
+            val mergedConvs = st.conversations.map { if (it.id == conv.id) conv else it }.let { list ->
+                if (list.none { it.id == conv.id }) listOf(conv) + list else list
+            }
+            st.copy(
                 activeAgentId = conv.agentId,
                 activeConversationId = conv.id,
-                githubRepoSlug = conv.repoFullName.orEmpty(),
-                activeBranch = conv.repoBranch?.ifBlank { "Default" } ?: "Default",
+                messages = h.messages,
+                isLoadingMessages = false,
+                activeTaskExecutionTrees = h.taskTrees,
+                isGenerating = h.isGenerating,
+                isStopping = h.isStopping,
+                pendingApproval = h.pendingApproval,
+                activePlanItems = h.activePlanItems,
+                activeCiStatus = h.activeCiStatus,
+                liveContextPercent = h.liveContextPercent,
+                githubRepoSlug = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(conv.repoFullName),
+                activeBranch = conv.repoBranch?.trim()?.takeIf { it.isNotBlank() && !it.equals("Default", ignoreCase = true) } ?: "Default",
                 workspacePath = conv.workspacePath.ifBlank { com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE },
                 detectedBuiltApks = app.apksForConversation(conv.id),
                 actionMenuMessage = null,
                 liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
-                repoLocked = com.codegram.android.data.TaskRepoLockPolicy.resolveLockedOnRestore(
-                    sessionMode = conv.sessionMode,
-                    storedLocked = conv.repoLocked,
-                    repoFullName = conv.repoFullName
-                ),
+                repoLocked = h.repoLocked,
                 activeDraftKey = conv.id,
-                draftText = loaded?.inputText ?: legacyDraft,
-                pastedBlocks = loaded?.pastedBlocks.orEmpty(),
-                attachments = loaded?.attachments.orEmpty(),
-                draftHydrationVersion = it.draftHydrationVersion + 1,
-                selectedModelId = modelId,
-                availableModels = models,
+                draftText = h.draft?.inputText ?: h.legacyDraft,
+                pastedBlocks = h.draft?.pastedBlocks.orEmpty(),
+                attachments = h.draft?.attachments.orEmpty(),
+                draftHydrationVersion = st.draftHydrationVersion + 1,
+                selectedModelId = h.modelId,
+                availableModels = h.models,
                 sessionMode = conv.sessionMode,
-                currentScreen = AppScreen.MAIN_CHAT
+                currentScreen = AppScreen.MAIN_CHAT,
+                conversations = mergedConvs
             )
         }
         isDraftDirty = false
-        if (conv.sessionMode == com.codegram.android.data.SessionMode.TASK && !conv.repoFullName.isNullOrBlank()) {
-            startLiveBuildPolling(conv.repoFullName, extendGraceWindow = false)
+        val hydrationSlug = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(conv.repoFullName)
+        if (conv.sessionMode == com.codegram.android.data.SessionMode.TASK && hydrationSlug.isNotBlank()) {
+            startLiveBuildPolling(hydrationSlug, extendGraceWindow = false)
         } else {
             stopLiveBuildPolling()
         }
@@ -5293,7 +5493,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun saveGithubRepoSlug(slug: String) {
-        val clean = slug.trim()
+        val clean = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(slug)
         settings.githubRepoSlug = clean
         _uiState.update { it.copy(githubRepoSlug = clean, statusToast = "Repository saved.") }
         if (clean.isNotBlank() && _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK) {
@@ -5394,18 +5594,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun selectProject(project: LocalProjectInfo) {
         val branch = project.defaultBranch.ifBlank { "Default" }
-        app.setActiveWorkspacePath(project.guestPath, repoSlug = project.repoSlug, branch = branch)
+        val slug = com.codegram.android.data.LiveBuildRepoDetector.normalizeRepoSlug(project.repoSlug)
+        app.setActiveWorkspacePath(project.guestPath, repoSlug = slug, branch = branch)
         _uiState.update {
             it.copy(
                 workspacePath = project.guestPath,
-                githubRepoSlug = project.repoSlug,
+                githubRepoSlug = slug,
                 activeBranch = branch,
                 showProjectSheet = false,
-                statusToast = "Project: ${project.repoSlug.ifBlank { project.name }}"
+                statusToast = "Project: ${slug.ifBlank { project.name }}"
             )
         }
-        if (project.repoSlug.isNotBlank()) {
-            startLiveBuildPolling(project.repoSlug, extendGraceWindow = true)
+        if (slug.isNotBlank()) {
+            startLiveBuildPolling(slug, extendGraceWindow = true)
         }
     }
 
@@ -5506,11 +5707,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(createRepoStep = com.codegram.android.data.CreateRepoStep.SYNCING)
                 }
-                val chatId = _uiState.value.activeConversationId ?: "default"
-                val guestWorkspace = com.codegram.android.runtime.ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath(
-                    homeDir = "/root",
-                    chatId = chatId,
-                    repoSlug = repo.fullName
+                val guestWorkspace = com.codegram.android.data.RepoBindingPolicy.canonicalWorkspace(
+                    launcher.projectsRootGuestPath(),
+                    repo.fullName
                 )
                 val tok = settings.githubToken
                 val authUrl = if (tok.isNotBlank() && repo.cloneUrl.startsWith("https://")) {
@@ -5533,13 +5732,39 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         githubRepos = com.codegram.android.data.CreateGitHubRepoFlow.prependRepo(st.githubRepos, repo)
                     )
                 }
+                val activeId = _uiState.value.activeConversationId ?: app.activeConversationId.value
+                val activeRow = activeId?.let { runCatching { db.getConversation(it) }.getOrNull() }
+                val taskThreadBinding = !activeId.isNullOrBlank() && (
+                    activeRow?.sessionMode == com.codegram.android.data.SessionMode.TASK ||
+                        _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK
+                    )
+                if (taskThreadBinding) {
+                    runCatching {
+                        db.updateConversationRepoLock(
+                            id = activeId!!,
+                            repoFullName = repo.fullName,
+                            branch = repo.defaultBranch,
+                            workspacePath = guestWorkspace,
+                            locked = true
+                        )
+                    }
+                    app.notifyConversationsUpdated()
+                }
+                val updatedRow = if (taskThreadBinding && !activeId.isNullOrBlank()) {
+                    runCatching { db.getConversation(activeId) }.getOrNull()
+                } else null
                 delay(300L)
                 app.setActiveWorkspacePath(guestWorkspace, repoSlug = repo.fullName, branch = repo.defaultBranch)
                 _uiState.update { st ->
+                    val convs = if (updatedRow != null) {
+                        st.conversations.map { if (it.id == updatedRow.id) updatedRow else it }
+                    } else st.conversations
                     st.copy(
                         workspacePath = guestWorkspace,
                         githubRepoSlug = repo.fullName,
                         activeBranch = repo.defaultBranch,
+                        repoLocked = st.repoLocked || taskThreadBinding,
+                        conversations = convs,
                         cloningRepoFullName = null,
                         createRepoStep = com.codegram.android.data.CreateRepoStep.IDLE,
                         showProjectSheet = false,
@@ -5782,21 +6007,49 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(cloningRepoFullName = repo.fullName, githubError = null) }
             val guestRoot = launcher.projectsRootGuestPath()
-            val safeDir = repo.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            val targetGuest = "$guestRoot/$safeDir"
+            val targetGuest = com.codegram.android.data.RepoBindingPolicy.canonicalWorkspace(
+                guestRoot,
+                repo.fullName
+            )
             val authUrl = if (token.isNotBlank() && repo.cloneUrl.startsWith("https://")) {
                 repo.cloneUrl.replace("https://", "https://x-access-token:${token}@")
             } else repo.cloneUrl
             val cmd = "mkdir -p \"$guestRoot\" && if [ -d \"$targetGuest/.git\" ]; then git -C \"$targetGuest\" fetch --all --prune; else git clone \"$authUrl\" \"$targetGuest\"; fi"
-            val (code, out) = launcher.runGuestCommand(cmd, guestCwd = guestRoot, inactivityTimeoutMs = 120_000L)
+            val (code, out) = launcher.runGuestCommand(cmd, guestCwd = "/root", inactivityTimeoutMs = 120_000L)
             if (code == 0) {
+                val activeId = _uiState.value.activeConversationId ?: app.activeConversationId.value
+                val activeRow = activeId?.let { runCatching { db.getConversation(it) }.getOrNull() }
+                val taskThreadBinding = !activeId.isNullOrBlank() && (
+                    activeRow?.sessionMode == com.codegram.android.data.SessionMode.TASK ||
+                        _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK
+                    )
+                if (taskThreadBinding) {
+                    runCatching {
+                        db.updateConversationRepoLock(
+                            id = activeId!!,
+                            repoFullName = repo.fullName,
+                            branch = repo.defaultBranch,
+                            workspacePath = targetGuest,
+                            locked = true
+                        )
+                    }
+                    app.notifyConversationsUpdated()
+                }
+                val updatedRow = if (taskThreadBinding && !activeId.isNullOrBlank()) {
+                    runCatching { db.getConversation(activeId) }.getOrNull()
+                } else null
                 app.setActiveWorkspacePath(targetGuest, repoSlug = repo.fullName, branch = repo.defaultBranch)
-                _uiState.update {
-                    it.copy(
+                _uiState.update { st ->
+                    val convs = if (updatedRow != null) {
+                        st.conversations.map { if (it.id == updatedRow.id) updatedRow else it }
+                    } else st.conversations
+                    st.copy(
                         cloningRepoFullName = null,
                         workspacePath = targetGuest,
                         githubRepoSlug = repo.fullName,
                         activeBranch = repo.defaultBranch,
+                        repoLocked = st.repoLocked || taskThreadBinding,
+                        conversations = convs,
                         showProjectSheet = false,
                         statusToast = "Cloned ${repo.fullName}"
                     )

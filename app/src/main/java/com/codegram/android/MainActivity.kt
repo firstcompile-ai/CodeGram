@@ -447,9 +447,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun openExternalUrl(url: String) {
-        runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }.onFailure {
+        if (!com.codegram.android.runtime.ExternalUrlLauncher.launch(this, url)) {
             viewModel.showToast("Could not open browser")
         }
     }
@@ -621,6 +619,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Lifecycle ON_RESUME: recover any pending encrypted GitHub OAuth transaction
+        // after returning from the external browser (also handled in onCreate/onNewIntent).
         viewModel.refreshBatteryOptAndCrashState()
         val app = application as CodeGramApp
         app.gitHubOAuthManager.recoverPendingIfNeeded(
@@ -713,6 +713,7 @@ class MainActivity : FragmentActivity() {
         }
         enableEdgeToEdge()
         val appForService = application as CodeGramApp
+        appForService.ensureUrlBridgePollerStarted()
         com.codegram.android.pty.CodeGramWorkspaceService.ensureStarted(
             context = this,
             holdWakeLock = appForService.settings.keepCpuWakeLockEnabled
@@ -1051,6 +1052,7 @@ class MainActivity : FragmentActivity() {
                                     viewModel.setSessionMode(it)
                                 },
                                 messages = state.messages,
+                                isLoadingMessages = state.isLoadingMessages,
                                 attachments = state.attachments,
                                 isGenerating = state.isGenerating,
                                 isStopping = state.isStopping,

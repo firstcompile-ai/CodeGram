@@ -1,7 +1,5 @@
 package com.codegram.android.ui.auth
 
-import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -271,9 +269,7 @@ fun AntigravitySignInScreen(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable {
-                                            runCatching {
-                                                CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(oauthUrlDetected))
-                                            }
+                                            com.codegram.android.runtime.ExternalUrlLauncher.launch(context, oauthUrlDetected)
                                         }
                                         .padding(horizontal = 6.dp, vertical = 5.dp)
                                 )

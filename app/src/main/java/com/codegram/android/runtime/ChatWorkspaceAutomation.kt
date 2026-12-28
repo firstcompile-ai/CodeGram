@@ -26,7 +26,19 @@ object ChatWorkspaceAutomation {
 
     fun extractRepoName(repoSlug: String): String {
         val clean = repoSlug.trim().trim('/').removeSuffix(".git")
-        return sanitizeSegment(clean.substringAfterLast('/'), "repo")
+        val safe = sanitizeSegment(clean.substringAfterLast('/'), "repo")
+        return if (safe == "." || safe == "..") "repo" else safe
+    }
+
+    /**
+     * Canonical Task repo root + exact `<reposRoot>/<repoName>` workspace.
+     * All newly created/cloned/detected Task repositories bind here so subsequent
+     * `agy` turns always run with the exact canonical cwd and remote context.
+     */
+    fun resolveCanonicalRepoWorkspace(reposRootGuestPath: String, repoSlug: String): String {
+        val root = reposRootGuestPath.trim().trimEnd('/').ifBlank { "/root/workspace" }
+        val repoName = extractRepoName(repoSlug)
+        return "$root/$repoName"
     }
 
     /**

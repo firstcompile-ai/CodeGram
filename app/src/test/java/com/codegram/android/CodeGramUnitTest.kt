@@ -2348,8 +2348,8 @@ class CodeGramUnitTest {
         assertTrue(svcSrc.contains("ACTION_ACQUIRE_WAKELOCK"))
         assertTrue(svcSrc.contains("ACTION_RELEASE_WAKELOCK"))
         assertTrue(svcSrc.contains("ACTION_EXIT_TERMINAL"))
-        assertTrue(svcSrc.contains("Acquire Wakelock"))
-        assertTrue(svcSrc.contains("Release Wakelock"))
+        assertTrue(svcSrc.contains("WakeLock ON"))
+        assertTrue(svcSrc.contains("WakeLock OFF"))
         assertEquals("CodeGram Terminal (1 session)", com.codegram.android.pty.CodeGramWorkspaceService.formatTerminalNotificationTitle(1))
         assertEquals("CodeGram Terminal (3 sessions)", com.codegram.android.pty.CodeGramWorkspaceService.formatTerminalNotificationTitle(3))
 

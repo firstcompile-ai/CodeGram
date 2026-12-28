@@ -173,4 +173,100 @@ class BackgroundSurvivalOAuthTest {
         val settingsStore = repoFile("src/main/java/com/codegram/android/data/SettingsStore.kt").readText()
         assertTrue(settingsStore.contains("prefs.getBoolean(KEY_KEEP_CPU_WAKELOCK, true)"))
     }
+
+    @Test
+    fun manifest_declaresExactSpecialUseSubtypeNetworkStateAndNoForbiddenSurvivalHacks() {
+        val manifest = repoFile("src/main/AndroidManifest.xml").readText()
+        assertTrue(
+            "ACCESS_NETWORK_STATE permission required for background/network state",
+            manifest.contains("""<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />""")
+        )
+        assertTrue(
+            "Exact specialUse FGS subtype value required by Play/Android policy",
+            manifest.contains("android:value=\"Persistent local Linux terminal, AI coding session, and background tasks\"")
+        )
+        assertTrue(manifest.contains("android.permission.WAKE_LOCK"))
+        assertTrue(manifest.contains("android.permission.FOREGROUND_SERVICE_SPECIAL_USE"))
+        assertFalse("Must skip boot receiver", manifest.contains("BOOT_COMPLETED"))
+        assertFalse("Must skip boot receiver class", manifest.contains("BootReceiver"))
+        assertFalse("Must never declare :bg process", manifest.contains(":bg"))
+    }
+
+    @Test
+    fun foregroundService_isIdempotentSilentLowImportanceWakeLockToggleWithDirectExit() {
+        val svc = repoFile("src/main/java/com/codegram/android/pty/CodeGramWorkspaceService.kt").readText()
+        assertTrue(svc.contains("override fun onStartCommand("))
+        assertTrue(svc.contains("override fun onTaskRemoved("))
+        assertTrue(svc.contains("START_STICKY"))
+        assertFalse("No Wi-Fi lock", svc.contains("WifiLock") || svc.contains("WifiManager"))
+        assertTrue(svc.contains("PARTIAL_WAKE_LOCK"))
+        assertTrue(svc.contains("NotificationManager.IMPORTANCE_MIN"))
+        assertTrue(svc.contains("setOngoing(true)"))
+        assertTrue(svc.contains("setSilent(true)"))
+        assertTrue(svc.contains("setOnlyAlertOnce(true)"))
+        assertFalse(svc.contains("setFullScreenIntent"))
+        assertFalse(svc.contains("startActivity("))
+        // Persisted OFF preference is never overridden by default UPDATE extras.
+        assertTrue(svc.contains("keepCpuWakeLockEnabled"))
+        assertTrue(svc.contains("app?.settings?.keepCpuWakeLockEnabled"))
+        // Action labels + detail use exact ON/OFF wording and direct Exit triggers full cleanup.
+        assertTrue(svc.contains("\"WakeLock ON\""))
+        assertTrue(svc.contains("\"WakeLock OFF\""))
+        assertTrue(svc.contains("\"WakeLock: ON\""))
+        assertTrue(svc.contains("\"WakeLock: OFF\""))
+        assertTrue(svc.contains("\"Exit\""))
+        assertTrue(svc.contains("ACTION_EXIT_APP"))
+        assertTrue(svc.contains("performFullGracefulExitCleanup(finishTask = true)"))
+        assertTrue(svc.contains("exitHandled.compareAndSet(false, true)"))
+        assertEquals("WakeLock: ON", com.codegram.android.pty.CodeGramWorkspaceService.formatWakeLockDetail(true))
+        assertEquals("WakeLock: OFF", com.codegram.android.pty.CodeGramWorkspaceService.formatWakeLockDetail(false))
+
+        val setup = repoFile("src/main/java/com/codegram/android/ui/settings/BackgroundSetupDialog.kt").readText()
+        assertTrue(setup.contains("Notifications"))
+        assertTrue(setup.contains("Unrestricted Battery"))
+        assertTrue(setup.contains("CPU WakeLock"))
+        assertTrue(setup.contains("OemBatteryGuide.hintForManufacturer"))
+        assertTrue(setup.contains("onDismissRequest = onDismiss"))
+    }
+
+    @Test
+    fun oauthPendingState_isPersistedEncryptedBeforeBrowserAndRecoveredOnLifecycleEvents() {
+        val oauth = repoFile("src/main/java/com/codegram/android/data/GitHubOAuthSessionManager.kt").readText()
+        val saveIdx = oauth.indexOf("settings.savePendingGitHubOAuthCommit(tx.serialize())")
+        val waitIdx = oauth.indexOf("GitHubAuthPhase.WAITING_FOR_USER", saveIdx)
+        val pollIdx = oauth.indexOf("startCountdownAndPoll(tx)", saveIdx)
+        assertTrue("Pending OAuth transaction must be synchronously saved", saveIdx >= 0)
+        assertTrue("WAITING state only after encrypted save", waitIdx > saveIdx)
+        assertTrue("Polling starts only after encrypted save", pollIdx > saveIdx)
+        assertTrue(oauth.contains("tx.isExpired()"))
+        assertTrue(oauth.contains("settings.clearPendingGitHubOAuth()"))
+        assertTrue(oauth.contains("fun recoverPendingIfNeeded("))
+        assertTrue(oauth.contains("fun cancelPendingAuth()"))
+        assertTrue(oauth.contains("fun stopPollingForExit()"))
+        assertTrue(oauth.contains("exchangeInFlight.compareAndSet(false, true)"))
+        assertTrue("Mismatched state callback must be rejected", oauth.contains("callbackState != tx.stateToken"))
+        val recoverStart = oauth.indexOf("fun recoverPendingIfNeeded(")
+        val recoverExpired = oauth.substring(recoverStart, oauth.indexOf("private fun startCountdownAndPoll(", recoverStart))
+        assertTrue("Process-death recovery must clear expired pending state", recoverExpired.contains("if (tx.isExpired())") && recoverExpired.contains("settings.clearPendingGitHubOAuth()"))
+        val cancelStart = oauth.indexOf("fun cancelPendingAuth()")
+        val cancelBlock = oauth.substring(cancelStart, oauth.indexOf("/** Stops polling coroutines on Exit", cancelStart))
+        assertTrue("Cancel must stop polling and clear pending transaction", cancelBlock.contains("stopPollingJobsOnly()") && cancelBlock.contains("settings.clearPendingGitHubOAuth()"))
+        val exitStart = oauth.indexOf("fun stopPollingForExit()")
+        val exitBlock = oauth.substring(exitStart, oauth.indexOf("private fun stopPollingJobsOnly()", exitStart))
+        assertTrue("Exit stops polling only and keeps pending OAuth recoverable", exitBlock.contains("stopPollingJobsOnly()") && !exitBlock.contains("clearPendingGitHubOAuth"))
+
+        val settings = repoFile("src/main/java/com/codegram/android/data/SettingsStore.kt").readText()
+        assertTrue(settings.contains("TokenCipher.encrypt(clean)"))
+        assertTrue(settings.contains("prefs.edit().putString(KEY_PENDING_GITHUB_OAUTH_ENC, enc).commit()"))
+        assertTrue(settings.contains("fun clearPendingGitHubOAuth()"))
+        assertTrue(settings.contains("prefs.getBoolean(KEY_KEEP_CPU_WAKELOCK, true)"))
+
+        val main = repoFile("src/main/java/com/codegram/android/MainActivity.kt").readText()
+        assertTrue(main.contains("handleIncomingIntent(intent, trigger = \"onCreate\")"))
+        assertTrue(main.contains("handleIncomingIntent(intent, trigger = \"onNewIntent\")"))
+        assertTrue(main.contains("trigger = \"onResume\""))
+        assertTrue(main.contains("ON_RESUME"))
+        assertTrue(main.contains("callbackState = intent?.data?.getQueryParameter(\"state\")"))
+        assertFalse("No custom tabs anywhere in MainActivity", main.contains("CustomTabsIntent"))
+    }
 }

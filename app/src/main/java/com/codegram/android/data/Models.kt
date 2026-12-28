@@ -748,7 +748,7 @@ object GreetingFormatter {
 object ProjectPillFormatter {
     fun formatLabel(workspacePath: String, repoSlug: String, branch: String = "Default"): String {
         val cleanBranch = branch.trim().ifBlank { "Default" }
-        val cleanRepo = repoSlug.trim()
+        val cleanRepo = LiveBuildRepoDetector.normalizeRepoSlug(repoSlug)
         if (cleanRepo.isNotEmpty()) {
             return "$cleanRepo · $cleanBranch"
         }

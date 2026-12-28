@@ -213,12 +213,18 @@ interface LiveBuildApiClient {
 object LiveBuildRepoDetector {
     const val POST_PUSH_GRACE_WINDOW_MS = 60_000L
 
+    // `api.github.com/repos/owner/name` REST URLs are unwrapped explicitly first.
+    private val API_REPO_URL_RE = Regex(
+        """api\.github\.com/repos/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)""",
+        RegexOption.IGNORE_CASE
+    )
+    // Never match `api.github.com/user/repos` or similar REST endpoints as repositories.
     private val ACTIONS_RUN_URL_RE = Regex(
-        """github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/runs/(\d+)""",
+        """(?<!api\.)(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/runs/(\d+)""",
         RegexOption.IGNORE_CASE
     )
     private val GITHUB_URL_RE = Regex(
-        """github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?(?:[\s/'")\]>,]|$)""",
+        """(?<!api\.)(?:https?://)?(?:www\.)?github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?(?:[\s/'")\]>,]|$)""",
         RegexOption.IGNORE_CASE
     )
     private val GH_REPO_CREATE_RE = Regex(
@@ -230,10 +236,41 @@ object LiveBuildRepoDetector {
         RegexOption.IGNORE_CASE
     )
 
-    private val INVALID_REPO_SEGMENTS = setOf("settings", "marketplace", "explore", "features", "topics", "orgs", "users", "login", "apps", "new")
+    private val INVALID_REPO_SEGMENTS = setOf(
+        "settings", "marketplace", "explore", "features", "topics", "orgs",
+        "users", "login", "apps", "new", "repos", "notifications", "pulls", "issues"
+    )
+
+    /**
+     * Validates a canonical `owner/repo` slug and rejects GitHub REST endpoint paths
+     * such as the historical bogus `user/repos` lock value.
+     */
+    fun isValidRepoSlug(raw: String?): Boolean {
+        val clean = raw?.trim()?.trim('/')?.removeSuffix(".git").orEmpty()
+        val parts = clean.split('/')
+        if (parts.size != 2) return false
+        val owner = parts[0].trim()
+        val repo = parts[1].trim()
+        if (owner.isEmpty() || repo.isEmpty()) return false
+        if (owner == "." || owner == ".." || repo == "." || repo == "..") return false
+        if (owner.startsWith("-") || repo.startsWith("-")) return false
+        val lowerOwner = owner.lowercase(Locale.US)
+        if (lowerOwner in INVALID_REPO_SEGMENTS) return false
+        if (lowerOwner == "user" && repo.lowercase(Locale.US) == "repos") return false
+        return true
+    }
+
+    fun normalizeRepoSlug(raw: String?): String {
+        val clean = raw?.trim()?.trim('/')?.removeSuffix(".git").orEmpty()
+        return if (isValidRepoSlug(clean)) clean else ""
+    }
 
     fun extractRepoSlug(text: String): String? {
         if (text.isBlank()) return null
+        API_REPO_URL_RE.find(text)?.let { m ->
+            val clean = sanitizeSlug("${m.groupValues[1]}/${m.groupValues[2]}")
+            if (clean != null) return clean
+        }
         ACTIONS_RUN_URL_RE.find(text)?.groupValues?.getOrNull(1)?.let { slug ->
             val clean = sanitizeSlug(slug)
             if (clean != null) return clean
@@ -258,11 +295,9 @@ object LiveBuildRepoDetector {
         val cleaned = raw.trim().trim('/').removeSuffix(".git")
         val parts = cleaned.split('/')
         if (parts.size != 2) return null
+        if (!isValidRepoSlug(cleaned)) return null
         val owner = parts[0].trim()
         val repo = parts[1].trim()
-        if (owner.isEmpty() || repo.isEmpty()) return null
-        if (owner.lowercase(Locale.US) in INVALID_REPO_SEGMENTS) return null
-        if (owner.startsWith("-") || repo.startsWith("-")) return null
         return "$owner/$repo"
     }
 
