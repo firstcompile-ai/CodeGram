@@ -807,6 +807,8 @@ fun ChatScreen(
                             val menuActions = remember(sessionMode) {
                                 com.codegram.android.data.OverflowMenuPolicy.actionsFor(sessionMode)
                             }
+                            val chatClipboard = LocalClipboardManager.current
+                            val canCopyFullChat = uniqueMessages.isNotEmpty()
                             androidx.compose.material3.DropdownMenu(
                                 expanded = overflowExpanded,
                                 onDismissRequest = { overflowExpanded = false },
@@ -815,6 +817,23 @@ fun ChatScreen(
                                 containerColor = if (c.isDark) Color(0xFF0D1322) else Color.White,
                                 border = BorderStroke(1.dp, if (c.isDark) Color(0xFF23304F) else c.border)
                             ) {
+                                if (canCopyFullChat) {
+                                    androidx.compose.material3.DropdownMenuItem(
+                                        text = { Text("Copy full chat", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                        leadingIcon = { CodeGramSvgIcon(R.drawable.ic_copy, null, size = 17.dp, tint = c.textPrimary) },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            val md = com.codegram.android.data.ChatBranchHelper.formatFullChatMarkdown(uniqueMessages)
+                                            if (md.isNotBlank()) {
+                                                chatClipboard.setText(AnnotatedString(md))
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                scrollScope.launch {
+                                                    snackbarHostState.showSnackbar("Full chat copied", duration = SnackbarDuration.Short)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
                                 menuActions.forEach { actionId ->
                                     when (actionId) {
                                         com.codegram.android.data.OverflowMenuActionId.REVIEW_CHANGES -> {

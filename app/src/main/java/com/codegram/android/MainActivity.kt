@@ -1409,8 +1409,7 @@ class MainActivity : FragmentActivity() {
                                         }
                                         startActivity(android.content.Intent.createChooser(shareIntent, "Share message"))
                                     }
-                                },
-                                onDelete = { viewModel.deleteMessage(targetMsg.id) }
+                                }
                             )
                         }
 

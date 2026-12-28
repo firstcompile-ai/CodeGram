@@ -156,4 +156,31 @@ class OutputCodeBlockAndBranchTest {
         assertTrue(interviewGuidance.contains("post-deliverable ONLY"))
         assertTrue(interviewGuidance.contains("normal Chat Q&A"))
     }
+
+    @Test
+    fun actionSheetRemovesDeleteAndCopyFullChatFormatsCleanMarkdown() {
+        val sheetSrc = resolveSource("com/codegram/android/ui/chat/CodePreviewSheet.kt").readText()
+        val sheetBody = sheetSrc.substringAfter("fun MessageActionsBottomSheet(").substringBefore("private fun ActionSheetRow(")
+        assertFalse("Message actions sheet must not show Delete row", sheetBody.contains("label = \"Delete\""))
+        assertTrue(sheetBody.contains("\"Copy\""))
+        assertTrue(sheetBody.contains("\"Copy Code Only\""))
+        assertTrue(sheetBody.contains("\"Regenerate\""))
+        assertTrue(sheetBody.contains("\"Branch Chat Here\""))
+        assertTrue(sheetBody.contains("\"Share\""))
+
+        val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
+        assertTrue(chatSrc.contains("\"Copy full chat\""))
+        assertTrue(chatSrc.contains("formatFullChatMarkdown"))
+
+        val formatted = ChatBranchHelper.formatFullChatMarkdown(
+            listOf(
+                ChatMessage("1", "c1", "user", "Hello", createdAt = 1L),
+                ChatMessage("2", "c1", "assistant", "<!--codegram-title:Greeting-->\nHi there!\n<!--codegram-memory:{\"memories\":[]}-->", createdAt = 2L),
+                ChatMessage("3", "c1", "assistant", "   ", createdAt = 3L),
+                ChatMessage("2", "c1", "assistant", "Duplicate ignored", createdAt = 4L)
+            )
+        )
+        assertEquals("**You:** Hello\n\n**CodeGram:** Hi there!", formatted)
+        assertEquals("", ChatBranchHelper.formatFullChatMarkdown(emptyList()))
+    }
 }

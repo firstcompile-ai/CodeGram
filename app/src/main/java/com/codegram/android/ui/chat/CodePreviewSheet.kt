@@ -156,8 +156,7 @@ fun MessageActionsBottomSheet(
     onEditAndResend: (String) -> Unit,
     onRetry: () -> Unit = {},
     onBranchChat: () -> Unit = {},
-    onShare: () -> Unit = {},
-    onDelete: () -> Unit = {}
+    onShare: () -> Unit = {}
 ) {
     val c = CodeGramThemeTokens.colors
     val codeOnly = remember(message.content) { MarkdownParser.extractCodeOnly(message.content) }
@@ -215,14 +214,6 @@ fun MessageActionsBottomSheet(
                     onEditAndResend(message.content)
                     onDismiss()
                 }
-            }
-            ActionSheetRow(
-                iconRes = R.drawable.ic_trash,
-                label = "Delete",
-                tint = c.danger
-            ) {
-                onDelete()
-                onDismiss()
             }
         }
     }
