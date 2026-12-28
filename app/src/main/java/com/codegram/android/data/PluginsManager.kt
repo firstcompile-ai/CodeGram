@@ -52,19 +52,21 @@ data class PluginMetadata(
 
 object PluginVersionComparator {
     fun compare(installed: String, incoming: String): Int {
-        val a = parseNumericParts(installed)
-        val b = parseNumericParts(incoming)
+        val normA = installed.trim().removePrefix("v").removePrefix("V")
+        val normB = incoming.trim().removePrefix("v").removePrefix("V")
+        val a = parseNumericParts(normA)
+        val b = parseNumericParts(normB)
         val maxLen = maxOf(a.size, b.size)
         for (i in 0 until maxLen) {
             val av = a.getOrElse(i) { 0 }
             val bv = b.getOrElse(i) { 0 }
             if (av != bv) return av.compareTo(bv)
         }
-        return installed.trim().compareTo(incoming.trim(), ignoreCase = true)
+        return normA.compareTo(normB, ignoreCase = true)
     }
 
     private fun parseNumericParts(version: String): List<Int> {
-        val core = version.trim().removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
+        val core = version.substringBefore('-').substringBefore('+')
         return core.split('.').map { seg -> seg.filter { it.isDigit() }.toIntOrNull() ?: 0 }
     }
 }
