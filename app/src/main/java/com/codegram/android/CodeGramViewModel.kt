@@ -657,7 +657,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(workspacePath = path) }
                 refreshContextualProjectSignals(path)
                 val syncedSlug = settings.githubRepoSlug.trim()
-                if (syncedSlug.isNotBlank() && _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK) {
+                if (syncedSlug.isNotBlank() &&
+                    _uiState.value.activeConversationId != null &&
+                    _uiState.value.sessionMode == com.codegram.android.data.SessionMode.TASK
+                ) {
                     if (_uiState.value.githubRepoSlug != syncedSlug) {
                         _uiState.update { it.copy(githubRepoSlug = syncedSlug) }
                     }
@@ -910,7 +913,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             availableModels = cachedModels,
                             rawModels = rawCached,
                             approvalRules = rules,
-                            workspacePath = workspace,
+                            workspacePath = if (resumeChatId == null) com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE else resumeConv?.workspacePath?.ifBlank { workspace } ?: workspace,
                             conversations = convs,
                             activeConversationId = resumeChatId,
                             messages = emptyList(),
@@ -920,9 +923,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             pendingApproval = app.pendingApproval.value,
                             terminalTabs = app.terminalTabs.value,
                             activeTerminalTabId = app.activeTerminalTabId.value,
-                            githubRepoSlug = resumeConv?.repoFullName.orEmpty().ifBlank { repoSlug },
-                            activeBranch = resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch,
-                            repoLocked = resumeConv?.repoLocked == true,
+                            githubRepoSlug = if (resumeChatId == null) "" else resumeConv?.repoFullName.orEmpty().ifBlank { repoSlug },
+                            detectedBuiltApks = app.apksForConversation(resumeChatId),
+                            activeBranch = if (resumeChatId == null) "Default" else resumeConv?.repoBranch?.ifBlank { activeBranch } ?: activeBranch,
+                            repoLocked = resumeChatId != null && resumeConv?.repoLocked == true,
                             hasAllFilesAccess = hasAllFiles,
                             brainEnabled = settings.brainEnabled,
                             isGitHubAuthorized = hasGhToken,
@@ -2576,9 +2580,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun startNewChat() {
         flushCurrentDraftNow()
+        stopLiveBuildPolling()
         app.startNewChat()
         settings.githubRepoSlug = ""
         settings.activeBranch = "Default"
+        settings.activeWorkspacePath = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
         val nextKey = com.codegram.android.data.ComposerDraftKeys.HOME_CHAT
         val loaded = runCatching { db.getComposerDraft(nextKey) }.getOrNull()
         val legacyDraft = if (loaded == null) settings.getDraft("new") else ""
@@ -2593,8 +2599,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 draftHydrationVersion = it.draftHydrationVersion + 1,
                 sessionMode = com.codegram.android.data.SessionMode.CHAT,
                 githubRepoSlug = "",
+                workspacePath = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE,
                 activeBranch = "Default",
                 repoLocked = false,
+                detectedBuiltApks = emptyList(),
+                liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 currentScreen = AppScreen.MAIN_CHAT
             )
         }
@@ -2690,7 +2699,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 activeConversationId = conv.id,
                 githubRepoSlug = conv.repoFullName.orEmpty(),
                 activeBranch = conv.repoBranch?.ifBlank { "Default" } ?: "Default",
-                workspacePath = conv.workspacePath,
+                workspacePath = conv.workspacePath.ifBlank { com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE },
+                detectedBuiltApks = app.apksForConversation(conv.id),
+                liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 repoLocked = com.codegram.android.data.TaskRepoLockPolicy.resolveLockedOnRestore(
                     sessionMode = conv.sessionMode,
                     storedLocked = conv.repoLocked,

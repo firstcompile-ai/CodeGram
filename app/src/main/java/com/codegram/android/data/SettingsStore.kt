@@ -221,6 +221,16 @@ class SettingsStore(context: Context) {
             prefs.edit().putBoolean("explicit_exit_to_home", value).commit()
         }
 
+    var threadApkBannersJson: String
+        get() = prefs.getString("thread_apk_banners_json", "") ?: ""
+        set(value) {
+            if (value.isBlank()) {
+                prefs.edit().remove("thread_apk_banners_json").apply()
+            } else {
+                prefs.edit().putString("thread_apk_banners_json", value).apply()
+            }
+        }
+
     var brainEnabled: Boolean
         get() = prefs.getBoolean("brain_enabled", true)
         set(value) {

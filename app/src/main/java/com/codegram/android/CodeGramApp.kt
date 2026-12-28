@@ -378,7 +378,12 @@ class CodeGramApp : Application() {
                             }
                         }
                     }.distinct()
-                    refreshDetectedApks(taskGuestWorkspace, extraApkGuestPaths, extraGuestDirs = listOf("/root/chats/$chatId"))
+                    refreshDetectedApks(
+                        guestWorkspace = taskGuestWorkspace,
+                        extraGuestApkPaths = extraApkGuestPaths,
+                        extraGuestDirs = listOf("/root/chats/$chatId"),
+                        ownerChatId = chatId
+                    )
                 }
 
                 override fun onApprovalNeeded(chatId: String, request: ApprovalRequest) {
@@ -919,6 +924,26 @@ class CodeGramApp : Application() {
         }
     }
 
+    private val apkBannerRegistry = com.codegram.android.data.ThreadScopedApkRegistry()
+    @Volatile
+    private var apkBannerRegistryLoaded: Boolean = false
+
+    private fun ensureApkBannerRegistryLoaded() {
+        if (!apkBannerRegistryLoaded) {
+            synchronized(apkBannerRegistry) {
+                if (!apkBannerRegistryLoaded) {
+                    apkBannerRegistry.loadFromJson(settings.threadApkBannersJson)
+                    apkBannerRegistryLoaded = true
+                }
+            }
+        }
+    }
+
+    fun apksForConversation(chatId: String?): List<BuiltApkInfo> {
+        ensureApkBannerRegistryLoaded()
+        return apkBannerRegistry.apksForThread(chatId)
+    }
+
     private val _detectedBuiltApks = MutableStateFlow<List<BuiltApkInfo>>(emptyList())
     val detectedBuiltApks: StateFlow<List<BuiltApkInfo>> = _detectedBuiltApks.asStateFlow()
 
@@ -964,10 +989,18 @@ class CodeGramApp : Application() {
     fun refreshDetectedApks(
         guestWorkspace: String = _activeWorkspacePath.value,
         extraGuestApkPaths: List<String> = emptyList(),
-        extraGuestDirs: List<String> = emptyList()
+        extraGuestDirs: List<String> = emptyList(),
+        ownerChatId: String? = _activeConversationId.value
     ) {
+        ensureApkBannerRegistryLoaded()
+        val scopedChatId = ownerChatId?.trim()?.takeIf { it.isNotBlank() }
+        if (scopedChatId == null) {
+            _detectedBuiltApks.value = emptyList()
+            return
+        }
         appScope.launch(Dispatchers.IO) {
-            val scanDirs = (listOf(guestWorkspace, "/root/workspace") + extraGuestDirs)
+            // Never unconditionally scan global /root/workspace for an unrelated thread.
+            val scanDirs = (listOf(guestWorkspace) + extraGuestDirs)
                 .map { it.trim() }
                 .filter { it.isNotBlank() }
                 .distinct()
@@ -1000,12 +1033,23 @@ class CodeGramApp : Application() {
                 AndroidBuildHelper.copyVerifiedApkToPhoneDownloads(this@CodeGramApp, apk)
                     .getOrDefault(apk)
             }
-            _detectedBuiltApks.value = copied
+            if (copied.isNotEmpty() || extraGuestApkPaths.isEmpty()) {
+                apkBannerRegistry.recordForThread(scopedChatId, copied)
+                settings.threadApkBannersJson = apkBannerRegistry.toJson()
+            }
+            if (apkBannerRegistry.shouldPublishToActiveView(scopedChatId, _activeConversationId.value)) {
+                _detectedBuiltApks.value = apkBannerRegistry.apksForThread(scopedChatId)
+            }
         }
     }
 
-    fun dismissDetectedApks() {
-        _detectedBuiltApks.value = emptyList()
+    fun dismissDetectedApks(chatId: String? = _activeConversationId.value) {
+        ensureApkBannerRegistryLoaded()
+        apkBannerRegistry.dismissForThread(chatId)
+        settings.threadApkBannersJson = apkBannerRegistry.toJson()
+        if (chatId == null || chatId == _activeConversationId.value) {
+            _detectedBuiltApks.value = emptyList()
+        }
     }
 
     @Volatile
@@ -1037,7 +1081,7 @@ class CodeGramApp : Application() {
         if (repoSlug != null) settings.githubRepoSlug = repoSlug.trim()
         if (branch != null) settings.activeBranch = branch.trim().ifBlank { "Default" }
         _activeWorkspacePath.value = clean
-        refreshDetectedApks(clean)
+        refreshDetectedApks(clean, ownerChatId = _activeConversationId.value)
     }
 
     fun openTerminalInWorkspace(guestPath: String) {
@@ -1437,6 +1481,11 @@ class CodeGramApp : Application() {
         _activeTaskExecutionTrees.value = emptyMap()
         _activeCiStatus.value = ""
         _pendingInterviewConfirmation.value = null
+        _detectedBuiltApks.value = emptyList()
+        _activeWorkspacePath.value = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
+        settings.activeWorkspacePath = com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE
+        settings.githubRepoSlug = ""
+        settings.activeBranch = "Default"
     }
 
     fun openConversation(conv: Conversation) {
@@ -1444,6 +1493,16 @@ class CodeGramApp : Application() {
         _activeConversationId.value = targetId
         _activeSessionMode.value = conv.sessionMode
         _pendingInterviewConfirmation.value = null
+        val (scopedRepo, scopedWorkspace) = com.codegram.android.data.ThreadScopedApkRegistry.resolveScopedWorkspace(
+            activeChatId = targetId,
+            convRepoSlug = conv.repoFullName,
+            convWorkspacePath = conv.workspacePath
+        )
+        _activeWorkspacePath.value = scopedWorkspace
+        settings.activeWorkspacePath = scopedWorkspace
+        settings.githubRepoSlug = scopedRepo
+        settings.activeBranch = conv.repoBranch?.ifBlank { "Default" } ?: "Default"
+        _detectedBuiltApks.value = apksForConversation(targetId)
         settings.lastActiveChatId = targetId
         settings.lastActiveMode = conv.sessionMode
         settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
@@ -1456,6 +1515,7 @@ class CodeGramApp : Application() {
         if (chatId.isBlank()) return
         val existingHandle = sessionManager.getHandle(chatId)
         _activeConversationId.value = chatId
+        _detectedBuiltApks.value = apksForConversation(chatId)
         if (existingHandle != null) {
             _activeSessionMode.value = existingHandle.sessionMode
         }
@@ -1956,7 +2016,8 @@ class CodeGramApp : Application() {
                             refreshDetectedApks(
                                 guestWorkspace = workspace,
                                 extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
-                                extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                                extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}"),
+                                ownerChatId = handle.chatId
                             )
                         }
                         handleLiveRepoAndPushDetection(handle, sessionMode, cmdText, workspace)
@@ -1987,7 +2048,8 @@ class CodeGramApp : Application() {
                                 refreshDetectedApks(
                                     guestWorkspace = workspace,
                                     extraGuestApkPaths = successfulToolTargets.filter { it.endsWith(".apk", ignoreCase = true) },
-                                    extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}")
+                                    extraGuestDirs = listOfNotNull(event.cwd.takeIf { it.isNotBlank() }, "/root/chats/${handle.chatId}"),
+                                    ownerChatId = handle.chatId
                                 )
                             }
                         }
@@ -2898,7 +2960,7 @@ class CodeGramApp : Application() {
         if (!isAnyDownloadRunning()) {
             ForegroundRuntimeService.releaseWakeLock(this)
         }
-        refreshDetectedApks(_activeWorkspacePath.value)
+        refreshDetectedApks(_activeWorkspacePath.value, ownerChatId = _activeConversationId.value)
         CodeGramWorkspaceService.stopIfIdle(this)
     }
 
