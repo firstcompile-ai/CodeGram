@@ -3753,7 +3753,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
             val now = System.currentTimeMillis()
             val newTitle = com.codegram.android.data.ChatBranchHelper.buildBranchTitle(
-                sourceConv?.displayTitle ?: state.conversations.firstOrNull { it.id == sourceConvId }?.displayTitle ?: "Chat"
+                sourceConv?.title ?: state.conversations.firstOrNull { it.id == sourceConvId }?.title ?: "Chat"
             )
             val newConv = Conversation(
                 id = newConvId,
