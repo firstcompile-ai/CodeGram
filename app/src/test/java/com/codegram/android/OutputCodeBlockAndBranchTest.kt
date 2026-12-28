@@ -138,4 +138,22 @@ class OutputCodeBlockAndBranchTest {
         assertTrue(sheetSrc.contains("\"Regenerate\""))
         assertFalse(sheetSrc.contains("moveTaskToBack("))
     }
+
+    @Test
+    fun chatModePromptScopesTwoLineLimitToPostDeliverableOnly() {
+        val directive = com.codegram.android.data.ChatModeClutterFilter.buildChatModeDeliverableDirective()
+        assertFalse(directive.contains("STRICTLY keep your chat reply to a warm, concise 1 to 2 line summary"))
+        assertTrue(directive.contains("ONLY AFTER creating a deliverable file"))
+        assertTrue(directive.contains("Do NOT apply this 1 to 2 line limit to normal Chat Q&A"))
+        assertTrue(directive.contains("FOR NORMAL CHAT Q&A"))
+        assertTrue(directive.contains("###"))
+        assertTrue(directive.contains("Custom Instructions"))
+
+        val interviewGuidance = com.codegram.android.data.InterviewParser.buildInterviewGuidanceBlock(
+            userPrompt = "build a pdf",
+            sessionMode = SessionMode.CHAT
+        )
+        assertTrue(interviewGuidance.contains("post-deliverable ONLY"))
+        assertTrue(interviewGuidance.contains("normal Chat Q&A"))
+    }
 }

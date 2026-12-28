@@ -580,7 +580,7 @@ object InterviewParser {
             if (ChatModeClutterFilter.shouldIncludeEngineeringReport(sessionMode)) {
                 appendLine("- After completing any build, output a thorough truthful Final Summary with: (1) What Was Built, (2) Exact Files Created/Modified & Saved Paths, (3) Build/CI/Download Status, and (4) a Markdown Step-by-Step Test Checklist table (`| Test | Steps | Expected PASS |`).")
             } else {
-                appendLine("- CHAT MODE STYLE: When the deliverable file is ready, reply with ONLY a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero helper script names, zero raw `/root/chats/...` path dumps, zero Test Checklist tables).")
+                appendLine("- CHAT MODE STYLE (post-deliverable ONLY): ONLY AFTER a deliverable file (`.pdf`, `.html`, `.md`, `.txt`, `.json`, `.csv`, `.zip`) is actually written to disk, reply with a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero helper script names, zero raw `/root/chats/...` path dumps, zero Test Checklist tables). For normal Chat Q&A and comparisons, use clean Gemini-style Markdown (`###` headings, bold lead-in bullets, compact tables, blank lines).")
             }
         }.trim()
     }
@@ -650,11 +650,11 @@ object InterviewParser {
             appendLine("- ZERO `[placeholder]` brackets allowed (NEVER write `[Web / Mobile / Desktop]`, `[e.g., Next.js]`, `[Insert X]`, or generic fill-in-the-blank templates). Lock every technical choice to the exact confirmed answers above.")
             if (isMasterPrompt) {
                 appendLine("- Write the complete tailored Master Prompt to a REAL non-empty Markdown file named `$fileSlug.md` in your current working directory (so CodeGram saves it to `Downloads/CodeGram/prompts/$fileSlug.md`).")
-                appendLine("- Keep your chat reply concise: warm 1 to 2 line confirmation asking if they want edits (do NOT dump raw directory paths, helper scripts, or a giant `- [ ]` checklist).")
+                appendLine("- ONLY AFTER writing `$fileSlug.md` to disk: keep your post-deliverable confirmation concise (warm 1 to 2 line summary asking if they want edits; do NOT dump raw directory paths, helper scripts, or a giant `- [ ]` checklist).")
             } else if (isChatDeliverable) {
                 appendLine("- For PDFs (`.pdf`), DO NOT use WeasyPrint, ReportLab, Python PDF scripts, or PNG verification loops — write ONE clean, print-styled HTML + CSS file (`@page { size: A4; margin: 14mm; }`, `<!-- codegram-pdf-export -->` at top, filename `<slug>-pdf.html`) in ONE single turn so CodeGram converts it natively on-device into a crisp vector `.pdf` in < 1.5s.")
                 appendLine("- For other deliverables (`.html`, `.md`, `.txt`, `.json`, `.csv`), save the REAL non-empty file cleanly in your current working directory.")
-                appendLine("- Keep your chat reply to a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero `generate_*.py` mentions, zero raw `/root/chats/...` paths, zero `%PDF-1.4` xref audit logs, zero Test Checklist tables, zero `(file:///)` links).")
+                appendLine("- ONLY AFTER writing the requested deliverable file to disk: keep that post-deliverable reply to a warm, concise 1 to 2 line summary in the user's language (zero 4-section engineering report, zero `generate_*.py` mentions, zero raw `/root/chats/...` paths, zero `%PDF-1.4` xref audit logs, zero Test Checklist tables, zero `(file:///)` links).")
             } else {
                 appendLine("- Save real non-empty deliverable files (`.md`, `.pdf`, `.txt`, `.html`, `.json`, `.csv`, `.zip`) and print exact absolute file paths.")
                 appendLine("- For Android apps, build on GitHub Actions cloud CI (zero heavy local Gradle) and push so CodeGram downloads the APK to `Downloads/CodeGram/apks/`.")
