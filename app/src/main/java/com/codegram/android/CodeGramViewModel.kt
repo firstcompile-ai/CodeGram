@@ -255,6 +255,8 @@ data class MainUiState(
     val customInstructionsSaveState: com.codegram.android.ui.settings.CustomInstructionsSaveState =
         com.codegram.android.ui.settings.CustomInstructionsSaveState.IDLE,
     val customInstructionsSaveError: String = "",
+    val memoryBrainState: com.codegram.android.ui.settings.MemoryBrainUiState =
+        com.codegram.android.ui.settings.MemoryBrainUiState(),
     val skills: List<com.codegram.android.data.SkillItem> = emptyList(),
     val isSkillsBusy: Boolean = false,
     val skillsErrorMessage: String = "",
@@ -705,6 +707,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
+            app.brainUpdatedTick.collect { tick ->
+                if (tick > 0L && _uiState.value.currentScreen == AppScreen.SETTINGS_MEMORY_BRAIN) {
+                    refreshMemoryBrain(resetPage = true)
+                }
+            }
+        }
+        viewModelScope.launch {
             app.conversationsUpdatedTick.collect { tick ->
                 if (tick > 0L) {
                     val convs = withContext(Dispatchers.IO) {
@@ -1075,6 +1084,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         if (screen == AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) {
             refreshCustomInstructions()
         }
+        if (screen == AppScreen.SETTINGS_MEMORY_BRAIN) {
+            refreshMemoryBrain(resetPage = true)
+        }
         if (screen == AppScreen.SETTINGS_SKILLS) {
             refreshSkills()
         }
@@ -1147,6 +1159,282 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     it.copy(
                         customInstructionsSaveState = com.codegram.android.ui.settings.CustomInstructionsSaveState.ERROR,
                         customInstructionsSaveError = errMsg
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Memory & Project Brain (opt-in, OFF by default, SQLite FTS5/FTS4/LIKE) ---
+
+    private var brainPageLimit: Int = 30
+
+    fun refreshMemoryBrain(resetPage: Boolean = false) {
+        if (resetPage) brainPageLimit = 30
+        val cur = _uiState.value.memoryBrainState
+        val activeRepo = com.codegram.android.data.BrainRepoKeyParser.fromGitRemote(_uiState.value.githubRepoSlug)
+            ?: com.codegram.android.data.BrainTextUtils.normalizeRepoKey(_uiState.value.githubRepoSlug)
+        _uiState.update { it.copy(memoryBrainState = it.memoryBrainState.copy(isLoading = true)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val stats = runCatching { db.getBrainStats() }.getOrDefault(com.codegram.android.data.BrainStats())
+            val mode = db.ftsMode
+            val query = cur.searchQuery.trim()
+            val tab = cur.activeTab
+            val fetchLimit = brainPageLimit + 1
+            val rows = runCatching {
+                if (query.isNotEmpty()) {
+                    val searched = db.searchMemories(query, includeArchived = tab == com.codegram.android.ui.settings.BrainTab.ARCHIVED, limit = 200)
+                    searched.filter { mem ->
+                        if (tab == com.codegram.android.ui.settings.BrainTab.ARCHIVED) mem.isArchived
+                        else !mem.isArchived && mem.category == tab.toCategoryOrNull()
+                    }.take(fetchLimit)
+                } else {
+                    db.listMemoriesPaged(
+                        category = tab.toCategoryOrNull(),
+                        archivedOnly = tab == com.codegram.android.ui.settings.BrainTab.ARCHIVED,
+                        offset = 0,
+                        limit = fetchLimit
+                    )
+                }
+            }.getOrDefault(emptyList())
+            val hasMore = rows.size > brainPageLimit
+            val page = if (hasMore) rows.take(brainPageLimit) else rows
+            _uiState.update {
+                it.copy(
+                    memoryBrainState = it.memoryBrainState.copy(
+                        smartAutoSaveEnabled = settings.brainSmartAutoSaveEnabled,
+                        stats = stats,
+                        ftsMode = mode,
+                        memories = page,
+                        hasMore = hasMore,
+                        isLoading = false,
+                        activeRepoKey = activeRepo
+                    )
+                )
+            }
+        }
+    }
+
+    fun loadMoreBrainMemories() {
+        brainPageLimit += 30
+        refreshMemoryBrain(resetPage = false)
+    }
+
+    fun setBrainSmartAutoSaveEnabled(enabled: Boolean) {
+        settings.brainSmartAutoSaveEnabled = enabled
+        _uiState.update {
+            it.copy(
+                memoryBrainState = it.memoryBrainState.copy(
+                    smartAutoSaveEnabled = enabled,
+                    statusMessage = if (enabled) "Smart Auto-Save & Recall enabled" else "Smart Auto-Save & Recall disabled",
+                    errorMessage = ""
+                )
+            )
+        }
+    }
+
+    fun selectBrainTab(tab: com.codegram.android.ui.settings.BrainTab) {
+        _uiState.update {
+            it.copy(
+                memoryBrainState = it.memoryBrainState.copy(
+                    activeTab = tab,
+                    statusMessage = "",
+                    errorMessage = ""
+                )
+            )
+        }
+        refreshMemoryBrain(resetPage = true)
+    }
+
+    fun searchBrainMemories(query: String) {
+        _uiState.update {
+            it.copy(memoryBrainState = it.memoryBrainState.copy(searchQuery = query, errorMessage = ""))
+        }
+        refreshMemoryBrain(resetPage = true)
+    }
+
+    fun saveManualBrainMemory(
+        existing: com.codegram.android.data.BrainMemory?,
+        scope: com.codegram.android.data.BrainScope,
+        category: com.codegram.android.data.BrainCategory,
+        content: String,
+        keywords: String,
+        importanceLevel: Int,
+        isPinned: Boolean
+    ): String? {
+        val cleanContent = content.trim()
+        val cleanKeywords = keywords.trim()
+        if (cleanContent.isEmpty()) return "Content cannot be empty."
+        if (com.codegram.android.data.BrainSecretDetector.containsSecret(cleanContent) ||
+            com.codegram.android.data.BrainSecretDetector.containsSecret(cleanKeywords)
+        ) {
+            return com.codegram.android.data.BrainSecretDetector.REJECTED_MESSAGE
+        }
+        val activeRepo = existing?.repoKey?.takeIf { it.isNotBlank() }
+            ?: com.codegram.android.data.BrainRepoKeyParser.fromGitRemote(_uiState.value.githubRepoSlug)
+            ?: com.codegram.android.data.BrainTextUtils.normalizeRepoKey(_uiState.value.githubRepoSlug)
+        val finalScope = if (scope == com.codegram.android.data.BrainScope.REPO && !activeRepo.isNullOrBlank()) {
+            com.codegram.android.data.BrainScope.REPO
+        } else {
+            com.codegram.android.data.BrainScope.GLOBAL
+        }
+        val finalRepo = if (finalScope == com.codegram.android.data.BrainScope.REPO) activeRepo else null
+        val now = System.currentTimeMillis()
+        val memory = if (existing != null) {
+            existing.copy(
+                scope = finalScope,
+                repoKey = finalRepo,
+                category = category,
+                title = cleanContent.take(48),
+                content = cleanContent,
+                keywords = cleanKeywords.ifBlank { com.codegram.android.data.BrainTextUtils.extractKeywords(cleanContent) },
+                importance = com.codegram.android.data.BrainMemory.importanceFromLevel(importanceLevel),
+                isPinned = isPinned,
+                isManual = true,
+                updatedAt = now,
+                lastAccessedAt = now
+            )
+        } else {
+            com.codegram.android.data.BrainMemory(
+                scope = finalScope,
+                repoKey = finalRepo,
+                category = category,
+                title = cleanContent.take(48),
+                content = cleanContent,
+                keywords = cleanKeywords.ifBlank { com.codegram.android.data.BrainTextUtils.extractKeywords(cleanContent) },
+                importance = com.codegram.android.data.BrainMemory.importanceFromLevel(importanceLevel),
+                isPinned = isPinned,
+                isArchived = false,
+                isManual = true,
+                createdAt = now,
+                updatedAt = now,
+                lastAccessedAt = now
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                db.upsertMemory(memory)
+                com.codegram.android.data.BrainMaintenanceWorker.runMaintenance(db, com.codegram.android.data.BrainMaintenanceWorker.DEFAULT_SOFT_CAP, now)
+            }.onSuccess {
+                app.notifyBrainUpdated()
+                _uiState.update {
+                    it.copy(
+                        memoryBrainState = it.memoryBrainState.copy(
+                            statusMessage = if (existing == null) "Memory saved" else "Memory updated",
+                            errorMessage = ""
+                        )
+                    )
+                }
+                refreshMemoryBrain(resetPage = existing == null)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        memoryBrainState = it.memoryBrainState.copy(
+                            errorMessage = err.message ?: "Failed to save memory."
+                        )
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    fun togglePinBrainMemory(memory: com.codegram.android.data.BrainMemory) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                db.upsertMemory(memory.copy(isPinned = !memory.isPinned, updatedAt = System.currentTimeMillis()))
+            }
+            app.notifyBrainUpdated()
+            refreshMemoryBrain(resetPage = false)
+        }
+    }
+
+    fun toggleArchiveBrainMemory(memory: com.codegram.android.data.BrainMemory) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                db.upsertMemory(memory.copy(isArchived = !memory.isArchived, updatedAt = System.currentTimeMillis()))
+            }
+            app.notifyBrainUpdated()
+            refreshMemoryBrain(resetPage = false)
+        }
+    }
+
+    fun deleteBrainMemory(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { db.deleteMemory(id) }
+            app.notifyBrainUpdated()
+            refreshMemoryBrain(resetPage = false)
+        }
+    }
+
+    fun exportBrainMemories() {
+        _uiState.update { it.copy(memoryBrainState = it.memoryBrainState.copy(isBusy = true, errorMessage = "", statusMessage = "")) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val json = com.codegram.android.data.BrainBackupCodec.exportJson(db)
+                com.codegram.android.data.BrainBackupCodec.saveBackupToDownloads(app, json).getOrThrow()
+            }
+            _uiState.update {
+                if (res.isSuccess) {
+                    it.copy(
+                        memoryBrainState = it.memoryBrainState.copy(
+                            isBusy = false,
+                            statusMessage = "Exported unencrypted JSON to ${res.getOrThrow()}",
+                            errorMessage = ""
+                        )
+                    )
+                } else {
+                    it.copy(
+                        memoryBrainState = it.memoryBrainState.copy(
+                            isBusy = false,
+                            errorMessage = res.exceptionOrNull()?.message ?: "Export failed."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun importBrainMemoriesFromUri(uri: android.net.Uri) {
+        _uiState.update { it.copy(memoryBrainState = it.memoryBrainState.copy(isBusy = true, errorMessage = "", statusMessage = "")) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val maxBytes = com.codegram.android.data.BrainBackupCodec.MAX_BACKUP_BYTES
+            val res = runCatching {
+                val bytes = app.contentResolver.openInputStream(uri)?.use { stream ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        require(total <= maxBytes) { "Backup file exceeds ${maxBytes / (1024 * 1024)} MB limit." }
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                } ?: error("Could not read selected file.")
+                com.codegram.android.data.BrainBackupCodec.importJson(db, String(bytes, Charsets.UTF_8)).getOrThrow()
+            }
+            if (res.isSuccess) {
+                val r = res.getOrThrow()
+                app.notifyBrainUpdated()
+                _uiState.update {
+                    it.copy(
+                        memoryBrainState = it.memoryBrainState.copy(
+                            isBusy = false,
+                            statusMessage = "Imported ${r.imported} new, updated ${r.merged}, skipped ${r.skippedDuplicates} duplicates.",
+                            errorMessage = ""
+                        )
+                    )
+                }
+                refreshMemoryBrain(resetPage = true)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        memoryBrainState = it.memoryBrainState.copy(
+                            isBusy = false,
+                            errorMessage = res.exceptionOrNull()?.message ?: "Import failed — nothing changed."
+                        )
                     )
                 }
             }

@@ -269,6 +269,12 @@ class MainActivity : FragmentActivity() {
         if (uri != null) viewModel.installPluginZipFromUri(uri)
     }
 
+    private val importBrainJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importBrainMemoriesFromUri(uri)
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         return runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -1690,6 +1696,8 @@ class MainActivity : FragmentActivity() {
 
                     AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS -> RenderCustomInstructionsScreen(state)
 
+                    AppScreen.SETTINGS_MEMORY_BRAIN -> RenderMemoryBrainScreen(state)
+
                     AppScreen.SETTINGS_SKILLS -> RenderSkillsScreen(state)
 
                     AppScreen.SETTINGS_REA -> {
@@ -1959,6 +1967,7 @@ class MainActivity : FragmentActivity() {
             onSoftRepair = { viewModel.runSoftRepair() },
             onOpenPermissions = { viewModel.navigateTo(AppScreen.PERMISSIONS) },
             onOpenCustomInstructions = { viewModel.navigateTo(AppScreen.SETTINGS_CUSTOM_INSTRUCTIONS) },
+            onOpenMemoryBrain = { viewModel.navigateTo(AppScreen.SETTINGS_MEMORY_BRAIN) },
             onOpenSkills = { viewModel.navigateTo(AppScreen.SETTINGS_SKILLS) },
             onOpenRea = { viewModel.navigateTo(AppScreen.SETTINGS_REA) },
             onOpenUsage = { viewModel.navigateTo(AppScreen.SETTINGS_USAGE) },
@@ -2106,6 +2115,26 @@ class MainActivity : FragmentActivity() {
             saveError = state.customInstructionsSaveError,
             onDirty = { viewModel.markCustomInstructionsDirty() },
             onSave = { enabled, text -> viewModel.saveCustomInstructions(enabled, text) },
+            onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
+        )
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderMemoryBrainScreen(state: MainUiState) {
+        com.codegram.android.ui.settings.MemoryBrainScreen(
+            uiState = state.memoryBrainState,
+            onToggleSmartAutoSave = { viewModel.setBrainSmartAutoSaveEnabled(it) },
+            onSelectTab = { viewModel.selectBrainTab(it) },
+            onSearchQueryChange = { viewModel.searchBrainMemories(it) },
+            onLoadMore = { viewModel.loadMoreBrainMemories() },
+            onSaveMemory = { existing, scope, cat, content, keywords, imp, pinned ->
+                viewModel.saveManualBrainMemory(existing, scope, cat, content, keywords, imp, pinned)
+            },
+            onTogglePin = { viewModel.togglePinBrainMemory(it) },
+            onToggleArchive = { viewModel.toggleArchiveBrainMemory(it) },
+            onDeleteMemory = { viewModel.deleteBrainMemory(it) },
+            onExportJson = { viewModel.exportBrainMemories() },
+            onImportJson = { runCatching { importBrainJsonLauncher.launch(arrayOf("application/json", "*/*")) } },
             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
         )
     }

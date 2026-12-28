@@ -82,6 +82,7 @@ fun SettingsScreen(
     onSoftRepair: () -> Unit,
     onOpenPermissions: () -> Unit,
     onOpenCustomInstructions: () -> Unit = {},
+    onOpenMemoryBrain: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
     onOpenRea: () -> Unit = {},
     onOpenUsage: () -> Unit = {},
@@ -161,6 +162,8 @@ fun SettingsScreen(
                 // Grouped Navigation Cards (Account card removed per user request)
                 SettingsSection(title = "WORKSPACE & PREFERENCES") {
                     SettingsNavRow(R.drawable.ic_sparkle, "Custom Instructions", "User-defined rules applied on every turn", onClick = onOpenCustomInstructions)
+                    SettingsDivider()
+                    SettingsNavRow(R.drawable.ic_brain, "Memory & Project Brain", "Opt-in scoped notes, recall & backup", onClick = onOpenMemoryBrain)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_code, "Skills", "SKILL.md progressive prompts & / picker", onClick = onOpenSkills)
                     SettingsDivider()
