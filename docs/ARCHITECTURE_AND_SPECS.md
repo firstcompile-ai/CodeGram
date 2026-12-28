@@ -128,3 +128,24 @@ Every icon in CodeGram MUST be a clean SVG-converted Android Vector Drawable (`2
 - `ic_menu.xml`, `ic_back.xml`, `ic_chevron_down.xml`, `ic_chevron_right.xml`, `ic_new_chat.xml`, `ic_search.xml`, `ic_plus.xml`, `ic_send_up.xml`, `ic_stop_square.xml`
 - `ic_terminal.xml`, `ic_layers.xml`, `ic_code.xml`, `ic_wrench.xml`, `ic_git_branch.xml`, `ic_file_code.xml`, `ic_undo.xml`, `ic_copy.xml`, `ic_clear_eraser.xml`
 - `ic_check_circle.xml`, `ic_shield.xml`, `ic_shield_lock.xml`, `ic_bot_agents.xml`, `ic_cloud_build.xml`, `ic_plugin_puzzle.xml`, `ic_settings.xml`, `ic_google_g.xml`
+
+---
+
+## 7. Advanced Skills Manager V2 (`~/.codegram/skills/`)
+- **Files:** `SkillsV2Core.kt`, `SkillsCuratedCatalog.kt`, `SkillsManager.kt`, `SkillsManagerScreen.kt`, `ChatScreen.kt`, `CodeGramViewModel.kt`, `MainActivity.kt`, `CodeGramApp.kt`, `scripts/check_forbidden_patterns.py`, `SkillsV2Test.kt`
+- **5 Import & Creation Flows:**
+  1. **Multi-Skill GitHub Repo:** Shallow-clones via `ProcessBuilder` argument array (`--depth 1 --no-tags --no-recurse-submodules --single-branch`, `core.hooksPath=/dev/null`, `core.symlinks=false`, `protocol.allow=never`, `protocol.https.allow=always`, `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1`). `MultiSkillRepoScanner` reads only the leading 4 KB of each `SKILL.md` (skipping `.git`, `node_modules`, and top-level test/eval fixture folders outside `skills/`). Repos with `> 10` skills default to unselected in the searchable `LazyColumn` checklist dialog.
+  2. **Single `SKILL.md` URL:** Supports HTTPS `github.com/<owner>/<repo>/blob/<ref>/.../SKILL.md` and `raw.githubusercontent.com/.../SKILL.md` via bounded OkHttp fetch (`followRedirects = false`, 2 MB cap).
+  3. **Create Custom Skill:** In-app form with lowercase hyphenated slug normalization, description, Markdown instructions, and live preview.
+  4. **Curated Official Skills:** Live external references (no bundled mock/placeholder skills) to `firebase/agent-skills` (`Apache-2.0`), `obra/superpowers` (`MIT`), and `coderabbitai/skills` (`MIT`).
+  5. **ZIP Import & Backup Export:** ZIP-slip protection (`isSafeZipEntryPath` + canonical staging confinement + 20 MB / 250 entry limits) and SAF `CreateDocument("application/zip")` export for a single skill or all skills.
+- **Security & Progressive Loading:**
+  - `GitHubSkillUrlParser` parses with `java.net.URI` and rejects `http://`, credentials, custom ports, IP literals, query strings, fragments, backslashes, encoded traversal (`%2f`/`%2e`/`%5c`), and unknown hosts.
+  - Bundled `references/` and `scripts/` are copied strictly inside canonical skill roots (escaping symlinks blocked); `scripts/` are never auto-executed and carry warning badges + approval notices.
+  - Prompt framing explicitly enforces precedence: skills never override user requests, `AGENTS.md`, `LOCKED_WORKING_FEATURES.md`, or active Permission Modes.
+  - Non-pinned enabled skills inject a compact index capped at `60` skills / `6,000` chars; pinned skills inject an always-on directive; `/` picker supports fuzzy matching, `lastUsedMs` descending order, and removable Active Skill chips.
+- **Metadata, Conflict & Update Flow:**
+  - Tracks `enabled`, `pinned`, `sourceType` (`github|custom|zip|plugin`), `sourceUrl`, `sourceRef`, `relativePath`, `contentHash` (SHA-256), `isLocallyEdited`, `lastUsedMs`, `updatedAt`, and `pluginOwnerId`.
+  - Same-name collisions open `Skip` / `Rename` / `Replace` with an amber warning when `isLocallyEdited == true`.
+  - `Check Update` compares remote content SHA-256 (and `git ls-remote` commit SHA for repos) against installed metadata.
+- **Testing & CI Gate:** Run `python3 scripts/check_zero_emoji.py`, `python3 scripts/check_forbidden_patterns.py`, `python3 -m py_compile app/src/main/assets/runtime/*.py scripts/*.py`, and `bash -n app/src/main/assets/runtime/rea-setup.sh`. Unit tests live in `SkillsManagerTest.kt` and `SkillsV2Test.kt` (executed via GitHub Actions `android-debug.yml`).

@@ -277,9 +277,16 @@ class CodeGramApp : Application() {
                     }
                     val enabledSkills = runCatching { skillsDiskManager.listSkills().filter { it.enabled } }.getOrDefault(emptyList())
                     val referencedSkills = com.codegram.android.data.SkillsLogic.detectReferencedSkills(request.visibleUserText, enabledSkills)
+                    if (referencedSkills.isNotEmpty()) {
+                        runCatching { skillsDiskManager.markSkillsUsed(referencedSkills.map { it.id }) }
+                    }
                     val requestedSkillBlock = com.codegram.android.data.SkillsLogic.buildRequestedSkillDirective(referencedSkills)
                     if (requestedSkillBlock.isNotEmpty()) {
                         promptForCli = "$requestedSkillBlock\n\n$promptForCli"
+                    }
+                    val pinnedSkillBlock = com.codegram.android.data.SkillsLogic.buildPinnedSkillsDirective(enabledSkills)
+                    if (pinnedSkillBlock.isNotEmpty()) {
+                        promptForCli = "$pinnedSkillBlock\n\n$promptForCli"
                     }
                     val skillsIndex = com.codegram.android.data.SkillsLogic.buildProgressiveIndex(enabledSkills)
                     if (skillsIndex.isNotEmpty()) {
