@@ -1,5 +1,6 @@
 package com.codegram.android.data
 
+import com.codegram.android.runtime.RuntimeEnvironment
 import java.io.File
 import java.net.URI
 import java.security.MessageDigest
@@ -48,6 +49,8 @@ object IsolatedRuntimes {
     const val FIREBASE_RUNTIME_GUEST_DIR = "$RUNTIMES_GUEST_ROOT/firebase"
     const val FIREBASE_JS_GUEST_PATH =
         "$FIREBASE_RUNTIME_GUEST_DIR/node_modules/firebase-tools/lib/bin/firebase.js"
+    const val FIREBASE_WRAPPER_GUEST_PATH = "/usr/local/bin/firebase"
+    const val DEFAULT_INSTALL_PATH = RuntimeEnvironment.GUEST_PATH
     const val MEMORY_RUNTIME_GUEST_DIR = "$RUNTIMES_GUEST_ROOT/memory"
     const val MEMORY_JS_GUEST_PATH =
         "$MEMORY_RUNTIME_GUEST_DIR/node_modules/@modelcontextprotocol/server-memory/dist/index.js"
@@ -113,6 +116,54 @@ object IsolatedRuntimes {
         val clean = expectedHex.trim().lowercase(Locale.US)
         if (!SHA256_HEX_RE.matches(clean) || !file.isFile) return false
         return computeSha256Hex(file).equals(clean, ignoreCase = true)
+    }
+
+    /** Builds the exact POSIX wrapper that exposes cached firebase-tools on PATH. */
+    fun buildFirebaseWrapperScript(jsPath: String = FIREBASE_JS_GUEST_PATH): String =
+        "#!/bin/sh\nexec node $jsPath \"\$@\"\n"
+
+    /**
+     * Writes `/usr/local/bin/firebase` inside the PRoot rootfs and marks it executable (0755),
+     * so a fresh preset install exposes the firebase-tools CLI directly on PATH with zero manual commands.
+     * Never overwrites a foreign non-CodeGram binary or symlink.
+     */
+    fun writeFirebaseWrapper(rootfsDir: File, jsPath: String = FIREBASE_JS_GUEST_PATH): File {
+        val wrapper = File(rootfsDir, FIREBASE_WRAPPER_GUEST_PATH.removePrefix("/"))
+        val expected = buildFirebaseWrapperScript(jsPath)
+        if (java.nio.file.Files.isSymbolicLink(wrapper.toPath())) return wrapper
+        if (wrapper.exists() && !wrapper.isFile) return wrapper
+        if (wrapper.isFile) {
+            val existing = runCatching { wrapper.readText(Charsets.UTF_8) }.getOrDefault("")
+            val managed = existing == expected ||
+                existing.contains(CliWrapperManager.WRAPPER_MARKER)
+            if (!managed) return wrapper
+        }
+        CliWrapperManager.writeExecutableFile(wrapper, expected)
+        check(wrapper.isFile && wrapper.canExecute()) {
+            "Failed to create executable firebase wrapper at $FIREBASE_WRAPPER_GUEST_PATH"
+        }
+        return wrapper
+    }
+
+    /**
+     * Refreshes all runtime-installed CLI wrappers under `/usr/local/bin` and ensures the
+     * cached firebase-tools entrypoint is exposed as `/usr/local/bin/firebase`.
+     */
+    fun refreshCliWrappers(rootfsDir: File): List<CliWrapperManager.WrapperResult> {
+        val results = CliWrapperManager.refresh(rootfsDir).toMutableList()
+        val jsPath = findCachedFirebaseJsGuestPath(rootfsDir)
+        if (jsPath != null) {
+            val wrapper = writeFirebaseWrapper(rootfsDir, jsPath)
+            val name = FIREBASE_WRAPPER_GUEST_PATH.substringAfterLast('/')
+            results.removeAll { it.name == name }
+            results += CliWrapperManager.WrapperResult(
+                name = name,
+                targetGuestPath = jsPath,
+                created = wrapper.isFile,
+                updated = false
+            )
+        }
+        return results
     }
 
     /** Looks for cached firebase-tools JS entrypoint inside isolated runtime or npm npx cache. */

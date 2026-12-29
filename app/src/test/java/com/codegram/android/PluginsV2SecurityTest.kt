@@ -1,5 +1,6 @@
 package com.codegram.android
 
+import com.codegram.android.data.CliWrapperManager
 import com.codegram.android.data.CommandSafetyValidator
 import com.codegram.android.data.EncryptedPayload
 import com.codegram.android.data.GitHubPluginAutoDetector
@@ -20,6 +21,7 @@ import com.codegram.android.data.SessionMode
 import com.codegram.android.data.TomlMiniParser
 import com.codegram.android.data.ZeroPortSecurityScanner
 import com.codegram.android.pty.McpStdioClient
+import com.codegram.android.runtime.RuntimeEnvironment
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -477,6 +479,154 @@ class PluginsV2SecurityTest {
         } finally {
             rootfs.deleteRecursively()
         }
+    }
+
+    @Test
+    fun presetInstaller_createsExecutableRuntimeWrapperOnPath() {
+        val rootfs = Files.createTempDirectory("cg_fbwrap_").toFile()
+        try {
+            val jsPath = IsolatedRuntimes.FIREBASE_JS_GUEST_PATH
+            val expected = "#!/bin/sh\nexec node $jsPath \"\$@\"\n"
+            assertEquals(expected, IsolatedRuntimes.buildFirebaseWrapperScript(jsPath))
+            val wrapper = IsolatedRuntimes.writeFirebaseWrapper(rootfs, jsPath)
+            assertEquals(
+                File(rootfs, IsolatedRuntimes.FIREBASE_WRAPPER_GUEST_PATH.removePrefix("/")),
+                wrapper
+            )
+            assertTrue(wrapper.isFile)
+            assertTrue(wrapper.canExecute())
+            assertEquals(expected, wrapper.readText())
+            assertTrue(IsolatedRuntimes.DEFAULT_INSTALL_PATH.split(":").contains("/usr/local/bin"))
+            assertEquals("/usr/local/bin/firebase", IsolatedRuntimes.FIREBASE_WRAPPER_GUEST_PATH)
+
+            // Cached entrypoint on disk is discovered and refreshed idempotently.
+            val jsFile = File(rootfs, jsPath.removePrefix("/"))
+            jsFile.parentFile?.mkdirs()
+            jsFile.writeText("// stub", Charsets.UTF_8)
+            val refreshed = IsolatedRuntimes.refreshCliWrappers(rootfs)
+            assertTrue(
+                refreshed.any {
+                    it.name == IsolatedRuntimes.FIREBASE_WRAPPER_GUEST_PATH.substringAfterLast('/')
+                }
+            )
+            assertTrue(wrapper.canExecute())
+            assertEquals(expected, wrapper.readText())
+            IsolatedRuntimes.refreshCliWrappers(rootfs)
+            assertTrue(wrapper.canExecute())
+            assertEquals(expected, wrapper.readText())
+        } finally {
+            rootfs.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun genericRuntimeCliWrappers_areExecutableAndNeverClobberForeignBins() {
+        val rootfs = Files.createTempDirectory("cg_cliwrap_").toFile()
+        try {
+            val runtimeBin = File(rootfs, "root/.codegram/runtimes/vercel/node_modules/.bin/vercel")
+            runtimeBin.parentFile?.mkdirs()
+            runtimeBin.writeText("#!/usr/bin/env node\nconsole.log('vercel')\n", Charsets.UTF_8)
+            runtimeBin.setExecutable(true, false)
+
+            val localBin = File(rootfs, "root/.local/bin/gh")
+            localBin.parentFile?.mkdirs()
+            localBin.writeText("#!/bin/sh\necho gh\n", Charsets.UTF_8)
+            localBin.setExecutable(true, false)
+
+            val usrLocal = File(rootfs, "usr/local/bin").apply { mkdirs() }
+            val foreign = File(usrLocal, "netlify")
+            foreign.writeText("#!/bin/sh\necho real-netlify\n", Charsets.UTF_8)
+            foreign.setExecutable(true, false)
+
+            val results = CliWrapperManager.refresh(rootfs)
+            val vercelWrapper = File(usrLocal, "vercel")
+            assertTrue(vercelWrapper.isFile && vercelWrapper.canExecute())
+            assertTrue(vercelWrapper.readText().contains(CliWrapperManager.WRAPPER_MARKER))
+            assertTrue(vercelWrapper.readText().contains("exec node '/root/.codegram/runtimes/vercel/node_modules/.bin/vercel'"))
+            assertTrue(results.any { it.name == "vercel" })
+
+            val ghWrapper = File(usrLocal, "gh")
+            assertTrue(ghWrapper.isFile && ghWrapper.canExecute())
+            assertTrue(ghWrapper.readText().contains("exec '/root/.local/bin/gh'"))
+
+            // Foreign binary is preserved byte-for-byte and never marked as managed.
+            assertEquals("#!/bin/sh\necho real-netlify\n", foreign.readText())
+            assertFalse(foreign.readText().contains(CliWrapperManager.WRAPPER_MARKER))
+
+            // Idempotent refresh leaves managed shims executable and does not duplicate work.
+            val second = CliWrapperManager.refresh(rootfs)
+            assertTrue(second.none { it.created || it.updated })
+            assertTrue(vercelWrapper.canExecute())
+        } finally {
+            rootfs.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sharedRuntimeEnvironment_matchesAcrossTerminalAgentAndMcp() {
+        val shared = RuntimeEnvironment.sharedGuestEnv()
+        assertEquals("/root", shared["HOME"])
+        assertEquals("/root/.config", shared["XDG_CONFIG_HOME"])
+        assertEquals("/root/.cache", shared["XDG_CACHE_HOME"])
+        assertEquals("/root/.npm", shared["npm_config_cache"])
+        assertEquals("/root/.npm", shared["NPM_CONFIG_CACHE"])
+        assertEquals("/root/.cache/uv", shared["UV_CACHE_DIR"])
+        assertEquals("/root/.cache/pip", shared["PIP_CACHE_DIR"])
+        assertTrue(shared["PATH"]!!.split(":").contains("/usr/local/bin"))
+        assertTrue(shared["PATH"]!!.split(":").contains("/root/.local/bin"))
+        assertEquals(RuntimeEnvironment.GUEST_PATH, IsolatedRuntimes.DEFAULT_INSTALL_PATH)
+
+        val memPlugin = InstalledPlugin(
+            manifest = PluginManifest("mcp-server-memory", "Memory MCP", "2.2.4", runtime = "node", entry = "preset_entry.json"),
+            enabled = true,
+            command = IsolatedRuntimes.NODE24_GUEST_BIN,
+            args = listOf(IsolatedRuntimes.MEMORY_JS_GUEST_PATH)
+        )
+        val payload = PluginsLogic.buildTurnMcpPayload(
+            plugins = listOf(memPlugin),
+            sessionMode = SessionMode.CHAT,
+            secretProvider = { emptyMap() }
+        )
+        val envArr = payload.getJSONObject(0).getJSONArray("env")
+        val envMap = (0 until envArr.length()).associate {
+            val o = envArr.getJSONObject(it)
+            o.getString("name") to o.getString("value")
+        }
+        shared.forEach { (k, v) -> assertEquals("MCP env mismatch for $k", v, envMap[k]) }
+
+        val stdioConfig = org.json.JSONArray(
+            PluginsLogic.buildEnabledStdioMcpConfigJson(
+                plugins = listOf(memPlugin),
+                launchResolver = { IsolatedRuntimes.NODE24_GUEST_BIN to listOf(IsolatedRuntimes.MEMORY_JS_GUEST_PATH) }
+            )
+        )
+        val cfgEnv = stdioConfig.getJSONObject(0).getJSONArray("env")
+        val cfgMap = (0 until cfgEnv.length()).associate {
+            val o = cfgEnv.getJSONObject(it)
+            o.getString("name") to o.getString("value")
+        }
+        shared.forEach { (k, v) -> assertEquals("stdio MCP env mismatch for $k", v, cfgMap[k]) }
+
+        fun asset(name: String): String =
+            listOf(File("src/main/assets/runtime/$name"), File("app/src/main/assets/runtime/$name"))
+                .first { it.exists() }
+                .readText()
+
+        assertTrue(asset("codegram_env.py").contains("SHARED_GUEST_ENV"))
+        assertTrue(asset("pty_shell.py").contains("apply_shared_env"))
+        assertTrue(asset("agent_stdio_runner.py").contains("apply_shared_env"))
+        assertTrue(asset("agy_acp_client.py").contains("shared_env_for_mcp"))
+        assertTrue(asset("plugin_mcp_supervisor.py").contains("apply_shared_env"))
+        assertTrue(asset("codegram-open-url").isNotBlank())
+        assertTrue(asset("termux-open-url").contains("codegram-open-url"))
+        val prootSrc = listOf(
+            File("src/main/java/com/codegram/android/runtime/PRootLauncher.kt"),
+            File("app/src/main/java/com/codegram/android/runtime/PRootLauncher.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(prootSrc.contains("RuntimeEnvironment.sharedGuestEnv()"))
+        assertTrue(prootSrc.contains("IsolatedRuntimes.refreshCliWrappers(rootfsDir)"))
+        assertTrue(prootSrc.contains("codegram_env.py"))
+        assertTrue(prootSrc.contains("codegram-open-url"))
     }
 
     @Test

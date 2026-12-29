@@ -33,6 +33,8 @@ import urllib.parse
 import uuid
 from typing import Callable
 
+from codegram_env import SHARED_ENV_KEYS, shared_env_for_mcp
+
 GENERATED_IMAGES_DIR = "/root/.codegram_generated_images"
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 MIN_VALID_IMAGE_BYTES = 1024
@@ -1983,8 +1985,9 @@ class AgyAcpClient:
             "/root/.codegram/plugins/",
             "/root/.codegram/runtimes/",
         )
-        home_dir = os.environ.get("HOME") or "/root"
-        xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home_dir, ".config")
+        shared_mcp_env = shared_env_for_mcp(os.environ)
+        home_dir = shared_mcp_env.get("HOME", "/root")
+        xdg_cfg = shared_mcp_env.get("XDG_CONFIG_HOME", os.path.join(home_dir, ".config"))
         servers: list[dict] = []
         for item in raw_servers:
             if not isinstance(item, dict):
@@ -2047,13 +2050,12 @@ class AgyAcpClient:
                         continue
                     env_list.append({"name": ek, "value": ev_val})
                     seen_env_keys.add(ek)
-                    if collect_secrets and ek not in ("MEMORY_FILE_PATH", "HOME", "XDG_CONFIG_HOME") and len(ev_val) >= 4:
+                    if collect_secrets and ek not in SHARED_ENV_KEYS and ek != "MEMORY_FILE_PATH" and len(ev_val) >= 4:
                         self._turn_secrets.append(ev_val)
-            # Ensure HOME and XDG_CONFIG_HOME always match CodeGram Terminal for CLI logins.
-            if "HOME" not in seen_env_keys:
-                env_list.append({"name": "HOME", "value": home_dir})
-            if "XDG_CONFIG_HOME" not in seen_env_keys:
-                env_list.append({"name": "XDG_CONFIG_HOME", "value": xdg_cfg})
+            # Ensure every MCP server sees the same HOME, XDG dirs, PATH and package caches as Terminal/agy.
+            for env_key, env_value in shared_mcp_env.items():
+                if env_key not in seen_env_keys:
+                    env_list.append({"name": env_key, "value": env_value})
             servers.append({
                 "name": name,
                 "command": cmd,

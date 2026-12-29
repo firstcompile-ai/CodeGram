@@ -71,6 +71,8 @@ import com.codegram.android.runtime.AndroidBuildHelper
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.BuiltApkInfo
 import com.codegram.android.runtime.ChatWorkspaceAutomation
+import com.codegram.android.runtime.CliBridgeManager
+import com.codegram.android.runtime.ExternalUrlDispatcher
 import com.codegram.android.runtime.PRootLauncher
 import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.SoftRepairManager
@@ -104,6 +106,12 @@ class CodeGramApp : Application() {
     val softRepairManager: SoftRepairManager by lazy { SoftRepairManager(prootLauncher) }
     val stdioAgentBridge: StdioAgentBridge by lazy { StdioAgentBridge(prootLauncher) }
     val ptyAuthManager: PtyAuthManager by lazy { PtyAuthManager(prootLauncher) }
+    val cliBridgeManager: CliBridgeManager by lazy {
+        CliBridgeManager(this) { url, attemptId -> handleAutoOpenUrl(url, attemptId) }
+    }
+    val cliAuthController: com.codegram.android.runtime.CliAuthSessionController by lazy {
+        com.codegram.android.runtime.CliAuthSessionController(this, prootLauncher, settings, appScope)
+    }
     val updateManager: UpdateManager by lazy { UpdateManager(this) }
     val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(this, settings) }
     val agyCliUpdateManager: AgyCliUpdateManager by lazy { AgyCliUpdateManager(this, prootLauncher, settings) }
@@ -1114,6 +1122,23 @@ class CodeGramApp : Application() {
         _pendingOpenUrl.value = null
     }
 
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    fun ensureCliBridgeStarted() {
+        runCatching { cliBridgeManager.ensureStarted() }
+    }
+
+    /**
+     * Auto-opened URL from a guest CLI helper (file bridge) or interactive OSC 777.
+     * Runs on the main thread with NEW_TASK (Application scope), strict scheme validation,
+     * per-attempt duplicate suppression, and notification fallback.
+     */
+    fun handleAutoOpenUrl(url: String, attemptId: String? = null) {
+        mainHandler.post {
+            runCatching { ExternalUrlDispatcher.openAuto(this, url, attemptId) }
+        }
+    }
+
     @Volatile
     private var isWorkspaceBuildRunning: Boolean = false
 
@@ -1132,6 +1157,7 @@ class CodeGramApp : Application() {
             _isGenerating.value ||
             isAnyDownloadRunning() ||
             isWorkspaceBuildRunning ||
+            cliAuthController.hasActiveSession() ||
             terminalSessions.values.any { it.session.isRunning }
     }
 
@@ -1141,6 +1167,7 @@ class CodeGramApp : Application() {
         if (isAnyDownloadRunning()) {
             cancelActiveDownloadsAndCleanup(userInitiated = true)
         }
+        runCatching { cliAuthController.stopForAppExit() }
         isWorkspaceBuildRunning = false
         terminalSessions.values.forEach { runCatching { it.session.sendInput("\u0003") } }
         CodeGramWorkspaceService.stop(this)
@@ -1878,6 +1905,7 @@ class CodeGramApp : Application() {
         isTurn1: Boolean = false,
         onEvent: suspend (AgentEvent) -> Unit
     ) {
+        ensureCliBridgeStarted()
         val bridge = StdioAgentBridge(prootLauncher)
         perChatBridges[handle.chatId] = bridge
         val smartTitleApplied = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -2202,7 +2230,22 @@ class CodeGramApp : Application() {
                             }
                         }
                     }
+                    is AgentEvent.CommandStart -> {
+                        cliAuthController.observeCommandStart(
+                            threadId = handle.chatId,
+                            commandId = event.id,
+                            command = event.command
+                        )
+                        onEvent(event)
+                    }
                     is AgentEvent.CommandOutput -> {
+                        cliAuthController.observeCommandOutput(
+                            threadId = handle.chatId,
+                            commandId = event.id,
+                            command = event.command,
+                            stdoutDelta = event.stdoutDelta,
+                            stderrDelta = event.stderrDelta
+                        )
                         val combinedCmdOut = "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}"
                         DeliverableDetectionLogic.extractCandidateGuestPaths(combinedCmdOut, workspace)
                             .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
@@ -2216,6 +2259,7 @@ class CodeGramApp : Application() {
                         onEvent(event)
                     }
                     is AgentEvent.CommandDone -> {
+                        cliAuthController.observeCommandDone(event.id, event.exitCode)
                         val cmdText = event.command
                         val foundApks = DeliverableDetectionLogic.extractCandidateGuestPaths(cmdText, event.cwd.ifBlank { workspace })
                             .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
@@ -3697,6 +3741,7 @@ class CodeGramApp : Application() {
     }
 
     private fun spawnPtyForTab(tabId: String, isReconnect: Boolean, overrideCwd: String? = null) {
+        ensureCliBridgeStarted()
         val emu = ensureEmulatorForTab(tabId)
         if (!prootLauncher.isRootfsReady()) {
             val msg = "Linux runtime is not installed yet. Complete Base Linux Setup first.\r\n"
@@ -3788,6 +3833,7 @@ class CodeGramApp : Application() {
     }
 
     private fun getOrCreateOscInterceptor(tabId: String): com.codegram.android.pty.TermuxOscInterceptor {
+        ensureCliBridgeStarted()
         return terminalOscInterceptors.getOrPut(tabId) {
             com.codegram.android.pty.TermuxOscInterceptor(
                 onClipboardSet = { text ->
@@ -3812,7 +3858,7 @@ class CodeGramApp : Application() {
                     }
                 },
                 onOpenUrl = { url ->
-                    _pendingOpenUrl.value = url
+                    handleAutoOpenUrl(url, "terminal")
                 }
             )
         }

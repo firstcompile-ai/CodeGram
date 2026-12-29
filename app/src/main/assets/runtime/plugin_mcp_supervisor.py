@@ -22,6 +22,8 @@ import sys
 import threading
 import time
 
+from codegram_env import apply_shared_env
+
 APPROVED_RUNTIMES = {
     "node",
     "python3",
@@ -358,17 +360,10 @@ def run_supervised() -> int:
         sys.stderr.write(f"Blocked unsafe launch: {reason}\n")
         return 3
 
-    home_dir = os.environ.get("HOME") or "/root"
-    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home_dir, ".config")
-    base_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-    child_env = {
-        "HOME": home_dir,
-        "XDG_CONFIG_HOME": xdg_cfg,
-        "PATH": base_path,
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-        "TERM": "dumb",
-    }
+    child_env = apply_shared_env({"PATH": os.environ.get("PATH", "")})
+    child_env["LANG"] = os.environ.get("LANG", "C.UTF-8")
+    child_env["TMPDIR"] = os.environ.get("TMPDIR", "/tmp")
+    child_env["TERM"] = "dumb"
     for k, v in extra_env.items():
         if isinstance(k, str) and isinstance(v, str) and k and "\x00" not in v:
             child_env[k] = v

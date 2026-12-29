@@ -35,6 +35,7 @@ class CodeGramWorkspaceService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannel(this)
+        (application as? CodeGramApp)?.ensureCliBridgeStarted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

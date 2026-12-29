@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Termux-compatible URL opener bridged via PTY OSC 777 (direct stdio IPC).
+# Termux-compatible URL opener bridged through CodeGram's zero-port IPC helper.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -7,7 +7,19 @@ if [ "$#" -lt 1 ]; then
   exit 1
 fi
 
+if [ -x /usr/local/bin/codegram-open-url ]; then
+  exec /usr/local/bin/codegram-open-url "$@"
+fi
+
 url="$1"
+case "$url" in
+  http://*|https://*) ;;
+  *)
+    echo "termux-open-url: only http:// and https:// URLs are allowed" >&2
+    exit 2
+    ;;
+esac
+
 if [ -w /dev/tty ]; then
   printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty
 else
