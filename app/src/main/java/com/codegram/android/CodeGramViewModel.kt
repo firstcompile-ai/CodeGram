@@ -5391,7 +5391,6 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 workspacePath = conv.workspacePath.ifBlank { com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE },
                 detectedBuiltApks = app.apksForConversation(conv.id),
                 actionMenuMessage = null,
-                browserEnabled = false,
                 liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 repoLocked = h.repoLocked,
                 activeDraftKey = conv.id,

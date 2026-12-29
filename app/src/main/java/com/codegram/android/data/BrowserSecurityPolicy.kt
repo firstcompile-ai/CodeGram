@@ -225,7 +225,7 @@ object BrowserSecurityPolicy {
 
     fun redactSecrets(input: String?): String {
         if (input.isNullOrEmpty()) return ""
-        var out = input
+        var out: String = input
         for ((pattern, replacement) in SECRET_PATTERNS) {
             out = pattern.replace(out, replacement)
         }

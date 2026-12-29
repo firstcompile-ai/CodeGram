@@ -288,9 +288,6 @@ fun ChatScreen(
     onDownloadApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onOpenInstalledApp: (String) -> Unit = {},
-    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
-        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
-    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     onOpenCiUrl: (String) -> Unit = {},
     activeCiStatus: String = "",
     isBackgroundBuildActive: Boolean = false,
@@ -3432,15 +3429,15 @@ private fun AssistantTurnBlock(
     onDownloadApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onOpenInstalledApp: (String) -> Unit = {},
-    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
-        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
-    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     onOpenCiUrl: (String) -> Unit = {},
     activeCiStatus: String = "",
     isBackgroundBuildActive: Boolean = false,
     buildCompletedSteps: Int = 0,
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
+    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
+        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
+    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
     liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
     turnStartedAtFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
