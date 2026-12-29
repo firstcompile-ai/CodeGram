@@ -588,6 +588,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         viewModel.refreshBatteryOptAndCrashState()
         val app = application as CodeGramApp
+        app.cliAuthController.restorePendingIfNeeded()
         app.appUpdateManager.onResumeCheckPendingInstall()
         app.updateManager.onResumeCheckPendingInstall()
     }
@@ -1207,6 +1208,28 @@ class MainActivity : FragmentActivity() {
                                             onInstall = { viewModel.installBuiltApk(it) },
                                             onDismiss = { viewModel.dismissBuiltApkCard(apk) }
                                         )
+                                    }
+                                    val cliAuth = state.activeCliAuth
+                                    val showCliAuth = cliAuth != null && (
+                                        cliAuth.threadId.isBlank() ||
+                                            state.activeConversationId.isNullOrBlank() ||
+                                            cliAuth.threadId == state.activeConversationId
+                                        )
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = showCliAuth,
+                                        enter = androidx.compose.animation.fadeIn(),
+                                        exit = androidx.compose.animation.fadeOut()
+                                    ) {
+                                        if (cliAuth != null) {
+                                            com.codegram.android.ui.chat.InlineCliAuthCard(
+                                                authState = cliAuth,
+                                                onOpenBrowser = { viewModel.reopenCliAuthBrowser(this@MainActivity) },
+                                                onSubmitCode = { code -> viewModel.submitCliAuthCode(code) },
+                                                onStartInteractiveHere = { viewModel.startInteractiveCliAuthFromCard(cliAuth) },
+                                                onCancel = { viewModel.cancelCliAuth() },
+                                                onDismiss = { viewModel.dismissCliAuthCard() }
+                                            )
+                                        }
                                     }
                                 },
                                 hasPendingApproval = state.pendingApproval != null,

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.0 (versionCode 14) — Zero-Terminal Universal CLI Auth Phase 3 (`feat/zero-terminal-cli-auth`)
+- Added `CliAuthBridge.kt` (`CliAuthPromptParser`, `CliAuthSessionState`, `CliAuthPhase`) with ANSI/spinner stripping, login URL/device-code/code-prompt/success detection, secret redaction (zero token echo), and non-secret metadata serialization.
+- Added Application-scoped `CliAuthSessionController.kt` keeping waiting CLI login PTY sessions alive across minimize/Chrome switches, auto-opening detected URLs once per attempt via `ExternalUrlDispatcher.openAuto`, persisting encrypted non-secret metadata in `SettingsStore.pendingCliAuthJson` (`TokenCipher` + `.commit()`), submitting pasted codes straight to PTY stdin via `sendInputAndFlush`, and closing cleanly on `Cancel`.
+- Added minimal `InlineCliAuthCard.kt` in Chat & Task (`Copy` device code, masked auth-code input + `Verify`, `Open Browser`, `Cancel`, `Run Login Here`, verified `Signed in` state with account/email).
+- Wired live `CommandStart` / `CommandOutput` / `CommandDone` hooks in `CodeGramApp.kt` and resume restoration in `MainActivity.kt` / `CodeGramViewModel.kt`.
+- Added unit tests in `CliAuthBridgeTest.kt`.
+
 ## 2.2.0 (versionCode 8) — Plugins Manager V2 & Terminal Polish
 
 ### Plugins Manager V2 (`feat/plugins-mcp-v2`)

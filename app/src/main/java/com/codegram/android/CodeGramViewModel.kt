@@ -125,6 +125,7 @@ data class MainUiState(
     val runningConversationIds: Set<String> = emptySet(),
     val activeCiStatus: String = "",
     val pendingApproval: ApprovalRequest? = null,
+    val activeCliAuth: com.codegram.android.data.CliAuthSessionState? = null,
     val authStatusMessage: String? = null,
     val authInProgress: Boolean = false,
     val oauthLaunching: Boolean = false,
@@ -734,6 +735,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        viewModelScope.launch {
+            app.cliAuthController.state.collect { cliAuth ->
+                _uiState.update { state -> state.copy(activeCliAuth = cliAuth) }
+            }
+        }
     }
 
     @Volatile
@@ -1054,6 +1060,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshBatteryOptAndCrashState() {
+        app.cliAuthController.restorePendingIfNeeded()
         val allFiles = launcher.hasAllFilesAccess()
         _uiState.update {
             it.copy(
@@ -3377,6 +3384,38 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun toggleTheme(isDark: Boolean) {
         settings.isDarkTheme = isDark
         _uiState.update { it.copy(isDarkTheme = isDark) }
+    }
+
+    fun submitCliAuthCode(rawCode: String) {
+        if (!app.cliAuthController.submitAuthCode(rawCode)) {
+            showToast("Could not submit code — attach interactive login first")
+        }
+    }
+
+    fun startInteractiveCliAuthFromCard(state: com.codegram.android.data.CliAuthSessionState) {
+        val cmd = state.commandLabel.trim()
+        if (cmd.isEmpty()) return
+        val threadId = state.threadId.ifBlank { _uiState.value.activeConversationId.orEmpty() }
+        val cwd = _uiState.value.workspacePath.ifBlank { "/root/workspace" }
+        viewModelScope.launch(Dispatchers.IO) {
+            app.cliAuthController.startInteractiveAuthSession(
+                threadId = threadId,
+                command = cmd,
+                cwd = cwd
+            )
+        }
+    }
+
+    fun reopenCliAuthBrowser(context: Context) {
+        app.cliAuthController.reopenBrowser(context)
+    }
+
+    fun cancelCliAuth() {
+        app.cliAuthController.cancel()
+    }
+
+    fun dismissCliAuthCard() {
+        app.cliAuthController.dismiss()
     }
 
     fun toggleKeepScreenAwake(enabled: Boolean) {

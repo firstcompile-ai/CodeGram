@@ -114,6 +114,32 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_KEEP_SCREEN_AWAKE, false)
         set(value) = prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE, value).apply()
 
+    /** Non-secret pending CLI auth metadata encrypted via TokenCipher (survives Chrome switch). */
+    var pendingCliAuthJson: String
+        get() {
+            val enc = prefs.getString(KEY_PENDING_CLI_AUTH_ENC, "") ?: ""
+            if (enc.isEmpty()) return ""
+            return runCatching { TokenCipher.decrypt(enc) }.getOrDefault("")
+        }
+        set(value) {
+            savePendingCliAuthCommit(value)
+        }
+
+    fun savePendingCliAuthCommit(rawJson: String): Boolean {
+        val clean = rawJson.trim()
+        return if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_PENDING_CLI_AUTH_ENC).commit()
+        } else {
+            val enc = TokenCipher.encrypt(clean)
+            if (enc.isEmpty()) return false
+            prefs.edit().putString(KEY_PENDING_CLI_AUTH_ENC, enc).commit()
+        }
+    }
+
+    fun clearPendingCliAuth() {
+        prefs.edit().remove(KEY_PENDING_CLI_AUTH_ENC).commit()
+    }
+
     var fullAccessWarningAcknowledged: Boolean
         get() = prefs.getBoolean(KEY_FULL_ACCESS_WARNING_ACK, false)
         set(value) = prefs.edit().putBoolean(KEY_FULL_ACCESS_WARNING_ACK, value).apply()
@@ -406,6 +432,7 @@ class SettingsStore(context: Context) {
         private const val KEY_GITHUB_TOKEN_ENC = "github_token_enc"
         private const val KEY_GITHUB_PROFILE_ENC = "github_profile_enc"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
+        private const val KEY_PENDING_CLI_AUTH_ENC = "pending_cli_auth_enc"
         private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
         private const val KEY_PROFILE_NAME = "profile_display_name"
         private const val KEY_EFFORT_LEVEL = "effort_level"

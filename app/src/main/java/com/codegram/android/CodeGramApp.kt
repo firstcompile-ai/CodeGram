@@ -109,6 +109,9 @@ class CodeGramApp : Application() {
     val cliBridgeManager: CliBridgeManager by lazy {
         CliBridgeManager(this) { url, attemptId -> handleAutoOpenUrl(url, attemptId) }
     }
+    val cliAuthController: com.codegram.android.runtime.CliAuthSessionController by lazy {
+        com.codegram.android.runtime.CliAuthSessionController(this, prootLauncher, settings, appScope)
+    }
     val updateManager: UpdateManager by lazy { UpdateManager(this) }
     val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(this, settings) }
     val agyCliUpdateManager: AgyCliUpdateManager by lazy { AgyCliUpdateManager(this, prootLauncher, settings) }
@@ -1154,6 +1157,7 @@ class CodeGramApp : Application() {
             _isGenerating.value ||
             isAnyDownloadRunning() ||
             isWorkspaceBuildRunning ||
+            cliAuthController.hasActiveSession() ||
             terminalSessions.values.any { it.session.isRunning }
     }
 
@@ -1163,6 +1167,7 @@ class CodeGramApp : Application() {
         if (isAnyDownloadRunning()) {
             cancelActiveDownloadsAndCleanup(userInitiated = true)
         }
+        runCatching { cliAuthController.stopForAppExit() }
         isWorkspaceBuildRunning = false
         terminalSessions.values.forEach { runCatching { it.session.sendInput("\u0003") } }
         CodeGramWorkspaceService.stop(this)
@@ -2225,7 +2230,22 @@ class CodeGramApp : Application() {
                             }
                         }
                     }
+                    is AgentEvent.CommandStart -> {
+                        cliAuthController.observeCommandStart(
+                            threadId = handle.chatId,
+                            commandId = event.id,
+                            command = event.command
+                        )
+                        onEvent(event)
+                    }
                     is AgentEvent.CommandOutput -> {
+                        cliAuthController.observeCommandOutput(
+                            threadId = handle.chatId,
+                            commandId = event.id,
+                            command = event.command,
+                            stdoutDelta = event.stdoutDelta,
+                            stderrDelta = event.stderrDelta
+                        )
                         val combinedCmdOut = "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}"
                         DeliverableDetectionLogic.extractCandidateGuestPaths(combinedCmdOut, workspace)
                             .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
@@ -2239,6 +2259,7 @@ class CodeGramApp : Application() {
                         onEvent(event)
                     }
                     is AgentEvent.CommandDone -> {
+                        cliAuthController.observeCommandDone(event.id, event.exitCode)
                         val cmdText = event.command
                         val foundApks = DeliverableDetectionLogic.extractCandidateGuestPaths(cmdText, event.cwd.ifBlank { workspace })
                             .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
