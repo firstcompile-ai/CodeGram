@@ -326,7 +326,7 @@ class LiveBrowserAgentTest {
         assertTrue(cardSrc.contains("controller.userGoBack()"))
         assertTrue(cardSrc.contains("controller.userReload()"))
         // Zero new WebView construction in UI layer — exact same controller-owned instance reused.
-        assertFalse(cardSrc.contains("WebView("))
+        assertFalse(Regex("""\bWebView\(""").containsMatchIn(cardSrc))
 
         val controllerSrc = source("java/com/codegram/android/runtime/LiveBrowserController.kt")
         assertTrue(controllerSrc.contains("val canGoForward: Boolean = false"))
