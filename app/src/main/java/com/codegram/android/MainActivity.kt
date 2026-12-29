@@ -2073,6 +2073,7 @@ class MainActivity : FragmentActivity() {
                             activeAgentId = state.activeAgentId,
                             installProgress = state.agentInstalls,
                             agyAccount = state.agyAccount,
+                            savedAccountCount = state.savedAuthAccounts.size,
                             agyUpdateState = agyUpdateState,
                             runtimeCheckState = state.agyRuntimeCheck,
                             onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
@@ -2090,15 +2091,20 @@ class MainActivity : FragmentActivity() {
                     }
 
                     AppScreen.AGENT_ACCOUNT_AUTH -> {
+                        val cgApp = application as CodeGramApp
                         com.codegram.android.ui.settings.AgentAccountAuthScreen(
                             agyAccount = state.agyAccount,
                             vaultHasCredentials = state.agyVaultHasCredentials,
-                            isPtySessionRunning = (application as CodeGramApp).ptyAuthManager.isLiveSessionRunning(),
+                            savedAccounts = state.savedAuthAccounts,
+                            activeAccountId = state.activeAuthAccountId,
+                            isPtySessionRunning = cgApp.ptyAuthManager.isLiveSessionRunning(),
+                            isTurnRunning = state.isGenerating ||
+                                state.runningConversationIds.isNotEmpty() ||
+                                cgApp.hasActiveChatOrTaskTurn(),
                             onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
-                            onStartOAuth = {
-                                viewModel.selectActiveAgent(com.codegram.android.data.AgentId.AGY)
-                                viewModel.openAgentSignIn(AppScreen.AGENT_ACCOUNT_AUTH)
-                            },
+                            onStartOAuth = { viewModel.startAddAgyAccountFlow() },
+                            onSwitchAccount = { viewModel.switchAgyAccount(it) },
+                            onRemoveAccount = { viewModel.removeAgyAccount(it) },
                             onSignOut = { viewModel.signOutAgyAccountInPlace() },
                             onBack = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) }
                         )

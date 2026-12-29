@@ -1393,6 +1393,9 @@ class CodeGramApp : Application() {
         settings.lastScrollOffset = offset
     }
 
+    fun hasActiveChatOrTaskTurn(): Boolean =
+        sessionManager.activeCount() > 0 || _isGenerating.value
+
     fun hasActiveWorkspaceWork(): Boolean {
         return sessionManager.activeCount() > 0 ||
             _isGenerating.value ||
