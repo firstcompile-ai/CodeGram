@@ -288,6 +288,7 @@ fun ChatScreen(
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
     livePlanItems: List<TaskChecklistItem> = emptyList(),
+    subagents: List<com.codegram.android.data.SubagentTaskInfo> = emptyList(),
     taskExecutionTrees: Map<String, com.codegram.android.data.TaskExecutionTreeState> = emptyMap(),
     liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
     activeTurnStartedAtFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
@@ -855,7 +856,14 @@ fun ChatScreen(
                                         }
                                         com.codegram.android.data.OverflowMenuActionId.SUBAGENTS -> {
                                             androidx.compose.material3.DropdownMenuItem(
-                                                text = { Text("Subagents", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
+                                                text = {
+                                                    Text(
+                                                        if (subagents.isNotEmpty()) "Subagents (${subagents.size})" else "Subagents",
+                                                        color = c.textPrimary,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                },
                                                 leadingIcon = { CodeGramSvgIcon(R.drawable.ic_layers, null, size = 17.dp, tint = c.textPrimary) },
                                                 onClick = { overflowExpanded = false; onOpenSubagentsSheet() }
                                             )
@@ -1574,6 +1582,15 @@ fun ChatScreen(
                             }
                         }
                     }
+                }
+
+                // Compact live subagents pill shown strictly when delegated agy subagents exist for this chat
+                if (subagents.isNotEmpty()) {
+                    SubagentsLivePill(
+                        subagents = subagents,
+                        onClick = onOpenSubagentsSheet,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
                 }
 
                 // Compact paused pill shown ONLY when paused with queued items

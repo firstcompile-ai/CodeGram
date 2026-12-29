@@ -825,7 +825,15 @@ data class SubagentTaskInfo(
     val id: String,
     val role: String,
     val status: StepStatus,
-    val summary: String
+    val summary: String,
+    val typeName: String = "",
+    val promptPreview: String = "",
+    val toolCount: Int = 0,
+    val failedToolCount: Int = 0,
+    val activeTool: String = "",
+    val lastOutput: String = "",
+    val childId: String = "",
+    val startedAtMs: Long = 0L
 )
 
 enum class UnifiedLineKind { HUNK, ADDED, REMOVED, CONTEXT }

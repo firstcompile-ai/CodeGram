@@ -1108,6 +1108,7 @@ class MainActivity : FragmentActivity() {
                                 buildTotalSteps = state.liveBuildSnapshot.totalSteps,
                                 onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
                                 livePlanItems = state.activePlanItems,
+                                subagents = state.subagents,
                                 taskExecutionTrees = state.taskExecutionTrees,
                                 liveStatusFlow = viewModel.liveStatusFlow,
                                 activeTurnStartedAtFlow = viewModel.turnStartedAtFlow,

@@ -142,6 +142,7 @@ class CodeGramApp : Application() {
     private val perChatBridges = java.util.concurrent.ConcurrentHashMap<String, StdioAgentBridge>()
     private val uiObserverLock = Any()
     private val planStoreLock = Any()
+    private val subagentsStoreLock = Any()
     private var activeViewObserverJob: Job? = null
     private var terminalTabCounter = 1
     private var bridgeObserverStarted = false
@@ -204,6 +205,10 @@ class CodeGramApp : Application() {
 
                 override fun savePlanCard(chatId: String, items: List<TaskChecklistItem>) {
                     persistPlanForChat(chatId, items)
+                }
+
+                override fun saveSubagents(chatId: String, items: List<com.codegram.android.data.SubagentTaskInfo>) {
+                    persistSubagentsForChat(chatId, items)
                 }
             },
             turnRunner = object : SessionTurnRunner {
@@ -1057,6 +1062,9 @@ class CodeGramApp : Application() {
     private val _activePlanItems = MutableStateFlow<List<TaskChecklistItem>>(emptyList())
     val activePlanItems: StateFlow<List<TaskChecklistItem>> = _activePlanItems.asStateFlow()
 
+    private val _activeSubagents = MutableStateFlow<List<com.codegram.android.data.SubagentTaskInfo>>(emptyList())
+    val activeSubagents: StateFlow<List<com.codegram.android.data.SubagentTaskInfo>> = _activeSubagents.asStateFlow()
+
     private val _activeTaskExecutionTrees = MutableStateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>>(emptyMap())
     val activeTaskExecutionTrees: StateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>> = _activeTaskExecutionTrees.asStateFlow()
 
@@ -1637,6 +1645,25 @@ class CodeGramApp : Application() {
                             persistPlanForChat(targetChatId, event.items)
                         }
                     }
+                    is AgentEvent.SubagentUpdate -> {
+                        val activeCid = _activeConversationId.value
+                        val targetChatId = event.sessionId.ifBlank { activeCid.orEmpty() }
+                        if (activeCid != null && targetChatId == activeCid) {
+                            val updated = com.codegram.android.data.SubagentTrackingLogic.upsert(_activeSubagents.value, event.info)
+                            _activeSubagents.value = updated
+                            if (updated.isNotEmpty()) {
+                                persistSubagentsForChat(targetChatId, updated)
+                            }
+                        } else if (targetChatId.isNotBlank()) {
+                            synchronized(subagentsStoreLock) {
+                                val map = com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)
+                                val updated = com.codegram.android.data.SubagentTrackingLogic.upsert(map[targetChatId].orEmpty(), event.info)
+                                map.remove(targetChatId)
+                                map[targetChatId] = updated
+                                settings.savedSubagentsByChatJson = com.codegram.android.data.SubagentTrackingLogic.encodeByChat(map)
+                            }
+                        }
+                    }
                     is AgentEvent.FileExplore,
                     is AgentEvent.CommandStart,
                     is AgentEvent.CommandOutput,
@@ -1724,6 +1751,26 @@ class CodeGramApp : Application() {
         }
     }
 
+    fun persistSubagentsForChat(chatId: String, items: List<com.codegram.android.data.SubagentTaskInfo>) {
+        if (chatId.isBlank() || items.isEmpty()) return
+        synchronized(subagentsStoreLock) {
+            val map = com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)
+            map.remove(chatId)
+            map[chatId] = items
+            settings.savedSubagentsByChatJson = com.codegram.android.data.SubagentTrackingLogic.encodeByChat(map)
+        }
+    }
+
+    fun clearSavedSubagentsForChat(chatId: String) {
+        if (chatId.isBlank()) return
+        synchronized(subagentsStoreLock) {
+            val map = com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)
+            if (map.remove(chatId) != null) {
+                settings.savedSubagentsByChatJson = com.codegram.android.data.SubagentTrackingLogic.encodeByChat(map)
+            }
+        }
+    }
+
     fun startNewChat() {
         // Clear ONLY the UI view cursor — never cancels any running background chat in sessionManager.
         activeViewObserverJob?.cancel()
@@ -1743,6 +1790,7 @@ class CodeGramApp : Application() {
         _isStopping.value = false
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
+        _activeSubagents.value = emptyList()
         _activeTaskExecutionTrees.value = emptyMap()
         _activeLiveStatusText.value = ""
         _activeTurnStartedAtMs.value = 0L
@@ -1800,6 +1848,7 @@ class CodeGramApp : Application() {
                 _isStopping.value = liveHandle.isStopping.value
                 _pendingApproval.value = liveHandle.pendingApproval.value
                 _activePlanItems.value = liveHandle.activePlanItems.value
+                _activeSubagents.value = liveHandle.activeSubagents.value
                 _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) liveHandle.executionTrees.value else emptyMap()
                 _activeLiveStatusText.value = liveHandle.liveStatusText.value
                 _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
@@ -1841,6 +1890,13 @@ class CodeGramApp : Application() {
                         }
                     }
                     launch {
+                        liveHandle.activeSubagents.collect { subs ->
+                            if (_activeConversationId.value == chatId) {
+                                _activeSubagents.value = subs
+                            }
+                        }
+                    }
+                    launch {
                         liveHandle.executionTrees.collect { trees ->
                             if (_activeConversationId.value == chatId) {
                                 _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) trees else emptyMap()
@@ -1878,6 +1934,7 @@ class CodeGramApp : Application() {
             _isStopping.value = false
             _pendingApproval.value = null
             _activePlanItems.value = emptyList()
+            _activeSubagents.value = emptyList()
             _activeTaskExecutionTrees.value = emptyMap()
             _activeLiveStatusText.value = ""
             _activeTurnStartedAtMs.value = 0L
@@ -1896,6 +1953,14 @@ class CodeGramApp : Application() {
                     !persistedPlan.isNullOrEmpty() -> com.codegram.android.data.InputBarPlanCardLogic.finalizeDeadTurnAfterRestart(persistedPlan)
                     restoredTrees.isNotEmpty() -> com.codegram.android.data.InputBarPlanCardLogic.extractLatestPlanForChat(restoredTrees, finalizeDeadTurn = true)
                     else -> emptyList()
+                }
+                val persistedSubagents = synchronized(subagentsStoreLock) {
+                    com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)[chatId]
+                }
+                val restoredSubagents = if (!persistedSubagents.isNullOrEmpty()) {
+                    com.codegram.android.data.SubagentTrackingLogic.finalizeDeadTurnAfterRestart(persistedSubagents)
+                } else {
+                    emptyList()
                 }
                 val rawLoaded = database.listMessages(chatId)
                 val repaired = rawLoaded.mapNotNull { msg ->
@@ -1923,6 +1988,7 @@ class CodeGramApp : Application() {
                     if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
                         _activeMessages.value = repaired
                         _activePlanItems.value = restoredPlan
+                        _activeSubagents.value = restoredSubagents
                         _activeTaskExecutionTrees.value = restoredTrees
                     }
                 }
@@ -2677,6 +2743,7 @@ class CodeGramApp : Application() {
         settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
         settings.explicitExitToHome = false
         _activePlanItems.value = emptyList()
+        _activeSubagents.value = emptyList()
         _isGenerating.value = true
         // Append-only state update: skip inserting a second user bubble when the compact Locked/Skipped
         // summary card is already persisted (zero internal-prompt leak & zero duplicates).

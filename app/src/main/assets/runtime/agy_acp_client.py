@@ -758,6 +758,49 @@ def _is_plan_tool(tool_name: str, kind: str) -> bool:
     return leaf in PLAN_TOOL_NAMES
 
 
+SUBAGENT_TOOL_NAMES = frozenset({"invoke_subagent"})
+SUBAGENT_UUID_PREFIX_RE = re.compile(
+    r"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}):(.+)$"
+)
+SUBAGENT_UUID_SEARCH_RE = re.compile(
+    r"\b([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
+)
+
+
+def _is_invoke_subagent_tool(tool_name: str) -> bool:
+    n = str(tool_name or "").lower().strip()
+    if not n:
+        return False
+    if n in SUBAGENT_TOOL_NAMES:
+        return True
+    leaf = re.split(r"[:./]", n)[-1]
+    return leaf in SUBAGENT_TOOL_NAMES
+
+
+def _extract_subagent_child_prefix(tool_call_id: str) -> str:
+    m = SUBAGENT_UUID_PREFIX_RE.match(str(tool_call_id or "").strip())
+    return m.group(1).lower() if m else ""
+
+
+def _extract_subagent_info_from_invoke(
+    args_obj: object,
+    out_txt: str,
+    mask_fn: Callable[[str], str],
+) -> dict:
+    args = args_obj if isinstance(args_obj, dict) else {}
+    role = str(args.get("Role") or args.get("role") or "").strip()
+    type_name = str(args.get("TypeName") or args.get("type_name") or args.get("typeName") or "").strip()
+    prompt_raw = str(args.get("Prompt") or args.get("prompt") or "").strip()
+    child_match = SUBAGENT_UUID_SEARCH_RE.search(out_txt or "")
+    child_id = child_match.group(1).lower() if child_match else ""
+    return {
+        "role": mask_fn(role)[:120] if role else "",
+        "type_name": mask_fn(type_name)[:60] if type_name else "",
+        "prompt_preview": mask_fn(prompt_raw)[:300] if prompt_raw else "",
+        "child_id": child_id,
+    }
+
+
 def _extract_plan_entries_from_tool(
     args_obj: object,
     update: dict,
@@ -925,6 +968,8 @@ class AgyAcpClient:
         self._saw_generate_image_tool_this_turn: bool = False
         self._turn_started_wall: float = 0.0
         self._tool_states: dict[str, dict] = {}
+        self._subagent_states: dict[str, dict] = {}
+        self._subagent_by_child_id: dict[str, str] = {}
         self._runner_help_cache: str | None = None
 
     def mask(self, text: str) -> str:
@@ -1446,6 +1491,144 @@ class AgyAcpClient:
             payload["session_id"] = conv_id
         self.emit(payload)
 
+    def _emit_subagent_state(self, rec: dict) -> None:
+        child_tools = rec.get("child_tools") or {}
+        tool_count = len(child_tools)
+        failed_count = sum(1 for v in child_tools.values() if v.get("status") == "error")
+        running_tools = [v.get("summary", "") for v in child_tools.values() if v.get("status") == "running"]
+        active_tool = next((s for s in reversed(running_tools) if s), "")
+        parent_status = rec.get("parent_status", "running")
+        if running_tools:
+            status = "running"
+        elif rec.get("awaiting_child") and tool_count == 0 and parent_status == "done":
+            status = "running"
+        elif parent_status == "error":
+            status = "error"
+        elif parent_status == "stopped":
+            status = "stopped"
+        elif parent_status == "done":
+            status = "done"
+        else:
+            status = "running"
+
+        last_output = str(rec.get("last_output") or "")
+        if active_tool:
+            summary = active_tool
+        elif last_output:
+            summary = last_output
+        elif tool_count > 0:
+            summary = f"{tool_count} tool call{'s' if tool_count != 1 else ''}"
+        elif rec.get("type_name"):
+            summary = f"Type: {rec['type_name']}"
+        else:
+            summary = "Delegated sub-task"
+
+        payload: dict = {
+            "type": "subagent_update",
+            "id": rec["id"],
+            "child_id": rec.get("child_id", ""),
+            "role": rec.get("role") or (f"Subagent {rec['id'][:8]}"),
+            "type_name": rec.get("type_name", ""),
+            "prompt_preview": rec.get("prompt_preview", ""),
+            "status": status,
+            "summary": summary[:220],
+            "tool_count": tool_count,
+            "failed_tool_count": failed_count,
+            "active_tool": active_tool[:180],
+            "last_output": last_output[:240],
+            "started_at_ms": int(rec.get("started_at_ms") or 0),
+        }
+        conv_id = getattr(self, "_active_conv_id", "")
+        if conv_id:
+            payload["session_id"] = conv_id
+        sig = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        if sig != rec.get("last_sig", ""):
+            rec["last_sig"] = sig
+            self.emit(payload)
+
+    def _track_subagent_event(self, tid: str, st: dict, args_obj: object, out_txt: str) -> None:
+        if _is_invoke_subagent_tool(st.get("name", "")):
+            info = _extract_subagent_info_from_invoke(args_obj, out_txt, self.mask)
+            rec = self._subagent_states.get(tid)
+            if rec is None:
+                rec = {
+                    "id": tid,
+                    "child_id": "",
+                    "role": "",
+                    "type_name": "",
+                    "prompt_preview": "",
+                    "parent_status": "running",
+                    "awaiting_child": False,
+                    "child_tools": {},
+                    "last_output": "",
+                    "started_at_ms": int(time.time() * 1000),
+                    "last_sig": "",
+                }
+                self._subagent_states[tid] = rec
+            if info["role"]:
+                rec["role"] = info["role"]
+            if info["type_name"]:
+                rec["type_name"] = info["type_name"]
+            if info["prompt_preview"]:
+                rec["prompt_preview"] = info["prompt_preview"]
+            if info["child_id"]:
+                rec["child_id"] = info["child_id"]
+                self._subagent_by_child_id[info["child_id"]] = tid
+            rec["parent_status"] = st.get("status") or "running"
+            low_out = (out_txt or "").lower()
+            if rec["parent_status"] == "done" and (
+                rec["child_id"] or "background" in low_out or "conversation" in low_out
+            ):
+                rec["awaiting_child"] = True
+            if out_txt:
+                rec["last_output"] = self.mask(out_txt.strip().replace("\n", " "))[:240]
+            self._emit_subagent_state(rec)
+            return
+
+        prefix = _extract_subagent_child_prefix(tid)
+        if not prefix:
+            return
+        parent_key = self._subagent_by_child_id.get(prefix)
+        if not parent_key:
+            if prefix in self._subagent_states:
+                parent_key = prefix
+            else:
+                for cand_key in reversed(list(self._subagent_states.keys())):
+                    cand = self._subagent_states[cand_key]
+                    if not cand.get("child_id"):
+                        cand["child_id"] = prefix
+                        self._subagent_by_child_id[prefix] = cand_key
+                        parent_key = cand_key
+                        break
+        if parent_key and parent_key in self._subagent_states:
+            rec = self._subagent_states[parent_key]
+        else:
+            rec = {
+                "id": prefix,
+                "child_id": prefix,
+                "role": f"Subagent {prefix[:8]}",
+                "type_name": "",
+                "prompt_preview": "",
+                "parent_status": "running",
+                "awaiting_child": False,
+                "child_tools": {},
+                "last_output": "",
+                "started_at_ms": int(time.time() * 1000),
+                "last_sig": "",
+            }
+            self._subagent_states[prefix] = rec
+            self._subagent_by_child_id[prefix] = prefix
+
+        rec["awaiting_child"] = False
+        tool_summary = self.mask(st.get("summary") or st.get("title") or st.get("name") or "tool")[:180]
+        rec["child_tools"][tid] = {
+            "summary": tool_summary,
+            "status": st.get("status") or "running",
+        }
+        if out_txt:
+            rec["last_output"] = self.mask(out_txt.strip().replace("\n", " "))[:240]
+        self._emit_subagent_state(rec)
+
     def _handle_session_update(self, params: dict) -> None:
         # Strict gate: drop ALL historical replay notifications emitted during session/load
         # (agent_thought_chunk, tool_call, tool_call_update, plan, agent_message_chunk)
@@ -1578,6 +1761,7 @@ class AgyAcpClient:
             status_raw = str(update.get("status") or "").lower()
             if status_raw:
                 st["status"] = when_status(status_raw)
+            self._track_subagent_event(tid, st, args_obj, out_txt)
             elapsed_ms = int((time.monotonic() - st["started_at"]) * 1000)
             category = _classify_tool_category(st["name"], st["kind"])
             raw_paths = _extract_paths(args_obj if isinstance(args_obj, dict) else {})
@@ -2253,6 +2437,8 @@ class AgyAcpClient:
             self._saw_generate_image_tool_this_turn = False
             self._turn_started_wall = time.time()
             self._tool_states.clear()
+            self._subagent_states.clear()
+            self._subagent_by_child_id.clear()
             self._active_usage = {
                 "reported": False,
                 "reported_context": False,

@@ -26,6 +26,8 @@ import com.codegram.android.data.PlanStepStatus
 import com.codegram.android.data.RunningToolSnapshot
 import com.codegram.android.data.SessionMode
 import com.codegram.android.data.StepStatus
+import com.codegram.android.data.SubagentTaskInfo
+import com.codegram.android.data.SubagentTrackingLogic
 import com.codegram.android.data.TaskChecklistItem
 import com.codegram.android.data.TaskExecutionTreeReducer
 import com.codegram.android.data.TaskExecutionTreeState
@@ -84,6 +86,7 @@ interface SessionPersistence {
     suspend fun getInterruptedCheckpoint(chatId: String): InterruptedCheckpoint? = null
     suspend fun clearInterruptedCheckpoint(chatId: String) {}
     fun savePlanCard(chatId: String, items: List<TaskChecklistItem>) {}
+    fun saveSubagents(chatId: String, items: List<SubagentTaskInfo>) {}
 }
 
 interface SessionLifecycleCallbacks {
@@ -123,6 +126,7 @@ class ActiveSessionHandle(
     val isStopping: MutableStateFlow<Boolean> = MutableStateFlow(false)
     val pendingApproval: MutableStateFlow<ApprovalRequest?> = MutableStateFlow(null)
     val activePlanItems: MutableStateFlow<List<TaskChecklistItem>> = MutableStateFlow(emptyList())
+    val activeSubagents: MutableStateFlow<List<SubagentTaskInfo>> = MutableStateFlow(emptyList())
     val executionTrees: MutableStateFlow<Map<String, TaskExecutionTreeState>> = MutableStateFlow(emptyMap())
     val liveContextPercent: MutableStateFlow<Int> = MutableStateFlow(0)
     val ciStatusText: MutableStateFlow<String> = MutableStateFlow("")
@@ -775,6 +779,13 @@ class SessionExecutionManager(
                             }
                             persistStepCheckpointAsync(handle, request)
                         }
+                        is AgentEvent.SubagentUpdate -> {
+                            val updated = SubagentTrackingLogic.upsert(handle.activeSubagents.value, event.info)
+                            handle.activeSubagents.value = updated
+                            if (updated.isNotEmpty()) {
+                                runCatching { persistence.saveSubagents(handle.chatId, updated) }
+                            }
+                        }
                         is AgentEvent.SessionId -> {
                             persistence.updateCliSessionId(handle.chatId, event.cliSessionId)
                         }
@@ -788,6 +799,7 @@ class SessionExecutionManager(
                             promptQueue.pauseForTurn(handle.chatId, handle.activeTurnId)
                             syncLiveStatus(handle, handle.liveStatusTracker.clear())
                             finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
+                            finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForFailed(it) }
                             if (NetworkErrorClassifier.isNetworkFailure(event.message)) {
                                 wasNetworkDrop = true
                                 finishError = NETWORK_DROP_WARNING_TEXT
@@ -804,6 +816,7 @@ class SessionExecutionManager(
                             promptQueue.pauseForTurn(handle.chatId, handle.activeTurnId)
                             syncLiveStatus(handle, handle.liveStatusTracker.clear())
                             finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
+                            finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForStopped(it) }
                             markStoppedAndFlush(handle)
                         }
                         is AgentEvent.Done -> {
@@ -852,10 +865,12 @@ class SessionExecutionManager(
             } catch (_: kotlinx.coroutines.CancellationException) {
                 wasStopped = true
                 finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
+                finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForStopped(it) }
                 markStoppedAndFlush(handle)
             } catch (t: Throwable) {
                 finishError = t.message ?: "Execution failed"
                 finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
+                finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForFailed(it) }
                 appendErrorAndFlush(handle, finishError!!)
             } finally {
                 handle.pendingPersistJob?.cancel()
@@ -865,9 +880,18 @@ class SessionExecutionManager(
                     else -> TaskRunStatus.COMPLETED
                 }
                 when (finalStatus) {
-                    TaskRunStatus.FAILED -> finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
-                    TaskRunStatus.STOPPED,
-                    TaskRunStatus.COMPLETED -> finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
+                    TaskRunStatus.FAILED -> {
+                        finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
+                        finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForFailed(it) }
+                    }
+                    TaskRunStatus.STOPPED -> {
+                        finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
+                        finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForStopped(it) }
+                    }
+                    TaskRunStatus.COMPLETED -> {
+                        finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
+                        finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForCompleted(it) }
+                    }
                     else -> Unit
                 }
                 // Keep Stop active continuously across clean Turn N -> queued Turn N+1 handoff.
@@ -969,6 +993,7 @@ class SessionExecutionManager(
         }
         cancelPendingApproval(handle)
         finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
+        finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForStopped(it) }
         turnRunner.stop(chatId)
         handle.job?.cancel()
         handle.activeThoughtBuffer.value = ""
@@ -1006,6 +1031,7 @@ class SessionExecutionManager(
                 TaskExecutionTreeReducer.applyRunStatus(t, TaskRunStatus.FAILED, NETWORK_DROP_WARNING_TEXT)
             }
             finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
+            finalizeAndPersistSubagents(handle) { SubagentTrackingLogic.finalizeForFailed(it) }
             turnRunner.stop(handle.chatId)
             handle.job?.cancel()
             handle.activeThoughtBuffer.value = ""
@@ -1357,6 +1383,19 @@ class SessionExecutionManager(
             handle.activePlanItems.value = updated
         }
         runCatching { persistence.savePlanCard(handle.chatId, updated) }
+    }
+
+    private fun finalizeAndPersistSubagents(
+        handle: ActiveSessionHandle,
+        transform: (List<SubagentTaskInfo>) -> List<SubagentTaskInfo>
+    ) {
+        val current = handle.activeSubagents.value
+        if (current.isEmpty()) return
+        val updated = transform(current)
+        if (updated != current) {
+            handle.activeSubagents.value = updated
+        }
+        runCatching { persistence.saveSubagents(handle.chatId, updated) }
     }
 
     private fun releaseComposerRunningStateImmediately(handle: ActiveSessionHandle) {

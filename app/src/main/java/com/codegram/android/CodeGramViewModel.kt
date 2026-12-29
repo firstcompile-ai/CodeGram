@@ -526,6 +526,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
+            app.activeSubagents.collect { subs ->
+                _uiState.update { it.copy(subagents = subs) }
+            }
+        }
+        viewModelScope.launch {
             app.activeTaskExecutionTrees.collect { trees ->
                 _uiState.update { st ->
                     val activeMsgId = st.messages.lastOrNull { it.role == "assistant" }?.id
@@ -6241,6 +6246,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun deleteConversation(id: String) {
         app.sessionManager.deletePromptQueue(id)
         app.clearSavedPlanForChat(id)
+        app.clearSavedSubagentsForChat(id)
         viewModelScope.launch(Dispatchers.IO) {
             db.deleteConversation(id)
             settings.saveDraft(id, "")
