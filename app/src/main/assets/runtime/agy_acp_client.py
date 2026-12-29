@@ -2217,16 +2217,19 @@ class AgyAcpClient:
             if unsafe:
                 continue
             # Local script entries under plugins or isolated runtimes roots must stay canonically inside them.
+            # Also allow CodeGram's single built-in zero-port browser MCP bridge script.
             if base_cmd in ("node", "python3"):
                 entry = str_args[0].strip()
-                if not any(entry.startswith(r) for r in allowed_roots) and "/.npm/_npx/" not in entry:
-                    continue
-                real_entry = os.path.realpath(entry)
-                allowed_real = [os.path.realpath(r) + os.sep for r in allowed_roots] + [
-                    os.path.realpath(os.path.join(home_dir, ".npm", "_npx")) + os.sep
-                ]
-                if not any(real_entry.startswith(r) for r in allowed_real):
-                    continue
+                is_builtin_browser = (base_cmd == "python3" and entry == "/opt/codegram/codegram_browser_mcp.py")
+                if not is_builtin_browser:
+                    if not any(entry.startswith(r) for r in allowed_roots) and "/.npm/_npx/" not in entry:
+                        continue
+                    real_entry = os.path.realpath(entry)
+                    allowed_real = [os.path.realpath(r) + os.sep for r in allowed_roots] + [
+                        os.path.realpath(os.path.join(home_dir, ".npm", "_npx")) + os.sep
+                    ]
+                    if not any(real_entry.startswith(r) for r in allowed_real):
+                        continue
             env_list: list[dict] = []
             seen_env_keys: set[str] = set()
             raw_env = item.get("env")

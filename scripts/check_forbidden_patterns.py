@@ -24,7 +24,11 @@ DETECTOR_ALLOWLIST = {
     "app/src/main/java/com/codegram/android/data/PluginsSecurityDetector.kt",
     "app/src/test/java/com/codegram/android/PluginsV2SecurityTest.kt",
 }
+LOCAL_UNIX_SOCKET_ALLOWLIST = {
+    "app/src/main/java/com/codegram/android/runtime/BrowserBridgeServer.kt",
+}
 LISTENER_PATTERN = re.compile(r"http\.createServer|ServerSocket")
+LOCAL_UNIX_SOCKET_LINE = re.compile(r"android\.net\.LocalServerSocket|LocalServerSocket\b")
 
 FIREBASE_PRESET_ALLOWLIST = {
     "app/src/main/java/com/codegram/android/data/PluginsPresets.kt",
@@ -92,6 +96,8 @@ def main() -> int:
                 violations.append(f"{rel}:{lineno}: forbidden backend/SDK/port token: {line.strip()[:120]}")
                 continue
             if LISTENER_PATTERN.search(line) and rel not in DETECTOR_ALLOWLIST:
+                if rel in LOCAL_UNIX_SOCKET_ALLOWLIST and LOCAL_UNIX_SOCKET_LINE.search(line) and "java.net" not in line:
+                    continue
                 violations.append(f"{rel}:{lineno}: forbidden listener pattern outside detector: {line.strip()[:120]}")
                 continue
             if FIREBASE_TOKEN.search(line):

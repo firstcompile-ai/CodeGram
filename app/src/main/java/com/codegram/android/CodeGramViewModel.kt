@@ -120,6 +120,7 @@ data class MainUiState(
     val workspacePath: String = "/root/workspace",
     val conversations: List<Conversation> = emptyList(),
     val searchQuery: String = "",
+    val browserEnabled: Boolean = false,
     val activeConversationId: String? = null,
     val messages: List<ChatMessage> = emptyList(),
     val isLoadingMessages: Boolean = false,
@@ -5176,6 +5177,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 repoLocked = false,
                 detectedBuiltApks = emptyList(),
                 actionMenuMessage = null,
+                browserEnabled = false,
                 liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 currentScreen = AppScreen.MAIN_CHAT
             )
@@ -5389,6 +5391,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 workspacePath = conv.workspacePath.ifBlank { com.codegram.android.data.ThreadScopedApkRegistry.DEFAULT_WORKSPACE },
                 detectedBuiltApks = app.apksForConversation(conv.id),
                 actionMenuMessage = null,
+                browserEnabled = false,
                 liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 repoLocked = h.repoLocked,
                 activeDraftKey = conv.id,
@@ -5399,6 +5402,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 selectedModelId = h.modelId,
                 availableModels = h.models,
                 sessionMode = conv.sessionMode,
+                browserEnabled = conv.browserEnabled,
                 currentScreen = AppScreen.MAIN_CHAT,
                 conversations = mergedConvs
             )
@@ -5738,6 +5742,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             attachments = attached,
             agentId = _uiState.value.activeAgentId,
             pastedBlocks = pasted,
+            browserEnabled = _uiState.value.browserEnabled,
             onUserMessagePersisted = {
                 runCatching { db.deleteComposerDraft(outgoingKey) }
                 val ids = runCatching { db.listDraftChatIds() }.getOrDefault(emptySet())
@@ -7632,41 +7637,31 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun attachBrowserUrl(url: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val client = OkHttpClient.Builder()
-                .connectTimeout(12, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .build()
-            val saved = runCatching {
-                val req = Request.Builder().url(url).build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val raw = resp.body?.string().orEmpty()
-                    val textOnly = raw
-                        .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
-                        .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
-                        .replace(Regex("<[^>]+>"), " ")
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
-                        .take(12_000)
-                    val attachDir = File(launcher.workspaceDir, ".codegram_attachments").apply { mkdirs() }
-                    val name = "web_${System.currentTimeMillis()}.txt"
-                    File(attachDir, name).writeText("URL: $url\n\n$textOnly")
-                    ChatAttachment(
-                        id = UUID.randomUUID().toString(),
-                        displayName = url.removePrefix("https://").removePrefix("http://").take(24),
-                        guestPath = "/root/workspace/.codegram_attachments/$name",
-                        isImage = false
-                    )
-                }
-            }.getOrNull()
-
-            if (saved != null) {
-                _uiState.update { it.copy(attachments = it.attachments + saved, statusToast = "Web page attached") }
-            } else {
-                _uiState.update { it.copy(statusToast = "Could not fetch URL") }
+    fun toggleBrowserEnabled() {
+        val next = !_uiState.value.browserEnabled
+        val convId = _uiState.value.activeConversationId
+        _uiState.update { st ->
+            st.copy(
+                browserEnabled = next,
+                conversations = if (convId != null) {
+                    st.conversations.map { if (it.id == convId) it.copy(browserEnabled = next) else it }
+                } else st.conversations,
+                statusToast = if (next) "Browser Agent ON" else "Browser Agent OFF"
+            )
+        }
+        if (convId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                db.updateConversationBrowserEnabled(convId, next)
             }
+        }
+        if (!next) {
+            app.liveBrowserController.stopActiveSession()
+        }
+    }
+
+    fun clearBrowserData() {
+        app.liveBrowserController.clearAllBrowserData {
+            showToast("Browser data cleared")
         }
     }
 

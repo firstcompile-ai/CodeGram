@@ -107,6 +107,7 @@ fun ComposerPlusPopup(
     activeTab: ComposerPopoverTab,
     onSelectTab: (ComposerPopoverTab) -> Unit,
     offsetAbovePx: Int,
+    browserEnabled: Boolean = false,
     onPhotos: () -> Unit,
     onCamera: () -> Unit,
     onFiles: () -> Unit,
@@ -336,15 +337,22 @@ fun ComposerPlusPopup(
                                             handler = onActions
                                         }
                                     }
+                                    val isTileActive = entry == ComposerPopoverAction.BROWSER && browserEnabled
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
-                                        color = surfaceTint,
-                                        border = BorderStroke(1.dp, tileBorder),
+                                        color = if (isTileActive) accentInk.copy(alpha = if (c.isDark) 0.24f else 0.14f) else surfaceTint,
+                                        border = BorderStroke(1.dp, if (isTileActive) accentInk else tileBorder),
                                         modifier = Modifier
                                             .weight(1f)
                                             .heightIn(min = 74.dp)
                                             .pressScaleAnimation(pressedScale = 0.94f)
-                                            .semantics { contentDescription = entry.label }
+                                            .semantics {
+                                                contentDescription = if (entry == ComposerPopoverAction.BROWSER) {
+                                                    if (browserEnabled) "Browser on" else "Browser off"
+                                                } else {
+                                                    entry.label
+                                                }
+                                            }
                                             .clickable {
                                                 onDismiss()
                                                 handler()
@@ -361,7 +369,7 @@ fun ComposerPlusPopup(
                                                 modifier = Modifier
                                                     .size(34.dp)
                                                     .clip(RoundedCornerShape(11.dp))
-                                                    .background(accentInk.copy(alpha = if (c.isDark) 0.18f else 0.12f)),
+                                                    .background(accentInk.copy(alpha = if (isTileActive) 0.28f else if (c.isDark) 0.18f else 0.12f)),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 CodeGramSvgIcon(
@@ -373,9 +381,9 @@ fun ComposerPlusPopup(
                                             }
                                             Text(
                                                 text = entry.label,
-                                                color = primaryInk,
+                                                color = if (isTileActive) accentInk else primaryInk,
                                                 fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.Medium,
+                                                fontWeight = if (isTileActive) FontWeight.SemiBold else FontWeight.Medium,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -386,62 +394,6 @@ fun ComposerPlusPopup(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-fun BrowserUrlDialog(
-    onAttachUrl: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val c = CodeGramThemeTokens.colors
-    var urlInput by remember { mutableStateOf("https://") }
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = c.card,
-            border = BorderStroke(1.dp, c.borderStrong),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("Attach web page", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Fetches page text locally via OkHttp and attaches it to your message.",
-                    color = c.textMuted,
-                    fontSize = 12.5.sp
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
-                        .background(c.diffBg, RoundedCornerShape(10.dp))
-                        .border(1.dp, c.border, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    BasicTextField(
-                        value = urlInput,
-                        onValueChange = { urlInput = it },
-                        singleLine = true,
-                        textStyle = TextStyle(color = c.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 13.sp),
-                        cursorBrush = SolidColor(c.accent),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                SapphirePillButton(
-                    text = "Fetch & Attach",
-                    enabled = urlInput.startsWith("http://") || urlInput.startsWith("https://"),
-                    onClick = {
-                        onAttachUrl(urlInput.trim())
-                        onDismiss()
-                    },
-                    height = 46.dp
-                )
             }
         }
     }

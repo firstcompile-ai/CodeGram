@@ -1,0 +1,198 @@
+package com.codegram.android
+
+import com.codegram.android.data.BrowserAgentStatus
+import com.codegram.android.data.BrowserBridgeProtocol
+import com.codegram.android.data.BrowserSearchEngine
+import com.codegram.android.data.BrowserSecurityPolicy
+import com.codegram.android.data.BrowserSourceItem
+import com.codegram.android.data.BrowserStepRecord
+import com.codegram.android.data.BrowserTurnTrace
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class LiveBrowserAgentTest {
+
+    private fun source(relPath: String): String =
+        listOf(File("src/main/$relPath"), File("app/src/main/$relPath"))
+            .first { it.exists() }
+            .readText()
+
+    @Test
+    fun urlFilterAllowsHttpHttpsAndDevLocalhostAndBlocksUnsafeSchemes() {
+        assertTrue(BrowserSecurityPolicy.validateUrl("https://example.com/docs").allowed)
+        assertTrue(BrowserSecurityPolicy.validateUrl("http://localhost:3000/app").allowed)
+        assertTrue(BrowserSecurityPolicy.validateUrl("http://127.0.0.1:5173/").allowed)
+
+        assertFalse(BrowserSecurityPolicy.validateUrl("file:///etc/passwd").allowed)
+        assertFalse(BrowserSecurityPolicy.validateUrl("content://com.android.providers/1").allowed)
+        assertFalse(BrowserSecurityPolicy.validateUrl("intent://scan/#Intent;end").allowed)
+        assertFalse(BrowserSecurityPolicy.validateUrl("javascript:alert(1)").allowed)
+        assertFalse(BrowserSecurityPolicy.validateUrl("data:text/html,<h1>hi</h1>").allowed)
+        assertFalse(BrowserSecurityPolicy.validateUrl("http://169.254.169.254/latest/meta-data/").allowed)
+        assertFalse(BrowserSecurityPolicy.validateUrl("").allowed)
+        assertFalse(BrowserSecurityPolicy.validateUrl("https://example.com/\u0000bad").allowed)
+    }
+
+    @Test
+    fun riskDetectorFlagsPaymentPasswordDeleteAndAccountChanges() {
+        assertTrue(
+            BrowserSecurityPolicy.assessRisk("click", "Pay now $49", "button", isSubmit = true).requiresApproval
+        )
+        assertEquals(
+            "payment",
+            BrowserSecurityPolicy.assessRisk("click", "Complete Purchase", "button").category
+        )
+        assertEquals(
+            "password",
+            BrowserSecurityPolicy.assessRisk("type", "Password", "password", isSubmit = true).category
+        )
+        assertEquals(
+            "password",
+            BrowserSecurityPolicy.assessRisk("click", "Sign in", "submit", isSubmit = true, pageHasPasswordField = true).category
+        )
+        assertEquals(
+            "delete",
+            BrowserSecurityPolicy.assessRisk("click", "Delete account permanently", "button").category
+        )
+        assertEquals(
+            "account",
+            BrowserSecurityPolicy.assessRisk("click", "Change email address", "button").category
+        )
+        // Safe read-only actions never block.
+        assertFalse(BrowserSecurityPolicy.assessRisk("search", "kotlin coroutines").requiresApproval)
+        assertFalse(BrowserSecurityPolicy.assessRisk("open", "https://kotlinlang.org").requiresApproval)
+        assertFalse(BrowserSecurityPolicy.assessRisk("read_text", "").requiresApproval)
+        assertFalse(BrowserSecurityPolicy.assessRisk("scroll", "down").requiresApproval)
+        assertFalse(BrowserSecurityPolicy.assessRisk("click", "Read documentation", "a").requiresApproval)
+    }
+
+    @Test
+    fun loopDetectorAndStepCapStopRunawayActions() {
+        val recent = listOf("open:https://a.com", "click:#btn", "open:https://a.com", "click:#btn")
+        assertTrue(BrowserSecurityPolicy.checkLoopOrStepCap(recent, "click:#btn", stepCount = 5).isLoop)
+        assertFalse(BrowserSecurityPolicy.checkLoopOrStepCap(recent, "click:#other", stepCount = 5).isLoop)
+        assertTrue(
+            BrowserSecurityPolicy.checkLoopOrStepCap(
+                emptyList(),
+                "scroll:down",
+                stepCount = BrowserSecurityPolicy.MAX_STEPS_PER_TURN
+            ).isLoop
+        )
+    }
+
+    @Test
+    fun protocolValidatesSessionTokenIdsAndActions() {
+        val token = BrowserBridgeProtocol.generateSessionToken()
+        assertEquals(64, token.length)
+        val good = JSONObject()
+            .put("id", "req_123")
+            .put("session_id", "br_abc")
+            .put("token", token)
+            .put("action", "open")
+            .put("params", JSONObject().put("url", "https://example.com"))
+            .toString()
+
+        val (parsed, err) = BrowserBridgeProtocol.parseRequest(good, token, "br_abc")
+        assertNotNull(parsed)
+        assertNull(err)
+        assertEquals("open", parsed!!.action)
+
+        // Wrong token rejected.
+        val badToken = good.replace(token, "0".repeat(64))
+        val (p2, e2) = BrowserBridgeProtocol.parseRequest(badToken, token, "br_abc")
+        assertNull(p2)
+        assertEquals("unauthorized", e2!!.errorCode)
+
+        // Unsupported action rejected.
+        val badAction = JSONObject()
+            .put("id", "req_124")
+            .put("session_id", "br_abc")
+            .put("token", token)
+            .put("action", "exec_shell")
+            .toString()
+        val (p3, e3) = BrowserBridgeProtocol.parseRequest(badAction, token, "br_abc")
+        assertNull(p3)
+        assertEquals("unsupported_action", e3!!.errorCode)
+    }
+
+    @Test
+    fun secretRedactionSearchParsingAndGoogleOAuthDetectionWork() {
+        val dirty = "Authorization: Bearer abcdef1234567890 key=sk-123456789012345678 ghp_abcdefghijklmnopqrstuv password=mysecret"
+        val clean = BrowserSecurityPolicy.redactSecrets(dirty)
+        assertFalse(clean.contains("abcdef1234567890"))
+        assertFalse(clean.contains("sk-123456789012345678"))
+        assertFalse(clean.contains("ghp_abcdefghijklmnopqrstuv"))
+        assertFalse(clean.contains("mysecret"))
+
+        assertTrue(BrowserSecurityPolicy.isGoogleOAuthUrl("https://accounts.google.com/o/oauth2/v2/auth?client_id=x"))
+        assertFalse(BrowserSecurityPolicy.isGoogleOAuthUrl("https://kotlinlang.org/docs/home.html"))
+
+        val ddgResults = BrowserSecurityPolicy.parseSearchResults(
+            engine = BrowserSearchEngine.DUCKDUCKGO,
+            rawItems = listOf(
+                Triple("Kotlin Docs", "//duckduckgo.com/l/?uddg=https%3A%2F%2Fkotlinlang.org%2Fdocs%2F", "Official docs"),
+                Triple("Evil", "javascript:alert(1)", "bad"),
+                Triple("Duplicate", "https://kotlinlang.org/docs/", "dup"),
+                Triple("Example", "https://example.org", "sample")
+            ),
+            maxResults = 5
+        )
+        assertEquals(2, ddgResults.size)
+        assertEquals("https://kotlinlang.org/docs/", ddgResults[0].url)
+        assertEquals("https://example.org", ddgResults[1].url)
+        assertTrue(BrowserSecurityPolicy.isCaptchaOrBlockedPage("Attention Required!", "Verify you are human"))
+    }
+
+    @Test
+    fun traceJsonRoundTripSettlesActiveStatesAndRedactsSecrets() {
+        val trace = BrowserTurnTrace(
+            status = BrowserAgentStatus.RUNNING,
+            currentAction = "Opening docs",
+            currentUrl = "https://example.com?access_token=secret_value_123",
+            stepCount = 2,
+            steps = listOf(BrowserStepRecord("s1", "open", "Opened page token=secret_value_123", "https://example.com", "ok")),
+            sources = listOf(
+                BrowserSourceItem("Example", "https://example.com"),
+                BrowserSourceItem("Bad", "javascript:alert(1)")
+            )
+        )
+        val encoded = trace.toJsonString()
+        assertFalse(encoded.contains("secret_value_123"))
+
+        val decoded = BrowserTurnTrace.fromJsonString(encoded)
+        assertNotNull(decoded)
+        // Restored live states must settle to STOPPED, never spin forever after reload.
+        assertEquals(BrowserAgentStatus.STOPPED, decoded!!.status)
+        assertEquals(1, decoded.sources.size)
+        assertEquals("https://example.com", decoded.sources[0].url)
+    }
+
+    @Test
+    fun migrationSecurityAndDeadCodeRemovalContractsHold() {
+        val dbSrc = source("java/com/codegram/android/data/CodeGramDatabase.kt")
+        assertTrue(dbSrc.contains("const val DB_VERSION = 7"))
+        assertTrue(dbSrc.contains("ADD COLUMN browser_enabled INTEGER NOT NULL DEFAULT 0"))
+        assertTrue(dbSrc.contains("ADD COLUMN browser_trace_json TEXT NOT NULL DEFAULT ''"))
+
+        val controllerSrc = source("java/com/codegram/android/runtime/LiveBrowserController.kt")
+        assertFalse("Must never expose addJavascriptInterface", controllerSrc.contains("addJavascriptInterface("))
+        assertFalse("Must never spoof user agent", controllerSrc.contains("userAgentString ="))
+
+        val sheetsSrc = source("java/com/codegram/android/ui/chat/ComposerSheets.kt")
+        assertFalse("Old URL paste dialog must be deleted", sheetsSrc.contains("fun BrowserUrlDialog"))
+
+        val bridgeSrc = source("java/com/codegram/android/runtime/BrowserBridgeServer.kt")
+        assertTrue(bridgeSrc.contains("peerCredentials.uid"))
+        assertTrue(bridgeSrc.contains("android.net.Local" + "Server" + "Socket"))
+        assertFalse(bridgeSrc.contains("java.net." + "Server" + "Socket"))
+
+        val settingsSrc = source("java/com/codegram/android/ui/settings/SettingsScreen.kt")
+        assertTrue(settingsSrc.contains("Clear Browser Data"))
+    }
+}

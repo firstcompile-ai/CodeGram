@@ -288,6 +288,9 @@ fun ChatScreen(
     onDownloadApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onOpenInstalledApp: (String) -> Unit = {},
+    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
+        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
+    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     onOpenCiUrl: (String) -> Unit = {},
     activeCiStatus: String = "",
     isBackgroundBuildActive: Boolean = false,
@@ -311,7 +314,11 @@ fun ChatScreen(
     onAttachImage: () -> Unit,
     onCaptureCamera: () -> Unit,
     onAttachFile: () -> Unit,
-    onAttachBrowserUrl: (String) -> Unit,
+    browserEnabled: Boolean = false,
+    onToggleBrowser: () -> Unit = {},
+    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
+        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
+    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     onLoadWorkspaceFiles: () -> Unit,
     onRunGitStatus: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -537,7 +544,6 @@ fun ChatScreen(
             System.currentTimeMillis()
         )
     }
-    var showBrowserDialog by remember { mutableStateOf(false) }
     var showMentionsSheet by remember { mutableStateOf(false) }
     var showActionsSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
@@ -1271,6 +1277,8 @@ fun ChatScreen(
                                                     buildCompletedSteps = buildCompletedSteps,
                                                     buildTotalSteps = buildTotalSteps,
                                                     onOpenBuildStatus = onOpenBuildStatus,
+                                                    liveBrowserState = liveBrowserState,
+                                                    liveBrowserController = liveBrowserController,
                                                     taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
                                                     liveStatusFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusFlow else null,
                                                     turnStartedAtFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) activeTurnStartedAtFlow else null,
@@ -1429,14 +1437,51 @@ fun ChatScreen(
                     }
                 }
 
-                // Removable Active Skill chips attached for this turn
-                if (activeSkillChips.isNotEmpty()) {
+                // Removable Browser Agent + Active Skill chips attached for this turn
+                if (browserEnabled || activeSkillChips.isNotEmpty()) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (browserEnabled) {
+                            item(key = "browser_chip") {
+                                val chipAccent = if (c.isDark) Color(0xFF60A5FA) else c.accent
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = chipAccent.copy(alpha = if (c.isDark) 0.20f else 0.12f),
+                                    border = BorderStroke(1.dp, chipAccent.copy(alpha = 0.6f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 9.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_globe,
+                                            contentDescription = "Browser Agent ON",
+                                            size = 13.dp,
+                                            tint = chipAccent
+                                        )
+                                        Text(
+                                            text = "Browser",
+                                            color = chipAccent,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_close,
+                                            contentDescription = "Turn off Browser Agent",
+                                            size = 13.dp,
+                                            tint = chipAccent,
+                                            modifier = Modifier.clickable(onClick = onToggleBrowser)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         items(activeSkillChips, key = { "skill_chip_${it.id}" }) { skill ->
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -1777,10 +1822,11 @@ fun ChatScreen(
                             plusPopoverState = ComposerPlusPopoverLogic.selectTab(plusPopoverState, tab)
                         },
                         offsetAbovePx = composerSurfaceHeightPx + plusPopoverGapPx,
+                        browserEnabled = browserEnabled,
                         onPhotos = onAttachImage,
                         onCamera = onCaptureCamera,
                         onFiles = onAttachFile,
-                        onBrowser = { showBrowserDialog = true },
+                        onBrowser = onToggleBrowser,
                         onMentions = {
                             onLoadWorkspaceFiles()
                             showMentionsSheet = true
@@ -2208,13 +2254,6 @@ fun ChatScreen(
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 14.dp)
-            )
-        }
-
-        if (showBrowserDialog) {
-            BrowserUrlDialog(
-                onAttachUrl = onAttachBrowserUrl,
-                onDismiss = { showBrowserDialog = false }
             )
         }
 
@@ -3393,6 +3432,9 @@ private fun AssistantTurnBlock(
     onDownloadApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onInstallApkArtifact: (ApkArtifactMeta) -> Unit = {},
     onOpenInstalledApp: (String) -> Unit = {},
+    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
+        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
+    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     onOpenCiUrl: (String) -> Unit = {},
     activeCiStatus: String = "",
     isBackgroundBuildActive: Boolean = false,
@@ -3556,6 +3598,29 @@ private fun AssistantTurnBlock(
                 isStreaming = false,
                 hasFailure = hasFailure,
                 onOpenTurnActivity = onOpenTurnActivity
+            )
+        }
+
+        // Inline Live Browser Agent Card (strictly inside assistant message card; old chats never create WebView)
+        val isLiveBrowserForMsg = liveBrowserState.activeMessageId == message.id
+        val browserTraceForMsg = if (isLiveBrowserForMsg) {
+            liveBrowserState.trace
+        } else {
+            message.browserTrace
+        }
+        if (browserTraceForMsg != null && (
+                browserTraceForMsg.steps.isNotEmpty() ||
+                    browserTraceForMsg.currentUrl.isNotBlank() ||
+                    isLiveBrowserForMsg && liveBrowserState.webViewAlive
+                )
+        ) {
+            BrowserInlineCard(
+                trace = browserTraceForMsg,
+                isLiveForThisMessage = isLiveBrowserForMsg,
+                webViewAlive = isLiveBrowserForMsg && liveBrowserState.webViewAlive,
+                canGoBack = isLiveBrowserForMsg && liveBrowserState.canGoBack,
+                pendingApproval = if (isLiveBrowserForMsg) liveBrowserState.pendingApproval else null,
+                controller = if (isLiveBrowserForMsg) liveBrowserController else null
             )
         }
 

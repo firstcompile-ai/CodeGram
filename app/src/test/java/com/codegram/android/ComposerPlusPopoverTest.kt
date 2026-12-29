@@ -116,7 +116,7 @@ class ComposerPlusPopoverTest {
     fun sourceContractsVerifyAllSixHandlersKeyboardSafetyAndThemeParity() {
         val sheets = source("java/com/codegram/android/ui/chat/ComposerSheets.kt")
         val chat = source("java/com/codegram/android/ui/chat/ChatScreen.kt")
-        val plusBlock = sheets.substringAfter("fun ComposerPlusPopup").substringBefore("fun BrowserUrlDialog")
+        val plusBlock = sheets.substringAfter("fun ComposerPlusPopup").substringBefore("fun MentionsPickerSheet")
 
         assertTrue(plusBlock.contains("Popup("))
         assertTrue(plusBlock.contains("focusable = false"))
@@ -133,7 +133,7 @@ class ComposerPlusPopoverTest {
         assertTrue(chat.contains("onPhotos = onAttachImage"))
         assertTrue(chat.contains("onCamera = onCaptureCamera"))
         assertTrue(chat.contains("onFiles = onAttachFile"))
-        assertTrue(chat.contains("onBrowser = { showBrowserDialog = true }"))
+        assertTrue(chat.contains("onBrowser = onToggleBrowser"))
         assertTrue(chat.contains("onMentions = {"))
         assertTrue(chat.contains("onActions = { showActionsSheet = true }"))
         assertTrue(chat.contains("rotationZ = plusRotation"))

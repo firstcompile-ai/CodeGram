@@ -277,7 +277,8 @@ class PRootLauncher(private val context: Context) {
             "agent_stdio_runner.py",
             "agy_acp_client.py",
             "plugin_mcp_supervisor.py",
-            "codegram_env.py"
+            "codegram_env.py",
+            "codegram_browser_mcp.py"
         )
         for (name in assets) {
             val outFile = File(targetDir, name)

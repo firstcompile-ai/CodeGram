@@ -1329,7 +1329,10 @@ class MainActivity : FragmentActivity() {
                                 onAttachImage = { launchMultiImagePicker() },
                                 onCaptureCamera = { handleCameraAction() },
                                 onAttachFile = { runCatching { filePickerLauncher.launch(arrayOf("*/*")) } },
-                                onAttachBrowserUrl = { viewModel.attachBrowserUrl(it) },
+                                browserEnabled = state.browserEnabled,
+                                onToggleBrowser = { viewModel.toggleBrowserEnabled() },
+                                liveBrowserState = (application as CodeGramApp).liveBrowserController.uiState.collectAsState().value,
+                                liveBrowserController = (application as CodeGramApp).liveBrowserController,
                                 onLoadWorkspaceFiles = { viewModel.loadWorkspaceFilesForMentions() },
                                 onRunGitStatus = { viewModel.runGitStatusInChat() },
                                 onSelectModel = { viewModel.selectModel(it) },
@@ -2238,6 +2241,7 @@ class MainActivity : FragmentActivity() {
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
             onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
             onOpenVoice = { viewModel.navigateTo(AppScreen.SETTINGS_VOICE) },
+            onClearBrowserData = { viewModel.clearBrowserData() },
             voiceSummaryLabel = run {
                 val s = (application as CodeGramApp).settings
                 val resolved = com.codegram.android.runtime.VoiceEngineSelector.resolveActiveEngine(

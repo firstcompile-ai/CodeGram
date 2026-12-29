@@ -322,7 +322,7 @@ class CodeGramUnitTest {
 
         val composerSheetsSrc = resolveSource("com/codegram/android/ui/chat/ComposerSheets.kt").readText()
         assertFalse("ComposerSheets must never render permission/shield icon", composerSheetsSrc.contains("ic_shield"))
-        val plusBlock = composerSheetsSrc.substringAfter("fun ComposerPlusPopup").substringBefore("fun BrowserUrlDialog")
+        val plusBlock = composerSheetsSrc.substringAfter("fun ComposerPlusPopup").substringBefore("fun MentionsPickerSheet")
         assertTrue("ComposerPlusPopup must use anchored Popup", plusBlock.contains("Popup("))
         assertTrue("ComposerPlusPopup must stay non-focusable for keyboard safety", plusBlock.contains("focusable = false"))
         assertFalse("ComposerPlusPopup must NOT use full-width ModalBottomSheet", plusBlock.contains("ModalBottomSheet("))
