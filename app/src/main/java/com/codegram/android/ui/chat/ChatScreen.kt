@@ -3562,8 +3562,14 @@ private fun AssistantTurnBlock(
         }
 
         // Inline Live Browser Agent Card (strictly inside assistant message card; old chats never create WebView)
-        val isLiveBrowserForMsg = liveBrowserState.activeMessageId == message.id
-        val browserTraceForMsg = if (isLiveBrowserForMsg) {
+        val isActiveTraceForMsg = liveBrowserState.activeMessageId == message.id
+        val isLiveBrowserForMsg = isActiveTraceForMsg && (
+            liveBrowserState.trace.status == com.codegram.android.data.BrowserAgentStatus.RUNNING ||
+                liveBrowserState.trace.status == com.codegram.android.data.BrowserAgentStatus.WAITING_APPROVAL ||
+                liveBrowserState.trace.status == com.codegram.android.data.BrowserAgentStatus.PAUSED_TAKEOVER
+            )
+        val isPreviewBrowserForMsg = liveBrowserState.previewMessageId == message.id
+        val browserTraceForMsg = if (isActiveTraceForMsg) {
             liveBrowserState.trace
         } else {
             message.browserTrace
@@ -3571,16 +3577,22 @@ private fun AssistantTurnBlock(
         if (browserTraceForMsg != null && (
                 browserTraceForMsg.steps.isNotEmpty() ||
                     browserTraceForMsg.currentUrl.isNotBlank() ||
-                    isLiveBrowserForMsg && liveBrowserState.webViewAlive
+                    (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.webViewAlive
                 )
         ) {
             BrowserInlineCard(
                 trace = browserTraceForMsg,
                 isLiveForThisMessage = isLiveBrowserForMsg,
-                webViewAlive = isLiveBrowserForMsg && liveBrowserState.webViewAlive,
-                canGoBack = isLiveBrowserForMsg && liveBrowserState.canGoBack,
+                webViewAlive = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.webViewAlive,
+                canGoBack = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.canGoBack,
                 pendingApproval = if (isLiveBrowserForMsg) liveBrowserState.pendingApproval else null,
-                controller = if (isLiveBrowserForMsg) liveBrowserController else null
+                controller = liveBrowserController,
+                conversationId = message.conversationId,
+                messageId = message.id,
+                isPreviewForThisMessage = isPreviewBrowserForMsg,
+                previewUrl = if (isPreviewBrowserForMsg) liveBrowserState.previewUrl else "",
+                previewOauthNotice = if (isPreviewBrowserForMsg) liveBrowserState.previewOauthNotice else "",
+                previewError = if (isPreviewBrowserForMsg) liveBrowserState.previewError else ""
             )
         }
 

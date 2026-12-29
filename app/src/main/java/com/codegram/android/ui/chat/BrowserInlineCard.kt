@@ -70,6 +70,12 @@ fun BrowserInlineCard(
     canGoBack: Boolean,
     pendingApproval: BrowserApprovalRequest?,
     controller: LiveBrowserController?,
+    conversationId: String = "",
+    messageId: String = "",
+    isPreviewForThisMessage: Boolean = false,
+    previewUrl: String = "",
+    previewOauthNotice: String = "",
+    previewError: String = "",
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
@@ -79,11 +85,37 @@ fun BrowserInlineCard(
             trace.status == BrowserAgentStatus.WAITING_APPROVAL ||
             trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
         )
-    var webExpanded by remember(isLive) { mutableStateOf(isLive) }
-    var stepsExpanded by remember { mutableStateOf(isLive) }
+    val showWebPreview = (isLiveForThisMessage || isPreviewForThisMessage) && webViewAlive && controller != null
+    val activeDisplayUrl = if (isPreviewForThisMessage && previewUrl.isNotBlank()) {
+        previewUrl
+    } else {
+        trace.currentUrl
+    }
+    val activeDisplayDomain = BrowserSecurityPolicy.extractDisplayDomain(activeDisplayUrl)
+        .ifBlank { trace.domain }
+    val effectiveOauthNotice = if (isPreviewForThisMessage && previewOauthNotice.isNotBlank()) {
+        previewOauthNotice
+    } else {
+        trace.oauthBlockedNotice
+    }
+    val canOpenExternal = activeDisplayUrl.startsWith("http://") || activeDisplayUrl.startsWith("https://")
+    var webExpanded by remember(messageId, isLive) { mutableStateOf(isLive || isPreviewForThisMessage) }
+    var stepsExpanded by remember(messageId) { mutableStateOf(isLive) }
+    val openUrlInline: (String) -> Unit = { rawUrl ->
+        if (controller != null && BrowserSecurityPolicy.validateUrl(rawUrl).allowed) {
+            if (controller.openInlinePreview(conversationId, messageId, rawUrl)) {
+                webExpanded = true
+            }
+        }
+    }
 
     LaunchedEffect(pendingApproval?.requestId, trace.status) {
         if (pendingApproval != null || trace.status == BrowserAgentStatus.PAUSED_TAKEOVER) {
+            webExpanded = true
+        }
+    }
+    LaunchedEffect(isPreviewForThisMessage, previewUrl, webViewAlive) {
+        if (isPreviewForThisMessage && webViewAlive) {
             webExpanded = true
         }
     }
@@ -183,7 +215,7 @@ fun BrowserInlineCard(
             }
 
             // Honest Google OAuth WebView block notice (zero User-Agent spoofing)
-            if (trace.oauthBlockedNotice.isNotBlank()) {
+            if (effectiveOauthNotice.isNotBlank()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -198,13 +230,25 @@ fun BrowserInlineCard(
                 ) {
                     CodeGramSvgIcon(R.drawable.ic_warning, "Notice", size = 16.dp, tint = Color(0xFFF59E0B))
                     Text(
-                        text = trace.oauthBlockedNotice,
+                        text = effectiveOauthNotice,
                         color = c.textPrimary,
                         fontSize = 11.5.sp,
                         lineHeight = 15.sp,
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+
+            if (isPreviewForThisMessage && previewError.isNotBlank()) {
+                Text(
+                    text = previewError,
+                    color = Color(0xFFEF4444),
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 6.dp)
+                )
             }
 
             // Inline Kotlin-enforced Safety Approval Card (payment, password submit, delete, account change)
@@ -294,7 +338,15 @@ fun BrowserInlineCard(
                             "error" -> Color(0xFFEF4444)
                             else -> accentInk
                         }
+                        val stepHasValidUrl = controller != null && BrowserSecurityPolicy.validateUrl(step.url).allowed
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .let { base ->
+                                    if (stepHasValidUrl) base.clickable { openUrlInline(step.url) } else base
+                                }
+                                .padding(horizontal = 4.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(7.dp)
                         ) {
@@ -312,14 +364,22 @@ fun BrowserInlineCard(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (stepHasValidUrl) {
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_chevron_right,
+                                    "Open inline preview",
+                                    size = 13.dp,
+                                    tint = accentInk.copy(alpha = 0.78f)
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Collapsible Live WebView preview (only mounted when controller owns a live WebView!)
-            if (isLiveForThisMessage && webViewAlive && controller != null) {
-                // Toolbar: domain bar, Back, Reload, Collapse, Take Over / Resume AI
+            // Collapsible Live / Preview WebView (only mounted when controller owns the single recycled WebView!)
+            if (showWebPreview && controller != null) {
+                // Toolbar: domain bar, Back, Reload, Open in Chrome, Collapse, Take Over / Resume AI
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -329,16 +389,16 @@ fun BrowserInlineCard(
                         .background(subBg)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     CodeGramSvgIcon(
-                        if (trace.currentUrl.startsWith("https://")) R.drawable.ic_lock else R.drawable.ic_globe,
+                        if (activeDisplayUrl.startsWith("https://")) R.drawable.ic_lock else R.drawable.ic_globe,
                         null,
                         size = 13.dp,
-                        tint = if (trace.currentUrl.startsWith("https://")) Color(0xFF10B981) else c.textMuted
+                        tint = if (activeDisplayUrl.startsWith("https://")) Color(0xFF10B981) else c.textMuted
                     )
                     Text(
-                        text = trace.domain.ifBlank { "Loading..." },
+                        text = activeDisplayDomain.ifBlank { "Loading..." },
                         color = c.textPrimary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
@@ -348,7 +408,7 @@ fun BrowserInlineCard(
                     )
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
+                            .size(26.dp)
                             .clip(CircleShape)
                             .clickable(enabled = canGoBack) { controller.userGoBack() },
                         contentAlignment = Alignment.Center
@@ -356,13 +416,13 @@ fun BrowserInlineCard(
                         CodeGramSvgIcon(
                             R.drawable.ic_arrow_left,
                             "Back",
-                            size = 15.dp,
+                            size = 14.dp,
                             tint = if (canGoBack) c.textPrimary else c.textMuted.copy(alpha = 0.45f)
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
+                            .size(26.dp)
                             .clip(CircleShape)
                             .clickable { controller.userReload() },
                         contentAlignment = Alignment.Center
@@ -371,35 +431,64 @@ fun BrowserInlineCard(
                     }
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = canOpenExternal) {
+                                ExternalUrlDispatcher.openManual(context, activeDisplayUrl)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CodeGramSvgIcon(
+                            R.drawable.ic_external_link,
+                            "Open in Chrome",
+                            size = 14.dp,
+                            tint = if (canOpenExternal) accentInk else c.textMuted.copy(alpha = 0.45f)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
                             .clip(CircleShape)
                             .clickable {
-                                webExpanded = !webExpanded
-                                controller.setExpanded(webExpanded)
+                                if (webExpanded) {
+                                    webExpanded = false
+                                    if (isLive) {
+                                        controller.setExpanded(false)
+                                    } else {
+                                        controller.closePreviewIfIdle()
+                                    }
+                                } else {
+                                    webExpanded = true
+                                    controller.setExpanded(true)
+                                }
                             },
                         contentAlignment = Alignment.Center
                     ) {
                         CodeGramSvgIcon(
                             if (webExpanded) R.drawable.ic_chevron_up else R.drawable.ic_expand,
                             if (webExpanded) "Collapse preview" else "Expand preview",
-                            size = 15.dp,
+                            size = 14.dp,
                             tint = c.textPrimary
                         )
                     }
-                    val isPaused = trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
+                    val isPaused = isLive && trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
                     Surface(
                         shape = RoundedCornerShape(9.dp),
-                        color = if (isPaused) Color(0xFF10B981) else accentInk,
-                        modifier = Modifier.clickable {
+                        color = when {
+                            isPaused -> Color(0xFF10B981)
+                            isLive -> accentInk
+                            else -> accentInk.copy(alpha = 0.35f)
+                        },
+                        modifier = Modifier.clickable(enabled = isLive) {
                             if (isPaused) controller.resumeAiFromTakeOver() else controller.requestTakeOver()
                         }
                     ) {
                         Text(
                             text = if (isPaused) "Resume AI" else "Take Over",
-                            color = Color.White,
-                            fontSize = 11.sp,
+                            color = Color.White.copy(alpha = if (isLive) 1f else 0.7f),
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -456,16 +545,14 @@ fun BrowserInlineCard(
                             shape = RoundedCornerShape(10.dp),
                             color = subBg,
                             border = BorderStroke(1.dp, borderColor),
-                            modifier = Modifier.clickable {
-                                ExternalUrlDispatcher.openManual(context, src.url)
-                            }
+                            modifier = Modifier.clickable { openUrlInline(src.url) }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                CodeGramSvgIcon(R.drawable.ic_external_link, null, size = 11.dp, tint = accentInk)
+                                CodeGramSvgIcon(R.drawable.ic_globe, null, size = 11.dp, tint = accentInk)
                                 Text(
                                     text = domain,
                                     color = c.textPrimary,

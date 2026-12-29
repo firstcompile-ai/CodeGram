@@ -81,7 +81,12 @@ class LiveBrowserController(
         val pendingApproval: BrowserApprovalRequest? = null,
         val canGoBack: Boolean = false,
         val webViewAlive: Boolean = false,
-        val isExpanded: Boolean = true
+        val isExpanded: Boolean = true,
+        val previewMessageId: String? = null,
+        val previewUrl: String = "",
+        val previewTitle: String = "",
+        val previewOauthNotice: String = "",
+        val previewError: String = ""
     )
 
     private val _uiState = MutableStateFlow(LiveUiState())
@@ -197,7 +202,12 @@ class LiveBrowserController(
                 trace = settled,
                 pendingApproval = null,
                 webViewAlive = false,
-                canGoBack = false
+                canGoBack = false,
+                previewMessageId = null,
+                previewUrl = "",
+                previewTitle = "",
+                previewOauthNotice = "",
+                previewError = ""
             )
             runCatching { onTracePersist(prev.activeConversationId, prev.activeMessageId, settled) }
         } else {
@@ -222,9 +232,85 @@ class LiveBrowserController(
         _uiState.value = _uiState.value.copy(isExpanded = expanded)
     }
 
+    /**
+     * Opens a validated http/https URL inside the single recycled inline WebView for a message card
+     * (used when tapping step rows or Sources chips instead of launching external Chrome).
+     */
+    fun openInlinePreview(conversationId: String, messageId: String, rawUrl: String): Boolean {
+        val verdict = BrowserSecurityPolicy.validateUrl(rawUrl)
+        if (!verdict.allowed) {
+            return false
+        }
+        val normalized = verdict.normalizedUrl
+        if (turnInProgress) {
+            val active = _uiState.value
+            // Do not steal the single recycled WebView from another message's active AI turn.
+            if (active.activeMessageId != messageId) {
+                return false
+            }
+            _uiState.value = active.copy(isExpanded = true)
+            if (takeOverWaiter != null) {
+                mainHandler.post {
+                    ensureWebViewOnMain().loadUrl(normalized)
+                }
+            }
+            return true
+        }
+
+        val oauthNotice = if (BrowserSecurityPolicy.isGoogleOAuthUrl(normalized)) {
+            BrowserSecurityPolicy.GOOGLE_OAUTH_WEBVIEW_NOTICE
+        } else {
+            ""
+        }
+        val prev = _uiState.value
+        val switchingMessage = prev.previewMessageId != null && prev.previewMessageId != messageId
+        val isSamePreview = prev.previewMessageId == messageId && prev.webViewAlive
+        _uiState.value = prev.copy(
+            previewMessageId = messageId,
+            previewUrl = BrowserSecurityPolicy.redactSecrets(normalized),
+            previewTitle = if (isSamePreview) prev.previewTitle else BrowserSecurityPolicy.extractDisplayDomain(normalized),
+            previewOauthNotice = oauthNotice,
+            previewError = "",
+            webViewAlive = true,
+            isExpanded = true
+        )
+        mainHandler.post {
+            val wv = ensureWebViewOnMain()
+            if (switchingMessage) {
+                wv.clearHistory()
+            }
+            if (wv.url != normalized || switchingMessage) {
+                wv.loadUrl(normalized)
+            }
+            _uiState.value = _uiState.value.copy(
+                webViewAlive = true,
+                canGoBack = wv.canGoBack()
+            )
+        }
+        return true
+    }
+
+    /** Destroys and recycles the inline WebView when collapsing a post-turn preview. */
+    fun closePreviewIfIdle() {
+        if (turnInProgress) return
+        val prev = _uiState.value
+        if (prev.previewMessageId == null && webView == null) return
+        _uiState.value = prev.copy(
+            previewMessageId = null,
+            previewUrl = "",
+            previewTitle = "",
+            previewOauthNotice = "",
+            previewError = "",
+            webViewAlive = false,
+            canGoBack = false,
+            isExpanded = false
+        )
+        destroyWebViewOnMain()
+    }
+
     fun requestTakeOver() {
         val current = _uiState.value
-        if (!current.webViewAlive) return
+        if (!turnInProgress || !current.webViewAlive) return
         if (takeOverWaiter == null) {
             takeOverWaiter = CompletableDeferred()
         }
@@ -871,32 +957,53 @@ class LiveBrowserController(
                     val target = request?.url?.toString().orEmpty()
                     val verdict = BrowserSecurityPolicy.validateUrl(target)
                     if (!verdict.allowed) {
-                        addStep("nav", verdict.reason, target, "blocked")
+                        if (turnInProgress) {
+                            addStep("nav", verdict.reason, target, "blocked")
+                        } else {
+                            _uiState.value = _uiState.value.copy(previewError = verdict.reason)
+                        }
                         return true
                     }
                     if (BrowserSecurityPolicy.isGoogleOAuthUrl(target)) {
-                        updateTrace { it.copy(oauthBlockedNotice = BrowserSecurityPolicy.GOOGLE_OAUTH_WEBVIEW_NOTICE) }
+                        if (turnInProgress) {
+                            updateTrace { it.copy(oauthBlockedNotice = BrowserSecurityPolicy.GOOGLE_OAUTH_WEBVIEW_NOTICE) }
+                        } else if (_uiState.value.previewMessageId != null) {
+                            _uiState.value = _uiState.value.copy(previewOauthNotice = BrowserSecurityPolicy.GOOGLE_OAUTH_WEBVIEW_NOTICE)
+                        }
                     }
                     return false
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
+                    if (view !== webView) return
                     val currentUrl = url.orEmpty()
                     val oauthNotice = if (BrowserSecurityPolicy.isGoogleOAuthUrl(currentUrl)) {
                         BrowserSecurityPolicy.GOOGLE_OAUTH_WEBVIEW_NOTICE
                     } else {
                         ""
                     }
-                    _uiState.value = _uiState.value.copy(
-                        canGoBack = view?.canGoBack() == true,
-                        webViewAlive = true,
-                        trace = _uiState.value.trace.copy(
-                            currentUrl = currentUrl,
-                            currentTitle = BrowserSecurityPolicy.redactSecrets(view?.title.orEmpty()),
-                            oauthBlockedNotice = oauthNotice
+                    val cur = _uiState.value
+                    if (turnInProgress) {
+                        _uiState.value = cur.copy(
+                            canGoBack = view?.canGoBack() == true,
+                            webViewAlive = true,
+                            trace = cur.trace.copy(
+                                currentUrl = currentUrl,
+                                currentTitle = BrowserSecurityPolicy.redactSecrets(view?.title.orEmpty()),
+                                oauthBlockedNotice = oauthNotice
+                            )
                         )
-                    )
-                    pageLoadWaiter?.complete(true)
+                        pageLoadWaiter?.complete(true)
+                    } else if (cur.previewMessageId != null) {
+                        _uiState.value = cur.copy(
+                            canGoBack = view?.canGoBack() == true,
+                            webViewAlive = true,
+                            previewUrl = BrowserSecurityPolicy.redactSecrets(currentUrl),
+                            previewTitle = BrowserSecurityPolicy.redactSecrets(view?.title.orEmpty()),
+                            previewOauthNotice = oauthNotice,
+                            previewError = ""
+                        )
+                    }
                 }
             }
         }

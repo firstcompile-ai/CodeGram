@@ -279,4 +279,34 @@ class LiveBrowserAgentTest {
         val mcpPy = source("assets/runtime/codegram_browser_mcp.py")
         assertTrue(mcpPy.contains("if data.get(\"active\") is False:"))
     }
+
+    @Test
+    fun inlineCardRoutesStepsAndSourcesToInlineWebViewAndRemovesComposerChip() {
+        val cardSrc = source("java/com/codegram/android/ui/chat/BrowserInlineCard.kt")
+        // Step rows and Sources chips must expand the inline WebView, never fire external Chrome directly.
+        assertTrue(cardSrc.contains("controller.openInlinePreview(conversationId, messageId, rawUrl)"))
+        assertTrue(cardSrc.contains("if (stepHasValidUrl) base.clickable { openUrlInline(step.url) }"))
+        assertTrue(cardSrc.contains("modifier = Modifier.clickable { openUrlInline(src.url) }"))
+        // Only the explicit WebView header button may launch external Chrome.
+        val externalCalls = Regex("""ExternalUrlDispatcher\.openManual\(""").findAll(cardSrc).count()
+        assertEquals(1, externalCalls)
+        assertTrue(cardSrc.contains("R.drawable.ic_external_link"))
+        assertTrue(cardSrc.contains("\"Open in Chrome\""))
+        assertTrue(cardSrc.contains("ExternalUrlDispatcher.openManual(context, activeDisplayUrl)"))
+        assertTrue(cardSrc.contains("controller.closePreviewIfIdle()"))
+
+        val controllerSrc = source("java/com/codegram/android/runtime/LiveBrowserController.kt")
+        assertTrue(controllerSrc.contains("fun openInlinePreview("))
+        assertTrue(controllerSrc.contains("fun closePreviewIfIdle()"))
+        assertTrue(controllerSrc.contains("if (view !== webView) return"))
+        assertTrue(controllerSrc.contains("previewMessageId = null"))
+        assertFalse("Must never expose addJavascriptInterface", controllerSrc.contains("addJavascriptInterface("))
+        assertFalse("Must never spoof user agent", controllerSrc.contains("userAgentString ="))
+
+        // Confirm composer floating Browser chip stays removed (aee7e9a) while popover toggle remains intact.
+        val chatSrc = source("java/com/codegram/android/ui/chat/ChatScreen.kt")
+        assertFalse(chatSrc.contains("browser_chip"))
+        assertTrue(chatSrc.contains("isPreviewForThisMessage = isPreviewBrowserForMsg"))
+        assertTrue(chatSrc.contains("controller = liveBrowserController"))
+    }
 }
