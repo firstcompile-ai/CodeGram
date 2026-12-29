@@ -363,4 +363,39 @@ class LiveBrowserAgentTest {
         assertEquals(1, links2.size)
         assertEquals("https://en.wikipedia.org/wiki/Kotlin_(programming_language)", links2[0].item)
     }
+
+    @Test
+    fun browserWebViewAllowsNativeOneFingerTouchWithoutParentInterceptors() {
+        val controllerSrc = source("java/com/codegram/android/runtime/LiveBrowserController.kt")
+        assertTrue(controllerSrc.contains("setOnTouchListener { v, event ->"))
+        assertTrue(controllerSrc.contains("MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE"))
+        assertTrue(controllerSrc.contains("v.parent?.requestDisallowInterceptTouchEvent(true)"))
+        assertTrue(controllerSrc.contains("MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL"))
+        assertTrue(controllerSrc.contains("v.parent?.requestDisallowInterceptTouchEvent(false)"))
+        assertTrue(controllerSrc.contains("settings.setSupportZoom(true)"))
+        assertTrue(controllerSrc.contains("settings.builtInZoomControls = true"))
+        assertTrue(controllerSrc.contains("settings.displayZoomControls = false"))
+        assertTrue(controllerSrc.contains("isVerticalScrollBarEnabled = true"))
+        assertTrue(controllerSrc.contains("isHorizontalScrollBarEnabled = true"))
+        assertTrue(controllerSrc.contains("overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS"))
+        assertTrue(controllerSrc.contains("wv.requestLayout()"))
+        assertTrue(controllerSrc.contains("container.requestLayout()"))
+        // Touch listener must return false so Chromium handles scroll/tap/swipe/pinch natively.
+        val listenerStart = controllerSrc.indexOf("setOnTouchListener { v, event ->")
+        val listenerEnd = controllerSrc.indexOf("}", controllerSrc.indexOf("requestDisallowInterceptTouchEvent(false)", listenerStart) + 1)
+        val listenerBlock = controllerSrc.substring(listenerStart, controllerSrc.indexOf("false", listenerEnd) + 5)
+        assertTrue(listenerBlock.trimEnd().endsWith("false"))
+
+        // Verify neither inline nor fullscreen AndroidView wrappers attach touch interceptors.
+        val cardSrc = source("java/com/codegram/android/ui/chat/BrowserInlineCard.kt")
+        assertFalse(cardSrc.contains("pointerInput"))
+        assertFalse(cardSrc.contains("draggable"))
+        // Only the collapsible step-log box uses verticalScroll (never the WebView wrappers).
+        assertEquals(1, Regex("""\.verticalScroll\(""").findAll(cardSrc).count())
+        val overlayStart = cardSrc.indexOf("fun BrowserFullscreenOverlay(")
+        val overlayBlock = cardSrc.substring(overlayStart)
+        assertFalse(overlayBlock.contains("verticalScroll"))
+        assertFalse(overlayBlock.contains("pointerInput"))
+        assertFalse(overlayBlock.contains("draggable"))
+    }
 }

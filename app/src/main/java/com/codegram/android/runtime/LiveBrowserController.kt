@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -405,6 +406,8 @@ class LiveBrowserController(
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
+            wv.requestLayout()
+            container.requestLayout()
         }
     }
 
@@ -971,7 +974,7 @@ class LiveBrowserController(
         }.getOrDefault(JSONObject())
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun ensureWebViewOnMain(): WebView {
         webView?.let { return it }
         val wv = WebView(appContext).apply {
@@ -984,6 +987,29 @@ class LiveBrowserController(
             settings.javaScriptCanOpenWindowsAutomatically = false
             settings.loadsImagesAutomatically = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            isVerticalScrollBarEnabled = true
+            isHorizontalScrollBarEnabled = true
+            overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isFocusable = true
+            isFocusableInTouchMode = true
+            // Match proven Canvas HTML Preview 1-finger touch pattern so parent Compose
+            // LazyColumn/Drawer never steals single-finger scroll, swipe, tap, or pinch.
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                false
+            }
             // Untrusted pages must never receive any Kotlin JS bridge object.
             // Never spoof User-Agent for Google OAuth.
             CookieManager.getInstance().setAcceptCookie(true)
