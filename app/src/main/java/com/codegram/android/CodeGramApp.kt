@@ -2743,6 +2743,9 @@ class CodeGramApp : Application() {
         var shouldRetryAfterBypass = false
         var browserSessionStarted = false
         var browserTurnStatus = com.codegram.android.data.BrowserAgentStatus.COMPLETED
+        val convBrowserEnabled = browserEnabled || runCatching {
+            database.getConversation(handle.chatId)?.browserEnabled == true
+        }.getOrDefault(false)
         try {
             val selectedModel = settings.getSelectedModelId(handle.agentId)
             val selectedEffort = settings.selectedEffortLevel
@@ -2753,9 +2756,6 @@ class CodeGramApp : Application() {
                 secretProvider = { pluginId -> pluginSecretStore.loadForSpawn(pluginId).secrets },
                 launchResolver = { plugin -> pluginsDiskManager.resolveLaunch(plugin) }
             )
-            val convBrowserEnabled = browserEnabled || runCatching {
-                database.getConversation(handle.chatId)?.browserEnabled == true
-            }.getOrDefault(false)
             val turnMcpPayload: org.json.JSONArray = if (convBrowserEnabled) {
                 val arr = rawTurnMcpPayload
                 val msgId = handle.currentAssistantMsgId?.takeIf { it.isNotBlank() }
