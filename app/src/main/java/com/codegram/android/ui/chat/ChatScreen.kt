@@ -686,9 +686,17 @@ fun ChatScreen(
     //    follows the list end while hasContent == false (status row at bottom), and active content/status row once content starts.
     val lastMsg = uniqueMessages.lastOrNull()
     val lastTree = if (sessionMode == SessionMode.TASK && lastMsg != null) taskExecutionTrees[lastMsg.id] else null
+    var liveRevealedCharCount by remember(scrollSessionKey) { mutableIntStateOf(0) }
+    var stopRequestedMsgId by remember(scrollSessionKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(isGenerating, activeAssistantMsg?.id) {
+        if (isGenerating && activeAssistantMsg != null && stopRequestedMsgId != null && stopRequestedMsgId != activeAssistantMsg.id) {
+            stopRequestedMsgId = null
+        }
+    }
     val liveTailKey = listOf(
         uniqueMessages.size,
         (lastMsg?.content?.length ?: 0) + (lastMsg?.thoughtsText?.length ?: 0) + (lastMsg?.toolSteps?.size ?: 0),
+        liveRevealedCharCount,
         (lastTree?.entries?.size ?: 0) + (lastTree?.planSteps?.size ?: 0) + (lastTree?.thought?.text?.length ?: 0) + (lastTree?.interimUpdates?.size ?: 0),
         if (hasPendingApproval) 1 else 0,
         if (hasActiveTurnContent) 1 else 0,
@@ -1210,6 +1218,10 @@ fun ChatScreen(
                                                     userPrompt = userPrompt,
                                                     sessionMode = sessionMode,
                                                     isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
+                                                    isStopRequestedForMessage = stopRequestedMsgId == msg.id || stopRequestedMsgId == "__pending__" && msg.id == messages.lastOrNull()?.id,
+                                                    onRevealedLengthChanged = if (msg.id == messages.lastOrNull()?.id) {
+                                                        { len -> liveRevealedCharCount = len }
+                                                    } else null,
                                                     showInlineStatusRow = !isSplitActiveAssistant,
                                                     splitTaskHudHeader = isSplitActiveAssistant && sessionMode == SessionMode.TASK,
                                                     onUndo = { onUndo(msg) },
@@ -1980,6 +1992,7 @@ fun ChatScreen(
                                                 .clickable {
                                                     if (stopTapGuard.allowStopTap(System.currentTimeMillis())) {
                                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        stopRequestedMsgId = activeAssistantMsg?.id ?: "__pending__"
                                                         onStop()
                                                     }
                                                 },
@@ -3249,6 +3262,8 @@ private fun AssistantTurnBlock(
     userPrompt: String = "",
     sessionMode: SessionMode = SessionMode.CHAT,
     isStreaming: Boolean,
+    isStopRequestedForMessage: Boolean = false,
+    onRevealedLengthChanged: ((Int) -> Unit)? = null,
     showInlineStatusRow: Boolean = true,
     splitTaskHudHeader: Boolean = false,
     onUndo: () -> Unit,
@@ -3544,10 +3559,17 @@ private fun AssistantTurnBlock(
             SelectionContainer {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (bodyWithoutWarning.isNotBlank()) {
-                        RichMarkdownView(
+                        val isStoppedOrErrored = isStopRequestedForMessage ||
+                            hasNetworkWarning ||
+                            taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.STOPPED ||
+                            taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.FAILED
+                        LiveStreamingMarkdownBlock(
+                            messageId = message.id,
                             text = bodyWithoutWarning,
                             isStreaming = isStreaming,
-                            onOpenFile = onOpenFile
+                            isStoppedOrErrored = isStoppedOrErrored,
+                            onOpenFile = onOpenFile,
+                            onRevealedLengthChanged = onRevealedLengthChanged
                         )
                     }
                     if (hasNetworkWarning) {

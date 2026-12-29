@@ -1,6 +1,7 @@
 package com.codegram.android.ui.chat
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -41,10 +42,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import com.codegram.android.data.StreamRevealMode
+import com.codegram.android.data.StreamingWordPacer
+import com.codegram.android.data.WordFadeSpan
+import com.codegram.android.ui.theme.LocalCodeGramReduceMotion
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -932,12 +939,200 @@ fun ThinkingPill() {
     }
 }
 
+private val GeminiSoftFadeEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
+/**
+ * Live-only "Gemini Soft Word Fade-In (Fast)" wrapper around [RichMarkdownView].
+ * - Never re-animates history/persisted messages, thread switches, or screen rotations.
+ * - Immediately freezes at the currently revealed prefix on Stop/Cancel/Error (zero ghost text).
+ * - Smoothly drains remaining buffered tail on clean completion, then switches to static Markdown.
+ * - Respects system Reduce Animations (ANIMATOR_DURATION_SCALE == 0f).
+ */
+@Composable
+fun LiveStreamingMarkdownBlock(
+    messageId: String,
+    text: String,
+    isStreaming: Boolean,
+    isStoppedOrErrored: Boolean = false,
+    onOpenFile: (String) -> Unit = {},
+    onRevealedLengthChanged: ((Int) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val reduceMotion = LocalCodeGramReduceMotion.current
+    val everStreamedHere = remember(messageId) { mutableStateOf(isStreaming) }
+    if (isStreaming && !isStoppedOrErrored) {
+        everStreamedHere.value = true
+    }
+
+    val units = remember(text) {
+        if (everStreamedHere.value && !reduceMotion) {
+            StreamingWordPacer.splitUnits(text)
+        } else {
+            emptyList()
+        }
+    }
+    var revealedCount by remember(messageId) {
+        mutableIntStateOf(
+            if (everStreamedHere.value && !reduceMotion) {
+                StreamingWordPacer.initialRevealedUnitCount(text, isStreaming, units)
+            } else {
+                0
+            }
+        )
+    }
+    var frozenEndOffset by remember(messageId) { mutableIntStateOf(-1) }
+    var revealTimes by remember(messageId) { mutableStateOf<Map<Int, Long>>(emptyMap()) }
+    var frameNowMs by remember(messageId) { mutableLongStateOf(0L) }
+
+    val hasBacklog = everStreamedHere.value && !reduceMotion && (revealedCount < units.size || revealTimes.isNotEmpty())
+    val mode = StreamingWordPacer.resolveRevealMode(
+        isStreaming = isStreaming,
+        everStreamedHere = everStreamedHere.value,
+        wasStoppedOrErrored = isStoppedOrErrored,
+        reduceMotion = reduceMotion,
+        hasBacklog = hasBacklog
+    )
+
+    // Capture exact visual prefix immediately on Stop / Cancel / Error.
+    if (mode == StreamRevealMode.FROZEN_ON_STOP && frozenEndOffset < 0) {
+        val currentEnd = when {
+            revealedCount <= 0 -> 0
+            units.isEmpty() -> text.length
+            else -> units[(revealedCount - 1).coerceIn(0, units.lastIndex)].endOffset
+        }
+        frozenEndOffset = currentEnd.coerceIn(0, text.length)
+    }
+
+    LaunchedEffect(messageId, text, mode) {
+        when (mode) {
+            StreamRevealMode.STATIC_IMMEDIATE -> {
+                if (revealTimes.isNotEmpty()) revealTimes = emptyMap()
+                if (everStreamedHere.value) {
+                    revealedCount = units.size
+                }
+            }
+            StreamRevealMode.FROZEN_ON_STOP -> {
+                if (revealTimes.isNotEmpty()) revealTimes = emptyMap()
+            }
+            StreamRevealMode.LIVE_PROGRESSIVE,
+            StreamRevealMode.DRAIN_ON_DONE -> {
+                val draining = (mode == StreamRevealMode.DRAIN_ON_DONE)
+                if (revealedCount > units.size) {
+                    revealedCount = units.size
+                }
+                while (revealedCount < units.size) {
+                    val remaining = units.size - revealedCount
+                    val pace = StreamingWordPacer.pacingFor(
+                        kind = units[revealedCount].kind,
+                        remainingUnits = remaining,
+                        isDrainingOnDone = draining
+                    )
+                    val nextCount = minOf(units.size, revealedCount + pace.batchCount)
+                    val nowMs = System.nanoTime() / 1_000_000L
+                    val updated = HashMap<Int, Long>(
+                        minOf(StreamingWordPacer.MAX_FADING_WINDOW, revealTimes.size + pace.batchCount)
+                    )
+                    revealTimes.forEach { (idx, t) ->
+                        if (nowMs - t < StreamingWordPacer.FADE_DURATION_MS) {
+                            updated[idx] = t
+                        }
+                    }
+                    for (k in revealedCount until nextCount) {
+                        updated[k] = nowMs
+                    }
+                    if (updated.size > StreamingWordPacer.MAX_FADING_WINDOW) {
+                        val keep = updated.keys.sorted().takeLast(StreamingWordPacer.MAX_FADING_WINDOW).toSet()
+                        updated.keys.retainAll(keep)
+                    }
+                    revealTimes = updated
+                    frameNowMs = nowMs
+                    revealedCount = nextCount
+                    onRevealedLengthChanged?.invoke(units[nextCount - 1].endOffset)
+                    if (revealedCount < units.size) {
+                        delay(pace.delayMs)
+                    }
+                }
+            }
+        }
+    }
+
+    // Lightweight 60fps fade clock runs ONLY while active trailing words are still fading in.
+    LaunchedEffect(revealTimes.isNotEmpty(), mode) {
+        if (mode == StreamRevealMode.STATIC_IMMEDIATE || mode == StreamRevealMode.FROZEN_ON_STOP) {
+            if (revealTimes.isNotEmpty()) revealTimes = emptyMap()
+            return@LaunchedEffect
+        }
+        while (revealTimes.isNotEmpty()) {
+            withFrameNanos {
+                val nowMs = System.nanoTime() / 1_000_000L
+                frameNowMs = nowMs
+                val stillActive = revealTimes.any { (_, t) ->
+                    nowMs - t < StreamingWordPacer.FADE_DURATION_MS
+                }
+                if (!stillActive) {
+                    revealTimes = emptyMap()
+                }
+            }
+        }
+    }
+
+    val displayedText = when (mode) {
+        StreamRevealMode.STATIC_IMMEDIATE -> text
+        StreamRevealMode.FROZEN_ON_STOP -> {
+            val end = if (frozenEndOffset >= 0) frozenEndOffset else text.length
+            text.substring(0, end.coerceIn(0, text.length))
+        }
+        StreamRevealMode.LIVE_PROGRESSIVE,
+        StreamRevealMode.DRAIN_ON_DONE -> {
+            if (revealedCount <= 0 || units.isEmpty()) {
+                ""
+            } else {
+                val safeEnd = units[(revealedCount - 1).coerceIn(0, units.lastIndex)].endOffset
+                text.substring(0, safeEnd.coerceIn(0, text.length))
+            }
+        }
+    }
+
+    val activeWordFades: List<WordFadeSpan> = if (
+        (mode == StreamRevealMode.LIVE_PROGRESSIVE || mode == StreamRevealMode.DRAIN_ON_DONE) &&
+        revealTimes.isNotEmpty() &&
+        displayedText.isNotEmpty()
+    ) {
+        val nowMs = if (frameNowMs > 0L) frameNowMs else (System.nanoTime() / 1_000_000L)
+        val spans = ArrayList<WordFadeSpan>(revealTimes.size)
+        revealTimes.keys.sorted().forEach { idx ->
+            val unit = units.getOrNull(idx) ?: return@forEach
+            val startedAt = revealTimes[idx] ?: return@forEach
+            val elapsed = (nowMs - startedAt).coerceAtLeast(0L)
+            if (elapsed < StreamingWordPacer.FADE_DURATION_MS && unit.endOffset <= displayedText.length) {
+                val linear = (elapsed.toFloat() / StreamingWordPacer.FADE_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                val eased = GeminiSoftFadeEasing.transform(linear).coerceIn(0f, 1f)
+                spans += WordFadeSpan(unit.startOffset, unit.endOffset, eased)
+            }
+        }
+        spans
+    } else {
+        emptyList()
+    }
+
+    if (displayedText.isNotEmpty()) {
+        RichMarkdownView(
+            text = displayedText,
+            isStreaming = isStreaming,
+            modifier = modifier,
+            onOpenFile = onOpenFile,
+            activeWordFades = activeWordFades
+        )
+    }
+}
+
 @Composable
 fun RichMarkdownView(
     text: String,
     isStreaming: Boolean,
     modifier: Modifier = Modifier,
-    onOpenFile: (String) -> Unit = {}
+    onOpenFile: (String) -> Unit = {},
+    activeWordFades: List<WordFadeSpan> = emptyList()
 ) {
     val c = CodeGramThemeTokens.colors
     val blocks = remember(text) { MarkdownParser.parseBlocks(text) }
@@ -947,9 +1142,42 @@ fun RichMarkdownView(
     val tableBg = if (c.isDark) Color(0xFF060E26) else Color(0xFFF4F7FB)
     val tableHeaderBg = if (c.isDark) Color(0xFF0B1944) else Color(0xFFE8EEF7)
 
+    // Precompute tiny tail-word fade pairs ONLY when the active trailing window is non-empty.
+    val tailFadePairs = if (activeWordFades.isNotEmpty()) {
+        activeWordFades.mapNotNull { span ->
+            if (span.startOffset in 0..text.length && span.endOffset in span.startOffset..text.length) {
+                text.substring(span.startOffset, span.endOffset) to span.alpha
+            } else null
+        }
+    } else {
+        emptyList()
+    }
+    val newestFadeAlpha = if (activeWordFades.isNotEmpty()) {
+        activeWordFades.last().alpha.coerceIn(0f, 1f)
+    } else {
+        1f
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
         blocks.forEachIndexed { idx, block ->
             val prev = if (idx > 0) blocks[idx - 1] else null
+            val isActiveLastBlock = (idx == blocks.lastIndex) && tailFadePairs.isNotEmpty()
+            val blockTailFades = if (isActiveLastBlock) tailFadePairs else emptyList()
+            val blockGlideModifier = if (isActiveLastBlock) {
+                Modifier.graphicsLayer {
+                    translationY = (1f - newestFadeAlpha) * StreamingWordPacer.GLIDE_OFFSET_DP.dp.toPx()
+                }
+            } else {
+                Modifier
+            }
+            val cardGlideModifier = if (isActiveLastBlock) {
+                Modifier.graphicsLayer {
+                    alpha = 0.35f + 0.65f * newestFadeAlpha
+                    translationY = (1f - newestFadeAlpha) * StreamingWordPacer.GLIDE_OFFSET_DP.dp.toPx()
+                }
+            } else {
+                Modifier
+            }
             val topGap = when {
                 idx == 0 -> 0.dp
                 block is MarkdownBlock.Heading -> 16.dp
@@ -977,16 +1205,21 @@ fun RichMarkdownView(
                         fontSize = size,
                         lineHeight = size * 1.4f,
                         fontWeight = weight,
-                        onOpenFile = onOpenFile
+                        onOpenFile = onOpenFile,
+                        modifier = blockGlideModifier,
+                        tailWordFades = blockTailFades
                     )
                 }
                 is MarkdownBlock.CodeBlock -> {
-                    FencedCodeBlockCard(language = block.language, code = block.code)
+                    Box(modifier = cardGlideModifier) {
+                        FencedCodeBlockCard(language = block.language, code = block.code)
+                    }
                 }
                 is MarkdownBlock.Blockquote -> {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(blockGlideModifier)
                             .height(IntrinsicSize.Min)
                             .background(
                                 if (c.isDark) Color(0xFF0A1432) else Color(0xFFF1F5FB),
@@ -1009,13 +1242,16 @@ fun RichMarkdownView(
                             fontSize = 14.5.sp,
                             lineHeight = 23.sp,
                             fontWeight = FontWeight.Normal,
-                            onOpenFile = onOpenFile
+                            onOpenFile = onOpenFile,
+                            tailWordFades = blockTailFades
                         )
                     }
                 }
                 is MarkdownBlock.BulletItem -> {
                     Row(
-                        modifier = Modifier.padding(start = (block.indentLevel * 14).dp),
+                        modifier = Modifier
+                            .then(blockGlideModifier)
+                            .padding(start = (block.indentLevel * 14).dp),
                         verticalAlignment = Alignment.Top
                     ) {
                         Box(
@@ -1039,13 +1275,16 @@ fun RichMarkdownView(
                             lineHeight = 24.sp,
                             fontWeight = FontWeight.Normal,
                             onOpenFile = onOpenFile,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f),
+                            tailWordFades = blockTailFades
                         )
                     }
                 }
                 is MarkdownBlock.NumberedItem -> {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(blockGlideModifier),
                         verticalAlignment = Alignment.Top
                     ) {
                         Text(
@@ -1065,7 +1304,8 @@ fun RichMarkdownView(
                             lineHeight = 24.sp,
                             fontWeight = FontWeight.Normal,
                             onOpenFile = onOpenFile,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f),
+                            tailWordFades = blockTailFades
                         )
                     }
                 }
@@ -1073,6 +1313,7 @@ fun RichMarkdownView(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(cardGlideModifier)
                             .clip(RoundedCornerShape(10.dp))
                             .border(1.dp, c.border, RoundedCornerShape(10.dp))
                             .horizontalScroll(rememberScrollState())
@@ -1119,7 +1360,9 @@ fun RichMarkdownView(
                         fontSize = 15.sp,
                         lineHeight = 24.sp,
                         fontWeight = FontWeight.Normal,
-                        onOpenFile = onOpenFile
+                        onOpenFile = onOpenFile,
+                        modifier = blockGlideModifier,
+                        tailWordFades = blockTailFades
                     )
                 }
             }
@@ -1509,13 +1752,19 @@ private fun InlineLinkedText(
     lineHeight: androidx.compose.ui.unit.TextUnit,
     fontWeight: FontWeight,
     onOpenFile: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    tailWordFades: List<Pair<String, Float>> = emptyList()
 ) {
     val styled = remember(raw, isDark, defaultColor, accentColor, fontWeight) {
         buildInlineStyled(raw, isDark, defaultColor, accentColor, fontWeight)
     }
+    val displayText = if (tailWordFades.isEmpty()) {
+        styled
+    } else {
+        applyTailWordFade(styled, defaultColor, tailWordFades)
+    }
     ClickableText(
-        text = styled,
+        text = displayText,
         style = androidx.compose.ui.text.TextStyle(
             color = defaultColor,
             fontSize = fontSize,
@@ -1524,12 +1773,77 @@ private fun InlineLinkedText(
         ),
         modifier = modifier,
         onClick = { offset ->
-            styled.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset)
+            displayText.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset)
                 .firstOrNull()?.let { ann ->
                     onOpenFile(ann.item)
                 }
         }
     )
+}
+
+private fun applyTailWordFade(
+    styled: AnnotatedString,
+    defaultColor: Color,
+    tailFades: List<Pair<String, Float>>
+): AnnotatedString {
+    if (tailFades.isEmpty() || styled.text.isEmpty()) return styled
+    val plain = styled.text
+    var cursor = plain.length
+    val matchedRanges = ArrayList<Triple<Int, Int, Float>>(tailFades.size)
+    for (idx in tailFades.lastIndex downTo 0) {
+        val (rawPiece, rawAlpha) = tailFades[idx]
+        val alpha = rawAlpha.coerceIn(0f, 1f)
+        val cleanedPiece = rawPiece
+            .replace("**", "")
+            .replace("__", "")
+            .replace("`", "")
+            .trim()
+            .trim('*')
+        if (cleanedPiece.isEmpty()) continue
+        val searchLimit = (cursor - cleanedPiece.length).coerceAtLeast(0)
+        val found = plain.lastIndexOf(cleanedPiece, startIndex = searchLimit)
+        if (found >= 0 && found + cleanedPiece.length <= cursor && cursor - (found + cleanedPiece.length) <= 6) {
+            matchedRanges += Triple(found, found + cleanedPiece.length, alpha)
+            cursor = found
+        }
+    }
+    if (matchedRanges.isEmpty()) return styled
+    return buildAnnotatedString {
+        append(plain)
+        styled.spanStyles.forEach { r ->
+            addStyle(r.item, r.start, r.end)
+        }
+        styled.getStringAnnotations(0, plain.length).forEach { ann ->
+            addStringAnnotation(ann.tag, ann.item, ann.start, ann.end)
+        }
+        matchedRanges.forEach { (start, end, alpha) ->
+            addStyle(
+                SpanStyle(color = defaultColor.copy(alpha = defaultColor.alpha * alpha)),
+                start,
+                end
+            )
+            styled.spanStyles.forEach { r ->
+                val ovStart = maxOf(r.start, start)
+                val ovEnd = minOf(r.end, end)
+                if (ovStart < ovEnd) {
+                    val baseFg = if (r.item.color != Color.Unspecified) r.item.color else defaultColor
+                    val baseBg = r.item.background
+                    addStyle(
+                        r.item.copy(
+                            color = baseFg.copy(alpha = baseFg.alpha * alpha),
+                            background = if (baseBg != Color.Unspecified && baseBg.alpha > 0f) {
+                                baseBg.copy(alpha = baseBg.alpha * alpha)
+                            } else {
+                                baseBg
+                            }
+                        ),
+                        ovStart,
+                        ovEnd
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
