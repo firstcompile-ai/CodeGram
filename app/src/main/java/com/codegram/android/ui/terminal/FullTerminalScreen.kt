@@ -716,9 +716,9 @@ fun FullTerminalScreen(
                                             .fillMaxWidth()
                                             .clickable {
                                                 detectedUrls = null
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                                }.onFailure {
+                                                val opened = com.codegram.android.runtime.ExternalUrlDispatcher
+                                                    .openManual(context, url)
+                                                if (!opened) {
                                                     clipboard.setText(AnnotatedString(url))
                                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 }

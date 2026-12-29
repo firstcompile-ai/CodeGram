@@ -44,6 +44,7 @@ class PRootLauncher(private val context: Context) {
     val prootLibsDir: File = File(runtimeRoot, "proot_libs")
     val workspaceDir: File = File(appContext.filesDir, "workspace")
     val generatedImagesDir: File = File(appContext.filesDir, "generated_images")
+    val cliBridgeDir: File = File(appContext.filesDir, CliBridgeProtocol.HOST_BRIDGE_DIR_NAME)
     val setupInProgressMarker: File = File(runtimeRoot, ".setup_in_progress")
     val baseReadyMarker: File = File(runtimeRoot, ".base_ready_v1")
     val authVault = AuthVaultManager(appContext)
@@ -222,6 +223,8 @@ class PRootLauncher(private val context: Context) {
         tmpDir.mkdirs()
         workspaceDir.mkdirs()
         prootLibsDir.mkdirs()
+        cliBridgeDir.mkdirs()
+        File(cliBridgeDir, CliBridgeProtocol.HOST_URL_SPOOL_DIR_NAME).mkdirs()
         authVault.ensureDirectories()
         ensureVersionedLibSymlinks()
         ensureResolvConf()
@@ -379,6 +382,7 @@ class PRootLauncher(private val context: Context) {
         File(rootfsDir, "root/.local/share").mkdirs()
         File(rootfsDir, "root/.cache").mkdirs()
         File(rootfsDir, "root/.npm").mkdirs()
+        File(rootfsDir, CliBridgeProtocol.GUEST_URL_SPOOL_DIR.removePrefix("/")).mkdirs()
         File(rootfsDir, "sdcard").mkdirs()
         File(rootfsDir, "tmp").mkdirs()
     }
@@ -519,6 +523,7 @@ class PRootLauncher(private val context: Context) {
             "-b", "/sys",
             "-b", "${workspaceDir.absolutePath}:/root/workspace",
             "-b", "${generatedImagesDir.absolutePath}:/root/.codegram_generated_images",
+            "-b", "${cliBridgeDir.absolutePath}:${CliBridgeProtocol.GUEST_BRIDGE_DIR}",
             "-b", "${tmpDir.absolutePath}:/dev/shm"
         )
         cmd.addAll(StoragePermissionHelper.storageBindMountArgs(hasAllFilesAccess()))

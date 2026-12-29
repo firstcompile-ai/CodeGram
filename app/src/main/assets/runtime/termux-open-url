@@ -12,6 +12,14 @@ if [ -x /usr/local/bin/codegram-open-url ]; then
 fi
 
 url="$1"
+case "$url" in
+  http://*|https://*) ;;
+  *)
+    echo "termux-open-url: only http:// and https:// URLs are allowed" >&2
+    exit 2
+    ;;
+esac
+
 if [ -w /dev/tty ]; then
   printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty
 else

@@ -61,6 +61,7 @@ import com.codegram.android.navigation.BackNavigationResolver
 import com.codegram.android.navigation.DoubleBackExitController
 import com.codegram.android.ui.components.CodeGramFloatingToast
 import com.codegram.android.pty.ForegroundRuntimeService
+import com.codegram.android.runtime.ExternalUrlDispatcher
 import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.InlinePermissionCard
@@ -410,9 +411,9 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun openExternalUrl(url: String) {
-        runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }.onFailure {
+        // Manual user action: validated http/https only, always allowed to reopen
+        // even if the same login URL was auto-opened moments ago.
+        if (!ExternalUrlDispatcher.openManual(this, url)) {
             viewModel.showToast("Could not open browser")
         }
     }
@@ -576,6 +577,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        (application as CodeGramApp).ensureCliBridgeStarted()
         biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
         if (biometricGuardController.isLocked) {
             triggerBiometricPrompt(manual = false)
@@ -651,6 +653,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        (application as CodeGramApp).ensureCliBridgeStarted()
         if (savedInstanceState != null) {
             viewModel.restoreSavedInstanceState(
                 routeName = savedInstanceState.getString(STATE_ROUTE),

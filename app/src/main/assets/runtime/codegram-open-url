@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # CodeGram URL opener bridge (zero listening network ports).
-# Phase 1 emits the existing OSC 777 signal; Phase 2 adds the filesystem spool bridge.
+# Validates http/https and atomically spools a JSON request into /run/codegram/urls,
+# which is bind-mounted to the Android host's Application-scoped bridge watcher.
+# Falls back to OSC 777 only when the bridge directory is unavailable.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -9,6 +11,50 @@ if [ "$#" -lt 1 ]; then
 fi
 
 url="$1"
+case "$url" in
+  http://*|https://*) ;;
+  *)
+    echo "codegram-open-url: only http:// and https:// URLs are allowed" >&2
+    exit 2
+    ;;
+esac
+
+# Reject control characters, quotes, and backslashes before JSON encoding.
+case "$url" in
+  *$'\n'*|*$'\r'*|*$'\t'*|*'"'*|*'\\'*)
+    echo "codegram-open-url: invalid URL characters" >&2
+    exit 2
+    ;;
+esac
+if printf '%s' "$url" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  echo "codegram-open-url: invalid URL characters" >&2
+  exit 2
+fi
+
+bridge_dir="${CODEGRAM_CLI_BRIDGE_DIR:-/run/codegram}"
+spool_dir="$bridge_dir/urls"
+if mkdir -p "$spool_dir" 2>/dev/null && [ -w "$spool_dir" ]; then
+  ts="$(date +%s 2>/dev/null || echo 0)"
+  pid="$$"
+  rand="${RANDOM:-0}"
+  id="url-${ts}-${pid}-${rand}"
+  tmp="$spool_dir/.${id}.tmp"
+  attempt="${CODEGRAM_AUTH_ATTEMPT_ID:-}"
+  case "$attempt" in
+    ''|*[!A-Za-z0-9._-]*) attempt="" ;;
+  esac
+  if [ -n "$attempt" ]; then
+    printf '{"type":"open_url","url":"%s","attempt_id":"%s","ts":%s,"pid":%s}\n' "$url" "$attempt" "$ts" "$pid" > "$tmp" 2>/dev/null
+  else
+    printf '{"type":"open_url","url":"%s","ts":%s,"pid":%s}\n' "$url" "$ts" "$pid" > "$tmp" 2>/dev/null
+  fi
+  if [ -s "$tmp" ] && mv -f "$tmp" "$spool_dir/${id}.json" 2>/dev/null; then
+    exit 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+fi
+
+# Fallback: OSC 777 reaches the interactive terminal interceptor.
 if [ -w /dev/tty ]; then
   printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty
 else
