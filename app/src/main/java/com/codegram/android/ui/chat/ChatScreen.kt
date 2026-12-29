@@ -3829,9 +3829,11 @@ private fun AssistantTurnBlock(
         }
 
         // Minimal Gemini-style icon-only action row below completed assistant replies (hidden while streaming or smoothly revealing).
-        val showAssistantActionRow = !isStreaming && !isMarkdownRevealing && (
-            singleCopyText.isNotBlank() ||
-                (!hasUnparsedInterview && (generatedImages.isNotEmpty() || canvasArtifacts.isNotEmpty()))
+        val showAssistantActionRow = !isStreaming && (
+            !isMarkdownRevealing && (
+                singleCopyText.isNotBlank() ||
+                    (!hasUnparsedInterview && (generatedImages.isNotEmpty() || canvasArtifacts.isNotEmpty()))
+                )
             )
         if (showAssistantActionRow) {
             val actionIconTint = if (c.isDark) Color(0xFF8A99B8) else Color(0xFF64748B)

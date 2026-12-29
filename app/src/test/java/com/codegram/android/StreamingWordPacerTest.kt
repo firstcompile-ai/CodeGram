@@ -234,7 +234,8 @@ class StreamingWordPacerTest {
         val chatSrc = resolveSource("java/com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("LiveStreamingMarkdownBlock("))
         assertTrue(chatSrc.contains("startedFromBlank = startedLiveFromBlank.value"))
-        assertTrue(chatSrc.contains("val showAssistantActionRow = !isStreaming && !isMarkdownRevealing && ("))
+        assertTrue(chatSrc.contains("val showAssistantActionRow = !isStreaming && ("))
+        assertTrue(chatSrc.contains("!isMarkdownRevealing && ("))
         assertTrue(chatSrc.contains("liveRevealedCharCount"))
         assertFalse(chatSrc.contains("moveTaskToBack("))
 
