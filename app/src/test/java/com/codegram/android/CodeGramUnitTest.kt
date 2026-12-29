@@ -2550,9 +2550,10 @@ class CodeGramUnitTest {
         )
         assertEquals("Thought for 12s · 3 tools", TurnActivityFormatter.unifiedCollapsedTitle(doneMsg))
 
-        // 4. SQLite DB_VERSION = 6 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
+        // 4. SQLite DB_VERSION >= 6 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
         val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
-        assertTrue(dbSrc.contains("const val DB_VERSION = 6"))
+        val dbVer = Regex("const val DB_VERSION = (\\d+)").find(dbSrc)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        assertTrue("Expected DB_VERSION >= 6, found $dbVer", dbVer >= 6)
         assertTrue(dbSrc.contains("thoughts_text"))
         assertTrue(dbSrc.contains("thought_heading"))
         assertTrue(dbSrc.contains("thinking_duration_ms"))

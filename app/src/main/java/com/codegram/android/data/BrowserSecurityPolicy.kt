@@ -81,7 +81,7 @@ object BrowserSecurityPolicy {
         Regex("\\b(sk-[A-Za-z0-9_-]{16,})\\b") to "[REDACTED_KEY]",
         Regex("\\b(gh[pousr]_[A-Za-z0-9_]{16,})\\b") to "[REDACTED_TOKEN]",
         Regex("\\b(AIza[0-9A-Za-z_-]{20,})\\b") to "[REDACTED_KEY]",
-        Regex("(?i)((?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|cookie|set-cookie|cvv|cvc)\\s*[:=]\\s*)([^\\s&;\"',}]+)") to "$1[REDACTED]",
+        Regex("(?i)((?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|token|cookie|set-cookie|cvv|cvc)\\s*[:=]\\s*)([^\\s&;\"',}]+)") to "$1[REDACTED]",
         Regex("\\b(?:\\d[ -]?){13,19}\\b") to "[REDACTED_NUMBER]"
     )
 
