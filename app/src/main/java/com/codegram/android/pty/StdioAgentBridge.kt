@@ -12,6 +12,8 @@ import com.codegram.android.data.ModelOption
 import com.codegram.android.data.PermissionDecision
 import com.codegram.android.data.PermissionPolicyClassifier
 import com.codegram.android.data.StepStatus
+import com.codegram.android.data.SubagentTaskInfo
+import com.codegram.android.data.SubagentTrackingLogic
 import com.codegram.android.data.ToolStep
 import com.codegram.android.runtime.PRootLauncher
 import kotlinx.coroutines.CoroutineScope
@@ -111,6 +113,10 @@ sealed interface AgentEvent {
     data class Diagnostics(val requestId: String, val text: String) : AgentEvent
     data class PlanUpdate(
         val items: List<com.codegram.android.data.TaskChecklistItem>,
+        val sessionId: String = ""
+    ) : AgentEvent
+    data class SubagentUpdate(
+        val info: SubagentTaskInfo,
         val sessionId: String = ""
     ) : AgentEvent
     data class TurnDone(val turnId: String, val status: String = "completed") : AgentEvent
@@ -451,6 +457,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 }
                 "plan" -> parsePlanUpdate(obj)
                 "plan_update" -> parsePlanUpdate(obj)
+                "subagent_update" -> parseSubagentUpdate(obj)
                 "diff" -> AgentEvent.Diff(
                     FileDiff(
                         file = obj.optString("file"),
@@ -610,6 +617,30 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
                 sessionId = obj.optString("session_id", "").trim()
             )
         }
+
+        private fun parseSubagentUpdate(obj: JSONObject): AgentEvent.SubagentUpdate? {
+            val id = obj.optString("id", "").trim()
+            val childId = obj.optString("child_id", "").trim()
+            if (id.isEmpty() && childId.isEmpty()) return null
+            val info = SubagentTaskInfo(
+                id = id.ifBlank { childId },
+                role = obj.optString("role", "Subagent").ifBlank { "Subagent" },
+                status = SubagentTrackingLogic.statusFromWire(obj.optString("status", "running")),
+                summary = obj.optString("summary", ""),
+                typeName = obj.optString("type_name", ""),
+                promptPreview = obj.optString("prompt_preview", ""),
+                toolCount = obj.optInt("tool_count", 0).coerceAtLeast(0),
+                failedToolCount = obj.optInt("failed_tool_count", 0).coerceAtLeast(0),
+                activeTool = obj.optString("active_tool", ""),
+                lastOutput = obj.optString("last_output", ""),
+                childId = childId,
+                startedAtMs = obj.optLong("started_at_ms", 0L).coerceAtLeast(0L)
+            )
+            return AgentEvent.SubagentUpdate(
+                info = info,
+                sessionId = obj.optString("session_id", "").trim()
+            )
+        }
     }
 
     fun sendChat(
@@ -626,6 +657,7 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
         cliSessionId: String = "",
         authActive: Boolean = false,
         policySeq: Long = 0L,
+        mcpPluginsPayload: org.json.JSONArray? = null,
         extraEnv: Map<String, String> = emptyMap()
     ) {
         val effectivePolicy = latestGlobalPolicy ?: policy
@@ -663,6 +695,9 @@ class StdioAgentBridge(private val launcher: PRootLauncher) {
             .put("cli_session_id", cliSessionId)
             .put("auth_active", authActive)
             .put("attachments", attArr)
+        if (mcpPluginsPayload != null) {
+            payload.put("mcp_plugins", mcpPluginsPayload)
+        }
         controlChannel.trySend(payload)
     }
 

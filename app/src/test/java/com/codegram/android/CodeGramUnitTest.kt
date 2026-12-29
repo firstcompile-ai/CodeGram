@@ -2337,7 +2337,7 @@ class CodeGramUnitTest {
         // 6. Clean /etc/group startup GID fix & Termux helper scripts provisioned
         val ptySrc = File("src/main/assets/runtime/pty_shell.py").takeIf { it.exists() } ?: File("app/src/main/assets/runtime/pty_shell.py")
         assertTrue(ptySrc.readText().contains("_register_unmapped_android_gids"))
-        for (helper in listOf("pkg", "termux-clipboard-set", "termux-clipboard-get", "termux-open-url")) {
+        for (helper in listOf("pkg", "termux-clipboard-set", "termux-clipboard-get", "termux-open-url", "codegram-open-url")) {
             val f = File("src/main/assets/runtime/$helper").takeIf { it.exists() } ?: File("app/src/main/assets/runtime/$helper")
             assertTrue("Missing helper script: $helper", f.exists())
             assertFalse("Helper must not use localhost HTTP ports: $helper", f.readText().contains("localhost"))
@@ -5240,20 +5240,21 @@ class CodeGramUnitTest {
     }
 
     @Test
-    fun checklistBarIsolation_neverScrapesMarkdownAndHiddenInChatMode() {
+    fun checklistBarIsolation_neverScrapesMarkdownAndShowsForStructuredPlans() {
         val sampleItems = listOf(
             com.codegram.android.data.TaskChecklistItem("t1", "Cloud sync & user authentication", done = false, active = true)
         )
-        // Strictly hidden in Chat mode even if running with items
-        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, true, sampleItems))
-        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, false, sampleItems))
-        // Hidden in Task mode when idle or empty
-        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, false, sampleItems))
+        // Hidden whenever no structured plan exists
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, true, emptyList()))
         assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, true, emptyList()))
-        // Visible in Task mode ONLY when running with structured plan items
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, false, emptyList()))
+        // Visible in both Chat and Task modes whenever structured plan items exist
+        assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, true, sampleItems))
+        assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, false, sampleItems))
         assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, true, sampleItems))
+        assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, false, sampleItems))
 
-        // ChatScreen must NEVER scrape assistant Markdown checkboxes into the bottom task bar
+        // ChatScreen must NEVER scrape assistant Markdown checkboxes into the input-bar plan card
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertFalse(chatSrc.contains("TaskChecklistParser.parseFromMarkdown("))
         assertTrue(chatSrc.contains("ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)"))

@@ -210,7 +210,9 @@ object SkillsLogic {
      *  - Flags skills with untrusted scripts/ folders
      */
     fun buildProgressiveIndex(skills: List<SkillItem>): String {
-        val enabled = skills.filter { it.enabled && !it.pinned }
+        val enabled = skills
+            .filter { it.enabled && !it.pinned }
+            .sortedWith(compareByDescending<SkillItem> { it.lastUsedMs }.thenBy { it.id })
         if (enabled.isEmpty()) return ""
         val sb = StringBuilder()
         sb.appendLine("[Installed Skills Index — Progressive Loading]")

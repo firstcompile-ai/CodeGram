@@ -34,7 +34,7 @@ jobs:
           fi
           echo "PASS: 0 raster UI icons in res/drawable*."
 
-      - name: Zero-backend and zero-port security check
+      - name: Zero-backend and zero-port grep check
         run: python3 scripts/check_forbidden_patterns.py
 
       - name: Set up JDK 17

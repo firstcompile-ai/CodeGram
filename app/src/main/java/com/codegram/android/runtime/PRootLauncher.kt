@@ -2,6 +2,7 @@ package com.codegram.android.runtime
 
 import android.content.Context
 import android.system.Os
+import com.codegram.android.data.IsolatedRuntimes
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -43,6 +44,7 @@ class PRootLauncher(private val context: Context) {
     val prootLibsDir: File = File(runtimeRoot, "proot_libs")
     val workspaceDir: File = File(appContext.filesDir, "workspace")
     val generatedImagesDir: File = File(appContext.filesDir, "generated_images")
+    val cliBridgeDir: File = File(appContext.filesDir, CliBridgeProtocol.HOST_BRIDGE_DIR_NAME)
     val setupInProgressMarker: File = File(runtimeRoot, ".setup_in_progress")
     val baseReadyMarker: File = File(runtimeRoot, ".base_ready_v1")
     val authVault = AuthVaultManager(appContext)
@@ -221,6 +223,8 @@ class PRootLauncher(private val context: Context) {
         tmpDir.mkdirs()
         workspaceDir.mkdirs()
         prootLibsDir.mkdirs()
+        cliBridgeDir.mkdirs()
+        File(cliBridgeDir, CliBridgeProtocol.HOST_URL_SPOOL_DIR_NAME).mkdirs()
         authVault.ensureDirectories()
         ensureVersionedLibSymlinks()
         ensureResolvConf()
@@ -267,7 +271,13 @@ class PRootLauncher(private val context: Context) {
     fun ensureBridgeAssets() {
         val targetDir = File(rootfsDir, "opt/codegram")
         targetDir.mkdirs()
-        val assets = listOf("pty_shell.py", "agent_stdio_runner.py", "agy_acp_client.py")
+        val assets = listOf(
+            "pty_shell.py",
+            "agent_stdio_runner.py",
+            "agy_acp_client.py",
+            "plugin_mcp_supervisor.py",
+            "codegram_env.py"
+        )
         for (name in assets) {
             val outFile = File(targetDir, name)
             runCatching {
@@ -287,7 +297,8 @@ class PRootLauncher(private val context: Context) {
             "pkg",
             "termux-clipboard-set",
             "termux-clipboard-get",
-            "termux-open-url"
+            "termux-open-url",
+            "codegram-open-url"
         )
         for (name in helperScripts) {
             val outScript = File(usrLocalBin, name)
@@ -306,6 +317,18 @@ class PRootLauncher(private val context: Context) {
         runCatching {
             envHint.writeText(
                 """
+                export HOME="/root"
+                export XDG_CONFIG_HOME="/root/.config"
+                export XDG_CACHE_HOME="/root/.cache"
+                export XDG_DATA_HOME="/root/.local/share"
+                export npm_config_cache="/root/.npm"
+                export NPM_CONFIG_CACHE="/root/.npm"
+                export npm_config_prefix="/usr/local"
+                export NPM_CONFIG_PREFIX="/usr/local"
+                export UV_CACHE_DIR="/root/.cache/uv"
+                export PIP_CACHE_DIR="/root/.cache/pip"
+                export UV_TOOL_BIN_DIR="/usr/local/bin"
+                export PIPX_BIN_DIR="/usr/local/bin"
                 export PATH="/usr/local/bin:/root/.local/bin:${'$'}PATH"
                 export PS1='\[\033[01;32m\]root@codegram\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]# '
                 if [ -r /etc/group ] && [ -w /etc/group ]; then
@@ -319,6 +342,8 @@ class PRootLauncher(private val context: Context) {
                 """.trimIndent() + "\n"
             )
         }
+        // Refresh executable /usr/local/bin shims for runtime-installed CLIs.
+        runCatching { IsolatedRuntimes.refreshCliWrappers(rootfsDir) }
     }
 
     private fun resolveDetectedToolchainEnv(): Map<String, String> {
@@ -354,6 +379,10 @@ class PRootLauncher(private val context: Context) {
         }
         File(rootfsDir, "root/workspace").mkdirs()
         File(rootfsDir, "root/.local/bin").mkdirs()
+        File(rootfsDir, "root/.local/share").mkdirs()
+        File(rootfsDir, "root/.cache").mkdirs()
+        File(rootfsDir, "root/.npm").mkdirs()
+        File(rootfsDir, CliBridgeProtocol.GUEST_URL_SPOOL_DIR.removePrefix("/")).mkdirs()
         File(rootfsDir, "sdcard").mkdirs()
         File(rootfsDir, "tmp").mkdirs()
     }
@@ -494,25 +523,25 @@ class PRootLauncher(private val context: Context) {
             "-b", "/sys",
             "-b", "${workspaceDir.absolutePath}:/root/workspace",
             "-b", "${generatedImagesDir.absolutePath}:/root/.codegram_generated_images",
+            "-b", "${cliBridgeDir.absolutePath}:${CliBridgeProtocol.GUEST_BRIDGE_DIR}",
             "-b", "${tmpDir.absolutePath}:/dev/shm"
         )
         cmd.addAll(StoragePermissionHelper.storageBindMountArgs(hasAllFilesAccess()))
         authVault.ensureLegacyGeminiMigratedOnce(rootfsDir)
         cmd.addAll(authVault.bindMountArgs())
         cmd += listOf("-w", guestCwd, "/usr/bin/env", "-i")
-        cmd += listOf(
-            "HOME=/root",
-            "USER=root",
-            "LOGNAME=root",
-            "TERM=xterm-256color",
-            "COLORTERM=truecolor",
-            "LANG=C.UTF-8",
-            "TMPDIR=/tmp",
-            "DEBIAN_FRONTEND=noninteractive",
-            "APT_LISTCHANGES_FRONTEND=none",
-            "NEEDRESTART_MODE=a",
-            "PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        val guestEnv = linkedMapOf(
+            "USER" to "root",
+            "LOGNAME" to "root",
+            "TERM" to "xterm-256color",
+            "COLORTERM" to "truecolor",
+            "LANG" to "C.UTF-8",
+            "TMPDIR" to "/tmp",
+            "DEBIAN_FRONTEND" to "noninteractive",
+            "APT_LISTCHANGES_FRONTEND" to "none",
+            "NEEDRESTART_MODE" to "a"
         )
+        guestEnv.putAll(RuntimeEnvironment.sharedGuestEnv())
         val toolchainEnv = resolveDetectedToolchainEnv()
         val mergedPathParts = mutableListOf<String>()
         toolchainEnv["JAVA_HOME"]?.let { mergedPathParts += "$it/bin" }
@@ -521,16 +550,16 @@ class PRootLauncher(private val context: Context) {
             mergedPathParts += "$it/platform-tools"
         }
         if (mergedPathParts.isNotEmpty()) {
-            val idx = cmd.indexOfFirst { it.startsWith("PATH=") }
-            if (idx >= 0) {
-                val basePath = cmd[idx].removePrefix("PATH=")
-                cmd[idx] = "PATH=${mergedPathParts.joinToString(":")}:$basePath"
-            }
+            val basePath = guestEnv["PATH"] ?: RuntimeEnvironment.GUEST_PATH
+            guestEnv["PATH"] = "${mergedPathParts.joinToString(":")}:$basePath"
         }
         for ((k, v) in toolchainEnv) {
-            if (k !in extraEnv) cmd += "$k=$v"
+            if (k !in extraEnv) guestEnv[k] = v
         }
         for ((k, v) in extraEnv) {
+            guestEnv[k] = v
+        }
+        for ((k, v) in guestEnv) {
             cmd += "$k=$v"
         }
         cmd.addAll(guestCommand)

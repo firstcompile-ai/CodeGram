@@ -2,6 +2,8 @@ package com.codegram.android.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -74,6 +76,7 @@ import androidx.compose.ui.window.Dialog
 import com.codegram.android.R
 import com.codegram.android.data.StepStatus
 import com.codegram.android.data.SubagentTaskInfo
+import com.codegram.android.data.SubagentTrackingLogic
 import com.codegram.android.data.TaskChecklistItem
 import com.codegram.android.data.ToolStep
 import com.codegram.android.data.UnifiedDiffFile
@@ -83,6 +86,7 @@ import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.formatDurationSec
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.LocalCodeGramReduceMotion
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -1154,6 +1158,15 @@ fun SubagentsBottomSheet(
     onDismiss: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    val reduceMotion = LocalCodeGramReduceMotion.current
+    val runningCount = remember(subagents) { SubagentTrackingLogic.activeCount(subagents) }
+    val subtitle = when {
+        subagents.isEmpty() -> "Active and completed sub-tasks"
+        runningCount > 0 -> "$runningCount running · ${subagents.size} total"
+        else -> "${subagents.size} completed sub-task${if (subagents.size == 1) "" else "s"}"
+    }
+    var expandedId by remember { mutableStateOf<String?>(null) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = if (c.isDark) Color(0xFF11131A) else c.card,
@@ -1167,7 +1180,7 @@ fun SubagentsBottomSheet(
                 .padding(bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            SheetHeaderRow("Subagents", "Active and completed sub-tasks", onDismiss)
+            SheetHeaderRow("Subagents", subtitle, onDismiss)
             if (subagents.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
@@ -1176,23 +1189,293 @@ fun SubagentsBottomSheet(
                 ) {
                     CodeGramSvgIcon(R.drawable.ic_layers, null, size = 34.dp, tint = c.textMuted)
                     Text("No Active Subagents", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Delegated tasks will appear here when running.", color = c.textMuted, fontSize = 13.sp)
+                    Text("Delegated agy sub-tasks will appear here live.", color = c.textMuted, fontSize = 13.sp)
                 }
             } else {
-                subagents.forEach { s ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = c.card,
-                        border = BorderStroke(1.dp, c.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(s.role, color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text(s.summary, color = c.textMuted, fontSize = 12.5.sp)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(items = subagents, key = { it.id }) { s ->
+                        val isExpanded = expandedId == s.id
+                        val hasDetails = s.promptPreview.isNotBlank() || s.lastOutput.isNotBlank() || s.childId.isNotBlank()
+                        val slateStopped = if (c.isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
+                        val statusColor = when (s.status) {
+                            StepStatus.RUNNING -> c.accent
+                            StepStatus.DONE -> EmeraldCheckColor
+                            StepStatus.ERROR -> SoftErrorRed
+                            StepStatus.STOPPED -> slateStopped
+                        }
+                        val statusLabel = when (s.status) {
+                            StepStatus.RUNNING -> "Running"
+                            StepStatus.DONE -> "Done"
+                            StepStatus.ERROR -> "Failed"
+                            StepStatus.STOPPED -> "Stopped"
+                        }
+                        val cardBg = if (s.status == StepStatus.RUNNING) {
+                            if (c.isDark) Color(0xFF10245A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)
+                        } else {
+                            if (c.isDark) Color(0xFF0E1320) else c.chip.copy(alpha = 0.45f)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = cardBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (s.status == StepStatus.RUNNING) c.accent.copy(alpha = 0.45f) else c.border
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateContentSize(tween(if (reduceMotion) 0 else 180, easing = FastOutSlowInEasing))
+                                .let { base ->
+                                    if (hasDetails) base.clickable { expandedId = if (isExpanded) null else s.id } else base
+                                }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    SubagentStatusBadgeIcon(
+                                        status = s.status,
+                                        accentColor = c.accent,
+                                        stoppedTint = slateStopped,
+                                        reduceMotion = reduceMotion
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = s.role,
+                                            color = c.textPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = statusLabel,
+                                                color = statusColor,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            if (s.typeName.isNotBlank()) {
+                                                Text(
+                                                    text = s.typeName,
+                                                    color = c.textMuted,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (s.toolCount > 0) {
+                                                Text(
+                                                    text = "${s.toolCount} tool${if (s.toolCount == 1) "" else "s"}",
+                                                    color = c.textMuted,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (hasDetails) {
+                                        val rot by animateFloatAsState(
+                                            targetValue = if (isExpanded) 180f else 0f,
+                                            animationSpec = tween(if (reduceMotion) 0 else 180),
+                                            label = "subagent_chevron"
+                                        )
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_chevron_down,
+                                            contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                            size = 15.dp,
+                                            tint = c.textMuted,
+                                            modifier = Modifier.graphicsLayer { rotationZ = rot }
+                                        )
+                                    }
+                                }
+                                val previewLine = if (s.status == StepStatus.RUNNING && s.activeTool.isNotBlank()) {
+                                    s.activeTool
+                                } else {
+                                    s.summary
+                                }
+                                if (previewLine.isNotBlank()) {
+                                    Text(
+                                        text = previewLine,
+                                        color = if (s.status == StepStatus.RUNNING) c.textPrimary.copy(alpha = 0.88f) else c.textMuted,
+                                        fontSize = 12.5.sp,
+                                        maxLines = if (isExpanded) 4 else 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isExpanded) {
+                                    if (s.promptPreview.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (c.isDark) Color(0xFF070A12) else c.card,
+                                            border = BorderStroke(1.dp, c.border.copy(alpha = 0.7f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text("Task", color = c.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(s.promptPreview, color = c.textPrimary, fontSize = 12.sp, lineHeight = 16.sp)
+                                            }
+                                        }
+                                    }
+                                    if (s.lastOutput.isNotBlank() && s.lastOutput != previewLine) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (c.isDark) Color(0xFF070A12) else c.card,
+                                            border = BorderStroke(1.dp, c.border.copy(alpha = 0.7f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text("Latest Output", color = c.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(
+                                                    s.lastOutput,
+                                                    color = c.textMuted,
+                                                    fontSize = 11.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    lineHeight = 15.sp,
+                                                    maxLines = 4,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SubagentStatusBadgeIcon(
+    status: StepStatus,
+    accentColor: Color,
+    stoppedTint: Color,
+    reduceMotion: Boolean
+) {
+    when (status) {
+        StepStatus.DONE -> Box(
+            modifier = Modifier
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(EmeraldCheckColor),
+            contentAlignment = Alignment.Center
+        ) {
+            CodeGramSvgIcon(R.drawable.ic_check, "Done", size = 11.dp, tint = Color.White)
+        }
+        StepStatus.ERROR -> CodeGramSvgIcon(R.drawable.ic_error_circle, "Failed", size = 18.dp, tint = SoftErrorRed)
+        StepStatus.STOPPED -> CodeGramSvgIcon(R.drawable.ic_stop_square, "Stopped", size = 16.dp, tint = stoppedTint)
+        StepStatus.RUNNING -> {
+            val angle = if (reduceMotion) -90f else {
+                val inf = rememberInfiniteTransition(label = "subagent_spin")
+                inf.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing), RepeatMode.Restart),
+                    label = "subagent_spin_angle"
+                ).value
+            }
+            Canvas(modifier = Modifier.size(18.dp)) {
+                val strokePx = 2.dp.toPx()
+                val inset = strokePx / 2f
+                val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
+                drawArc(
+                    color = accentColor.copy(alpha = 0.22f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = strokePx)
+                )
+                drawArc(
+                    color = accentColor,
+                    startAngle = angle,
+                    sweepAngle = if (reduceMotion) 270f else 120f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                )
+            }
+        }
+    }
+}
+
+/** Compact live subagent indicator pill displayed above the composer when subagents exist. */
+@Composable
+fun SubagentsLivePill(
+    subagents: List<SubagentTaskInfo>,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (subagents.isEmpty()) return
+    val c = CodeGramThemeTokens.colors
+    val reduceMotion = LocalCodeGramReduceMotion.current
+    val runningCount = remember(subagents) { SubagentTrackingLogic.activeCount(subagents) }
+    val hasError = remember(subagents) { subagents.any { it.status == StepStatus.ERROR } }
+    val label = remember(subagents) { SubagentTrackingLogic.pillLabel(subagents) }
+    val indicatorColor = when {
+        runningCount > 0 -> c.accent
+        hasError -> SoftErrorRed
+        else -> EmeraldCheckColor
+    }
+    val pillBg = if (runningCount > 0) {
+        if (c.isDark) Color(0xFF10245A).copy(alpha = 0.72f) else Color(0xFFEFF6FF)
+    } else {
+        if (c.isDark) Color(0xFF0E1320) else c.chip
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = pillBg,
+        border = BorderStroke(1.dp, if (runningCount > 0) c.accent.copy(alpha = 0.5f) else c.border),
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            if (runningCount > 0) {
+                SubagentStatusBadgeIcon(
+                    status = StepStatus.RUNNING,
+                    accentColor = c.accent,
+                    stoppedTint = c.textMuted,
+                    reduceMotion = reduceMotion
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(indicatorColor)
+                )
+            }
+            Text(
+                text = label,
+                color = if (runningCount > 0) c.textPrimary else c.textMuted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+            CodeGramSvgIcon(R.drawable.ic_chevron_up, "Open subagents", size = 14.dp, tint = c.textMuted)
         }
     }
 }

@@ -71,6 +71,8 @@ import com.codegram.android.runtime.AndroidBuildHelper
 import com.codegram.android.runtime.BaseLinuxInstaller
 import com.codegram.android.runtime.BuiltApkInfo
 import com.codegram.android.runtime.ChatWorkspaceAutomation
+import com.codegram.android.runtime.CliBridgeManager
+import com.codegram.android.runtime.ExternalUrlDispatcher
 import com.codegram.android.runtime.PRootLauncher
 import com.codegram.android.runtime.PtyAuthManager
 import com.codegram.android.runtime.SoftRepairManager
@@ -104,6 +106,12 @@ class CodeGramApp : Application() {
     val softRepairManager: SoftRepairManager by lazy { SoftRepairManager(prootLauncher) }
     val stdioAgentBridge: StdioAgentBridge by lazy { StdioAgentBridge(prootLauncher) }
     val ptyAuthManager: PtyAuthManager by lazy { PtyAuthManager(prootLauncher) }
+    val cliBridgeManager: CliBridgeManager by lazy {
+        CliBridgeManager(this) { url, attemptId -> handleAutoOpenUrl(url, attemptId) }
+    }
+    val cliAuthController: com.codegram.android.runtime.CliAuthSessionController by lazy {
+        com.codegram.android.runtime.CliAuthSessionController(this, prootLauncher, settings, appScope)
+    }
     val updateManager: UpdateManager by lazy { UpdateManager(this) }
     val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(this, settings) }
     val agyCliUpdateManager: AgyCliUpdateManager by lazy { AgyCliUpdateManager(this, prootLauncher, settings) }
@@ -133,6 +141,8 @@ class CodeGramApp : Application() {
     private var terminalBadgeToastJob: Job? = null
     private val perChatBridges = java.util.concurrent.ConcurrentHashMap<String, StdioAgentBridge>()
     private val uiObserverLock = Any()
+    private val planStoreLock = Any()
+    private val subagentsStoreLock = Any()
     private var activeViewObserverJob: Job? = null
     private var terminalTabCounter = 1
     private var bridgeObserverStarted = false
@@ -191,6 +201,14 @@ class CodeGramApp : Application() {
 
                 override suspend fun clearInterruptedCheckpoint(chatId: String) {
                     runCatching { database.clearInterruptedCheckpoint(chatId) }
+                }
+
+                override fun savePlanCard(chatId: String, items: List<TaskChecklistItem>) {
+                    persistPlanForChat(chatId, items)
+                }
+
+                override fun saveSubagents(chatId: String, items: List<com.codegram.android.data.SubagentTaskInfo>) {
+                    persistSubagentsForChat(chatId, items)
                 }
             },
             turnRunner = object : SessionTurnRunner {
@@ -1051,6 +1069,9 @@ class CodeGramApp : Application() {
     private val _activePlanItems = MutableStateFlow<List<TaskChecklistItem>>(emptyList())
     val activePlanItems: StateFlow<List<TaskChecklistItem>> = _activePlanItems.asStateFlow()
 
+    private val _activeSubagents = MutableStateFlow<List<com.codegram.android.data.SubagentTaskInfo>>(emptyList())
+    val activeSubagents: StateFlow<List<com.codegram.android.data.SubagentTaskInfo>> = _activeSubagents.asStateFlow()
+
     private val _activeTaskExecutionTrees = MutableStateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>>(emptyMap())
     val activeTaskExecutionTrees: StateFlow<Map<String, com.codegram.android.data.TaskExecutionTreeState>> = _activeTaskExecutionTrees.asStateFlow()
 
@@ -1078,8 +1099,17 @@ class CodeGramApp : Application() {
         com.codegram.android.data.SkillsDiskManager(prootLauncher.rootfsDir, settings)
     }
 
+    val pluginSecretStore: com.codegram.android.data.PluginSecretStore by lazy {
+        com.codegram.android.data.PluginSecretStore(File(filesDir, "plugin_secrets"))
+    }
+
     val pluginsDiskManager: com.codegram.android.data.PluginsDiskManager by lazy {
-        com.codegram.android.data.PluginsDiskManager(prootLauncher.rootfsDir, settings, skillsDiskManager)
+        com.codegram.android.data.PluginsDiskManager(
+            rootfsDir = prootLauncher.rootfsDir,
+            settings = settings,
+            skillsManager = skillsDiskManager,
+            secretStore = pluginSecretStore
+        )
     }
 
     private val apkBannerRegistry = com.codegram.android.data.ThreadScopedApkRegistry()
@@ -1112,6 +1142,23 @@ class CodeGramApp : Application() {
         _pendingOpenUrl.value = null
     }
 
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    fun ensureCliBridgeStarted() {
+        runCatching { cliBridgeManager.ensureStarted() }
+    }
+
+    /**
+     * Auto-opened URL from a guest CLI helper (file bridge) or interactive OSC 777.
+     * Runs on the main thread with NEW_TASK (Application scope), strict scheme validation,
+     * per-attempt duplicate suppression, and notification fallback.
+     */
+    fun handleAutoOpenUrl(url: String, attemptId: String? = null) {
+        mainHandler.post {
+            runCatching { ExternalUrlDispatcher.openAuto(this, url, attemptId) }
+        }
+    }
+
     @Volatile
     private var isWorkspaceBuildRunning: Boolean = false
 
@@ -1130,6 +1177,7 @@ class CodeGramApp : Application() {
             _isGenerating.value ||
             isAnyDownloadRunning() ||
             isWorkspaceBuildRunning ||
+            cliAuthController.hasActiveSession() ||
             terminalSessions.values.any { it.session.isRunning }
     }
 
@@ -1139,6 +1187,7 @@ class CodeGramApp : Application() {
         if (isAnyDownloadRunning()) {
             cancelActiveDownloadsAndCleanup(userInitiated = true)
         }
+        runCatching { cliAuthController.stopForAppExit() }
         isWorkspaceBuildRunning = false
         terminalSessions.values.forEach { runCatching { it.session.sendInput("\u0003") } }
         CodeGramWorkspaceService.stop(this)
@@ -1272,6 +1321,34 @@ class CodeGramApp : Application() {
         _terminalTabs.update { it + tab }
         _activeTerminalTabId.value = tabId
         spawnPtyForTab(tabId, isReconnect = false, overrideCwd = guestPath)
+    }
+
+    /** Opens a fresh Terminal tab and runs [command] directly once its PTY shell is ready. */
+    fun openTerminalAndRunCommand(command: String) {
+        val clean = command.trim()
+        if (clean.isEmpty()) return
+        val startDir = resolveTerminalStartDir()
+        val tabId = "term-${UUID.randomUUID().toString().take(8)}"
+        val tabNum = terminalTabCounter++
+        val tab = TerminalTabState(id = tabId, title = "auth $tabNum", cwd = startDir)
+        synchronized(terminalStateLock) {
+            _terminalTabs.update { it + tab }
+            _activeTerminalTabId.value = tabId
+        }
+        spawnPtyForTab(tabId, isReconnect = false, overrideCwd = startDir)
+        appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            var waited = 0
+            while (waited < 4_000) {
+                val managed = terminalSessions[tabId]
+                if (managed != null && managed.session.isRunning) {
+                    kotlinx.coroutines.delay(350L)
+                    managed.session.sendInput("$clean\r")
+                    break
+                }
+                kotlinx.coroutines.delay(100L)
+                waited += 100
+            }
+        }
     }
 
     private var currentAssistantMsgId: String? = null
@@ -1570,6 +1647,29 @@ class CodeGramApp : Application() {
                         if (matchesActive) {
                             _activePlanItems.value = event.items
                         }
+                        val targetChatId = event.sessionId.ifBlank { activeCid.orEmpty() }
+                        if (targetChatId.isNotBlank() && event.items.isNotEmpty()) {
+                            persistPlanForChat(targetChatId, event.items)
+                        }
+                    }
+                    is AgentEvent.SubagentUpdate -> {
+                        val activeCid = _activeConversationId.value
+                        val targetChatId = event.sessionId.ifBlank { activeCid.orEmpty() }
+                        if (activeCid != null && targetChatId == activeCid) {
+                            val updated = com.codegram.android.data.SubagentTrackingLogic.upsert(_activeSubagents.value, event.info)
+                            _activeSubagents.value = updated
+                            if (updated.isNotEmpty()) {
+                                persistSubagentsForChat(targetChatId, updated)
+                            }
+                        } else if (targetChatId.isNotBlank()) {
+                            synchronized(subagentsStoreLock) {
+                                val map = com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)
+                                val updated = com.codegram.android.data.SubagentTrackingLogic.upsert(map[targetChatId].orEmpty(), event.info)
+                                map.remove(targetChatId)
+                                map[targetChatId] = updated
+                                settings.savedSubagentsByChatJson = com.codegram.android.data.SubagentTrackingLogic.encodeByChat(map)
+                            }
+                        }
                     }
                     is AgentEvent.FileExplore,
                     is AgentEvent.CommandStart,
@@ -1638,6 +1738,46 @@ class CodeGramApp : Application() {
         }
     }
 
+    fun persistPlanForChat(chatId: String, items: List<TaskChecklistItem>) {
+        if (chatId.isBlank() || items.isEmpty()) return
+        synchronized(planStoreLock) {
+            val map = com.codegram.android.data.InputBarPlanCardLogic.decodePlansByChat(settings.savedPlanCardsByChatJson)
+            map.remove(chatId)
+            map[chatId] = items
+            settings.savedPlanCardsByChatJson = com.codegram.android.data.InputBarPlanCardLogic.encodePlansByChat(map)
+        }
+    }
+
+    fun clearSavedPlanForChat(chatId: String) {
+        if (chatId.isBlank()) return
+        synchronized(planStoreLock) {
+            val map = com.codegram.android.data.InputBarPlanCardLogic.decodePlansByChat(settings.savedPlanCardsByChatJson)
+            if (map.remove(chatId) != null) {
+                settings.savedPlanCardsByChatJson = com.codegram.android.data.InputBarPlanCardLogic.encodePlansByChat(map)
+            }
+        }
+    }
+
+    fun persistSubagentsForChat(chatId: String, items: List<com.codegram.android.data.SubagentTaskInfo>) {
+        if (chatId.isBlank() || items.isEmpty()) return
+        synchronized(subagentsStoreLock) {
+            val map = com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)
+            map.remove(chatId)
+            map[chatId] = items
+            settings.savedSubagentsByChatJson = com.codegram.android.data.SubagentTrackingLogic.encodeByChat(map)
+        }
+    }
+
+    fun clearSavedSubagentsForChat(chatId: String) {
+        if (chatId.isBlank()) return
+        synchronized(subagentsStoreLock) {
+            val map = com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)
+            if (map.remove(chatId) != null) {
+                settings.savedSubagentsByChatJson = com.codegram.android.data.SubagentTrackingLogic.encodeByChat(map)
+            }
+        }
+    }
+
     fun startNewChat() {
         // Clear ONLY the UI view cursor — never cancels any running background chat in sessionManager.
         activeViewObserverJob?.cancel()
@@ -1657,6 +1797,7 @@ class CodeGramApp : Application() {
         _isStopping.value = false
         _pendingApproval.value = null
         _activePlanItems.value = emptyList()
+        _activeSubagents.value = emptyList()
         _activeTaskExecutionTrees.value = emptyMap()
         _activeLiveStatusText.value = ""
         _activeTurnStartedAtMs.value = 0L
@@ -1714,6 +1855,7 @@ class CodeGramApp : Application() {
                 _isStopping.value = liveHandle.isStopping.value
                 _pendingApproval.value = liveHandle.pendingApproval.value
                 _activePlanItems.value = liveHandle.activePlanItems.value
+                _activeSubagents.value = liveHandle.activeSubagents.value
                 _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) liveHandle.executionTrees.value else emptyMap()
                 _activeLiveStatusText.value = liveHandle.liveStatusText.value
                 _activeTurnStartedAtMs.value = liveHandle.turnStartedAtMs
@@ -1755,6 +1897,13 @@ class CodeGramApp : Application() {
                         }
                     }
                     launch {
+                        liveHandle.activeSubagents.collect { subs ->
+                            if (_activeConversationId.value == chatId) {
+                                _activeSubagents.value = subs
+                            }
+                        }
+                    }
+                    launch {
                         liveHandle.executionTrees.collect { trees ->
                             if (_activeConversationId.value == chatId) {
                                 _activeTaskExecutionTrees.value = if (liveHandle.sessionMode == SessionMode.TASK) trees else emptyMap()
@@ -1792,6 +1941,7 @@ class CodeGramApp : Application() {
             _isStopping.value = false
             _pendingApproval.value = null
             _activePlanItems.value = emptyList()
+            _activeSubagents.value = emptyList()
             _activeTaskExecutionTrees.value = emptyMap()
             _activeLiveStatusText.value = ""
             _activeTurnStartedAtMs.value = 0L
@@ -1802,6 +1952,22 @@ class CodeGramApp : Application() {
                     runCatching { database.listTaskExecutionTreesForChat(chatId) }.getOrDefault(emptyMap())
                 } else {
                     emptyMap()
+                }
+                val persistedPlan = synchronized(planStoreLock) {
+                    com.codegram.android.data.InputBarPlanCardLogic.decodePlansByChat(settings.savedPlanCardsByChatJson)[chatId]
+                }
+                val restoredPlan = when {
+                    !persistedPlan.isNullOrEmpty() -> com.codegram.android.data.InputBarPlanCardLogic.finalizeDeadTurnAfterRestart(persistedPlan)
+                    restoredTrees.isNotEmpty() -> com.codegram.android.data.InputBarPlanCardLogic.extractLatestPlanForChat(restoredTrees, finalizeDeadTurn = true)
+                    else -> emptyList()
+                }
+                val persistedSubagents = synchronized(subagentsStoreLock) {
+                    com.codegram.android.data.SubagentTrackingLogic.decodeByChat(settings.savedSubagentsByChatJson)[chatId]
+                }
+                val restoredSubagents = if (!persistedSubagents.isNullOrEmpty()) {
+                    com.codegram.android.data.SubagentTrackingLogic.finalizeDeadTurnAfterRestart(persistedSubagents)
+                } else {
+                    emptyList()
                 }
                 val rawLoaded = database.listMessages(chatId)
                 val repaired = rawLoaded.mapNotNull { msg ->
@@ -1828,6 +1994,8 @@ class CodeGramApp : Application() {
                 synchronized(uiObserverLock) {
                     if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
                         _activeMessages.value = repaired
+                        _activePlanItems.value = restoredPlan
+                        _activeSubagents.value = restoredSubagents
                         _activeTaskExecutionTrees.value = restoredTrees
                     }
                 }
@@ -1848,6 +2016,7 @@ class CodeGramApp : Application() {
         isTurn1: Boolean = false,
         onEvent: suspend (AgentEvent) -> Unit
     ) {
+        ensureCliBridgeStarted()
         val bridge = StdioAgentBridge(prootLauncher)
         perChatBridges[handle.chatId] = bridge
         val smartTitleApplied = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -2172,7 +2341,22 @@ class CodeGramApp : Application() {
                             }
                         }
                     }
+                    is AgentEvent.CommandStart -> {
+                        cliAuthController.observeCommandStart(
+                            threadId = handle.chatId,
+                            commandId = event.id,
+                            command = event.command
+                        )
+                        onEvent(event)
+                    }
                     is AgentEvent.CommandOutput -> {
+                        cliAuthController.observeCommandOutput(
+                            threadId = handle.chatId,
+                            commandId = event.id,
+                            command = event.command,
+                            stdoutDelta = event.stdoutDelta,
+                            stderrDelta = event.stderrDelta
+                        )
                         val combinedCmdOut = "${event.command}\n${event.stdoutDelta}\n${event.stderrDelta}"
                         DeliverableDetectionLogic.extractCandidateGuestPaths(combinedCmdOut, workspace)
                             .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
@@ -2186,6 +2370,7 @@ class CodeGramApp : Application() {
                         onEvent(event)
                     }
                     is AgentEvent.CommandDone -> {
+                        cliAuthController.observeCommandDone(event.id, event.exitCode)
                         val cmdText = event.command
                         val foundApks = DeliverableDetectionLogic.extractCandidateGuestPaths(cmdText, event.cwd.ifBlank { workspace })
                             .filter { it.endsWith(".apk", ignoreCase = true) && !AndroidBuildHelper.isJunkApkArtifact(it) }
@@ -2262,6 +2447,13 @@ class CodeGramApp : Application() {
         try {
             val selectedModel = settings.getSelectedModelId(handle.agentId)
             val selectedEffort = settings.selectedEffortLevel
+            // Scope-filtered active MCP plugins with in-memory decrypted secrets (never persisted to disk/CLI).
+            val turnMcpPayload = com.codegram.android.data.PluginsLogic.buildTurnMcpPayload(
+                plugins = pluginsDiskManager.listPlugins(),
+                sessionMode = sessionMode,
+                secretProvider = { pluginId -> pluginSecretStore.loadForSpawn(pluginId).secrets },
+                launchResolver = { plugin -> pluginsDiskManager.resolveLaunch(plugin) }
+            )
             bridge.sendChat(
                 sessionId = handle.chatId,
                 agentId = handle.agentId,
@@ -2276,6 +2468,7 @@ class CodeGramApp : Application() {
                 cliSessionId = cliSessionId,
                 authActive = ptyAuthManager.isLiveSessionRunning(),
                 policySeq = globalPolicySeq.get(),
+                mcpPluginsPayload = turnMcpPayload,
                 extraEnv = buildAgentEnv()
             )
             shouldRetryAfterBypass = turnDone.await()
@@ -2557,6 +2750,7 @@ class CodeGramApp : Application() {
         settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
         settings.explicitExitToHome = false
         _activePlanItems.value = emptyList()
+        _activeSubagents.value = emptyList()
         _isGenerating.value = true
         // Append-only state update: skip inserting a second user bubble when the compact Locked/Skipped
         // summary card is already persisted (zero internal-prompt leak & zero duplicates).
@@ -3659,6 +3853,7 @@ class CodeGramApp : Application() {
     }
 
     private fun spawnPtyForTab(tabId: String, isReconnect: Boolean, overrideCwd: String? = null) {
+        ensureCliBridgeStarted()
         val emu = ensureEmulatorForTab(tabId)
         if (!prootLauncher.isRootfsReady()) {
             val msg = "Linux runtime is not installed yet. Complete Base Linux Setup first.\r\n"
@@ -3750,6 +3945,7 @@ class CodeGramApp : Application() {
     }
 
     private fun getOrCreateOscInterceptor(tabId: String): com.codegram.android.pty.TermuxOscInterceptor {
+        ensureCliBridgeStarted()
         return terminalOscInterceptors.getOrPut(tabId) {
             com.codegram.android.pty.TermuxOscInterceptor(
                 onClipboardSet = { text ->
@@ -3774,7 +3970,7 @@ class CodeGramApp : Application() {
                     }
                 },
                 onOpenUrl = { url ->
-                    _pendingOpenUrl.value = url
+                    handleAutoOpenUrl(url, "terminal")
                 }
             )
         }

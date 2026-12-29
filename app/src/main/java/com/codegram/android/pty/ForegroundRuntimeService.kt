@@ -33,6 +33,7 @@ class ForegroundRuntimeService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannels(this)
+        (application as? com.codegram.android.CodeGramApp)?.ensureCliBridgeStarted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

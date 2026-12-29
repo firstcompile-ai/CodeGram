@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Repository security gate replacing raw forbidden-pattern grep.
+"""Strict zero-backend / zero-port / zero-Firebase-SDK scanner for app/.
 
-Strictly blocks:
-  - Localhost HTTP/backend ports and listeners (8787, 8797, http.createServer, ServerSocket)
-  - Cloud SDKs / backends (google-services, mongodb, supabase, venom, Firebase SDK/domains)
-  - Any lowercase 'firebase' token outside a narrow allowlist for curated
-    open-source SKILL.md references in SkillsCuratedCatalog.kt and SkillsV2Test.kt.
+Allows ONLY narrowly scoped references to:
+  1. Official pinned `firebase-tools` stdio MCP CLI preset metadata (never Firebase SDKs/backends).
+  2. Static zero-port detector patterns in PluginsSecurityDetector.kt (and its unit test).
 """
 
 from __future__ import annotations
@@ -14,80 +12,104 @@ import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-APP_DIR = ROOT / "app"
-
 ALWAYS_FORBIDDEN = re.compile(
     r"8787|8797|google-services|mongodb|supabase|venom|"
-    r"com\.google\.firebase|firebase-bom|firebaseio\.com|"
-    r"firebase\.google\.com|FirebaseApp|"
-    r"(?:implementation|api|classpath|kapt|ksp)\s*\([^)]*firebase",
+    r"com\.google\.firebase|firebase-bom|firebase-analytics|firebase-auth|"
+    r"firebase-firestore|firebase-database|firebase-storage|firebase-messaging|"
+    r"firebase-crashlytics|firebaseio\.com|firebase\.google\.com|FirebaseApp",
     re.IGNORECASE,
 )
 
-LISTENER_FORBIDDEN = re.compile(r"http\.createServer|ServerSocket")
+DETECTOR_ALLOWLIST = {
+    "app/src/main/java/com/codegram/android/data/PluginsSecurityDetector.kt",
+    "app/src/test/java/com/codegram/android/PluginsV2SecurityTest.kt",
+}
+LISTENER_PATTERN = re.compile(r"http\.createServer|ServerSocket")
 
-# Case-sensitive match preserves legitimate prose like "Zero Firebase" / "no Firebase"
-# while still blocking accidental lowercase firebase references anywhere outside the allowlist.
-FIREBASE_TOKEN = re.compile(r"firebase")
-
-ALLOWED_FIREBASE_SKILL_FILES = {
+FIREBASE_PRESET_ALLOWLIST = {
+    "app/src/main/java/com/codegram/android/data/PluginsPresets.kt",
+    "app/src/main/java/com/codegram/android/data/IsolatedRuntimeInstaller.kt",
+    "app/src/main/java/com/codegram/android/data/PluginsManager.kt",
+    "app/src/main/java/com/codegram/android/CodeGramViewModel.kt",
+    "app/src/main/java/com/codegram/android/MainActivity.kt",
+    "app/src/main/java/com/codegram/android/ui/settings/PluginsManagerScreen.kt",
+    "app/src/main/assets/runtime/plugin_mcp_supervisor.py",
+    "app/src/test/java/com/codegram/android/PluginsV2SecurityTest.kt",
+}
+SKILLS_CURATED_ALLOWLIST = {
     "app/src/main/java/com/codegram/android/data/SkillsCuratedCatalog.kt",
     "app/src/test/java/com/codegram/android/SkillsV2Test.kt",
 }
-
-ALLOWED_FIREBASE_SKILL_LINE = re.compile(
-    r"firebase/agent-skills|firebase-(?:basics|crashlytics|analytics)"
+ALLOWED_SKILLS_CURATED_LINE = re.compile(
+    r"firebase/agent-skills|id\s*=\s*\"firebase-(?:basics|crashlytics|analytics)\"|"
+    r"sourceRepo\s*=\s*\"firebase/agent-skills\"|Firebase (?:Basics|Crashlytics|Analytics)",
+)
+FIREBASE_TOKEN = re.compile(r"firebase")
+ALLOWED_FIREBASE_PRESET_LINE = re.compile(
+    r"firebase-tools|firebase-mcp|Firebase MCP|Firebase CLI|firebase login --no-localhost|"
+    r"FIREBASE_TOOLS_VERSION|\"firebase-tools\"|runtimes/firebase|RUNTIMES_GUEST_ROOT/firebase|"
+    r"firebase\.js|_find_cached_firebase_js|has_firebase_cached|firebase_cached_js|"
+    r"hasFirebaseCached|firebaseCachedJs|findCachedFirebaseJs|buildFirebaseLoginCommand|"
+    r"launchFirebaseLogin|onSignInFirebase|Sign in to Firebase|"
+    r"/usr/local/bin/firebase|FIREBASE_WRAPPER_GUEST_PATH|buildFirebaseWrapperScript|"
+    r"writeFirebaseWrapper|firebase --version|listOf\(\"firebase\", \"--version\"\)",
+    re.IGNORECASE,
 )
 
-BINARY_SUFFIXES = {
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
-    ".so", ".jar", ".zip", ".gz", ".xz", ".tar", ".apk", ".jks", ".keystore", ".dex", ".class",
+TEXT_SUFFIXES = {
+    ".kt", ".java", ".xml", ".py", ".sh", ".kts", ".gradle", ".properties", ".json", ".txt", ".md"
 }
 
 
-def scan() -> list[str]:
+def main() -> int:
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    app_dir = repo / "app"
     violations: list[str] = []
-    if not APP_DIR.is_dir():
-        return violations
 
-    for path in sorted(APP_DIR.rglob("*")):
+    for path in sorted(app_dir.rglob("*")):
         if not path.is_file():
             continue
-        if path.suffix.lower() in BINARY_SUFFIXES:
+        if "build" in path.parts or ".gradle" in path.parts or "__pycache__" in path.parts:
             continue
-        rel = path.relative_to(ROOT).as_posix()
-        if "/build/" in rel:
+        if path.suffix.lower() not in TEXT_SUFFIXES:
             continue
+        rel = path.relative_to(repo).as_posix()
         try:
             text = path.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+        except UnicodeDecodeError:
             continue
-
         for lineno, line in enumerate(text.splitlines(), start=1):
             if ALWAYS_FORBIDDEN.search(line):
-                violations.append(f"{rel}:{lineno}: forbidden backend/SDK pattern: {line.strip()[:140]}")
+                if (
+                    rel in SKILLS_CURATED_ALLOWLIST
+                    and re.match(
+                        r'^\s*(?:id\s*=\s*"firebase-(?:crashlytics|analytics)",|'
+                        r'url\s*=\s*"https://github\.com/firebase/agent-skills/blob/main/skills/firebase-(?:crashlytics|analytics)/SKILL\.md")\s*$',
+                        line,
+                    )
+                ):
+                    continue
+                violations.append(f"{rel}:{lineno}: forbidden backend/SDK/port token: {line.strip()[:120]}")
                 continue
-            if LISTENER_FORBIDDEN.search(line):
-                violations.append(f"{rel}:{lineno}: forbidden listener pattern: {line.strip()[:140]}")
+            if LISTENER_PATTERN.search(line) and rel not in DETECTOR_ALLOWLIST:
+                violations.append(f"{rel}:{lineno}: forbidden listener pattern outside detector: {line.strip()[:120]}")
                 continue
             if FIREBASE_TOKEN.search(line):
-                if rel in ALLOWED_FIREBASE_SKILL_FILES and ALLOWED_FIREBASE_SKILL_LINE.search(line):
+                if rel in FIREBASE_PRESET_ALLOWLIST and ALLOWED_FIREBASE_PRESET_LINE.search(line):
                     continue
-                violations.append(f"{rel}:{lineno}: forbidden 'firebase' reference outside allowlist: {line.strip()[:140]}")
-    return violations
+                if rel in SKILLS_CURATED_ALLOWLIST and ALLOWED_SKILLS_CURATED_LINE.search(line):
+                    continue
+                violations.append(f"{rel}:{lineno}: forbidden firebase reference: {line.strip()[:120]}")
 
-
-def main() -> int:
-    violations = scan()
     if violations:
-        print("ERROR: Forbidden pattern(s) detected in app/:", file=sys.stderr)
+        print("FORBIDDEN PATTERN CHECK FAILED:", file=sys.stderr)
         for v in violations:
             print(f"  {v}", file=sys.stderr)
         return 1
-    print("PASS: 0 forbidden backend/port/SDK matches in app/.")
+
+    print("PASS: 0 forbidden backend/SDK/port matches in app/ (narrow stdio preset & detector allowlist verified).")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

@@ -61,6 +61,7 @@ import com.codegram.android.navigation.BackNavigationResolver
 import com.codegram.android.navigation.DoubleBackExitController
 import com.codegram.android.ui.components.CodeGramFloatingToast
 import com.codegram.android.pty.ForegroundRuntimeService
+import com.codegram.android.runtime.ExternalUrlDispatcher
 import com.codegram.android.runtime.StoragePermissionHelper
 import com.codegram.android.ui.chat.ApprovalDialog
 import com.codegram.android.ui.chat.InlinePermissionCard
@@ -422,9 +423,9 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun openExternalUrl(url: String) {
-        runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }.onFailure {
+        // Manual user action: validated http/https only, always allowed to reopen
+        // even if the same login URL was auto-opened moments ago.
+        if (!ExternalUrlDispatcher.openManual(this, url)) {
             viewModel.showToast("Could not open browser")
         }
     }
@@ -588,6 +589,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        (application as CodeGramApp).ensureCliBridgeStarted()
         biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
         if (biometricGuardController.isLocked) {
             triggerBiometricPrompt(manual = false)
@@ -598,6 +600,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         viewModel.refreshBatteryOptAndCrashState()
         val app = application as CodeGramApp
+        app.cliAuthController.restorePendingIfNeeded()
         app.appUpdateManager.onResumeCheckPendingInstall()
         app.updateManager.onResumeCheckPendingInstall()
     }
@@ -663,6 +666,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        (application as CodeGramApp).ensureCliBridgeStarted()
         if (savedInstanceState != null) {
             viewModel.restoreSavedInstanceState(
                 routeName = savedInstanceState.getString(STATE_ROUTE),
@@ -1116,6 +1120,7 @@ class MainActivity : FragmentActivity() {
                                 buildTotalSteps = state.liveBuildSnapshot.totalSteps,
                                 onOpenBuildStatus = { viewModel.openBuildStatusSheet() },
                                 livePlanItems = state.activePlanItems,
+                                subagents = state.subagents,
                                 taskExecutionTrees = state.taskExecutionTrees,
                                 liveStatusFlow = viewModel.liveStatusFlow,
                                 activeTurnStartedAtFlow = viewModel.turnStartedAtFlow,
@@ -1216,6 +1221,28 @@ class MainActivity : FragmentActivity() {
                                             onInstall = { viewModel.installBuiltApk(it) },
                                             onDismiss = { viewModel.dismissBuiltApkCard(apk) }
                                         )
+                                    }
+                                    val cliAuth = state.activeCliAuth
+                                    val showCliAuth = cliAuth != null && (
+                                        cliAuth.threadId.isBlank() ||
+                                            state.activeConversationId.isNullOrBlank() ||
+                                            cliAuth.threadId == state.activeConversationId
+                                        )
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = showCliAuth,
+                                        enter = androidx.compose.animation.fadeIn(),
+                                        exit = androidx.compose.animation.fadeOut()
+                                    ) {
+                                        if (cliAuth != null) {
+                                            com.codegram.android.ui.chat.InlineCliAuthCard(
+                                                authState = cliAuth,
+                                                onOpenBrowser = { viewModel.reopenCliAuthBrowser(this@MainActivity) },
+                                                onSubmitCode = { code -> viewModel.submitCliAuthCode(code) },
+                                                onStartInteractiveHere = { viewModel.startInteractiveCliAuthFromCard(cliAuth) },
+                                                onCancel = { viewModel.cancelCliAuth() },
+                                                onDismiss = { viewModel.dismissCliAuthCard() }
+                                            )
+                                        }
                                     }
                                 },
                                 hasPendingApproval = state.pendingApproval != null,
@@ -1799,12 +1826,26 @@ class MainActivity : FragmentActivity() {
                         com.codegram.android.ui.settings.PluginsManagerScreen(
                             plugins = state.installedPlugins,
                             cliTools = state.pluginTools,
+                            runtimeInfo = state.pluginRuntimeInfo,
+                            presetInstallStates = state.presetInstallStates,
                             isBusy = state.isPluginsBusy || state.isLoadingPlugins,
+                            installProgress = state.pluginInstallProgress,
                             errorMessage = state.pluginsErrorMessage,
+                            pendingReview = state.pendingGitHubPluginReview,
+                            lastHealthCheck = state.lastPluginHealthCheck,
                             isGitHubConnected = state.isGitHubAuthorized,
-                            onInstallZip = { runCatching { importPluginZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) } },
+                            onInstallFromGitHub = { viewModel.prepareGitHubPluginInstall(it) },
+                            onConfirmGitHubInstall = { viewModel.confirmGitHubPluginInstall() },
+                            onCancelGitHubReview = { viewModel.cancelGitHubPluginReview() },
+                            onInstallPreset = { viewModel.installOfficialPreset(it) },
+                            onCancelPresetInstall = { viewModel.cancelPresetInstall(it) },
+                            onSignInFirebase = { viewModel.launchFirebaseLoginInTerminal() },
                             onToggleEnabled = { id, enabled -> viewModel.toggleInstalledPlugin(id, enabled) },
+                            onScopeChange = { id, chatOn, taskOn -> viewModel.setInstalledPluginScope(id, chatOn, taskOn) },
                             onProbePlugin = { viewModel.probeInstalledPlugin(it) },
+                            onDismissHealthCheck = { viewModel.clearPluginHealthCheckDialog() },
+                            onSaveSecret = { id, k, v -> viewModel.savePluginSecret(id, k, v) },
+                            onDeleteSecret = { id, k -> viewModel.removePluginSecret(id, k) },
                             onUninstallPlugin = { viewModel.uninstallInstalledPlugin(it) },
                             onConnectGitHub = {
                                 viewModel.navigateTo(AppScreen.MAIN_CHAT)
@@ -1812,6 +1853,7 @@ class MainActivity : FragmentActivity() {
                             },
                             onRefresh = {
                                 viewModel.refreshInstalledPlugins()
+                                viewModel.refreshPluginRuntime()
                                 viewModel.refreshPluginTools()
                             },
                             onOpenTerminal = { viewModel.navigateTo(AppScreen.TERMINAL) },

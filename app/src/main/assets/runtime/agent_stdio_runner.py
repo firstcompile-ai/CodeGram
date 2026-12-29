@@ -28,6 +28,7 @@ import uuid
 _RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
 if _RUNNER_DIR not in sys.path:
     sys.path.insert(0, _RUNNER_DIR)
+from codegram_env import apply_shared_env
 from agy_acp_client import AgyAcpClient
 
 OUTPUT_LOCK = threading.Lock()
@@ -117,19 +118,11 @@ def sanitize_output(text: str) -> str:
 
 
 def build_agent_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.setdefault("HOME", "/root")
+    env = apply_shared_env(os.environ.copy())
     env.setdefault("TERM", "xterm-256color")
     env.setdefault("LANG", "C.UTF-8")
-    env.setdefault("NO_COLOR", "1")
+    env["NO_COLOR"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
-    path = env.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    extras = ["/root/.local/bin", "/usr/local/bin"]
-    parts = path.split(":")
-    for item in reversed(extras):
-        if item not in parts:
-            parts.insert(0, item)
-    env["PATH"] = ":".join(parts)
     return env
 
 
@@ -1252,6 +1245,7 @@ def execute_chat(msg: dict) -> None:
     policy_seq = int(msg.get("policy_seq", 0) or 0)
     cli_session_id = str(msg.get("cli_session_id", "")).strip()
     auth_active = bool(msg.get("auth_active", False))
+    mcp_plugins = msg.get("mcp_plugins") if isinstance(msg.get("mcp_plugins"), list) else None
     turn_id = str(msg.get("turn_id", uuid.uuid4()))
 
     with APPROVAL_LOCK:
@@ -1289,6 +1283,7 @@ def execute_chat(msg: dict) -> None:
             turn_id=turn_id,
             auth_active=auth_active,
             policy_seq=policy_seq,
+            mcp_plugins=mcp_plugins,
         )
         return
 
@@ -1456,6 +1451,7 @@ def _execute_agy_acp_turn(
     turn_id: str,
     auth_active: bool = False,
     policy_seq: int = 0,
+    mcp_plugins: list[dict] | None = None,
 ) -> None:
     """Runs `agy` via long-lived `agy acp --stdio` (no --dangerously-skip-permissions, no system wrapper)."""
     client = get_agy_acp_client()
@@ -1481,6 +1477,7 @@ def _execute_agy_acp_turn(
         is_image_intent=skip_shadow,
         auth_active=auth_active,
         policy_seq=policy_seq,
+        mcp_plugins=mcp_plugins,
     )
 
     # Guarantee turn_done is emitted & flushed immediately before shadow-git diff / usage housekeeping
