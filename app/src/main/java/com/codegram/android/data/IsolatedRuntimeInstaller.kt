@@ -10,9 +10,13 @@ sealed interface PresetInstallState {
     data object Idle : PresetInstallState
     data class Installing(
         val progressText: String,
-        val percent: Int? = null
+        val percent: Int? = null,
+        val logLines: List<String> = emptyList()
     ) : PresetInstallState
-    data class Failed(val errorMessage: String) : PresetInstallState
+    data class Failed(
+        val errorMessage: String,
+        val logLines: List<String> = emptyList()
+    ) : PresetInstallState
 }
 
 /**
@@ -22,6 +26,12 @@ sealed interface PresetInstallState {
  */
 object IsolatedRuntimes {
     const val RUNTIMES_GUEST_ROOT = "/root/.codegram/runtimes"
+    const val CACHE_GUEST_ROOT = "/root/.codegram/cache"
+    const val NPM_CACHE_GUEST_DIR = "$CACHE_GUEST_ROOT/npm"
+    const val UV_CACHE_GUEST_DIR = "$CACHE_GUEST_ROOT/uv"
+    const val DEFAULT_INSTALL_PATH =
+        "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    const val INSTALL_RUN_MARKER_ENV = "CODEGRAM_INSTALL_RUN_ID"
 
     // Official Astral uv ARM64 Linux static musl release (verified via api.github.com 2026-12-28).
     const val UV_VERSION = "0.14.0"
@@ -165,7 +175,6 @@ object IsolatedRuntimes {
         }
         return results
     }
-
     /** Looks for cached firebase-tools JS entrypoint inside isolated runtime or npm npx cache. */
     fun findCachedFirebaseJsGuestPath(rootfsDir: File): String? {
         val primary = File(rootfsDir, FIREBASE_JS_GUEST_PATH.removePrefix("/"))
@@ -191,6 +200,69 @@ object IsolatedRuntimes {
 
     fun hasIsolatedUvx(rootfsDir: File): Boolean =
         File(rootfsDir, UVX_GUEST_BIN.removePrefix("/")).isFile
+
+    /** Ensures durable shared cache directories exist inside PRoot before package downloads. */
+    fun ensureInstallCacheDirs(rootfsDir: File) {
+        File(rootfsDir, NPM_CACHE_GUEST_DIR.removePrefix("/")).mkdirs()
+        File(rootfsDir, UV_CACHE_GUEST_DIR.removePrefix("/")).mkdirs()
+        File(rootfsDir, "root/.config").mkdirs()
+    }
+
+    /**
+     * Clean shared environment for all preset installers: single HOME, durable NPM/UV caches,
+     * deterministic non-interactive output and explicit PATH.
+     */
+    fun buildSharedInstallEnv(pathPrefix: String = DEFAULT_INSTALL_PATH): Map<String, String> =
+        linkedMapOf(
+            "HOME" to "/root",
+            "XDG_CONFIG_HOME" to "/root/.config",
+            "XDG_CACHE_HOME" to "/root/.cache",
+            "PATH" to pathPrefix,
+            "npm_config_cache" to NPM_CACHE_GUEST_DIR,
+            "npm_config_update_notifier" to "false",
+            "npm_config_audit" to "false",
+            "npm_config_fund" to "false",
+            "npm_config_progress" to "false",
+            "NO_COLOR" to "1",
+            "FORCE_COLOR" to "0",
+            "UV_CACHE_DIR" to UV_CACHE_GUEST_DIR
+        )
+
+    /** Non-interactive, script-safe npm install inside a durable prefix directory. */
+    fun buildNpmInstallCommand(
+        npmCmd: String,
+        prefixGuestDir: String,
+        packageSpec: String
+    ): List<String> = listOf(
+        npmCmd,
+        "install",
+        "--prefix",
+        prefixGuestDir,
+        "--no-audit",
+        "--no-fund",
+        "--ignore-scripts",
+        "--omit=dev",
+        "--loglevel=http",
+        packageSpec
+    )
+
+    /** Prewarms the exact pinned Fetch MCP package in the shared durable uvx cache. */
+    fun buildFetchPrewarmCommand(
+        uvxCmd: String,
+        version: String = OfficialPluginPresets.FETCH_SERVER_VERSION
+    ): List<String> = listOf(
+        uvxCmd,
+        "--from",
+        "mcp-server-fetch==$version",
+        "mcp-server-fetch",
+        "--help"
+    )
+
+    /** Short readable label so scoped packages like server-memory never clip to a tiny ellipsis. */
+    fun compactPackageLabel(packageName: String): String {
+        val clean = packageName.trim()
+        return if (clean.startsWith("@") && clean.contains('/')) clean.substringAfterLast('/') else clean
+    }
 
     fun hasIsolatedNode24(rootfsDir: File): Boolean =
         File(rootfsDir, NODE24_GUEST_BIN.removePrefix("/")).isFile

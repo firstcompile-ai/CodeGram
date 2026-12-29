@@ -28,7 +28,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -53,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.data.InstalledPlugin
+import com.codegram.android.data.IsolatedRuntimes
 import com.codegram.android.data.OfficialPluginPreset
 import com.codegram.android.data.OfficialPluginPresets
 import com.codegram.android.data.ParsedGitHubRepo
@@ -69,6 +73,7 @@ import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PluginsManagerScreen(
     plugins: List<InstalledPlugin>,
@@ -106,6 +111,7 @@ fun PluginsManagerScreen(
     var errorDialogPlugin by remember { mutableStateOf<InstalledPlugin?>(null) }
     var secretsDialogPlugin by remember { mutableStateOf<InstalledPlugin?>(null) }
     var pendingUninstall by remember { mutableStateOf<InstalledPlugin?>(null) }
+    var logSheetPresetId by remember { mutableStateOf<String?>(null) }
 
     val installedById = remember(plugins) { plugins.associateBy { it.manifest.id } }
 
@@ -337,7 +343,7 @@ fun PluginsManagerScreen(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             Text(
-                                                text = preset.packageName,
+                                                text = IsolatedRuntimes.compactPackageLabel(preset.packageName),
                                                 color = c.textMuted,
                                                 fontSize = 10.5.sp,
                                                 fontFamily = FontFamily.Monospace,
@@ -367,7 +373,7 @@ fun PluginsManagerScreen(
                                     when {
                                         isInstallingPreset -> {
                                             CircularProgressIndicator(
-                                                modifier = Modifier.padding(horizontal = 6.dp).size(18.dp),
+                                                modifier = Modifier.padding(horizontal = 6.dp).size(20.dp),
                                                 color = c.accent,
                                                 strokeWidth = 2.dp
                                             )
@@ -454,7 +460,7 @@ fun PluginsManagerScreen(
 
                                 if (pState is PresetInstallState.Installing) {
                                     Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier.padding(end = 8.dp, top = 2.dp)
                                     ) {
@@ -465,6 +471,9 @@ fun PluginsManagerScreen(
                                             fontFamily = FontFamily.Monospace,
                                             modifier = Modifier.weight(1f)
                                         )
+                                        TextButton(onClick = { logSheetPresetId = preset.id }) {
+                                            Text("Log", color = c.accent, fontSize = 11.5.sp)
+                                        }
                                         TextButton(onClick = { onCancelPresetInstall(preset.id) }) {
                                             Text("Cancel", color = c.textMuted, fontSize = 11.5.sp)
                                         }
@@ -472,20 +481,26 @@ fun PluginsManagerScreen(
                                 }
 
                                 if (pState is PresetInstallState.Failed) {
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(end = 8.dp, top = 2.dp)
+                                    Column(
+                                        modifier = Modifier.padding(end = 8.dp, top = 2.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         Text(
                                             text = pState.errorMessage,
                                             color = Color(0xFFEF4444),
                                             fontSize = 11.5.sp,
-                                            lineHeight = 15.sp,
-                                            modifier = Modifier.weight(1f)
+                                            lineHeight = 15.sp
                                         )
-                                        TextButton(onClick = { onInstallPreset(preset) }) {
-                                            Text("Retry", color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TextButton(onClick = { logSheetPresetId = preset.id }) {
+                                                Text("View Log", color = c.accent, fontSize = 11.5.sp)
+                                            }
+                                            TextButton(onClick = { onInstallPreset(preset) }) {
+                                                Text("Retry", color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                            }
                                         }
                                     }
                                 }
@@ -835,6 +850,64 @@ fun PluginsManagerScreen(
                 }
             }
         )
+    }
+    logSheetPresetId?.let { presetId ->
+        val preset = OfficialPluginPresets.byId(presetId)
+        val state = presetInstallStates[presetId]
+        val lines = when (state) {
+            is PresetInstallState.Installing -> state.logLines
+            is PresetInstallState.Failed -> state.logLines
+            else -> emptyList()
+        }
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { logSheetPresetId = null },
+            sheetState = sheetState,
+            containerColor = if (c.isDark) Color(0xFF141824) else c.card
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Install Log" + (preset?.let { " · ${it.name}" } ?: ""),
+                        color = c.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { logSheetPresetId = null }) {
+                        Text("Close", color = c.accent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (lines.isEmpty()) {
+                    Text("No log output yet.", color = c.textMuted, fontSize = 12.sp)
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = lines.joinToString("\n"),
+                            color = c.textPrimary.copy(alpha = 0.9f),
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
