@@ -1434,51 +1434,14 @@ fun ChatScreen(
                     }
                 }
 
-                // Removable Browser Agent + Active Skill chips attached for this turn
-                if (browserEnabled || activeSkillChips.isNotEmpty()) {
+                // Removable Active Skill chips attached for this turn
+                if (activeSkillChips.isNotEmpty()) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (browserEnabled) {
-                            item(key = "browser_chip") {
-                                val chipAccent = if (c.isDark) Color(0xFF60A5FA) else c.accent
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = chipAccent.copy(alpha = if (c.isDark) 0.20f else 0.12f),
-                                    border = BorderStroke(1.dp, chipAccent.copy(alpha = 0.6f))
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(start = 9.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        CodeGramSvgIcon(
-                                            resId = R.drawable.ic_globe,
-                                            contentDescription = "Browser Agent ON",
-                                            size = 13.dp,
-                                            tint = chipAccent
-                                        )
-                                        Text(
-                                            text = "Browser",
-                                            color = chipAccent,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1
-                                        )
-                                        CodeGramSvgIcon(
-                                            resId = R.drawable.ic_close,
-                                            contentDescription = "Turn off Browser Agent",
-                                            size = 13.dp,
-                                            tint = chipAccent,
-                                            modifier = Modifier.clickable(onClick = onToggleBrowser)
-                                        )
-                                    }
-                                }
-                            }
-                        }
                         items(activeSkillChips, key = { "skill_chip_${it.id}" }) { skill ->
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
