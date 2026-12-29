@@ -583,6 +583,32 @@ class PluginsV2SecurityTest {
     }
 
     @Test
+    fun presetInstaller_createsExecutableFirebaseWrapperOnPath() {
+        val rootfs = Files.createTempDirectory("cg_fbwrap_").toFile()
+        try {
+            val jsPath = IsolatedRuntimes.FIREBASE_JS_GUEST_PATH
+            val expected = "#!/bin/sh\nexec node $jsPath \"\$@\"\n"
+            assertEquals(expected, IsolatedRuntimes.buildFirebaseWrapperScript(jsPath))
+            val wrapper = IsolatedRuntimes.writeFirebaseWrapper(rootfs, jsPath)
+            assertEquals(
+                File(rootfs, IsolatedRuntimes.FIREBASE_WRAPPER_GUEST_PATH.removePrefix("/")),
+                wrapper
+            )
+            assertTrue(wrapper.isFile)
+            assertTrue(wrapper.canExecute())
+            assertEquals(expected, wrapper.readText())
+            assertTrue(IsolatedRuntimes.DEFAULT_INSTALL_PATH.split(":").contains("/usr/local/bin"))
+            assertEquals("/usr/local/bin/firebase", IsolatedRuntimes.FIREBASE_WRAPPER_GUEST_PATH)
+            // Re-writing is idempotent and keeps the executable bit.
+            val again = IsolatedRuntimes.writeFirebaseWrapper(rootfs, jsPath)
+            assertTrue(again.canExecute())
+            assertEquals(expected, again.readText())
+        } finally {
+            rootfs.deleteRecursively()
+        }
+    }
+
+    @Test
     fun presetInstaller_parsesAnsiCarriageReturnsAndBrailleSpinners() {
         val raw = "\u001B[32m\u280B\u001B[0m npm http fetch GET 200 https://registry.npmjs.org/firebase-tools 123ms\r"
         assertEquals(

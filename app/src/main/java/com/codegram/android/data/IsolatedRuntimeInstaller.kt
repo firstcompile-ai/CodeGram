@@ -58,6 +58,7 @@ object IsolatedRuntimes {
     const val FIREBASE_RUNTIME_GUEST_DIR = "$RUNTIMES_GUEST_ROOT/firebase"
     const val FIREBASE_JS_GUEST_PATH =
         "$FIREBASE_RUNTIME_GUEST_DIR/node_modules/firebase-tools/lib/bin/firebase.js"
+    const val FIREBASE_WRAPPER_GUEST_PATH = "/usr/local/bin/firebase"
     const val MEMORY_RUNTIME_GUEST_DIR = "$RUNTIMES_GUEST_ROOT/memory"
     const val MEMORY_JS_GUEST_PATH =
         "$MEMORY_RUNTIME_GUEST_DIR/node_modules/@modelcontextprotocol/server-memory/dist/index.js"
@@ -123,6 +124,35 @@ object IsolatedRuntimes {
         val clean = expectedHex.trim().lowercase(Locale.US)
         if (!SHA256_HEX_RE.matches(clean) || !file.isFile) return false
         return computeSha256Hex(file).equals(clean, ignoreCase = true)
+    }
+
+    /** Builds the exact POSIX wrapper that exposes cached firebase-tools on PATH. */
+    fun buildFirebaseWrapperScript(jsPath: String = FIREBASE_JS_GUEST_PATH): String =
+        "#!/bin/sh\nexec node $jsPath \"\$@\"\n"
+
+    /**
+     * Writes `/usr/local/bin/firebase` inside the PRoot rootfs and marks it executable (0755),
+     * so a fresh preset install exposes the firebase-tools CLI directly on PATH with zero manual commands.
+     */
+    fun writeFirebaseWrapper(rootfsDir: File, jsPath: String = FIREBASE_JS_GUEST_PATH): File {
+        val wrapper = File(rootfsDir, FIREBASE_WRAPPER_GUEST_PATH.removePrefix("/"))
+        wrapper.parentFile?.mkdirs()
+        wrapper.writeText(buildFirebaseWrapperScript(jsPath), Charsets.UTF_8)
+        val posixApplied = runCatching {
+            java.nio.file.Files.setPosixFilePermissions(
+                wrapper.toPath(),
+                java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x")
+            )
+        }.isSuccess
+        if (!posixApplied) {
+            wrapper.setReadable(true, false)
+            wrapper.setWritable(true, false)
+            wrapper.setExecutable(true, false)
+        }
+        check(wrapper.isFile && wrapper.canExecute()) {
+            "Failed to create executable firebase wrapper at $FIREBASE_WRAPPER_GUEST_PATH"
+        }
+        return wrapper
     }
 
     /** Looks for cached firebase-tools JS entrypoint inside isolated runtime or npm npx cache. */

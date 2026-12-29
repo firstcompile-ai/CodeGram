@@ -2138,7 +2138,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val jsPath = com.codegram.android.data.IsolatedRuntimes
                             .findCachedFirebaseJsGuestPath(app.prootLauncher.rootfsDir)
                             ?: error("Installed firebase-tools binary entrypoint not found.")
-                        appendSystemLog(logs, "Verifying firebase-tools@${preset.pinnedVersion} --version...")
+                        com.codegram.android.data.IsolatedRuntimes.writeFirebaseWrapper(
+                            app.prootLauncher.rootfsDir,
+                            jsPath
+                        )
+                        appendSystemLog(
+                            logs,
+                            "Created executable wrapper ${com.codegram.android.data.IsolatedRuntimes.FIREBASE_WRAPPER_GUEST_PATH} -> $jsPath"
+                        )
+                        appendSystemLog(logs, "Verifying firebase-tools@${preset.pinnedVersion} --version via PATH...")
                         stateFor(
                             com.codegram.android.data.PresetInstallTransitions.installing(
                                 "Verifying firebase-tools@${preset.pinnedVersion}...",
@@ -2147,7 +2155,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         )
                         val versionOutput = runPresetGuestProcess(
                             presetId = preset.id,
-                            command = listOf("node", jsPath, "--version"),
+                            command = listOf("firebase", "--version"),
                             timeoutSeconds = 90L,
                             idleTimeoutSeconds = 60L,
                             progressLabel = "Verifying firebase-tools@${preset.pinnedVersion}...",
