@@ -612,6 +612,87 @@ class PRootLauncher(private val context: Context) {
     }
 
     /**
+     * Kills a spawned PRoot process and its full descendant tree. When [runMarker] is
+     * present in the root argv/env, /proc is scanned for that exact run marker so child
+     * processes inside PRoot (npm/node/uvx) are also terminated even if reparented.
+     */
+    fun killProcessTree(proc: Process?, runMarker: String? = null) {
+        val myPid = android.os.Process.myPid()
+        val myUid = android.os.Process.myUid()
+        val pidsToKill = linkedSetOf<Int>()
+        if (!runMarker.isNullOrBlank()) runCatching {
+            val procDir = File("/proc")
+            val entries = procDir.listFiles() ?: emptyArray()
+            val ppidByPid = mutableMapOf<Int, Int>()
+            val roots = mutableSetOf<Int>()
+            for (entry in entries) {
+                val pid = entry.name.toIntOrNull() ?: continue
+                if (pid <= 1 || pid == myPid) continue
+                val statusFile = File(entry, "status")
+                if (!statusFile.canRead()) continue
+                val uidLine = runCatching {
+                    statusFile.useLines { lines -> lines.firstOrNull { it.startsWith("Uid:") } }
+                }.getOrNull() ?: continue
+                val uid = uidLine.removePrefix("Uid:").trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
+                if (uid != myUid) continue
+                val stat = runCatching { File(entry, "stat").readText() }.getOrNull()
+                if (!stat.isNullOrBlank()) {
+                    val rparen = stat.lastIndexOf(')')
+                    if (rparen >= 0) {
+                        val rest = stat.substring(rparen + 2).trim().split(Regex("\\s+"))
+                        val ppid = rest.getOrNull(1)?.toIntOrNull()
+                        if (ppid != null && ppid > 0) ppidByPid[pid] = ppid
+                    }
+                }
+                if (!runMarker.isNullOrBlank()) {
+                    val cmdline = runCatching { File(entry, "cmdline").readBytes().toString(Charsets.UTF_8) }.getOrDefault("")
+                    val environ = runCatching { File(entry, "environ").readBytes().toString(Charsets.UTF_8) }.getOrDefault("")
+                    if (cmdline.contains(runMarker) || environ.contains(runMarker)) roots.add(pid)
+                }
+            }
+            val childrenByParent = mutableMapOf<Int, MutableList<Int>>()
+            ppidByPid.forEach { (pid, ppid) ->
+                childrenByParent.getOrPut(ppid) { mutableListOf() }.add(pid)
+            }
+            val queue = ArrayDeque<Int>()
+            queue.addAll(roots)
+            val seen = mutableSetOf<Int>()
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                if (!seen.add(cur)) continue
+                pidsToKill.add(cur)
+                childrenByParent[cur]?.forEach { child -> if (child !in seen) queue.add(child) }
+            }
+        }
+        if (pidsToKill.isNotEmpty()) {
+            pidsToKill.forEach { pid ->
+                runCatching { Os.kill(pid, android.system.OsConstants.SIGTERM) }
+            }
+            var waited = 0
+            while (waited < 400 && pidsToKill.any { File("/proc/$it").exists() }) {
+                runCatching { Thread.sleep(50L) }
+                waited += 50
+            }
+            pidsToKill.forEach { pid ->
+                if (File("/proc/$pid").exists()) {
+                    runCatching { Os.kill(pid, android.system.OsConstants.SIGKILL) }
+                }
+            }
+        }
+        if (proc != null) {
+            runCatching {
+                if (proc.isAlive) proc.destroy()
+                var waited = 0
+                while (proc.isAlive && waited < 600) {
+                    Thread.sleep(50L)
+                    waited += 50
+                }
+                if (proc.isAlive) proc.destroyForcibly()
+            }
+        }
+    }
+
+    /**
      * Runs a shell command inside PRoot with a per-command inactivity watchdog.
      * When [activityAware] is true, every 15s the watchdog also checks /var/lib/dpkg/status
      * mtime and apt/dpkg directory activity; if mutating, it resets the idle timer instead
