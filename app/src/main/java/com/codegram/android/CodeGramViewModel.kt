@@ -96,8 +96,9 @@ data class AgyRuntimeCheckState(
 
 data class MainUiState(
     val isBootstrapping: Boolean = true,
+    val bootstrapState: BootstrapReadiness = BootstrapReadiness.CHECKING,
     val needsSetupRecovery: Boolean = false,
-    val currentScreen: AppScreen = AppScreen.ONBOARDING_WELCOME,
+    val currentScreen: AppScreen = AppScreen.MAIN_CHAT,
     val signInReturnScreen: AppScreen = AppScreen.MAIN_CHAT,
     val isDarkTheme: Boolean = true,
     val keepScreenAwake: Boolean = false,
@@ -865,20 +866,47 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     private fun runSafeStartup() {
         viewModelScope.launch {
-            val loaded = withTimeoutOrNull(3_000L) {
-                withContext(Dispatchers.IO) {
+            // Fast pure-disk readiness check on Dispatchers.IO BEFORE any DB reads or script copying.
+            // Initial UI remains strictly CHECKING (splash overlay) until this completes.
+            val diskSnapshot = withContext(Dispatchers.IO) {
+                val status = runCatching { launcher.detectExistingRuntime() }
+                    .getOrElse {
+                        com.codegram.android.runtime.ExistingRuntimeStatus(false, false, false, false, false)
+                    }
+                val marked = runCatching { launcher.isBaseMarkedReady() }.getOrDefault(false)
+                val interrupted = if (status.isFullyReady) false else runCatching {
+                    launcher.isSetupInterrupted()
+                }.getOrDefault(false)
+                val hasDpkg = if (status.isFullyReady) true else runCatching {
+                    launcher.hasExtractedRootfsWithDpkg()
+                }.getOrDefault(false)
+                listOf(status, marked, interrupted, hasDpkg)
+            }
+            val existingStatus = diskSnapshot[0] as com.codegram.android.runtime.ExistingRuntimeStatus
+            val markedReady = diskSnapshot[1] as Boolean
+            val interrupted = diskSnapshot[2] as Boolean
+            val hasDpkgRootfs = diskSnapshot[3] as Boolean
+            val diskFullyReady = existingStatus.isFullyReady
+            val cachedBaseReady = settings.baseRuntimeReady
+            val cachedOnboardingDone = settings.onboardingComplete
+            val runningNow = app.isBaseSetupRunning.value
+
+            // Refresh tiny bundled helper scripts (codegram-browser, CLI wrappers, Python bridges)
+            // silently in the background without blocking startup, wiping, or re-downloading Linux.
+            if (diskFullyReady || existingStatus.hasStage2Rootfs) {
+                viewModelScope.launch(Dispatchers.IO) {
                     runCatching {
-                        // Always detect real persistent RootFS + toolchain on disk FIRST (survives APK updates).
-                        val existingStatus = launcher.detectExistingRuntime()
-                        val diskFullyReady = existingStatus.isFullyReady
+                        launcher.syncOfflineRuntimeScripts()
                         if (diskFullyReady) {
-                            // <100ms, 0 MB network: refresh ONLY tiny bundled helper scripts & live libtalloc symlink.
-                            launcher.syncOfflineRuntimeScripts()
                             settings.baseRuntimeReady = true
                         }
-                        val interrupted = if (diskFullyReady) false else launcher.isSetupInterrupted()
-                        val markedReady = if (diskFullyReady) true else launcher.isBaseMarkedReady()
-                        val runningNow = app.isBaseSetupRunning.value
+                    }
+                }
+            }
+
+            val loaded = withTimeoutOrNull(10_000L) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
                         val agents = db.listInstalledAgents()
                         val convs = db.listConversations()
                         val rules = db.listApprovalRules()
@@ -1021,25 +1049,27 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
 
-                        val baseReady = diskFullyReady || (markedReady && !interrupted)
                         val hasInstalled = agents.isNotEmpty()
-                        // Direct launch into exact active screen (or clean New Chat when idle & explicitly exited)
-                        val firstScreen = when {
-                            runningNow -> AppScreen.ONBOARDING_BASE_SETUP
-                            diskFullyReady && hasInstalled && onboardingDone -> resumeRoute
-                            diskFullyReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
-                            diskFullyReady -> AppScreen.ONBOARDING_AGENT_PICKER
-                            interrupted -> AppScreen.ONBOARDING_BASE_SETUP
-                            onboardingDone && baseReady && hasInstalled -> resumeRoute
-                            baseReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
-                            baseReady -> AppScreen.ONBOARDING_AGENT_PICKER
-                            !markedReady && launcher.hasExtractedRootfsWithDpkg() -> AppScreen.ONBOARDING_BASE_SETUP
-                            else -> AppScreen.ONBOARDING_WELCOME
-                        }
+                        // Direct launch into exact active screen (never flashes Onboarding when rootfs exists).
+                        val decision = StartupBootstrapResolver.resolve(
+                            diskStatus = existingStatus,
+                            markedReady = markedReady,
+                            cachedBaseReady = cachedBaseReady,
+                            interrupted = interrupted,
+                            hasExtractedRootfsWithDpkg = hasDpkgRootfs,
+                            runningNow = runningNow,
+                            hasInstalledAgent = hasInstalled,
+                            onboardingDone = onboardingDone,
+                            resumeRoute = resumeRoute,
+                            dbLoadTimedOut = false
+                        )
+                        val baseReady = decision.baseRuntimeReady
+                        val firstScreen = decision.targetScreen
 
                         val startupState = MainUiState(
                             isBootstrapping = false,
-                            needsSetupRecovery = interrupted && !runningNow,
+                            bootstrapState = decision.readiness,
+                            needsSetupRecovery = decision.needsSetupRecovery,
                             currentScreen = firstScreen,
                             isDarkTheme = isDark,
                             themeMode = themeMode,
@@ -1138,10 +1168,29 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     startLiveBuildPolling()
                 }
             } else {
+                // Re-use the verified disk snapshot so a slow DB load on APK update never flashes Onboarding.
+                val fallbackDecision = StartupBootstrapResolver.resolve(
+                    diskStatus = existingStatus,
+                    markedReady = markedReady,
+                    cachedBaseReady = cachedBaseReady,
+                    interrupted = interrupted,
+                    hasExtractedRootfsWithDpkg = hasDpkgRootfs,
+                    runningNow = runningNow,
+                    hasInstalledAgent = false,
+                    onboardingDone = cachedOnboardingDone,
+                    resumeRoute = AppScreen.MAIN_CHAT,
+                    dbLoadTimedOut = true
+                )
                 _uiState.value = MainUiState(
                     isBootstrapping = false,
-                    needsSetupRecovery = true,
-                    currentScreen = AppScreen.ONBOARDING_BASE_SETUP
+                    bootstrapState = fallbackDecision.readiness,
+                    needsSetupRecovery = fallbackDecision.needsSetupRecovery,
+                    baseRuntimeReady = fallbackDecision.baseRuntimeReady,
+                    currentScreen = fallbackDecision.targetScreen,
+                    isDarkTheme = settings.isDarkTheme,
+                    themeMode = settings.themeMode,
+                    isBaseSetupRunning = runningNow,
+                    setupProgress = app.baseSetupProgress.value
                 )
             }
             app.ensureAgentBridgeObserver()
@@ -1155,7 +1204,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun handleNotificationDownloadIntent(target: String?) {
-        if (_uiState.value.isBootstrapping) {
+        if (_uiState.value.isBootstrapping || _uiState.value.bootstrapState == BootstrapReadiness.CHECKING) {
             hasPendingDeepLink = true
             pendingDeepLinkTarget = target
             return

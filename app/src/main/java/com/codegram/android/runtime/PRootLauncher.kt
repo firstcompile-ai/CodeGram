@@ -51,6 +51,36 @@ class PRootLauncher(private val context: Context) {
 
     @Volatile
     private var activeCommandProcess: Process? = null
+    private val bridgeAssetsLock = Any()
+
+    private fun writeBytesAtomicallyIfChanged(newBytes: ByteArray, destFile: File, executable: Boolean = true) {
+        runCatching {
+            if (destFile.isFile && destFile.length() == newBytes.size.toLong()) {
+                val identical = runCatching { destFile.readBytes().contentEquals(newBytes) }.getOrDefault(false)
+                if (identical) {
+                    if (executable && !destFile.canExecute()) {
+                        destFile.setExecutable(true, false)
+                    }
+                    return
+                }
+            }
+            val tmp = File(destFile.parentFile, ".${destFile.name}.tmp")
+            tmp.writeBytes(newBytes)
+            if (executable) tmp.setExecutable(true, false)
+            if (!tmp.renameTo(destFile)) {
+                destFile.writeBytes(newBytes)
+                if (executable) destFile.setExecutable(true, false)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun writeAssetAtomicallyIfChanged(assetPath: String, destFile: File, executable: Boolean = true) {
+        runCatching {
+            val newBytes = appContext.assets.open(assetPath).use { it.readBytes() }
+            writeBytesAtomicallyIfChanged(newBytes, destFile, executable = executable)
+        }
+    }
 
     fun markSetupInProgress() {
         runCatching {
@@ -270,58 +300,43 @@ class PRootLauncher(private val context: Context) {
     }
 
     fun ensureBridgeAssets() {
-        val targetDir = File(rootfsDir, "opt/codegram")
-        targetDir.mkdirs()
-        File(rootfsDir, com.codegram.android.data.TerminalUrlBridge.RELATIVE_SPOOL_PATH).mkdirs()
-        val assets = listOf(
-            "pty_shell.py",
-            "agent_stdio_runner.py",
-            "agy_acp_client.py",
-            "plugin_mcp_supervisor.py",
-            "codegram_env.py",
-            "codegram_browser_mcp.py"
-        )
-        for (name in assets) {
-            val outFile = File(targetDir, name)
-            runCatching {
-                appContext.assets.open("runtime/$name").use { input ->
-                    outFile.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                outFile.setExecutable(true, false)
+        synchronized(bridgeAssetsLock) {
+            val targetDir = File(rootfsDir, "opt/codegram")
+            targetDir.mkdirs()
+            File(rootfsDir, com.codegram.android.data.TerminalUrlBridge.RELATIVE_SPOOL_PATH).mkdirs()
+            val assets = listOf(
+                "pty_shell.py",
+                "agent_stdio_runner.py",
+                "agy_acp_client.py",
+                "plugin_mcp_supervisor.py",
+                "codegram_env.py",
+                "codegram_browser_mcp.py"
+            )
+            for (name in assets) {
+                val outFile = File(targetDir, name)
+                writeAssetAtomicallyIfChanged("runtime/$name", outFile, executable = true)
             }
-        }
-        // Provision idempotent on-demand ARM64 Android SDK installer (never run during onboarding).
-        val usrLocalBin = File(rootfsDir, "usr/local/bin").apply { mkdirs() }
-        val helperScripts = listOf(
-            "codegram-install-android-sdk",
-            "rea-setup.sh",
-            "pkg",
-            "termux-clipboard-set",
-            "termux-clipboard-get",
-            "termux-open-url",
-            "codegram-open-url",
-            "codegram-browser",
-            "browser"
-        )
-        for (name in helperScripts) {
-            val outScript = File(usrLocalBin, name)
-            runCatching {
-                appContext.assets.open("runtime/$name").use { input ->
-                    outScript.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                outScript.setExecutable(true, false)
+            // Provision idempotent on-demand ARM64 Android SDK installer (never run during onboarding).
+            val usrLocalBin = File(rootfsDir, "usr/local/bin").apply { mkdirs() }
+            val helperScripts = listOf(
+                "codegram-install-android-sdk",
+                "rea-setup.sh",
+                "pkg",
+                "termux-clipboard-set",
+                "termux-clipboard-get",
+                "termux-open-url",
+                "codegram-open-url",
+                "codegram-browser",
+                "browser"
+            )
+            for (name in helperScripts) {
+                val outScript = File(usrLocalBin, name)
+                writeAssetAtomicallyIfChanged("runtime/$name", outScript, executable = true)
             }
-        }
-        // Write clean Termux-style shell profile (prompt + GID silence safety net).
-        val profileDir = File(rootfsDir, "etc/profile.d").apply { mkdirs() }
-        val envHint = File(profileDir, "codegram-workspace.sh")
-        runCatching {
-            envHint.writeText(
-                """
+            // Write clean Termux-style shell profile (prompt + GID silence safety net).
+            val profileDir = File(rootfsDir, "etc/profile.d").apply { mkdirs() }
+            val envHint = File(profileDir, "codegram-workspace.sh")
+            val profileBytes = ("""
                 export HOME="/root"
                 export XDG_CONFIG_HOME="/root/.config"
                 export XDG_CACHE_HOME="/root/.cache"
@@ -344,11 +359,11 @@ class PRootLauncher(private val context: Context) {
                   done
                   unset _cg_gid
                 fi
-                """.trimIndent() + "\n"
-            )
+                """.trimIndent() + "\n").toByteArray(Charsets.UTF_8)
+            writeBytesAtomicallyIfChanged(profileBytes, envHint, executable = false)
+            // Refresh executable /usr/local/bin shims for runtime-installed CLIs.
+            runCatching { IsolatedRuntimes.refreshCliWrappers(rootfsDir) }
         }
-        // Refresh executable /usr/local/bin shims for runtime-installed CLIs.
-        runCatching { IsolatedRuntimes.refreshCliWrappers(rootfsDir) }
     }
 
     private fun resolveDetectedToolchainEnv(): Map<String, String> {

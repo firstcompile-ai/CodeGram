@@ -956,14 +956,16 @@ class MainActivity : FragmentActivity() {
                     return@CodeGramTheme
                 }
 
-                var showSplashOverlay by remember { mutableStateOf(state.isBootstrapping) }
-                LaunchedEffect(state.isBootstrapping) {
-                    if (!state.isBootstrapping) {
+                val isCheckingBootstrap = state.isBootstrapping ||
+                    state.bootstrapState == com.codegram.android.data.BootstrapReadiness.CHECKING
+                var showSplashOverlay by remember { mutableStateOf(isCheckingBootstrap) }
+                LaunchedEffect(isCheckingBootstrap) {
+                    if (!isCheckingBootstrap) {
                         showSplashOverlay = false
                     }
                 }
 
-                if (state.showFirstOpenSetupPopup && !state.isBootstrapping) {
+                if (state.showFirstOpenSetupPopup && !isCheckingBootstrap) {
                     com.codegram.android.ui.settings.BackgroundSetupDialog(
                         notificationsGranted = state.notificationsGranted,
                         isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
@@ -975,7 +977,7 @@ class MainActivity : FragmentActivity() {
                 }
 
                 Box(modifier = Modifier.fillMaxSize()) {
-                if (!state.isBootstrapping) {
+                if (!isCheckingBootstrap) {
 
                 // Priority 4 (lowest): Root screen Double-Back-to-Exit (2000ms window).
                 // Calls finish() cleanly (NEVER moveTaskToBack) so foreground build services keep running.
@@ -2145,20 +2147,44 @@ class MainActivity : FragmentActivity() {
                     enter = androidx.compose.animation.EnterTransition.None,
                     exit = fadeOut(animationSpec = tween(260))
                 ) {
-                    val splashBgBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                        0.0f to androidx.compose.ui.graphics.Color(0xFF000000),
-                        0.48f to androidx.compose.ui.graphics.Color(0xFF000000),
-                        0.78f to androidx.compose.ui.graphics.Color(0xFF0A163D).copy(alpha = 0.92f),
-                        1.0f to androidx.compose.ui.graphics.Color(0xFF0D1D52)
-                    )
-                    val splashGlowBrush = androidx.compose.ui.graphics.Brush.radialGradient(
-                        colors = listOf(
-                            androidx.compose.ui.graphics.Color(0xFF0D1D52).copy(alpha = 0.68f),
-                            androidx.compose.ui.graphics.Color.Transparent
-                        ),
-                        center = androidx.compose.ui.geometry.Offset(x = 540f, y = 2100f),
-                        radius = 1200f
-                    )
+                    val splashBgBrush = if (effectiveDark) {
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0.0f to androidx.compose.ui.graphics.Color(0xFF000000),
+                            0.48f to androidx.compose.ui.graphics.Color(0xFF000000),
+                            0.78f to androidx.compose.ui.graphics.Color(0xFF0A163D).copy(alpha = 0.92f),
+                            1.0f to androidx.compose.ui.graphics.Color(0xFF0D1D52)
+                        )
+                    } else {
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0.0f to androidx.compose.ui.graphics.Color(0xFFFFFFFF),
+                            0.58f to androidx.compose.ui.graphics.Color(0xFFF8FAFC),
+                            1.0f to androidx.compose.ui.graphics.Color(0xFFEFF6FF)
+                        )
+                    }
+                    val splashGlowBrush = if (effectiveDark) {
+                        androidx.compose.ui.graphics.Brush.radialGradient(
+                            colors = listOf(
+                                androidx.compose.ui.graphics.Color(0xFF0D1D52).copy(alpha = 0.68f),
+                                androidx.compose.ui.graphics.Color.Transparent
+                            ),
+                            center = androidx.compose.ui.geometry.Offset(x = 540f, y = 2100f),
+                            radius = 1200f
+                        )
+                    } else {
+                        androidx.compose.ui.graphics.Brush.radialGradient(
+                            colors = listOf(
+                                androidx.compose.ui.graphics.Color(0xFF2563EB).copy(alpha = 0.12f),
+                                androidx.compose.ui.graphics.Color.Transparent
+                            ),
+                            center = androidx.compose.ui.geometry.Offset(x = 540f, y = 2100f),
+                            radius = 1200f
+                        )
+                    }
+                    val splashTitleColor = if (effectiveDark) {
+                        androidx.compose.ui.graphics.Color(0xFFF1F3F4)
+                    } else {
+                        androidx.compose.ui.graphics.Color(0xFF0F172A)
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -2178,7 +2204,7 @@ class MainActivity : FragmentActivity() {
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
                                 text = "CodeGram",
-                                color = androidx.compose.ui.graphics.Color(0xFFF1F3F4),
+                                color = splashTitleColor,
                                 fontSize = 22.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
