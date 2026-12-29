@@ -252,7 +252,7 @@ class ThreadScopedApkRegistry(
             if (activeChatId.isNullOrBlank()) {
                 return "" to DEFAULT_WORKSPACE
             }
-            val repo = convRepoSlug?.trim().orEmpty()
+            val repo = LiveBuildRepoDetector.normalizeRepoSlug(convRepoSlug)
             val workspace = convWorkspacePath?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_WORKSPACE
             return repo to workspace
         }

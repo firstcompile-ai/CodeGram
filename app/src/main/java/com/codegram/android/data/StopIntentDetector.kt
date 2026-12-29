@@ -143,7 +143,8 @@ object ChatTaskIsolation {
         existingConv: Conversation?,
         selectedGlobalRepo: String?,
         selectedGlobalBranch: String?,
-        homeDir: String = "/root"
+        homeDir: String = "/root",
+        reposRootGuestPath: String? = null
     ): ResolvedTaskBinding {
         val baseHome = homeDir.trimEnd('/').ifBlank { "/root" }
         if (mode != SessionMode.TASK) {
@@ -154,7 +155,8 @@ object ChatTaskIsolation {
                 isExistingLockedProject = false
             )
         }
-        val savedRepo = existingConv?.repoFullName?.trim().orEmpty()
+        // Reject bogus REST endpoint paths such as `user/repos` from legacy rows.
+        val savedRepo = LiveBuildRepoDetector.normalizeRepoSlug(existingConv?.repoFullName)
         val savedBranch = existingConv?.repoBranch?.trim().orEmpty()
         val savedWorkspace = existingConv?.workspacePath?.trim().orEmpty()
         val hasCustomSavedWorkspace = savedWorkspace.isNotBlank() &&
@@ -166,28 +168,32 @@ object ChatTaskIsolation {
         if (isLocked) {
             return ResolvedTaskBinding(
                 repoSlug = savedRepo,
-                branch = savedBranch.ifBlank { "main" },
+                branch = RepoBindingPolicy.resolveBranch(savedBranch),
                 workspacePath = resolveWorkingDirectory(
                     homeDir = baseHome,
                     mode = mode,
                     chatId = chatId,
                     repoSlug = savedRepo.ifBlank { null },
-                    existingWorkspacePath = savedWorkspace.ifBlank { null }
+                    existingWorkspacePath = savedWorkspace.ifBlank { null },
+                    reposRootGuestPath = reposRootGuestPath
                 ),
                 isExistingLockedProject = true
             )
         }
-        val globalRepo = resolveRepoForMode(mode, selectedGlobalRepo).orEmpty()
+        val globalRepo = LiveBuildRepoDetector.normalizeRepoSlug(
+            resolveRepoForMode(mode, selectedGlobalRepo)
+        )
         val globalBranch = resolveBranchForMode(mode, selectedGlobalBranch).orEmpty()
         return ResolvedTaskBinding(
             repoSlug = globalRepo,
-            branch = globalBranch,
+            branch = RepoBindingPolicy.resolveBranch(null, globalBranch),
             workspacePath = resolveWorkingDirectory(
                 homeDir = baseHome,
                 mode = mode,
                 chatId = chatId,
                 repoSlug = globalRepo.ifBlank { null },
-                existingWorkspacePath = savedWorkspace.ifBlank { null }
+                existingWorkspacePath = savedWorkspace.ifBlank { null },
+                reposRootGuestPath = reposRootGuestPath
             ),
             isExistingLockedProject = false
         )
@@ -198,7 +204,8 @@ object ChatTaskIsolation {
         mode: SessionMode,
         chatId: String,
         repoSlug: String?,
-        existingWorkspacePath: String? = null
+        existingWorkspacePath: String? = null,
+        reposRootGuestPath: String? = null
     ): String {
         val baseHome = homeDir.trimEnd('/').ifBlank { "/root" }
         val safeChat = ChatWorkspaceAutomation.sanitizeSegment(chatId, "chat")
@@ -209,9 +216,14 @@ object ChatTaskIsolation {
         if (saved.isNotBlank() && saved != "$baseHome/workspace" && !saved.startsWith("$baseHome/chats/")) {
             return saved
         }
-        val cleanRepo = repoSlug?.trim().orEmpty()
+        val cleanRepo = LiveBuildRepoDetector.normalizeRepoSlug(repoSlug)
         return if (cleanRepo.isNotBlank()) {
-            ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath(baseHome, chatId, cleanRepo)
+            val root = reposRootGuestPath?.trim().orEmpty()
+            if (root.isNotBlank()) {
+                ChatWorkspaceAutomation.resolveCanonicalRepoWorkspace(root, cleanRepo)
+            } else {
+                ChatWorkspaceAutomation.resolveChatWorkspaceGuestPath(baseHome, chatId, cleanRepo)
+            }
         } else {
             "$baseHome/workspace"
         }

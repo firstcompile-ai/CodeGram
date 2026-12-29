@@ -162,6 +162,55 @@ class SettingsStore(context: Context) {
         prefs.edit().remove(KEY_PENDING_CLI_AUTH_ENC).commit()
     }
 
+    /** Default ON per background-survival spec until user turns OFF or taps Exit. */
+    var keepCpuWakeLockEnabled: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_CPU_WAKELOCK, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_KEEP_CPU_WAKELOCK, value).commit()
+        }
+
+    var backgroundSetupPopupDismissed: Boolean
+        get() = prefs.getBoolean(KEY_BG_SETUP_DISMISSED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BG_SETUP_DISMISSED, value).apply()
+        }
+
+    var pendingGitHubOAuthJson: String
+        get() {
+            val enc = prefs.getString(KEY_PENDING_GITHUB_OAUTH_ENC, "") ?: ""
+            if (enc.isEmpty()) return ""
+            return runCatching { TokenCipher.decrypt(enc) }.getOrDefault("")
+        }
+        set(value) {
+            savePendingGitHubOAuthCommit(value)
+        }
+
+    fun savePendingGitHubOAuthCommit(rawJson: String): Boolean {
+        val clean = rawJson.trim()
+        return if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_PENDING_GITHUB_OAUTH_ENC).commit()
+        } else {
+            val enc = TokenCipher.encrypt(clean)
+            if (enc.isEmpty()) return false
+            prefs.edit().putString(KEY_PENDING_GITHUB_OAUTH_ENC, enc).commit()
+        }
+    }
+
+    fun clearPendingGitHubOAuth() {
+        prefs.edit().remove(KEY_PENDING_GITHUB_OAUTH_ENC).commit()
+    }
+
+    fun saveGitHubTokenCommit(rawToken: String): Boolean {
+        val clean = GitHubTokenResolver.sanitizeToken(rawToken)
+        return if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).commit()
+        } else {
+            val enc = TokenCipher.encrypt(clean)
+            if (enc.isEmpty()) return false
+            prefs.edit().putString(KEY_GITHUB_TOKEN_ENC, enc).commit()
+        }
+    }
+
     var fullAccessWarningAcknowledged: Boolean
         get() = prefs.getBoolean(KEY_FULL_ACCESS_WARNING_ACK, false)
         set(value) = prefs.edit().putBoolean(KEY_FULL_ACCESS_WARNING_ACK, value).apply()
@@ -457,6 +506,9 @@ class SettingsStore(context: Context) {
         private const val KEY_SAVED_PLAN_CARDS_JSON = "saved_plan_cards_by_chat_json"
         private const val KEY_SAVED_SUBAGENTS_JSON = "saved_subagents_by_chat_json"
         private const val KEY_PENDING_CLI_AUTH_ENC = "pending_cli_auth_enc"
+        private const val KEY_KEEP_CPU_WAKELOCK = "keep_cpu_wakelock_enabled"
+        private const val KEY_BG_SETUP_DISMISSED = "background_setup_popup_dismissed"
+        private const val KEY_PENDING_GITHUB_OAUTH_ENC = "pending_github_oauth_enc"
         private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
         private const val KEY_PROFILE_NAME = "profile_display_name"
         private const val KEY_EFFORT_LEVEL = "effort_level"
