@@ -113,7 +113,7 @@ object StreamingWordPacer {
         frameTimeMs: Long,
         durationMs: Long = FADE_DURATION_MS
     ): Float {
-        if (addedAtMs <= 0L || durationMs <= 0L) return 1f
+        if (addedAtMs < 0L || durationMs <= 0L) return 1f
         val elapsed = (frameTimeMs - addedAtMs).coerceAtLeast(0L)
         if (elapsed >= durationMs) return 1f
         return cubicBezierSoftOut(elapsed.toFloat() / durationMs.toFloat())
