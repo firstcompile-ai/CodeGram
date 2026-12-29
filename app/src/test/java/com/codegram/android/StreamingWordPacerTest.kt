@@ -56,8 +56,7 @@ class StreamingWordPacerTest {
         assertEquals(62L, StreamingWordPacer.baseDelayMs(RevealUnitKind.WORD))
         assertEquals(130L, StreamingWordPacer.baseDelayMs(RevealUnitKind.HEADING_WORD))
         assertEquals(95L, StreamingWordPacer.baseDelayMs(RevealUnitKind.LINE_BREAK))
-        assertEquals(300L, StreamingWordPacer.FADE_DURATION_MS)
-        assertEquals(4f, StreamingWordPacer.GLIDE_OFFSET_DP, 0.0001f)
+        assertEquals(260L, StreamingWordPacer.FADE_DURATION_MS)
 
         val inlineCode = units.filter { it.kind == RevealUnitKind.INLINE_CODE }
         assertEquals(1, inlineCode.size)
@@ -94,6 +93,63 @@ class StreamingWordPacerTest {
     }
 
     @Test
+    fun perWordWave_neverResetsEarlierWords_andExcludesCodeTablesAndBreaks() {
+        val text = "One two three four five six"
+        val units = StreamingWordPacer.splitUnits(text)
+        assertEquals(6, units.size)
+
+        // Append words every 62ms with immutable birth timestamps
+        var births = StreamingWordPacer.recordNewBirthTimes(emptyMap(), fromIndex = 0, toIndex = 1, nowMs = 0L)
+        assertEquals(0L, births[0])
+        assertEquals(0f, StreamingWordPacer.computeWordAlpha(births[0]!!, frameTimeMs = 0L), 0.0001f)
+
+        births = StreamingWordPacer.recordNewBirthTimes(births, fromIndex = 1, toIndex = 2, nowMs = 62L)
+        births = StreamingWordPacer.recordNewBirthTimes(births, fromIndex = 2, toIndex = 3, nowMs = 124L)
+        births = StreamingWordPacer.recordNewBirthTimes(births, fromIndex = 3, toIndex = 4, nowMs = 186L)
+        births = StreamingWordPacer.recordNewBirthTimes(births, fromIndex = 4, toIndex = 5, nowMs = 248L)
+
+        // Attempting to re-record index 0 must NEVER overwrite its original timestamp
+        val reRecorded = StreamingWordPacer.recordNewBirthTimes(births, fromIndex = 0, toIndex = 1, nowMs = 248L)
+        assertEquals(0L, reRecorded[0])
+
+        // At t = 260ms: word #0 is strictly settled (alpha == 1f), while word #4 (born 248ms) is < 1f!
+        assertEquals(1f, StreamingWordPacer.computeWordAlpha(reRecorded[0]!!, frameTimeMs = 260L), 0.0001f)
+        val a1 = StreamingWordPacer.computeWordAlpha(reRecorded[1]!!, frameTimeMs = 260L)
+        val a2 = StreamingWordPacer.computeWordAlpha(reRecorded[2]!!, frameTimeMs = 260L)
+        val a3 = StreamingWordPacer.computeWordAlpha(reRecorded[3]!!, frameTimeMs = 260L)
+        val a4 = StreamingWordPacer.computeWordAlpha(reRecorded[4]!!, frameTimeMs = 260L)
+        assertTrue("Expected wave order 1 >= a1 > a2 > a3 > a4 >= 0, got $a1, $a2, $a3, $a4", a1 > a2 && a2 > a3 && a3 > a4 && a4 < 1f && a4 >= 0f)
+
+        // Word #0 is omitted from active fade spans (stays permanently alpha = 1f in base text)
+        val activeAt260 = StreamingWordPacer.buildActiveWordFades(
+            units = units,
+            displayedLength = units[4].endOffset,
+            birthTimestampsMs = reRecorded,
+            frameTimeMs = 260L
+        )
+        assertTrue(activeAt260.none { it.startOffset == units[0].startOffset })
+        assertTrue(activeAt260.any { it.startOffset == units[4].startOffset && it.alpha < 1f })
+
+        // Append word #5 at t = 310ms — word #0 stays settled (pruned / alpha == 1f)
+        val birthsAt310 = StreamingWordPacer.recordNewBirthTimes(reRecorded, fromIndex = 5, toIndex = 6, nowMs = 310L)
+        assertFalse(birthsAt310.containsKey(0))
+        assertEquals(310L, birthsAt310[5])
+
+        // Code block lines, table rows, and line breaks NEVER enter active fade spans (always 100% opaque)
+        val mixed = "Hi\n```kt\nval x = 1\n```\n| A | B |"
+        val mixedUnits = StreamingWordPacer.splitUnits(mixed)
+        val allFreshBirths = mixedUnits.indices.associateWith { 1000L }
+        val mixedFades = StreamingWordPacer.buildActiveWordFades(
+            units = mixedUnits,
+            displayedLength = mixed.length,
+            birthTimestampsMs = allFreshBirths,
+            frameTimeMs = 1000L
+        )
+        assertEquals(1, mixedFades.size) // Only "Hi" fades; newline, fence lines, and table row stay alpha=1f
+        assertEquals("Hi", mixed.substring(mixedFades[0].startOffset, mixedFades[0].endOffset))
+    }
+
+    @Test
     fun calmPacing_neverDumpsOnTurnDoneAndFloorsCatchUpAt38msSingleWord() {
         val normalWord = StreamingWordPacer.pacingFor(RevealUnitKind.WORD, remainingUnits = 20, isDrainingOnDone = false)
         assertEquals(62L, normalWord.delayMs)
@@ -107,12 +163,10 @@ class StreamingWordPacerTest {
         assertEquals(95L, normalBreak.delayMs)
         assertEquals(1, normalBreak.batchCount)
 
-        // TurnDone with a buffered burst MUST continue revealing calmly 1 unit at a time (NO instant dump!)
         val drainBurst = StreamingWordPacer.pacingFor(RevealUnitKind.WORD, remainingUnits = 60, isDrainingOnDone = true)
         assertEquals(62L, drainBurst.delayMs)
         assertEquals(1, drainBurst.batchCount)
 
-        // Massive backlog (> 120 units): gentle mild speedup, strictly floored >= 38ms, still 1 unit/tick
         val hugeWord = StreamingWordPacer.pacingFor(RevealUnitKind.WORD, remainingUnits = 250, isDrainingOnDone = true)
         assertTrue("Expected delay >= 38ms, got ${hugeWord.delayMs}", hugeWord.delayMs >= 38L)
         assertTrue("Expected mild speedup < 62ms, got ${hugeWord.delayMs}", hugeWord.delayMs < 62L)
@@ -188,12 +242,10 @@ class StreamingWordPacerTest {
 
         val giantFirstBurst = "Firebase Auth lets you sign in users safely across platforms. ".repeat(12)
         val giantUnits = StreamingWordPacer.splitUnits(giantFirstBurst)
-        // Fresh live turn observed starting blank: ALWAYS begin at word 0 even for a huge first chunk!
         assertEquals(
             0,
             StreamingWordPacer.initialRevealedUnitCount(giantFirstBurst, isStreaming = true, giantUnits, startedFromBlank = true)
         )
-        // Genuine mid-turn resume (never observed blank): seed to end so old paragraphs don't replay.
         assertEquals(
             giantUnits.size,
             StreamingWordPacer.initialRevealedUnitCount(giantFirstBurst, isStreaming = true, giantUnits, startedFromBlank = false)
@@ -222,7 +274,7 @@ class StreamingWordPacerTest {
     }
 
     @Test
-    fun upstreamPythonAndUiWiring_useUnbufferedReadlineCalmPacingAndGatedActions() {
+    fun upstreamPythonAndUiWiring_zeroWholeBlockAlphaAndStablePacerKey() {
         val acpPy = resolveSource("assets/runtime/agy_acp_client.py").readText()
         assertTrue(acpPy.contains("raw = proc.stdout.readline()"))
         assertFalse(acpPy.contains("for raw in proc.stdout:"))
@@ -236,11 +288,17 @@ class StreamingWordPacerTest {
         assertTrue(chatSrc.contains("startedFromBlank = startedLiveFromBlank.value"))
         assertTrue(chatSrc.contains("val showAssistantActionRow = !isStreaming && ("))
         assertTrue(chatSrc.contains("!isMarkdownRevealing && ("))
+        assertTrue(chatSrc.contains("msg.role == \"user\" && !reduceMotion && animatedMessageIds.add(msg.id)"))
         assertTrue(chatSrc.contains("liveRevealedCharCount"))
         assertFalse(chatSrc.contains("moveTaskToBack("))
 
         val mdSrc = resolveSource("java/com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
-        assertTrue(mdSrc.contains("CubicBezierEasing(0.22f, 1f, 0.36f, 1f)"))
+        assertFalse(mdSrc.contains("cardGlideModifier"))
+        assertFalse(mdSrc.contains("blockGlideModifier"))
+        assertFalse(mdSrc.contains("LaunchedEffect(messageId, text, mode)"))
+        assertTrue(mdSrc.contains("rememberUpdatedState(units)"))
+        assertTrue(mdSrc.contains("recordNewBirthTimes("))
+        assertTrue(mdSrc.contains("buildActiveWordFades("))
         assertTrue(mdSrc.contains("withFrameNanos"))
         assertTrue(mdSrc.contains("onRevealActiveChanged"))
     }

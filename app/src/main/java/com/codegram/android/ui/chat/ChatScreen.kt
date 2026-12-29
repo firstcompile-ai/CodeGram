@@ -1167,7 +1167,7 @@ fun ChatScreen(
                                             msg.role == "assistant" &&
                                             msg.id == activeAssistantMsg?.id
                                         val shouldAnimate = remember(msg.id) {
-                                            !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
+                                            msg.role == "user" && !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
                                         }
                                         val entryProgress = remember(msg.id) {
                                             androidx.compose.animation.core.Animatable(if (shouldAnimate) 0f else 1f)

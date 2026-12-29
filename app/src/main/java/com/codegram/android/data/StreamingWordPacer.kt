@@ -50,10 +50,105 @@ object StreamingWordPacer {
     const val MIN_CATCHUP_DELAY_MS = 38L
     const val CATCHUP_BACKLOG_THRESHOLD = 120
 
-    const val FADE_DURATION_MS = 300L
-    const val GLIDE_OFFSET_DP = 4f
+    const val FADE_DURATION_MS = 260L
     const val MAX_FADING_WINDOW = 16
     const val MID_TURN_RESUME_SEED_THRESHOLD_CHARS = 60
+
+    /**
+     * Records birth timestamp ONCE per newly revealed unit index.
+     * Existing indices are NEVER overwritten, guaranteeing settled/earlier words never reset to 0f.
+     */
+    fun recordNewBirthTimes(
+        existing: Map<Int, Long>,
+        fromIndex: Int,
+        toIndex: Int,
+        nowMs: Long,
+        durationMs: Long = FADE_DURATION_MS
+    ): Map<Int, Long> {
+        val out = HashMap<Int, Long>(minOf(MAX_FADING_WINDOW, existing.size + (toIndex - fromIndex).coerceAtLeast(0)))
+        existing.forEach { (idx, t) ->
+            if (nowMs - t < durationMs) {
+                out[idx] = t
+            }
+        }
+        for (idx in fromIndex until toIndex) {
+            if (!existing.containsKey(idx)) {
+                out[idx] = nowMs
+            } else {
+                out[idx] = existing[idx]!!
+            }
+        }
+        if (out.size > MAX_FADING_WINDOW) {
+            val keep = out.keys.sorted().takeLast(MAX_FADING_WINDOW).toSet()
+            out.keys.retainAll(keep)
+        }
+        return out
+    }
+
+    /** Exact CubicBezier(0.22, 1.0, 0.36, 1.0) evaluator matching Compose's CubicBezierEasing. */
+    fun cubicBezierSoftOut(fraction: Float): Float {
+        val x = fraction.coerceIn(0f, 1f)
+        if (x <= 0f) return 0f
+        if (x >= 1f) return 1f
+        // Solve Bx(u) = x via bisection (12 iterations -> < 3e-4 accuracy, zero allocations).
+        var lo = 0f
+        var hi = 1f
+        var u = x
+        repeat(12) {
+            u = (lo + hi) * 0.5f
+            val bx = bezierCoord(u, 0.22f, 0.36f)
+            if (bx < x) lo = u else hi = u
+        }
+        return bezierCoord(u, 1.0f, 1.0f).coerceIn(0f, 1f)
+    }
+
+    private fun bezierCoord(u: Float, p1: Float, p2: Float): Float {
+        val inv = 1f - u
+        return 3f * inv * inv * u * p1 + 3f * inv * u * u * p2 + u * u * u
+    }
+
+    /** Computes a single word's alpha from its immutable birth timestamp. Settled words are strictly 1f. */
+    fun computeWordAlpha(
+        addedAtMs: Long,
+        frameTimeMs: Long,
+        durationMs: Long = FADE_DURATION_MS
+    ): Float {
+        if (addedAtMs <= 0L || durationMs <= 0L) return 1f
+        val elapsed = (frameTimeMs - addedAtMs).coerceAtLeast(0L)
+        if (elapsed >= durationMs) return 1f
+        return cubicBezierSoftOut(elapsed.toFloat() / durationMs.toFloat())
+    }
+
+    /**
+     * Emits fade spans strictly for newly added prose/heading/inline-code units whose alpha < 1f.
+     * Code block lines, table rows, line breaks, and settled words are excluded (stay strictly alpha = 1f).
+     */
+    fun buildActiveWordFades(
+        units: List<RevealUnit>,
+        displayedLength: Int,
+        birthTimestampsMs: Map<Int, Long>,
+        frameTimeMs: Long,
+        durationMs: Long = FADE_DURATION_MS
+    ): List<WordFadeSpan> {
+        if (birthTimestampsMs.isEmpty() || displayedLength <= 0 || units.isEmpty()) return emptyList()
+        val spans = ArrayList<WordFadeSpan>(birthTimestampsMs.size)
+        birthTimestampsMs.keys.sorted().forEach { idx ->
+            val unit = units.getOrNull(idx) ?: return@forEach
+            if (unit.kind == RevealUnitKind.CODE_BLOCK_LINE ||
+                unit.kind == RevealUnitKind.TABLE_ROW ||
+                unit.kind == RevealUnitKind.LINE_BREAK
+            ) {
+                return@forEach
+            }
+            if (unit.endOffset > displayedLength) return@forEach
+            val addedAt = birthTimestampsMs[idx] ?: return@forEach
+            val alpha = computeWordAlpha(addedAt, frameTimeMs, durationMs)
+            if (alpha < 1f) {
+                spans += WordFadeSpan(unit.startOffset, unit.endOffset, alpha)
+            }
+        }
+        return spans
+    }
 
     fun baseDelayMs(kind: RevealUnitKind): Long = when (kind) {
         RevealUnitKind.WORD -> WORD_DELAY_MS
