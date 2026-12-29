@@ -198,7 +198,7 @@ class StreamingWordPacerTest {
         val longText = "Existing paragraph already streamed while viewing another thread. ".repeat(3)
         val longUnits = StreamingWordPacer.splitUnits(longText)
         assertEquals(longUnits.size, StreamingWordPacer.initialRevealedUnitCount(longText, isStreaming = true, longUnits))
-        assertEquals(longUnits.size, StreamingWordPacer.initialRevealedUnitCount(shortText, isStreaming = false, shortUnits))
+        assertEquals(shortUnits.size, StreamingWordPacer.initialRevealedUnitCount(shortText, isStreaming = false, shortUnits))
     }
 
     @Test
