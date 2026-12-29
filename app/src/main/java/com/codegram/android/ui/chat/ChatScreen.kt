@@ -1,10 +1,13 @@
 package com.codegram.android.ui.chat
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -45,6 +48,8 @@ import com.codegram.android.data.CanvasArtifact
 import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.ChatCopyButtonPolicy
 import com.codegram.android.data.ChatModeClutterFilter
+import com.codegram.android.data.ComposerPlusPopoverLogic
+import com.codegram.android.data.ComposerPlusPopoverState
 import com.codegram.android.data.DeliverableCardState
 import com.codegram.android.data.DeliverableCardTransitionLogic
 import com.codegram.android.data.DeliverableFile
@@ -524,7 +529,13 @@ fun ChatScreen(
     var isProgrammaticScroll by remember(scrollSessionKey) { mutableStateOf(false) }
     var lastUserMessageIdSeen by remember(scrollSessionKey) { mutableStateOf<String?>(null) }
 
-    var showPlusPopup by remember { mutableStateOf(false) }
+    var plusPopoverState by remember { mutableStateOf(ComposerPlusPopoverState()) }
+    BackHandler(enabled = plusPopoverState.isOpen) {
+        plusPopoverState = ComposerPlusPopoverLogic.onBackPressed(
+            plusPopoverState,
+            System.currentTimeMillis()
+        )
+    }
     var showBrowserDialog by remember { mutableStateOf(false) }
     var showMentionsSheet by remember { mutableStateOf(false) }
     var showActionsSheet by remember { mutableStateOf(false) }
@@ -1701,9 +1712,16 @@ fun ChatScreen(
                     if (planSummary == null || liveVoiceState.isListening) {
                         planExpanded = false
                     }
+                    if (liveVoiceState.isListening && plusPopoverState.isOpen) {
+                        plusPopoverState = ComposerPlusPopoverLogic.dismiss(
+                            plusPopoverState,
+                            System.currentTimeMillis()
+                        )
+                    }
                 }
                 var composerSurfaceHeightPx by remember { mutableIntStateOf(0) }
                 val planOverlayGapPx = with(LocalDensity.current) { 18.dp.roundToPx() }
+                val plusPopoverGapPx = with(LocalDensity.current) { 20.dp.roundToPx() }
 
                 // 2-Row Rounded OLED Composer Card (swaps seamlessly into 2C Prism Halo Voice Composer when listening)
                 if (liveVoiceState.isListening) {
@@ -1724,6 +1742,30 @@ fun ChatScreen(
                             onDismiss = { planExpanded = false }
                         )
                     }
+                    // Style 5 Dual-Tab Compact Popover anchored above the composer `+` button
+                    ComposerPlusPopup(
+                        isOpen = plusPopoverState.isOpen,
+                        activeTab = plusPopoverState.activeTab,
+                        onSelectTab = { tab ->
+                            plusPopoverState = ComposerPlusPopoverLogic.selectTab(plusPopoverState, tab)
+                        },
+                        offsetAbovePx = composerSurfaceHeightPx + plusPopoverGapPx,
+                        onPhotos = onAttachImage,
+                        onCamera = onCaptureCamera,
+                        onFiles = onAttachFile,
+                        onBrowser = { showBrowserDialog = true },
+                        onMentions = {
+                            onLoadWorkspaceFiles()
+                            showMentionsSheet = true
+                        },
+                        onActions = { showActionsSheet = true },
+                        onDismiss = {
+                            plusPopoverState = ComposerPlusPopoverLogic.dismiss(
+                                plusPopoverState,
+                                System.currentTimeMillis()
+                            )
+                        }
+                    )
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = if (c.isDark) Color(0xFF090E1C) else c.composer,
@@ -1740,7 +1782,16 @@ fun ChatScreen(
                                 summary = planSummary,
                                 expanded = planExpanded,
                                 isRunning = isGenerating,
-                                onToggleExpand = { planExpanded = !planExpanded }
+                                onToggleExpand = {
+                                    val next = !planExpanded
+                                    planExpanded = next
+                                    if (next && plusPopoverState.isOpen) {
+                                        plusPopoverState = ComposerPlusPopoverLogic.dismiss(
+                                            plusPopoverState,
+                                            System.currentTimeMillis()
+                                        )
+                                    }
+                                }
                             )
                             Box(
                                 modifier = Modifier
@@ -1811,16 +1862,48 @@ fun ChatScreen(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val plusEasing = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+                            val plusRotation by animateFloatAsState(
+                                targetValue = ComposerPlusPopoverLogic.plusButtonRotationDegrees(plusPopoverState.isOpen),
+                                animationSpec = tween(
+                                    durationMillis = if (reduceMotion) 0 else ComposerPlusPopoverLogic.OPEN_DURATION_MS,
+                                    easing = plusEasing
+                                ),
+                                label = "composer_plus_rotation"
+                            )
+                            val plusBg by animateColorAsState(
+                                targetValue = if (plusPopoverState.isOpen) c.accent else c.chip,
+                                animationSpec = tween(durationMillis = if (reduceMotion) 0 else 180),
+                                label = "composer_plus_bg"
+                            )
+                            val plusTint by animateColorAsState(
+                                targetValue = if (plusPopoverState.isOpen) Color.White else c.textPrimary,
+                                animationSpec = tween(durationMillis = if (reduceMotion) 0 else 180),
+                                label = "composer_plus_tint"
+                            )
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
                                     .pressScaleAnimation(pressedScale = 0.90f)
                                     .clip(CircleShape)
-                                    .background(c.chip)
-                                    .clickable { showPlusPopup = true },
+                                    .background(plusBg)
+                                    .clickable {
+                                        val next = ComposerPlusPopoverLogic.toggle(
+                                            plusPopoverState,
+                                            System.currentTimeMillis()
+                                        )
+                                        plusPopoverState = next
+                                        if (next.isOpen) planExpanded = false
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
-                                CodeGramSvgIcon(R.drawable.ic_plus, "Add attachment or action", size = 19.dp, tint = c.textPrimary)
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_plus,
+                                    if (plusPopoverState.isOpen) "Close menu" else "Add attachment or action",
+                                    size = 19.dp,
+                                    tint = plusTint,
+                                    modifier = Modifier.graphicsLayer { rotationZ = plusRotation }
+                                )
                             }
 
                             Spacer(modifier = Modifier.width(8.dp))
@@ -2098,22 +2181,6 @@ fun ChatScreen(
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 14.dp)
-            )
-        }
-
-        // "+" Floating 6-item Popup Card
-        if (showPlusPopup) {
-            ComposerPlusPopup(
-                onPhotos = onAttachImage,
-                onCamera = onCaptureCamera,
-                onFiles = onAttachFile,
-                onBrowser = { showBrowserDialog = true },
-                onMentions = {
-                    onLoadWorkspaceFiles()
-                    showMentionsSheet = true
-                },
-                onActions = { showActionsSheet = true },
-                onDismiss = { showPlusPopup = false }
             )
         }
 
