@@ -255,12 +255,24 @@ class MainActivity : FragmentActivity() {
         if (uri != null) viewModel.importBackupFromUri(uri)
     }
 
+    private var pendingExportSkillIds: List<String>? = null
+
     private val importSkillZipLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             val name = queryDisplayName(uri) ?: "skill.zip"
             viewModel.importSkillZipFromUri(uri, name)
+        }
+    }
+
+    private val exportSkillsZipLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val ids = pendingExportSkillIds
+        pendingExportSkillIds = null
+        if (uri != null) {
+            viewModel.exportSkillsZipToUri(uri, ids)
         }
     }
 
@@ -2214,14 +2226,40 @@ class MainActivity : FragmentActivity() {
         com.codegram.android.ui.settings.SkillsManagerScreen(
             skills = state.skills,
             isBusy = state.isSkillsBusy,
+            progressText = state.skillsProgressText,
             errorMessage = state.skillsErrorMessage,
-            previewTitle = state.skillPreviewTitle,
-            previewContent = state.skillPreviewContent,
-            onDismissPreview = { viewModel.dismissSkillPreview() },
+            detailSkill = state.selectedSkillDetail,
+            detailMarkdown = state.selectedSkillMarkdown,
+            detailBundleFiles = state.selectedSkillBundleFiles,
+            detailBundleContent = state.selectedSkillBundleContent,
+            updateStatus = state.skillUpdateStatus,
+            updateMessage = state.skillUpdateMessage,
+            canApplyRemoteUpdate = state.skillUpdateRemoteMarkdown != null,
+            pendingRepoPicker = state.pendingRepoSkillPicker,
+            pendingConflict = state.pendingSkillConflict,
             onImportZip = { runCatching { importSkillZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) } },
+            onExportAllZip = {
+                pendingExportSkillIds = null
+                runCatching { exportSkillsZipLauncher.launch("codegram-skills-backup.zip") }
+            },
+            onExportSingleSkill = { skillId ->
+                pendingExportSkillIds = listOf(skillId)
+                runCatching { exportSkillsZipLauncher.launch("$skillId.zip") }
+            },
             onImportGitHub = { viewModel.importSkillFromGitHub(it) },
+            onConfirmRepoSelection = { viewModel.confirmInstallSelectedRepoSkills(it) },
+            onCancelRepoPicker = { viewModel.cancelRepoSkillPicker() },
+            onResolveConflict = { action, renameTo -> viewModel.resolveSkillConflict(action, renameTo) },
+            onCreateCustomSkill = { slug, desc, body -> viewModel.createCustomSkill(slug, desc, body) },
             onToggleEnabled = { id, enabled -> viewModel.toggleSkillEnabled(id, enabled) },
-            onPreviewSkill = { viewModel.previewSkill(it) },
+            onTogglePinned = { id, pinned -> viewModel.toggleSkillPinned(id, pinned) },
+            onOpenDetail = { viewModel.openSkillDetail(it) },
+            onCloseDetail = { viewModel.closeSkillDetail() },
+            onSaveDetailMarkdown = { id, md -> viewModel.saveEditedSkillMarkdown(id, md) },
+            onOpenBundleFile = { id, path -> viewModel.openSkillBundleFile(id, path) },
+            onCloseBundleFile = { viewModel.closeSkillBundleFile() },
+            onCheckUpdate = { viewModel.checkSkillForUpdate(it) },
+            onApplyUpdate = { viewModel.applySkillRemoteUpdate(it) },
             onDeleteSkill = { viewModel.deleteSkill(it) },
             onRefresh = { viewModel.refreshSkills() },
             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }

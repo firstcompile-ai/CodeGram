@@ -36,6 +36,14 @@ FIREBASE_PRESET_ALLOWLIST = {
     "app/src/main/assets/runtime/plugin_mcp_supervisor.py",
     "app/src/test/java/com/codegram/android/PluginsV2SecurityTest.kt",
 }
+SKILLS_CURATED_ALLOWLIST = {
+    "app/src/main/java/com/codegram/android/data/SkillsCuratedCatalog.kt",
+    "app/src/test/java/com/codegram/android/SkillsV2Test.kt",
+}
+ALLOWED_SKILLS_CURATED_LINE = re.compile(
+    r"firebase/agent-skills|id\s*=\s*\"firebase-(?:basics|crashlytics|analytics)\"|"
+    r"sourceRepo\s*=\s*\"firebase/agent-skills\"|Firebase (?:Basics|Crashlytics|Analytics)",
+)
 FIREBASE_TOKEN = re.compile(r"firebase")
 ALLOWED_FIREBASE_PRESET_LINE = re.compile(
     r"firebase-tools|firebase-mcp|Firebase MCP|Firebase CLI|firebase login --no-localhost|"
@@ -72,6 +80,15 @@ def main() -> int:
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if ALWAYS_FORBIDDEN.search(line):
+                if (
+                    rel in SKILLS_CURATED_ALLOWLIST
+                    and re.match(
+                        r'^\s*(?:id\s*=\s*"firebase-(?:crashlytics|analytics)",|'
+                        r'url\s*=\s*"https://github\.com/firebase/agent-skills/blob/main/skills/firebase-(?:crashlytics|analytics)/SKILL\.md")\s*$',
+                        line,
+                    )
+                ):
+                    continue
                 violations.append(f"{rel}:{lineno}: forbidden backend/SDK/port token: {line.strip()[:120]}")
                 continue
             if LISTENER_PATTERN.search(line) and rel not in DETECTOR_ALLOWLIST:
@@ -79,6 +96,8 @@ def main() -> int:
                 continue
             if FIREBASE_TOKEN.search(line):
                 if rel in FIREBASE_PRESET_ALLOWLIST and ALLOWED_FIREBASE_PRESET_LINE.search(line):
+                    continue
+                if rel in SKILLS_CURATED_ALLOWLIST and ALLOWED_SKILLS_CURATED_LINE.search(line):
                     continue
                 violations.append(f"{rel}:{lineno}: forbidden firebase reference: {line.strip()[:120]}")
 

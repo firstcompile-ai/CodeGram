@@ -261,9 +261,20 @@ data class MainUiState(
         com.codegram.android.ui.settings.MemoryBrainUiState(),
     val skills: List<com.codegram.android.data.SkillItem> = emptyList(),
     val isSkillsBusy: Boolean = false,
+    val skillsProgressText: String = "",
     val skillsErrorMessage: String = "",
     val skillPreviewTitle: String = "",
     val skillPreviewContent: String = "",
+    val selectedSkillDetail: com.codegram.android.data.SkillItem? = null,
+    val selectedSkillMarkdown: String = "",
+    val selectedSkillBundleFiles: List<com.codegram.android.data.SkillBundleFileEntry> = emptyList(),
+    val selectedSkillBundleContent: Pair<String, String>? = null,
+    val skillUpdateStatus: com.codegram.android.data.SkillUpdateStatus? = null,
+    val skillUpdateMessage: String = "",
+    val skillUpdateRemoteMarkdown: String? = null,
+    val skillUpdateRemoteSha: String = "",
+    val pendingRepoSkillPicker: Pair<String, List<com.codegram.android.data.DiscoveredSkillEntry>>? = null,
+    val pendingSkillConflict: com.codegram.android.data.SkillConflictCandidate? = null,
     val installedPlugins: List<com.codegram.android.data.InstalledPlugin> = emptyList(),
     val isPluginsBusy: Boolean = false,
     val pluginsErrorMessage: String = "",
@@ -1465,12 +1476,30 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- Real Skills Manager (~/.codegram/skills/<id>/SKILL.md) ---
+    // --- Real Skills Manager V2 (~/.codegram/skills/<id>/SKILL.md) ---
+
+    private var pendingSkillCloneDir: java.io.File? = null
+    private var pendingSkillCloneCommitSha: String = ""
+    private var pendingSkillCloneQueue: ArrayDeque<Pair<com.codegram.android.data.DiscoveredSkillEntry, String>> = ArrayDeque()
+    private val skillHttpClient: okhttp3.OkHttpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(false)
+            .build()
+    }
 
     fun refreshSkills() {
         viewModelScope.launch(Dispatchers.IO) {
             val items = runCatching { app.skillsDiskManager.listSkills() }.getOrDefault(emptyList())
-            _uiState.update { it.copy(skills = items) }
+            val openId = _uiState.value.selectedSkillDetail?.id
+            val updatedOpen = openId?.let { id -> items.firstOrNull { it.id == id } }
+            _uiState.update { state ->
+                state.copy(
+                    skills = items,
+                    selectedSkillDetail = updatedOpen
+                )
+            }
         }
     }
 
@@ -1478,15 +1507,43 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             app.skillsDiskManager.setSkillEnabled(skillId, enabled)
             val items = app.skillsDiskManager.listSkills()
-            _uiState.update { it.copy(skills = items) }
+            _uiState.update { state ->
+                state.copy(
+                    skills = items,
+                    selectedSkillDetail = state.selectedSkillDetail?.id?.let { id -> items.firstOrNull { it.id == id } }
+                )
+            }
         }
     }
 
-    fun previewSkill(skill: com.codegram.android.data.SkillItem) {
+    fun toggleSkillPinned(skillId: String, pinned: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.skillsDiskManager.setSkillPinned(skillId, pinned)
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update { state ->
+                state.copy(
+                    skills = items,
+                    selectedSkillDetail = state.selectedSkillDetail?.id?.let { id -> items.firstOrNull { it.id == id } },
+                    statusToast = if (pinned) "Skill pinned (always-on)" else "Skill unpinned"
+                )
+            }
+        }
+    }
+
+    fun openSkillDetail(skill: com.codegram.android.data.SkillItem) {
         viewModelScope.launch(Dispatchers.IO) {
             val md = app.skillsDiskManager.readSkillMarkdown(skill.id)
-            _uiState.update {
-                it.copy(
+            val bundle = app.skillsDiskManager.listBundleFiles(skill.id)
+            _uiState.update { state ->
+                state.copy(
+                    selectedSkillDetail = skill,
+                    selectedSkillMarkdown = md,
+                    selectedSkillBundleFiles = bundle,
+                    selectedSkillBundleContent = null,
+                    skillUpdateStatus = null,
+                    skillUpdateMessage = "",
+                    skillUpdateRemoteMarkdown = null,
+                    skillUpdateRemoteSha = "",
                     skillPreviewTitle = "${skill.name} (/${skill.id})",
                     skillPreviewContent = md
                 )
@@ -1494,41 +1551,151 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun closeSkillDetail() {
+        _uiState.update { state ->
+            state.copy(
+                selectedSkillDetail = null,
+                selectedSkillMarkdown = "",
+                selectedSkillBundleFiles = emptyList(),
+                selectedSkillBundleContent = null,
+                skillUpdateStatus = null,
+                skillUpdateMessage = "",
+                skillUpdateRemoteMarkdown = null,
+                skillUpdateRemoteSha = "",
+                skillPreviewTitle = "",
+                skillPreviewContent = ""
+            )
+        }
+    }
+
+    fun openSkillBundleFile(skillId: String, relativePath: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.skillsDiskManager.readBundleFile(skillId, relativePath)
+            _uiState.update { state ->
+                res.fold(
+                    onSuccess = { text ->
+                        state.copy(selectedSkillBundleContent = relativePath to text)
+                    },
+                    onFailure = { err ->
+                        state.copy(skillsErrorMessage = err.message ?: "Failed to read bundle file.")
+                    }
+                )
+            }
+        }
+    }
+
+    fun closeSkillBundleFile() {
+        _uiState.update { state -> state.copy(selectedSkillBundleContent = null) }
+    }
+
+    fun saveEditedSkillMarkdown(skillId: String, newMarkdown: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.skillsDiskManager.saveSkillMarkdown(skillId, newMarkdown)
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update { state ->
+                res.fold(
+                    onSuccess = { updated ->
+                        state.copy(
+                            skills = items,
+                            selectedSkillDetail = updated,
+                            selectedSkillMarkdown = newMarkdown,
+                            skillsErrorMessage = "",
+                            statusToast = "Saved /$skillId (marked locally edited)"
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(skillsErrorMessage = err.message ?: "Failed to save SKILL.md.")
+                    }
+                )
+            }
+        }
+    }
+
+    fun createCustomSkill(slug: String, description: String, body: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val safeId = com.codegram.android.data.SkillsLogic.normalizeSkillId(slug)
+            val existing = app.skillsDiskManager.listSkills().firstOrNull { it.id == safeId }
+            if (existing != null) {
+                val md = com.codegram.android.data.SkillsLogic.formatCustomSkillMarkdown(safeId, description, body)
+                _uiState.update { state ->
+                    state.copy(
+                        pendingSkillConflict = com.codegram.android.data.SkillConflictCandidate(
+                            incomingId = safeId,
+                            incomingName = safeId,
+                            existing = existing,
+                            incomingMarkdown = md,
+                            incomingHash = com.codegram.android.data.SkillHashUtil.sha256Text(md)
+                        )
+                    )
+                }
+                return@launch
+            }
+            val res = app.skillsDiskManager.createCustomSkill(safeId, description, body)
+            val items = app.skillsDiskManager.listSkills()
+            _uiState.update { state ->
+                res.fold(
+                    onSuccess = { id ->
+                        state.copy(
+                            skills = items,
+                            skillsErrorMessage = "",
+                            statusToast = "Created skill /$id"
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(skillsErrorMessage = err.message ?: "Failed to create skill.")
+                    }
+                )
+            }
+        }
+    }
+
+    fun previewSkill(skill: com.codegram.android.data.SkillItem) {
+        openSkillDetail(skill)
+    }
+
     fun dismissSkillPreview() {
-        _uiState.update { it.copy(skillPreviewTitle = "", skillPreviewContent = "") }
+        closeSkillDetail()
     }
 
     fun deleteSkill(skillId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             app.skillsDiskManager.deleteSkill(skillId)
             val items = app.skillsDiskManager.listSkills()
-            _uiState.update { it.copy(skills = items, statusToast = "Skill deleted") }
+            _uiState.update { state ->
+                state.copy(
+                    skills = items,
+                    selectedSkillDetail = if (state.selectedSkillDetail?.id == skillId) null else state.selectedSkillDetail,
+                    statusToast = "Skill deleted"
+                )
+            }
         }
     }
 
     fun importSkillZipFromUri(uri: Uri, displayName: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isSkillsBusy = true, skillsErrorMessage = "") }
+            _uiState.update { state -> state.copy(isSkillsBusy = true, skillsProgressText = "Validating ZIP...", skillsErrorMessage = "") }
             val res = runCatching {
                 app.contentResolver.openInputStream(uri)?.use { stream ->
                     app.skillsDiskManager.importFromZipStream(stream, displayName).getOrThrow()
                 } ?: error("Could not read selected ZIP file.")
             }
             val items = app.skillsDiskManager.listSkills()
-            _uiState.update {
+            _uiState.update { state ->
                 res.fold(
                     onSuccess = { ids ->
-                        it.copy(
+                        state.copy(
                             skills = items,
                             isSkillsBusy = false,
+                            skillsProgressText = "",
                             skillsErrorMessage = "",
                             statusToast = "Installed ${ids.size} skill(s): ${ids.joinToString(", ")}"
                         )
                     },
                     onFailure = { err ->
-                        it.copy(
+                        state.copy(
                             skills = items,
                             isSkillsBusy = false,
+                            skillsProgressText = "",
                             skillsErrorMessage = err.message ?: "Skill ZIP import failed."
                         )
                     }
@@ -1537,66 +1704,497 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun importSkillFromGitHub(url: String) {
+    fun exportSkillsZipToUri(uri: Uri, skillIds: List<String>?) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isSkillsBusy = true, skillsErrorMessage = "") }
-            val cmdRes = com.codegram.android.data.SkillsLogic.buildGitHubImportShellCommand(url)
-            if (cmdRes.isFailure) {
-                _uiState.update {
-                    it.copy(
+            _uiState.update { state -> state.copy(isSkillsBusy = true, skillsProgressText = "Exporting backup ZIP...", skillsErrorMessage = "") }
+            val res = runCatching {
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    app.skillsDiskManager.exportSkillsZip(skillIds, out).getOrThrow()
+                } ?: error("Could not open destination file.")
+            }
+            _uiState.update { state ->
+                res.fold(
+                    onSuccess = { count ->
+                        state.copy(
+                            isSkillsBusy = false,
+                            skillsProgressText = "",
+                            statusToast = "Exported $count skill(s)"
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(
+                            isSkillsBusy = false,
+                            skillsProgressText = "",
+                            skillsErrorMessage = err.message ?: "Export failed."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun importSkillFromGitHub(rawUrl: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = true,
+                    skillsProgressText = "Validating GitHub URL...",
+                    skillsErrorMessage = ""
+                )
+            }
+            val targetRes = com.codegram.android.data.GitHubSkillUrlParser.parse(rawUrl)
+            if (targetRes.isFailure) {
+                _uiState.update { state ->
+                    state.copy(
                         isSkillsBusy = false,
-                        skillsErrorMessage = cmdRes.exceptionOrNull()?.message ?: "Invalid GitHub URL."
+                        skillsProgressText = "",
+                        skillsErrorMessage = targetRes.exceptionOrNull()?.message ?: "Invalid GitHub URL."
                     )
                 }
                 return@launch
             }
-            if (!app.prootLauncher.isRootfsReady()) {
-                _uiState.update {
-                    it.copy(
-                        isSkillsBusy = false,
-                        skillsErrorMessage = "Linux runtime is not ready. Finish setup before importing from GitHub."
-                    )
-                }
-                return@launch
+            when (val target = targetRes.getOrThrow()) {
+                is com.codegram.android.data.GitHubSkillTarget.SingleFile -> importSingleGitHubSkillFile(target)
+                is com.codegram.android.data.GitHubSkillTarget.Repo -> cloneAndScanGitHubSkillRepo(target)
             }
-            val (code, output) = app.prootLauncher.runGuestCommand(
-                shellCommand = cmdRes.getOrThrow(),
-                guestCwd = "/root/workspace",
-                inactivityTimeoutMs = 90_000L
-            )
-            if (code == 0) {
-                val installedId = output.lines()
-                    .firstOrNull { it.startsWith("CODEGRAM_SKILL_INSTALLED:") }
-                    ?.removePrefix("CODEGRAM_SKILL_INSTALLED:")
-                    ?.trim()
-                    .orEmpty()
-                if (installedId.isNotEmpty()) {
-                    app.skillsDiskManager.markSkillInstalled(installedId, "github")
+        }
+    }
+
+    private fun fetchBoundedGitHubText(rawUrl: String): Result<String> = runCatching {
+        val req = okhttp3.Request.Builder()
+            .url(rawUrl)
+            .header("User-Agent", "CodeGram-Skills/2.2")
+            .build()
+        skillHttpClient.newCall(req).execute().use { resp ->
+            require(resp.isSuccessful) { "GitHub returned HTTP ${resp.code}." }
+            val body = resp.body ?: error("Empty response from GitHub.")
+            val maxBytes = 2 * 1024 * 1024
+            body.byteStream().use { inp ->
+                val buf = ByteArray(8192)
+                val out = java.io.ByteArrayOutputStream()
+                var total = 0
+                var n = inp.read(buf)
+                while (n > 0) {
+                    total += n
+                    require(total <= maxBytes) { "SKILL.md exceeds 2 MB limit." }
+                    out.write(buf, 0, n)
+                    n = inp.read(buf)
                 }
-                val items = app.skillsDiskManager.listSkills()
-                _uiState.update {
-                    it.copy(
+                String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8)
+            }
+        }
+    }
+
+    private fun importSingleGitHubSkillFile(target: com.codegram.android.data.GitHubSkillTarget.SingleFile) {
+        _uiState.update { state -> state.copy(skillsProgressText = "Fetching ${target.filePath}...") }
+        val fetchRes = fetchBoundedGitHubText(target.rawUrl)
+        if (fetchRes.isFailure) {
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = false,
+                    skillsProgressText = "",
+                    skillsErrorMessage = fetchRes.exceptionOrNull()?.message ?: "Failed to fetch SKILL.md."
+                )
+            }
+            return
+        }
+        val markdown = fetchRes.getOrThrow()
+        val parentFolder = target.filePath.substringBeforeLast('/', "").substringAfterLast('/').ifBlank { target.repo }
+        val slug = com.codegram.android.data.SkillsLogic.normalizeSkillId(parentFolder).ifBlank { "github-skill" }
+        val report = com.codegram.android.data.SkillYamlValidator.validate(markdown, slug)
+        val existing = app.skillsDiskManager.listSkills().firstOrNull { it.id == slug }
+        if (existing != null) {
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = false,
+                    skillsProgressText = "",
+                    pendingSkillConflict = com.codegram.android.data.SkillConflictCandidate(
+                        incomingId = slug,
+                        incomingName = report.name,
+                        existing = existing,
+                        relativePath = target.filePath,
+                        incomingMarkdown = markdown,
+                        incomingHash = com.codegram.android.data.SkillHashUtil.sha256Text(markdown)
+                    )
+                )
+            }
+            pendingSingleImportMeta = Triple(target.displayUrl, target.ref, target.filePath)
+            return
+        }
+        val res = app.skillsDiskManager.installSingleSkillMarkdown(
+            targetId = slug,
+            markdown = markdown,
+            sourceUrl = target.displayUrl,
+            sourceRef = target.ref,
+            relativePath = target.filePath
+        )
+        val items = app.skillsDiskManager.listSkills()
+        _uiState.update { state ->
+            res.fold(
+                onSuccess = { id ->
+                    state.copy(
                         skills = items,
                         isSkillsBusy = false,
+                        skillsProgressText = "",
                         skillsErrorMessage = "",
-                        statusToast = if (installedId.isNotEmpty()) "Installed skill /$installedId" else "Skill imported"
+                        statusToast = "Installed skill /$id (single file)"
+                    )
+                },
+                onFailure = { err ->
+                    state.copy(
+                        isSkillsBusy = false,
+                        skillsProgressText = "",
+                        skillsErrorMessage = err.message ?: "Skill install failed."
                     )
                 }
-            } else {
-                val errLine = output.lines()
-                    .firstOrNull { it.startsWith("CODEGRAM_SKILL_ERROR:") }
-                    ?.removePrefix("CODEGRAM_SKILL_ERROR:")
-                    ?.trim()
-                    ?: output.lines().lastOrNull { it.isNotBlank() }
-                    ?: "GitHub import failed (exit $code)."
-                _uiState.update {
-                    it.copy(
+            )
+        }
+    }
+
+    private var pendingSingleImportMeta: Triple<String, String, String>? = null
+
+    private fun cloneAndScanGitHubSkillRepo(repo: com.codegram.android.data.GitHubSkillTarget.Repo) {
+        if (!app.prootLauncher.isRootfsReady()) {
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = false,
+                    skillsProgressText = "",
+                    skillsErrorMessage = "Linux runtime is not ready. Finish setup before cloning repositories."
+                )
+            }
+            return
+        }
+        clearPendingSkillClone()
+        val stageName = ".skill_clone_${System.currentTimeMillis()}"
+        val guestStage = "/tmp/$stageName"
+        val hostStage = java.io.File(app.prootLauncher.rootfsDir, "tmp/$stageName")
+        hostStage.parentFile?.mkdirs()
+
+        _uiState.update { state -> state.copy(skillsProgressText = "Shallow-cloning ${repo.owner}/${repo.repo}...") }
+        val cloneRes = runCatching {
+            val pb = app.prootLauncher.buildProcessBuilder(
+                guestCommand = com.codegram.android.data.GitHubSkillUrlParser.buildShallowCloneCommand(repo, guestStage),
+                guestCwd = "/root/workspace",
+                extraEnv = com.codegram.android.data.GitHubSkillUrlParser.nonInteractiveGitEnv(),
+                mergeStderr = true
+            )
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (!proc.waitFor(75L, java.util.concurrent.TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                error("Git clone timed out after 75s.")
+            }
+            if (proc.exitValue() != 0) {
+                error("Git clone failed (exit ${proc.exitValue()}): ${out.take(360).trim()}")
+            }
+            val shaPb = app.prootLauncher.buildProcessBuilder(
+                guestCommand = listOf("git", "-C", guestStage, "rev-parse", "HEAD"),
+                guestCwd = "/root/workspace",
+                mergeStderr = false
+            )
+            val shaProc = shaPb.start()
+            val shaOut = shaProc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            shaProc.waitFor(10L, java.util.concurrent.TimeUnit.SECONDS)
+            shaOut.take(40)
+        }
+        if (cloneRes.isFailure) {
+            runCatching { hostStage.deleteRecursively() }
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = false,
+                    skillsProgressText = "",
+                    skillsErrorMessage = cloneRes.exceptionOrNull()?.message ?: "Git clone failed."
+                )
+            }
+            return
+        }
+        val commitSha = cloneRes.getOrDefault("")
+        _uiState.update { state -> state.copy(skillsProgressText = "Indexing SKILL.md metadata...") }
+        val scanRes = com.codegram.android.data.MultiSkillRepoScanner.scan(hostStage, repo.repo)
+        if (scanRes.isFailure) {
+            runCatching { hostStage.deleteRecursively() }
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = false,
+                    skillsProgressText = "",
+                    skillsErrorMessage = scanRes.exceptionOrNull()?.message ?: "Failed to scan repository."
+                )
+            }
+            return
+        }
+        val found = scanRes.getOrThrow()
+        if (found.isEmpty()) {
+            runCatching { hostStage.deleteRecursively() }
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = false,
+                    skillsProgressText = "",
+                    skillsErrorMessage = "No valid SKILL.md found in ${repo.owner}/${repo.repo}."
+                )
+            }
+            return
+        }
+        pendingSkillCloneDir = hostStage
+        pendingSkillCloneCommitSha = commitSha
+        _uiState.update { state ->
+            state.copy(
+                isSkillsBusy = false,
+                skillsProgressText = "",
+                pendingRepoSkillPicker = repo.displayUrl to found
+            )
+        }
+    }
+
+    fun cancelRepoSkillPicker() {
+        viewModelScope.launch(Dispatchers.IO) {
+            clearPendingSkillClone()
+            _uiState.update { state -> state.copy(pendingRepoSkillPicker = null, skillsProgressText = "") }
+        }
+    }
+
+    fun confirmInstallSelectedRepoSkills(selectedIds: Set<String>) {
+        val picker = _uiState.value.pendingRepoSkillPicker ?: return
+        val cloneDir = pendingSkillCloneDir ?: return
+        val (repoUrl, allEntries) = picker
+        val chosen = allEntries.filter { it.suggestedId in selectedIds }
+        if (chosen.isEmpty()) {
+            _uiState.update { state -> state.copy(skillsErrorMessage = "Select at least one skill to install.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { state ->
+                state.copy(
+                    pendingRepoSkillPicker = null,
+                    isSkillsBusy = true,
+                    skillsProgressText = "Installing ${chosen.size} skill(s)..."
+                )
+            }
+            pendingSkillCloneQueue = ArrayDeque(chosen.map { it to repoUrl })
+            drainSkillCloneQueue(cloneDir)
+        }
+    }
+
+    private fun drainSkillCloneQueue(cloneDir: java.io.File) {
+        var installedCount = 0
+        while (pendingSkillCloneQueue.isNotEmpty()) {
+            val (entry, repoUrl) = pendingSkillCloneQueue.removeFirst()
+            val existing = app.skillsDiskManager.listSkills().firstOrNull { it.id == entry.suggestedId }
+            if (existing != null) {
+                // Pause queue and ask user Skip / Replace / Rename.
+                _uiState.update { state ->
+                    state.copy(
                         isSkillsBusy = false,
-                        skillsErrorMessage = errLine.take(240)
+                        skillsProgressText = "",
+                        skills = app.skillsDiskManager.listSkills(),
+                        pendingSkillConflict = com.codegram.android.data.SkillConflictCandidate(
+                            incomingId = entry.suggestedId,
+                            incomingName = entry.name,
+                            existing = existing,
+                            relativePath = entry.relativePath,
+                            incomingHash = entry.contentHash
+                        )
+                    )
+                }
+                pendingConflictEntry = entry to repoUrl
+                return
+            }
+            val res = app.skillsDiskManager.installFromCloneEntry(
+                stagingRepoDir = cloneDir,
+                entry = entry,
+                targetId = entry.suggestedId,
+                repoUrl = repoUrl,
+                commitSha = pendingSkillCloneCommitSha
+            )
+            if (res.isSuccess) installedCount++
+        }
+        clearPendingSkillClone()
+        val items = app.skillsDiskManager.listSkills()
+        _uiState.update { state ->
+            state.copy(
+                skills = items,
+                isSkillsBusy = false,
+                skillsProgressText = "",
+                statusToast = if (installedCount > 0) "Installed $installedCount skill(s)" else "Done"
+            )
+        }
+    }
+
+    private var pendingConflictEntry: Pair<com.codegram.android.data.DiscoveredSkillEntry, String>? = null
+
+    fun resolveSkillConflict(action: com.codegram.android.data.SkillConflictAction, renameTo: String = "") {
+        val conflict = _uiState.value.pendingSkillConflict ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val existingIds = app.skillsDiskManager.listSkills().map { it.id }.toSet()
+            val targetId = when (action) {
+                com.codegram.android.data.SkillConflictAction.SKIP -> null
+                com.codegram.android.data.SkillConflictAction.REPLACE -> conflict.incomingId
+                com.codegram.android.data.SkillConflictAction.RENAME -> {
+                    val norm = com.codegram.android.data.SkillsLogic.normalizeSkillId(renameTo)
+                    if (norm.isNotEmpty() && norm !in existingIds) norm
+                    else com.codegram.android.data.SkillConflictResolver.findUniqueSlug(conflict.incomingId, existingIds)
+                }
+            }
+            val cloneDir = pendingSkillCloneDir
+            val entryPair = pendingConflictEntry
+            val singleMeta = pendingSingleImportMeta
+            pendingConflictEntry = null
+            pendingSingleImportMeta = null
+
+            if (targetId != null) {
+                when {
+                    cloneDir != null && entryPair != null -> {
+                        app.skillsDiskManager.installFromCloneEntry(
+                            stagingRepoDir = cloneDir,
+                            entry = entryPair.first,
+                            targetId = targetId,
+                            repoUrl = entryPair.second,
+                            commitSha = pendingSkillCloneCommitSha
+                        )
+                    }
+                    conflict.incomingMarkdown.isNotEmpty() && singleMeta != null -> {
+                        app.skillsDiskManager.installSingleSkillMarkdown(
+                            targetId = targetId,
+                            markdown = conflict.incomingMarkdown,
+                            sourceUrl = singleMeta.first,
+                            sourceRef = singleMeta.second,
+                            relativePath = singleMeta.third
+                        )
+                    }
+                    conflict.incomingMarkdown.isNotEmpty() -> {
+                        val parsed = com.codegram.android.data.SkillYamlValidator.validate(conflict.incomingMarkdown, targetId)
+                        app.skillsDiskManager.createCustomSkill(targetId, parsed.description, conflict.incomingMarkdown.substringAfter("\n---\n", conflict.incomingMarkdown))
+                    }
+                }
+            }
+
+            _uiState.update { state -> state.copy(pendingSkillConflict = null) }
+            if (cloneDir != null && pendingSkillCloneQueue.isNotEmpty()) {
+                _uiState.update { state -> state.copy(isSkillsBusy = true, skillsProgressText = "Continuing skill install...") }
+                drainSkillCloneQueue(cloneDir)
+            } else {
+                if (cloneDir != null) clearPendingSkillClone()
+                val items = app.skillsDiskManager.listSkills()
+                _uiState.update { state ->
+                    state.copy(
+                        skills = items,
+                        isSkillsBusy = false,
+                        skillsProgressText = "",
+                        statusToast = when (action) {
+                            com.codegram.android.data.SkillConflictAction.SKIP -> "Skipped /${conflict.incomingId}"
+                            com.codegram.android.data.SkillConflictAction.REPLACE -> "Replaced /$targetId"
+                            com.codegram.android.data.SkillConflictAction.RENAME -> "Saved as /$targetId"
+                        }
                     )
                 }
             }
         }
+    }
+
+    fun checkSkillForUpdate(skill: com.codegram.android.data.SkillItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (skill.sourceUrl.isBlank()) {
+                _uiState.update { state ->
+                    state.copy(
+                        skillUpdateStatus = com.codegram.android.data.SkillUpdateStatus.UNKNOWN,
+                        skillUpdateMessage = "No GitHub source URL recorded for this skill."
+                    )
+                }
+                return@launch
+            }
+            _uiState.update { state ->
+                state.copy(isSkillsBusy = true, skillsProgressText = "Checking remote update...", skillUpdateMessage = "")
+            }
+            val parsed = com.codegram.android.data.GitHubSkillUrlParser.parse(skill.sourceUrl)
+            if (parsed.isFailure) {
+                _uiState.update { state ->
+                    state.copy(
+                        isSkillsBusy = false,
+                        skillsProgressText = "",
+                        skillUpdateStatus = com.codegram.android.data.SkillUpdateStatus.UNKNOWN,
+                        skillUpdateMessage = "Invalid stored source URL."
+                    )
+                }
+                return@launch
+            }
+            val rawUrl = when (val t = parsed.getOrThrow()) {
+                is com.codegram.android.data.GitHubSkillTarget.SingleFile -> t.rawUrl
+                is com.codegram.android.data.GitHubSkillTarget.Repo -> {
+                    val rel = skill.relativePath.ifBlank { "SKILL.md" }
+                    "https://raw.githubusercontent.com/${t.owner}/${t.repo}/HEAD/$rel"
+                }
+            }
+            val remoteRes = fetchBoundedGitHubText(rawUrl)
+            val remoteSha = runCatching {
+                val t = parsed.getOrThrow()
+                if (t is com.codegram.android.data.GitHubSkillTarget.Repo && app.prootLauncher.isRootfsReady()) {
+                    val pb = app.prootLauncher.buildProcessBuilder(
+                        guestCommand = listOf("git", "ls-remote", t.canonicalCloneUrl, "HEAD"),
+                        guestCwd = "/root/workspace",
+                        extraEnv = com.codegram.android.data.GitHubSkillUrlParser.nonInteractiveGitEnv(),
+                        mergeStderr = false
+                    )
+                    val p = pb.start()
+                    val out = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+                    p.waitFor(10L, java.util.concurrent.TimeUnit.SECONDS)
+                    out.substringBefore('\t').take(40)
+                } else ""
+            }.getOrDefault("")
+            val remoteMd = remoteRes.getOrNull().orEmpty()
+            val remoteHash = if (remoteMd.isNotEmpty()) com.codegram.android.data.SkillHashUtil.sha256Text(remoteMd) else ""
+            val status = com.codegram.android.data.SkillConflictResolver.evaluateUpdate(skill, remoteSha, remoteHash)
+            val msg = when (status) {
+                com.codegram.android.data.SkillUpdateStatus.UP_TO_DATE -> "Up to date with remote GitHub source."
+                com.codegram.android.data.SkillUpdateStatus.UPDATE_AVAILABLE -> "Update available from GitHub."
+                com.codegram.android.data.SkillUpdateStatus.LOCAL_EDITS_WITH_UPDATE -> "Remote update available — local edits detected (replace will overwrite them)."
+                com.codegram.android.data.SkillUpdateStatus.UNKNOWN -> remoteRes.exceptionOrNull()?.message ?: "Could not reach remote source."
+            }
+            _uiState.update { state ->
+                state.copy(
+                    isSkillsBusy = false,
+                    skillsProgressText = "",
+                    skillUpdateStatus = status,
+                    skillUpdateMessage = msg,
+                    skillUpdateRemoteMarkdown = remoteMd.takeIf { it.isNotEmpty() },
+                    skillUpdateRemoteSha = remoteSha
+                )
+            }
+        }
+    }
+
+    fun applySkillRemoteUpdate(skill: com.codegram.android.data.SkillItem) {
+        val remoteMd = _uiState.value.skillUpdateRemoteMarkdown ?: return
+        val remoteSha = _uiState.value.skillUpdateRemoteSha.ifBlank { skill.sourceRef }
+        viewModelScope.launch(Dispatchers.IO) {
+            app.skillsDiskManager.installSingleSkillMarkdown(
+                targetId = skill.id,
+                markdown = remoteMd,
+                sourceUrl = skill.sourceUrl,
+                sourceRef = remoteSha,
+                relativePath = skill.relativePath
+            )
+            val items = app.skillsDiskManager.listSkills()
+            val updated = items.firstOrNull { it.id == skill.id }
+            _uiState.update { state ->
+                state.copy(
+                    skills = items,
+                    selectedSkillDetail = updated,
+                    selectedSkillMarkdown = remoteMd,
+                    skillUpdateStatus = com.codegram.android.data.SkillUpdateStatus.UP_TO_DATE,
+                    skillUpdateMessage = "Updated to latest remote version.",
+                    skillUpdateRemoteMarkdown = null,
+                    statusToast = "Updated /${skill.id}"
+                )
+            }
+        }
+    }
+
+    private fun clearPendingSkillClone() {
+        val dir = pendingSkillCloneDir
+        pendingSkillCloneDir = null
+        pendingSkillCloneCommitSha = ""
+        pendingSkillCloneQueue.clear()
+        pendingConflictEntry = null
+        if (dir != null) runCatching { dir.deleteRecursively() }
     }
 
     // --- Real Zero-Port stdio MCP Plugins Manager V2 (~/.codegram/plugins/) ---

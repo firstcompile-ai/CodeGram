@@ -532,6 +532,7 @@ fun ChatScreen(
     var showProjectPillPopup by remember { mutableStateOf(false) }
     var previewImageAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var previewPastedBlock by remember { mutableStateOf<PastedPromptBlock?>(null) }
+    var activeSkillChips by remember { mutableStateOf<List<com.codegram.android.data.SkillItem>>(emptyList()) }
     var composerFieldValue by remember(draftHydrationVersion) {
         mutableStateOf(TextFieldValue(text = draftText, selection = TextRange(draftText.length)))
     }
@@ -539,11 +540,23 @@ fun ChatScreen(
     fun submitComposerPayload() {
         val hasPayload = composerFieldValue.text.isNotBlank() ||
             pastedBlocks.isNotEmpty() ||
-            attachments.isNotEmpty()
+            attachments.isNotEmpty() ||
+            activeSkillChips.isNotEmpty()
         if (!hasPayload) return
+        val chipPrefix = activeSkillChips
+            .filter { chip ->
+                !Regex("(?:^|\\s)/${Regex.escape(chip.id)}(?![A-Za-z0-9_-])").containsMatchIn(composerFieldValue.text)
+            }
+            .joinToString(" ") { "/${it.id}" }
+        val finalPrompt = if (chipPrefix.isNotEmpty()) {
+            "$chipPrefix ${composerFieldValue.text}".trim()
+        } else {
+            composerFieldValue.text
+        }
+        activeSkillChips = emptyList()
         // Keep the local field intact until ViewModel accepts the send/enqueue and bumps
         // draftHydrationVersion; early validation failures then preserve the user's draft.
-        onSendPrompt(composerFieldValue.text)
+        onSendPrompt(finalPrompt)
     }
     var overflowExpanded by remember { mutableStateOf(false) }
     val animatedMessageIds = remember { mutableSetOf<String>() }
@@ -1320,7 +1333,7 @@ fun ChatScreen(
                     )
                 }
 
-                // Lightweight `/` Skill Picker popup (only when typing `/<query>` with enabled skills)
+                // Upgraded `/` Skill Picker (fuzzy search + recently used first + removable Active Skill chip)
                 val slashSkillMatch = remember(composerFieldValue.text, enabledSkills) {
                     com.codegram.android.data.SkillsLogic.matchSlashQuery(composerFieldValue.text, enabledSkills)
                 }
@@ -1332,17 +1345,20 @@ fun ChatScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 4.dp)
-                            .heightIn(max = 180.dp)
+                            .heightIn(max = 200.dp)
                     ) {
                         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                            slashSkillMatch.second.take(8).forEachIndexed { idx, skill ->
+                            slashSkillMatch.second.take(10).forEachIndexed { idx, skill ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            val updated = com.codegram.android.data.SkillsLogic.applySlashPick(composerFieldValue.text, skill.id)
-                                            composerFieldValue = TextFieldValue(text = updated, selection = TextRange(updated.length))
-                                            onDraftChange(updated)
+                                            if (activeSkillChips.none { it.id == skill.id }) {
+                                                activeSkillChips = activeSkillChips + skill
+                                            }
+                                            val stripped = com.codegram.android.data.SkillsLogic.stripTrailingSlashToken(composerFieldValue.text)
+                                            composerFieldValue = TextFieldValue(text = stripped, selection = TextRange(stripped.length))
+                                            onDraftChange(stripped)
                                         }
                                         .padding(horizontal = 12.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -1352,8 +1368,18 @@ fun ChatScreen(
                                         color = c.accent,
                                         fontSize = 12.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        fontFamily = FontFamily.Monospace
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
+                                    if (skill.pinned) {
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        CodeGramSvgIcon(R.drawable.ic_pin, "Pinned", size = 12.dp, tint = c.accent)
+                                    }
+                                    if (skill.hasScripts) {
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        CodeGramSvgIcon(R.drawable.ic_code, "Contains scripts", size = 12.dp, tint = Color(0xFFF59E0B))
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = skill.description,
@@ -1364,8 +1390,50 @@ fun ChatScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
-                                if (idx < slashSkillMatch.second.take(8).lastIndex) {
+                                if (idx < slashSkillMatch.second.take(10).lastIndex) {
                                     Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.55f)))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Removable Active Skill chips attached for this turn
+                if (activeSkillChips.isNotEmpty()) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(activeSkillChips, key = { "skill_chip_${it.id}" }) { skill ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f),
+                                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "/${skill.id}",
+                                        color = c.accent,
+                                        fontSize = 11.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_close,
+                                        contentDescription = "Remove skill",
+                                        size = 13.dp,
+                                        tint = c.accent,
+                                        modifier = Modifier.clickable {
+                                            activeSkillChips = activeSkillChips.filterNot { it.id == skill.id }
+                                        }
+                                    )
                                 }
                             }
                         }
