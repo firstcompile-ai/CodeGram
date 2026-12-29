@@ -686,9 +686,18 @@ fun ChatScreen(
     //    follows the list end while hasContent == false (status row at bottom), and active content/status row once content starts.
     val lastMsg = uniqueMessages.lastOrNull()
     val lastTree = if (sessionMode == SessionMode.TASK && lastMsg != null) taskExecutionTrees[lastMsg.id] else null
+    var liveRevealedCharCount by remember(scrollSessionKey) { mutableIntStateOf(0) }
+    var lastAutoScrollAtMs by remember(scrollSessionKey) { mutableLongStateOf(0L) }
+    var stopRequestedMsgId by remember(scrollSessionKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(isGenerating, activeAssistantMsg?.id) {
+        if (isGenerating && activeAssistantMsg != null && stopRequestedMsgId != null && stopRequestedMsgId != activeAssistantMsg.id) {
+            stopRequestedMsgId = null
+        }
+    }
     val liveTailKey = listOf(
         uniqueMessages.size,
         (lastMsg?.content?.length ?: 0) + (lastMsg?.thoughtsText?.length ?: 0) + (lastMsg?.toolSteps?.size ?: 0),
+        liveRevealedCharCount,
         (lastTree?.entries?.size ?: 0) + (lastTree?.planSteps?.size ?: 0) + (lastTree?.thought?.text?.length ?: 0) + (lastTree?.interimUpdates?.size ?: 0),
         if (hasPendingApproval) 1 else 0,
         if (hasActiveTurnContent) 1 else 0,
@@ -713,15 +722,18 @@ fun ChatScreen(
             return@LaunchedEffect
         }
         if (hasDoneInitialJump && autoFollowEnabled && !listState.isScrollInProgress) {
-            if (isGenerating) {
-                listState.scrollToItem(index = activeTargetIdx)
-            } else {
-                isProgrammaticScroll = true
-                try {
-                    listState.animateScrollToItem(index = activeTargetIdx)
-                } finally {
-                    isProgrammaticScroll = false
-                }
+            val nowMs = System.currentTimeMillis()
+            val waitMs = 250L - (nowMs - lastAutoScrollAtMs)
+            if (waitMs > 0L) {
+                kotlinx.coroutines.delay(waitMs)
+            }
+            if (!autoFollowEnabled || listState.isScrollInProgress) return@LaunchedEffect
+            lastAutoScrollAtMs = System.currentTimeMillis()
+            isProgrammaticScroll = true
+            try {
+                listState.animateScrollToItem(index = activeTargetIdx)
+            } finally {
+                isProgrammaticScroll = false
             }
         }
     }
@@ -1159,7 +1171,7 @@ fun ChatScreen(
                                             msg.role == "assistant" &&
                                             msg.id == activeAssistantMsg?.id
                                         val shouldAnimate = remember(msg.id) {
-                                            !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
+                                            msg.role == "user" && !reduceMotion && animatedMessageIds.add(msg.id) && messages.size <= 40 && msg.id == messages.lastOrNull()?.id
                                         }
                                         val entryProgress = remember(msg.id) {
                                             androidx.compose.animation.core.Animatable(if (shouldAnimate) 0f else 1f)
@@ -1210,6 +1222,10 @@ fun ChatScreen(
                                                     userPrompt = userPrompt,
                                                     sessionMode = sessionMode,
                                                     isStreaming = isGenerating && msg.id == messages.lastOrNull()?.id,
+                                                    isStopRequestedForMessage = stopRequestedMsgId == msg.id || stopRequestedMsgId == "__pending__" && msg.id == messages.lastOrNull()?.id,
+                                                    onRevealedLengthChanged = if (msg.id == messages.lastOrNull()?.id) {
+                                                        { len -> liveRevealedCharCount = len }
+                                                    } else null,
                                                     showInlineStatusRow = !isSplitActiveAssistant,
                                                     splitTaskHudHeader = isSplitActiveAssistant && sessionMode == SessionMode.TASK,
                                                     onUndo = { onUndo(msg) },
@@ -1980,6 +1996,7 @@ fun ChatScreen(
                                                 .clickable {
                                                     if (stopTapGuard.allowStopTap(System.currentTimeMillis())) {
                                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        stopRequestedMsgId = activeAssistantMsg?.id ?: "__pending__"
                                                         onStop()
                                                     }
                                                 },
@@ -3249,6 +3266,8 @@ private fun AssistantTurnBlock(
     userPrompt: String = "",
     sessionMode: SessionMode = SessionMode.CHAT,
     isStreaming: Boolean,
+    isStopRequestedForMessage: Boolean = false,
+    onRevealedLengthChanged: ((Int) -> Unit)? = null,
     showInlineStatusRow: Boolean = true,
     splitTaskHudHeader: Boolean = false,
     onUndo: () -> Unit,
@@ -3532,6 +3551,15 @@ private fun AssistantTurnBlock(
             }
         }
 
+        val startedLiveFromBlank = remember(message.id) { mutableStateOf(isStreaming && cleanDisplayContent.isBlank()) }
+        if (isStreaming && cleanDisplayContent.isBlank()) {
+            startedLiveFromBlank.value = true
+        }
+        var isMarkdownRevealing by remember(message.id) { mutableStateOf(false) }
+        if (cleanDisplayContent.isBlank() && isMarkdownRevealing) {
+            isMarkdownRevealing = false
+        }
+
         if (cleanDisplayContent.isNotBlank()) {
             val netWarn = com.codegram.android.data.NETWORK_DROP_WARNING_TEXT
             val hasNetworkWarning = cleanDisplayContent.contains(netWarn)
@@ -3541,24 +3569,48 @@ private fun AssistantTurnBlock(
                 cleanDisplayContent
             }
             // Per-message SelectionContainer so Android drag handles and "Select all" stay strictly inside this 1 reply.
-            SelectionContainer {
+            val bodyContent: @Composable () -> Unit = {
+                if (bodyWithoutWarning.isNotBlank()) {
+                    val isStoppedOrErrored = isStopRequestedForMessage ||
+                        hasNetworkWarning ||
+                        taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.STOPPED ||
+                        taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.FAILED
+                    LiveStreamingMarkdownBlock(
+                        messageId = message.id,
+                        text = bodyWithoutWarning,
+                        isStreaming = isStreaming,
+                        isStoppedOrErrored = isStoppedOrErrored,
+                        startedFromBlank = startedLiveFromBlank.value,
+                        onOpenFile = onOpenFile,
+                        onRevealedLengthChanged = onRevealedLengthChanged,
+                        onRevealActiveChanged = { active ->
+                            if (isMarkdownRevealing != active) {
+                                isMarkdownRevealing = active
+                            }
+                        }
+                    )
+                }
+                if (hasNetworkWarning) {
+                    Text(
+                        text = netWarn,
+                        color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 19.sp
+                    )
+                }
+            }
+            // Keep SelectionContainer strictly OFF while streaming/revealing so live text updates
+            // never invalidate selection geometry or trigger full-screen redraw blinks.
+            if (isStreaming || isMarkdownRevealing) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (bodyWithoutWarning.isNotBlank()) {
-                        RichMarkdownView(
-                            text = bodyWithoutWarning,
-                            isStreaming = isStreaming,
-                            onOpenFile = onOpenFile
-                        )
-                    }
-                    if (hasNetworkWarning) {
-                        Text(
-                            text = netWarn,
-                            color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            lineHeight = 19.sp
-                        )
-                    }
+                    bodyContent()
+                }
+            } else {
+                SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    bodyContent()
+                }
                 }
             }
         }
@@ -3795,10 +3847,12 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Minimal Gemini-style icon-only action row below completed assistant replies (hidden while streaming).
+        // Minimal Gemini-style icon-only action row below completed assistant replies (hidden while streaming or smoothly revealing).
         val showAssistantActionRow = !isStreaming && (
-            singleCopyText.isNotBlank() ||
-                (!hasUnparsedInterview && (generatedImages.isNotEmpty() || canvasArtifacts.isNotEmpty()))
+            !isMarkdownRevealing && (
+                singleCopyText.isNotBlank() ||
+                    (!hasUnparsedInterview && (generatedImages.isNotEmpty() || canvasArtifacts.isNotEmpty()))
+                )
             )
         if (showAssistantActionRow) {
             val actionIconTint = if (c.isDark) Color(0xFF8A99B8) else Color(0xFF64748B)

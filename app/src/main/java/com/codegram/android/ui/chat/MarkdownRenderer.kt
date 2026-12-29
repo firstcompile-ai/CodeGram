@@ -1,6 +1,7 @@
 package com.codegram.android.ui.chat
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -41,10 +42,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import com.codegram.android.data.StreamRevealMode
+import com.codegram.android.data.StreamingWordPacer
+import com.codegram.android.ui.theme.LocalCodeGramReduceMotion
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -929,6 +935,155 @@ fun ThinkingPill() {
             Box(Modifier.size(3.5.dp).alpha(dot2).clip(CircleShape).background(c.textMuted))
             Box(Modifier.size(3.5.dp).alpha(dot3).clip(CircleShape).background(c.textMuted))
         }
+    }
+}
+
+/**
+ * Zero-blink live-only word-by-word pacer around [RichMarkdownView].
+ * - Pure crisp alpha = 1f word pacing with zero per-frame alpha or offset loops.
+ * - Every word renders immediately at crisp alpha = 1f on calm cadence (62ms word, 130ms heading, 95ms break).
+ * - Never re-animates history/persisted messages, thread switches, or screen rotations.
+ * - Immediately freezes on Stop/Cancel/Error; smoothly drains queued words on TurnDone.
+ */
+@Composable
+fun LiveStreamingMarkdownBlock(
+    messageId: String,
+    text: String,
+    isStreaming: Boolean,
+    isStoppedOrErrored: Boolean = false,
+    startedFromBlank: Boolean = false,
+    onOpenFile: (String) -> Unit = {},
+    onRevealedLengthChanged: ((Int) -> Unit)? = null,
+    onRevealActiveChanged: ((Boolean) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val reduceMotion = LocalCodeGramReduceMotion.current
+    val everStreamedHere = remember(messageId) { mutableStateOf(isStreaming) }
+    if (isStreaming && !isStoppedOrErrored) {
+        everStreamedHere.value = true
+    }
+
+    val units = remember(text) {
+        if (everStreamedHere.value && !reduceMotion) {
+            StreamingWordPacer.splitUnits(text)
+        } else {
+            emptyList()
+        }
+    }
+    var revealedCount by remember(messageId) {
+        mutableIntStateOf(
+            if (everStreamedHere.value && !reduceMotion) {
+                StreamingWordPacer.initialRevealedUnitCount(
+                    text = text,
+                    isStreaming = isStreaming,
+                    units = units,
+                    startedFromBlank = startedFromBlank
+                )
+            } else {
+                0
+            }
+        )
+    }
+    var frozenEndOffset by remember(messageId) { mutableIntStateOf(-1) }
+    var lastReportedRevealing by remember(messageId) { mutableStateOf(false) }
+
+    val hasBacklog = everStreamedHere.value && !reduceMotion && revealedCount < units.size
+    val mode = StreamingWordPacer.resolveRevealMode(
+        isStreaming = isStreaming,
+        everStreamedHere = everStreamedHere.value,
+        wasStoppedOrErrored = isStoppedOrErrored,
+        reduceMotion = reduceMotion,
+        hasBacklog = hasBacklog
+    )
+    val isVisuallyRevealing = mode == StreamRevealMode.LIVE_PROGRESSIVE || mode == StreamRevealMode.DRAIN_ON_DONE
+
+    val latestUnits by rememberUpdatedState(units)
+    val latestText by rememberUpdatedState(text)
+    val latestOnRevealedLen by rememberUpdatedState(onRevealedLengthChanged)
+    val latestOnRevealActive by rememberUpdatedState(onRevealActiveChanged)
+
+    // Fire onRevealActiveChanged strictly on false -> true or true -> false edge transitions.
+    LaunchedEffect(messageId, isVisuallyRevealing) {
+        if (lastReportedRevealing != isVisuallyRevealing) {
+            lastReportedRevealing = isVisuallyRevealing
+            latestOnRevealActive?.invoke(isVisuallyRevealing)
+        }
+    }
+
+    // Capture exact visual prefix immediately on Stop / Cancel / Error.
+    if (mode == StreamRevealMode.FROZEN_ON_STOP && frozenEndOffset < 0) {
+        val currentEnd = when {
+            revealedCount <= 0 -> 0
+            units.isEmpty() -> text.length
+            else -> units[(revealedCount - 1).coerceIn(0, units.lastIndex)].endOffset
+        }
+        frozenEndOffset = currentEnd.coerceIn(0, text.length)
+    }
+
+    // Key strictly on stable flags (never on `text`), so incoming chunks never cancel delay(62ms).
+    LaunchedEffect(messageId, isVisuallyRevealing, isStreaming, isStoppedOrErrored, reduceMotion) {
+        when (mode) {
+            StreamRevealMode.STATIC_IMMEDIATE -> {
+                if (everStreamedHere.value) {
+                    revealedCount = latestUnits.size
+                }
+            }
+            StreamRevealMode.FROZEN_ON_STOP -> Unit
+            StreamRevealMode.LIVE_PROGRESSIVE,
+            StreamRevealMode.DRAIN_ON_DONE -> {
+                val draining = (mode == StreamRevealMode.DRAIN_ON_DONE)
+                while (true) {
+                    val curUnits = latestUnits
+                    val curText = latestText
+                    if (revealedCount > curUnits.size) {
+                        revealedCount = curUnits.size
+                    }
+                    if (revealedCount < curUnits.size) {
+                        val remaining = curUnits.size - revealedCount
+                        val pace = StreamingWordPacer.pacingFor(
+                            kind = curUnits[revealedCount].kind,
+                            remainingUnits = remaining,
+                            isDrainingOnDone = draining
+                        )
+                        val nextCount = minOf(curUnits.size, revealedCount + pace.batchCount)
+                        revealedCount = nextCount
+                        val endOff = curUnits[nextCount - 1].endOffset.coerceAtMost(curText.length)
+                        latestOnRevealedLen?.invoke(endOff)
+                        delay(pace.delayMs)
+                    } else if (draining) {
+                        break
+                    } else {
+                        delay(20L)
+                    }
+                }
+            }
+        }
+    }
+
+    val displayedText = when (mode) {
+        StreamRevealMode.STATIC_IMMEDIATE -> text
+        StreamRevealMode.FROZEN_ON_STOP -> {
+            val end = if (frozenEndOffset >= 0) frozenEndOffset else text.length
+            text.substring(0, end.coerceIn(0, text.length))
+        }
+        StreamRevealMode.LIVE_PROGRESSIVE,
+        StreamRevealMode.DRAIN_ON_DONE -> {
+            if (revealedCount <= 0 || units.isEmpty()) {
+                ""
+            } else {
+                val safeEnd = units[(revealedCount - 1).coerceIn(0, units.lastIndex)].endOffset
+                text.substring(0, safeEnd.coerceIn(0, text.length))
+            }
+        }
+    }
+
+    if (displayedText.isNotEmpty()) {
+        RichMarkdownView(
+            text = displayedText,
+            isStreaming = isStreaming,
+            modifier = modifier,
+            onOpenFile = onOpenFile
+        )
     }
 }
 

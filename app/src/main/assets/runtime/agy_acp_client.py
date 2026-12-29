@@ -1226,7 +1226,10 @@ class AgyAcpClient:
     def _read_stdout_loop(self, proc: subprocess.Popen) -> None:
         try:
             if proc.stdout:
-                for raw in proc.stdout:
+                while True:
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        break
                     line = raw.strip()
                     if not line:
                         continue
@@ -1673,12 +1676,15 @@ class AgyAcpClient:
                 cleaned = self.mask(text)
                 self._turn_text_buffer += cleaned
                 self._active_usage["output_chars"] = self._active_usage.get("output_chars", 0) + len(cleaned)
-                self._scan_text_for_generated_images(cleaned)
+                # Emit token immediately before any disk image-path stat scanning.
                 self.emit({
                     "type": "token",
                     "text": cleaned,
                     "turn_id": self._active_turn_id,
                 })
+                low_cleaned = cleaned.lower()
+                if any(ext in low_cleaned for ext in IMAGE_EXTS):
+                    self._scan_text_for_generated_images(cleaned)
             return
 
         if kind == "plan":

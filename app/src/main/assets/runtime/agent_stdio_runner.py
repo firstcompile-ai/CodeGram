@@ -1201,7 +1201,10 @@ def _run_adapter_turn(
 
     try:
         if proc.stdout:
-            for line in proc.stdout:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
                 adapter.handle_stdout_line(line, step_tracker, usage_state)
         rc = proc.wait()
     finally:
