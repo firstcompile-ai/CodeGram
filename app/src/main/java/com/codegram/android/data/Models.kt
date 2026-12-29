@@ -906,15 +906,16 @@ object UnifiedDiffParser {
 
 object ChecklistBarPolicy {
     /**
-     * Never render the pinned task checklist bar in Chat mode or from scraped Markdown prose.
-     * In Task mode, show it strictly when an active run emits structured plan items.
+     * Show the input-bar plan card strictly when structured plan items exist for the chat
+     * (in either Chat or Task mode, including completed/stopped/failed/restored states).
+     * Never scrape Markdown checkboxes from prose.
      */
     fun shouldShow(
-        sessionMode: SessionMode,
-        isRunning: Boolean,
+        @Suppress("UNUSED_PARAMETER") sessionMode: SessionMode,
+        @Suppress("UNUSED_PARAMETER") isRunning: Boolean,
         structuredPlanItems: List<TaskChecklistItem>
     ): Boolean {
-        return sessionMode == SessionMode.TASK && isRunning && structuredPlanItems.isNotEmpty()
+        return structuredPlanItems.isNotEmpty()
     }
 }
 

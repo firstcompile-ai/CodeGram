@@ -141,6 +141,7 @@ class CodeGramApp : Application() {
     private var terminalBadgeToastJob: Job? = null
     private val perChatBridges = java.util.concurrent.ConcurrentHashMap<String, StdioAgentBridge>()
     private val uiObserverLock = Any()
+    private val planStoreLock = Any()
     private var activeViewObserverJob: Job? = null
     private var terminalTabCounter = 1
     private var bridgeObserverStarted = false
@@ -199,6 +200,10 @@ class CodeGramApp : Application() {
 
                 override suspend fun clearInterruptedCheckpoint(chatId: String) {
                     runCatching { database.clearInterruptedCheckpoint(chatId) }
+                }
+
+                override fun savePlanCard(chatId: String, items: List<TaskChecklistItem>) {
+                    persistPlanForChat(chatId, items)
                 }
             },
             turnRunner = object : SessionTurnRunner {
@@ -1627,6 +1632,10 @@ class CodeGramApp : Application() {
                         if (matchesActive) {
                             _activePlanItems.value = event.items
                         }
+                        val targetChatId = event.sessionId.ifBlank { activeCid.orEmpty() }
+                        if (targetChatId.isNotBlank() && event.items.isNotEmpty()) {
+                            persistPlanForChat(targetChatId, event.items)
+                        }
                     }
                     is AgentEvent.FileExplore,
                     is AgentEvent.CommandStart,
@@ -1691,6 +1700,26 @@ class CodeGramApp : Application() {
                     }
                     is AgentEvent.Error -> finalizeAssistantTurn("", event.message)
                 }
+            }
+        }
+    }
+
+    fun persistPlanForChat(chatId: String, items: List<TaskChecklistItem>) {
+        if (chatId.isBlank() || items.isEmpty()) return
+        synchronized(planStoreLock) {
+            val map = com.codegram.android.data.InputBarPlanCardLogic.decodePlansByChat(settings.savedPlanCardsByChatJson)
+            map.remove(chatId)
+            map[chatId] = items
+            settings.savedPlanCardsByChatJson = com.codegram.android.data.InputBarPlanCardLogic.encodePlansByChat(map)
+        }
+    }
+
+    fun clearSavedPlanForChat(chatId: String) {
+        if (chatId.isBlank()) return
+        synchronized(planStoreLock) {
+            val map = com.codegram.android.data.InputBarPlanCardLogic.decodePlansByChat(settings.savedPlanCardsByChatJson)
+            if (map.remove(chatId) != null) {
+                settings.savedPlanCardsByChatJson = com.codegram.android.data.InputBarPlanCardLogic.encodePlansByChat(map)
             }
         }
     }
@@ -1860,6 +1889,14 @@ class CodeGramApp : Application() {
                 } else {
                     emptyMap()
                 }
+                val persistedPlan = synchronized(planStoreLock) {
+                    com.codegram.android.data.InputBarPlanCardLogic.decodePlansByChat(settings.savedPlanCardsByChatJson)[chatId]
+                }
+                val restoredPlan = when {
+                    !persistedPlan.isNullOrEmpty() -> com.codegram.android.data.InputBarPlanCardLogic.finalizeDeadTurnAfterRestart(persistedPlan)
+                    restoredTrees.isNotEmpty() -> com.codegram.android.data.InputBarPlanCardLogic.extractLatestPlanForChat(restoredTrees, finalizeDeadTurn = true)
+                    else -> emptyList()
+                }
                 val rawLoaded = database.listMessages(chatId)
                 val repaired = rawLoaded.mapNotNull { msg ->
                     if (msg.role == "assistant") {
@@ -1885,6 +1922,7 @@ class CodeGramApp : Application() {
                 synchronized(uiObserverLock) {
                     if (_activeConversationId.value == chatId && sessionManager.getHandle(chatId) == null) {
                         _activeMessages.value = repaired
+                        _activePlanItems.value = restoredPlan
                         _activeTaskExecutionTrees.value = restoredTrees
                     }
                 }

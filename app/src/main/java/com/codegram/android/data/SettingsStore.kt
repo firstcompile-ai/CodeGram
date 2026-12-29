@@ -114,6 +114,17 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_KEEP_SCREEN_AWAKE, false)
         set(value) = prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE, value).apply()
 
+    /** Per-chat persisted structured plan cards (bounded to latest 30 chats; zero DB migration). */
+    var savedPlanCardsByChatJson: String
+        get() = prefs.getString(KEY_SAVED_PLAN_CARDS_JSON, "") ?: ""
+        set(value) {
+            if (value.isBlank()) {
+                prefs.edit().remove(KEY_SAVED_PLAN_CARDS_JSON).apply()
+            } else {
+                prefs.edit().putString(KEY_SAVED_PLAN_CARDS_JSON, value).apply()
+            }
+        }
+
     /** Non-secret pending CLI auth metadata encrypted via TokenCipher (survives Chrome switch). */
     var pendingCliAuthJson: String
         get() {
@@ -432,6 +443,7 @@ class SettingsStore(context: Context) {
         private const val KEY_GITHUB_TOKEN_ENC = "github_token_enc"
         private const val KEY_GITHUB_PROFILE_ENC = "github_profile_enc"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
+        private const val KEY_SAVED_PLAN_CARDS_JSON = "saved_plan_cards_by_chat_json"
         private const val KEY_PENDING_CLI_AUTH_ENC = "pending_cli_auth_enc"
         private const val KEY_TERMINAL_FONT_SIZE = "terminal_font_size_sp"
         private const val KEY_PROFILE_NAME = "profile_display_name"
