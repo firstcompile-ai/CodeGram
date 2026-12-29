@@ -3757,60 +3757,116 @@ class CodeGramApp : Application() {
 
     // --- Persistent Multimodal Uploads (<rootfs>/root/.codegram_uploads/) ---
 
+    fun computeFileSha256(path: String): String? = runCatching {
+        val f = File(path)
+        if (!f.isFile || f.length() <= 0L) return@runCatching null
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(8192)
+        f.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
     fun copyAttachmentToWorkspace(uri: Uri, rawName: String, isImage: Boolean): ChatAttachment? {
         return runCatching {
             val uploadsDir = File(prootLauncher.rootfsDir, "root/.codegram_uploads").apply { mkdirs() }
-            val safeBase = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
-                if (isImage) "photo_${System.currentTimeMillis()}.jpg" else "file_${System.currentTimeMillis()}"
+            val now = System.currentTimeMillis()
+            val safeBase = if (isImage) {
+                com.codegram.android.data.MultiPhotoSelectionLogic.normalizeJpegFileName(rawName, now)
+            } else {
+                rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file_$now" }
             }
             val attId = UUID.randomUUID().toString()
             val storedName = "${attId.take(8)}_$safeBase"
             val destFile = File(uploadsDir, storedName)
-            val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+            var mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
                 .ifBlank { if (isImage) "image/jpeg" else "application/octet-stream" }
 
             var imgW = 0
             var imgH = 0
             if (isImage) {
-                val rawBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-                if (rawBytes.isEmpty()) return null
+                val maxEdge = com.codegram.android.data.MultiPhotoSelectionLogic.MAX_IMAGE_LONG_EDGE_PX
+                val jpegQuality = com.codegram.android.data.MultiPhotoSelectionLogic.IMAGE_JPEG_QUALITY
+
+                // Pass 1: stream image dimensions only (zero giant byte-array RAM spike).
                 val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-                var sample = 1
-                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-                while (maxDim / sample > 2048) sample *= 2
-                val decoded = android.graphics.BitmapFactory.decodeByteArray(
-                    rawBytes,
-                    0,
-                    rawBytes.size,
-                    android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                contentResolver.openInputStream(uri)?.use { input ->
+                    android.graphics.BitmapFactory.decodeStream(input, null, bounds)
+                }
+                val sample = com.codegram.android.data.MultiPhotoSelectionLogic.computeSampleSize(
+                    bounds.outWidth,
+                    bounds.outHeight,
+                    maxEdge
                 )
-                if (decoded != null) {
-                    val rotation = runCatching {
-                        val exif = android.media.ExifInterface(java.io.ByteArrayInputStream(rawBytes))
+
+                // Pass 2: read EXIF orientation from a lightweight stream.
+                val rotation = runCatching {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        val exif = android.media.ExifInterface(input)
                         when (exif.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)) {
                             android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
                             android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
                             android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
                             else -> 0f
                         }
-                    }.getOrDefault(0f)
-                    val finalBmp = if (rotation != 0f) {
+                    } ?: 0f
+                }.getOrDefault(0f)
+
+                // Pass 3: decode sampled bitmap, rotate, scale to max 1600px long edge, save JPEG 85%.
+                val decodeOpts = android.graphics.BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                }
+                val decoded = contentResolver.openInputStream(uri)?.use { input ->
+                    android.graphics.BitmapFactory.decodeStream(input, null, decodeOpts)
+                }
+                if (decoded != null) {
+                    val rotated = if (rotation != 0f) {
                         val mat = android.graphics.Matrix().apply { postRotate(rotation) }
-                        android.graphics.Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, mat, true)
+                        val r = android.graphics.Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, mat, true)
+                        if (r !== decoded) decoded.recycle()
+                        r
                     } else decoded
+
+                    val (targetW, targetH) = com.codegram.android.data.MultiPhotoSelectionLogic.computeScaledDimensions(
+                        rotated.width,
+                        rotated.height,
+                        maxEdge
+                    )
+                    val finalBmp = if (targetW < rotated.width || targetH < rotated.height) {
+                        val scaled = android.graphics.Bitmap.createScaledBitmap(rotated, targetW, targetH, true)
+                        if (scaled !== rotated) rotated.recycle()
+                        scaled
+                    } else rotated
+
                     imgW = finalBmp.width
                     imgH = finalBmp.height
-                    val compressFmt = if (safeBase.lowercase().endsWith(".png")) {
-                        android.graphics.Bitmap.CompressFormat.PNG
-                    } else {
-                        android.graphics.Bitmap.CompressFormat.JPEG
+                    mime = "image/jpeg"
+                    destFile.outputStream().use { out ->
+                        finalBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, jpegQuality, out)
                     }
-                    destFile.outputStream().use { out -> finalBmp.compress(compressFmt, 90, out) }
-                    if (finalBmp !== decoded) finalBmp.recycle()
-                    decoded.recycle()
+                    finalBmp.recycle()
                 } else {
-                    destFile.writeBytes(rawBytes)
+                    // Fallback bounded stream copy if decoder cannot open format.
+                    val maxFallbackBytes = 20L * 1024L * 1024L
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { output ->
+                            val buf = ByteArray(8192)
+                            var copied = 0L
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                copied += read
+                                if (copied > maxFallbackBytes) return@runCatching null
+                                output.write(buf, 0, read)
+                            }
+                        }
+                    } ?: return null
                 }
             } else {
                 contentResolver.openInputStream(uri)?.use { input ->

@@ -5412,9 +5412,117 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun attachUri(uri: Uri, displayName: String, isImage: Boolean) {
+    private val attachedImageSourceKeys = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val attachedImageHashes = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun attachImageUris(items: List<Pair<Uri, String>>) {
+        if (items.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val saved = app.copyAttachmentToWorkspace(uri, displayName, isImage)
+            val currentList = _uiState.value.attachments
+            val activeIds = currentList.map { it.id }.toSet()
+            attachedImageSourceKeys.keys.retainAll(activeIds)
+            attachedImageHashes.keys.retainAll(activeIds)
+
+            val existingImageAtts = currentList.filter { it.isImage }
+            val existingKeys = attachedImageSourceKeys.values.toSet()
+            val existingHashes = mutableSetOf<String>()
+            for (att in existingImageAtts) {
+                val cached = attachedImageHashes[att.id]
+                val hash = cached ?: if (att.hostPath.isNotBlank()) {
+                    app.computeFileSha256(att.hostPath)?.also { attachedImageHashes[att.id] = it }
+                } else {
+                    null
+                }
+                if (!hash.isNullOrBlank()) existingHashes.add(hash)
+            }
+
+            val plan = com.codegram.android.data.MultiPhotoSelectionLogic.planImageBatch(
+                existingCount = existingImageAtts.size,
+                existingKeys = existingKeys,
+                candidateUris = items.map { it.first.toString() }
+            )
+            if (plan.acceptedUris.isEmpty()) {
+                plan.toastMessage?.let { msg -> _uiState.update { it.copy(statusToast = msg) } }
+                return@launch
+            }
+
+            val byUri = items.associateBy { it.first.toString() }
+            val staged = mutableListOf<ChatAttachment>()
+            val stagedHashes = mutableMapOf<String, String>()
+            val stagedSourceKeys = mutableMapOf<String, String>()
+            val batchSeenHashes = existingHashes.toMutableSet()
+            var contentDuplicates = 0
+            var failedCount = 0
+
+            // Compress sequentially on IO to keep peak bitmap RAM minimal on 4 GB devices.
+            for (uriKey in plan.acceptedUris) {
+                val (uri, displayName) = byUri[uriKey] ?: continue
+                val saved = app.copyAttachmentToWorkspace(uri, displayName, isImage = true)
+                if (saved == null) {
+                    failedCount++
+                    continue
+                }
+                val hash = app.computeFileSha256(saved.hostPath).orEmpty()
+                if (hash.isNotEmpty() && !batchSeenHashes.add(hash)) {
+                    runCatching { File(saved.hostPath).delete() }
+                    contentDuplicates++
+                    continue
+                }
+                staged.add(saved)
+                if (hash.isNotEmpty()) stagedHashes[saved.id] = hash
+                stagedSourceKeys[saved.id] = uriKey
+            }
+
+            if (staged.isEmpty()) {
+                val fallbackToast = when {
+                    contentDuplicates > 0 -> "Photo already attached"
+                    failedCount > 0 -> "Could not attach photo(s)."
+                    else -> plan.toastMessage
+                }
+                fallbackToast?.let { msg -> _uiState.update { it.copy(statusToast = msg) } }
+                return@launch
+            }
+
+            var appendResult: com.codegram.android.data.MultiPhotoSelectionLogic.AppendResult? = null
+            _uiState.update { state ->
+                val result = com.codegram.android.data.MultiPhotoSelectionLogic.appendImagesWithCap(
+                    existing = state.attachments,
+                    incoming = staged,
+                    existingHashes = existingHashes,
+                    incomingHashes = stagedHashes
+                )
+                appendResult = result
+                val toast = result.toastMessage ?: com.codegram.android.data.MultiPhotoSelectionLogic.formatSelectionLimitToast(
+                    addedCount = result.added.count { it.isImage },
+                    totalCount = com.codegram.android.data.MultiPhotoSelectionLogic.imageCount(result.merged),
+                    skippedDuplicates = plan.skippedDuplicates + contentDuplicates + result.rejectedDuplicates.size,
+                    droppedOverLimit = plan.droppedOverLimit + result.rejectedOverLimit.size
+                ) ?: if (failedCount > 0) "Attached ${result.added.size} photo(s); $failedCount failed." else null
+                state.copy(
+                    attachments = result.merged,
+                    statusToast = toast ?: state.statusToast
+                )
+            }
+            appendResult?.let { res ->
+                res.added.forEach { att ->
+                    stagedSourceKeys[att.id]?.let { attachedImageSourceKeys[att.id] = it }
+                    stagedHashes[att.id]?.let { attachedImageHashes[att.id] = it }
+                }
+                (res.rejectedDuplicates + res.rejectedOverLimit).forEach { rejected ->
+                    runCatching { File(rejected.hostPath).delete() }
+                }
+            }
+            scheduleDraftAutoSave()
+        }
+    }
+
+    fun attachUri(uri: Uri, displayName: String, isImage: Boolean) {
+        if (isImage) {
+            attachImageUris(listOf(uri to displayName))
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = app.copyAttachmentToWorkspace(uri, displayName, isImage = false)
             if (saved != null) {
                 _uiState.update { it.copy(attachments = it.attachments + saved) }
                 scheduleDraftAutoSave()
@@ -5425,7 +5533,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun removeAttachment(id: String) {
-        _uiState.update { it.copy(attachments = it.attachments.filterNot { a -> a.id == id }) }
+        attachedImageSourceKeys.remove(id)
+        attachedImageHashes.remove(id)
+        _uiState.update {
+            it.copy(attachments = com.codegram.android.data.MultiPhotoSelectionLogic.removeAttachmentById(it.attachments, id))
+        }
         scheduleDraftAutoSave()
     }
 
@@ -5499,6 +5611,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     repoFullName = _uiState.value.githubRepoSlug,
                     localWorkspacePath = _uiState.value.workspacePath
                 )
+                attachedImageSourceKeys.clear()
+                attachedImageHashes.clear()
                 _uiState.update {
                     it.copy(
                         attachments = emptyList(),
@@ -5606,6 +5720,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             repoFullName = _uiState.value.githubRepoSlug,
             localWorkspacePath = _uiState.value.workspacePath
         )
+        attachedImageSourceKeys.clear()
+        attachedImageHashes.clear()
         _uiState.update {
             it.copy(
                 attachments = emptyList(),

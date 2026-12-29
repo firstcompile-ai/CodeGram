@@ -173,6 +173,7 @@ import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GreetingFormatter
 import com.codegram.android.data.ModelOption
+import com.codegram.android.data.MultiPhotoSelectionLogic
 import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.SmartScrollLogic
 import com.codegram.android.data.ChecklistBarPolicy
@@ -1472,106 +1473,132 @@ fun ChatScreen(
 
                 // Unified Horizontal Scrollable Attachment & Pasted-Prompt Card Strip (directly above input bar)
                 if (pastedBlocks.isNotEmpty() || attachments.isNotEmpty()) {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        items(pastedBlocks, key = { "paste_${it.id}" }) { block ->
-                            PastedPromptComposerCard(
-                                block = block,
-                                onPreview = { previewPastedBlock = block },
-                                onRemove = { onRemovePastedBlock(block.id) }
-                            )
+                    val attachedImageCount = MultiPhotoSelectionLogic.imageCount(attachments)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (attachedImageCount > 0) {
+                            val atLimit = attachedImageCount >= MultiPhotoSelectionLogic.MAX_IMAGES_PER_MESSAGE
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (atLimit) Color(0xFFF59E0B).copy(alpha = 0.16f) else c.chip,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (atLimit) Color(0xFFF59E0B).copy(alpha = 0.55f) else c.border
+                                ),
+                                modifier = Modifier.padding(start = 16.dp, top = 4.dp)
+                            ) {
+                                Text(
+                                    text = "$attachedImageCount/${MultiPhotoSelectionLogic.MAX_IMAGES_PER_MESSAGE} photos",
+                                    color = if (atLimit) Color(0xFFF59E0B) else c.textMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
                         }
-                        items(attachments, key = { "att_${it.id}" }) { att ->
-                            if (att.isImage) {
-                                val thumbBmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
-                                    value = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            if (att.hostPath.isBlank()) return@runCatching null
-                                            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
-                                            android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
-                                        }.getOrNull()
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            items(pastedBlocks, key = { "paste_${it.id}" }) { block ->
+                                PastedPromptComposerCard(
+                                    block = block,
+                                    onPreview = { previewPastedBlock = block },
+                                    onRemove = { onRemovePastedBlock(block.id) }
+                                )
+                            }
+                            items(attachments, key = { "att_${it.id}" }) { att ->
+                                if (att.isImage) {
+                                    val thumbBmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
+                                        value = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                if (att.hostPath.isBlank()) return@runCatching null
+                                                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                                android.graphics.BitmapFactory.decodeFile(att.hostPath, bounds)
+                                                val sample = MultiPhotoSelectionLogic.computeSampleSize(bounds.outWidth, bounds.outHeight, 256)
+                                                val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                                                android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
+                                            }.getOrNull()
+                                        }
                                     }
-                                }
-                                Box(modifier = Modifier.size(72.dp)) {
+                                    Box(modifier = Modifier.size(72.dp)) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = c.card,
+                                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .sapphireCardShimmer(cornerRadius = 14.dp)
+                                                .clickable { previewImageAttachment = att }
+                                        ) {
+                                            if (thumbBmp != null) {
+                                                Image(
+                                                    bitmap = thumbBmp!!,
+                                                    contentDescription = att.displayName,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    CodeGramSvgIcon(R.drawable.ic_photo, null, size = 22.dp, tint = c.accent)
+                                                }
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(3.dp)
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.Black.copy(alpha = 0.78f))
+                                                .clickable { onRemoveAttachment(att.id) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CodeGramSvgIcon(R.drawable.ic_close, "Remove photo", size = 12.dp, tint = Color.White)
+                                        }
+                                    }
+                                } else {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
                                         color = c.card,
-                                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                                        border = BorderStroke(1.dp, c.borderStrong),
                                         modifier = Modifier
-                                            .fillMaxSize()
                                             .sapphireCardShimmer(cornerRadius = 14.dp)
-                                            .clickable { previewImageAttachment = att }
+                                            .clickable { onOpenFilePreview(att.guestPath) }
                                     ) {
-                                        if (thumbBmp != null) {
-                                            Image(
-                                                bitmap = thumbBmp!!,
-                                                contentDescription = att.displayName,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        } else {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                CodeGramSvgIcon(R.drawable.ic_photo, null, size = 22.dp, tint = c.accent)
+                                        Row(
+                                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 18.dp, tint = c.accent)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Column {
+                                                Text(
+                                                    text = att.displayName,
+                                                    color = c.textPrimary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.widthIn(max = 130.dp)
+                                                )
+                                                val sizeTxt = att.formattedSize()
+                                                if (sizeTxt.isNotBlank()) {
+                                                    Text(text = sizeTxt, color = c.textMuted, fontSize = 10.sp)
+                                                }
                                             }
-                                        }
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(4.dp)
-                                            .size(20.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.Black.copy(alpha = 0.72f))
-                                            .clickable { onRemoveAttachment(att.id) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        CodeGramSvgIcon(R.drawable.ic_close, "Remove attachment", size = 12.dp, tint = Color.White)
-                                    }
-                                }
-                            } else {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = c.card,
-                                    border = BorderStroke(1.dp, c.borderStrong),
-                                    modifier = Modifier
-                                        .sapphireCardShimmer(cornerRadius = 14.dp)
-                                        .clickable { onOpenFilePreview(att.guestPath) }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 18.dp, tint = c.accent)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Column {
-                                            Text(
-                                                text = att.displayName,
-                                                color = c.textPrimary,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.widthIn(max = 130.dp)
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            CodeGramSvgIcon(
+                                                resId = R.drawable.ic_close,
+                                                contentDescription = "Remove attachment",
+                                                size = 15.dp,
+                                                tint = c.textMuted,
+                                                modifier = Modifier
+                                                    .clickable { onRemoveAttachment(att.id) }
+                                                    .padding(2.dp)
                                             )
-                                            val sizeTxt = att.formattedSize()
-                                            if (sizeTxt.isNotBlank()) {
-                                                Text(text = sizeTxt, color = c.textMuted, fontSize = 10.sp)
-                                            }
                                         }
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        CodeGramSvgIcon(
-                                            resId = R.drawable.ic_close,
-                                            contentDescription = "Remove attachment",
-                                            size = 15.dp,
-                                            tint = c.textMuted,
-                                            modifier = Modifier
-                                                .clickable { onRemoveAttachment(att.id) }
-                                                .padding(2.dp)
-                                        )
                                     }
                                 }
                             }
@@ -2811,15 +2838,21 @@ private fun UserBubble(
                 }
             }
         } else if (imageAtts.size >= 2) {
+            val cols = MultiPhotoSelectionLogic.userBubbleGridColumns(imageAtts.size)
+            val tileSize = if (cols >= 3) 78.dp else 106.dp
+            val thumbTargetPx = if (cols >= 3) 260 else 360
             Column(verticalArrangement = Arrangement.spacedBy(6.dp), horizontalAlignment = Alignment.End) {
-                imageAtts.chunked(2).forEach { rowItems ->
+                imageAtts.chunked(cols).forEach { rowItems ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         rowItems.forEach { att ->
                             val bmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
                                 value = withContext(Dispatchers.IO) {
                                     runCatching {
                                         if (att.hostPath.isBlank()) return@runCatching null
-                                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
+                                        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                        android.graphics.BitmapFactory.decodeFile(att.hostPath, bounds)
+                                        val sample = MultiPhotoSelectionLogic.computeSampleSize(bounds.outWidth, bounds.outHeight, thumbTargetPx)
+                                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
                                         android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
                                     }.getOrNull()
                                 }
@@ -2829,8 +2862,8 @@ private fun UserBubble(
                                 color = c.card,
                                 border = BorderStroke(1.dp, c.borderStrong),
                                 modifier = Modifier
-                                    .size(106.dp)
-                                    .clickable { onOpenImage(att) }
+                                    .size(tileSize)
+                                    .combinedClickable(onClick = { onOpenImage(att) }, onLongClick = onLongPress)
                             ) {
                                 if (bmp != null) {
                                     Image(bitmap = bmp!!, contentDescription = att.displayName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
