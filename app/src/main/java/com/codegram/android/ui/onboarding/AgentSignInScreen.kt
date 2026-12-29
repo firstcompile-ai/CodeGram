@@ -1,7 +1,5 @@
 package com.codegram.android.ui.onboarding
 
-import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -286,9 +284,7 @@ fun AgentSignInScreen(
                             textDecoration = TextDecoration.Underline,
                             modifier = Modifier
                                 .clickable {
-                                    runCatching {
-                                        CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(oauthUrlDetected))
-                                    }
+                                    com.codegram.android.runtime.ExternalUrlLauncher.launch(context, oauthUrlDetected)
                                 }
                                 .padding(vertical = 4.dp)
                         )

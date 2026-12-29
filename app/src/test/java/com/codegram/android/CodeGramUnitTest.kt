@@ -2162,7 +2162,7 @@ class CodeGramUnitTest {
         assertTrue("Must be silent", svcSrc.contains("setSilent(true)"))
         assertTrue("Must alert once", svcSrc.contains("setOnlyAlertOnce(true)"))
         assertTrue("Must expose Stop action", svcSrc.contains("ACTION_STOP"))
-        assertTrue("Must use dataSync foregroundServiceType", svcSrc.contains("FOREGROUND_SERVICE_TYPE_DATA_SYNC"))
+        assertTrue("Must use specialUse foregroundServiceType", svcSrc.contains("FOREGROUND_SERVICE_TYPE_SPECIAL_USE"))
 
         val manifestFile = File("src/main/AndroidManifest.xml")
             .takeIf { it.exists() }
@@ -2348,8 +2348,8 @@ class CodeGramUnitTest {
         assertTrue(svcSrc.contains("ACTION_ACQUIRE_WAKELOCK"))
         assertTrue(svcSrc.contains("ACTION_RELEASE_WAKELOCK"))
         assertTrue(svcSrc.contains("ACTION_EXIT_TERMINAL"))
-        assertTrue(svcSrc.contains("Acquire Wakelock"))
-        assertTrue(svcSrc.contains("Release Wakelock"))
+        assertTrue(svcSrc.contains("WakeLock ON"))
+        assertTrue(svcSrc.contains("WakeLock OFF"))
         assertEquals("CodeGram Terminal (1 session)", com.codegram.android.pty.CodeGramWorkspaceService.formatTerminalNotificationTitle(1))
         assertEquals("CodeGram Terminal (3 sessions)", com.codegram.android.pty.CodeGramWorkspaceService.formatTerminalNotificationTitle(3))
 

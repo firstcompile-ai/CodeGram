@@ -214,6 +214,7 @@ fun ChatScreen(
     sessionMode: SessionMode = SessionMode.CHAT,
     onSelectSessionMode: (SessionMode) -> Unit = {},
     messages: List<ChatMessage>,
+    isLoadingMessages: Boolean = false,
     attachments: List<ChatAttachment>,
     isGenerating: Boolean,
     isStopping: Boolean = false,
@@ -946,7 +947,9 @@ fun ChatScreen(
                 workspaceSwitcherSlot()
 
                 // Body: Gemini-style Left-Aligned Rotating Hero (zero suggestion CardViews) or Active Conversation
-                if (messages.isEmpty()) {
+                if (isLoadingMessages && messages.isEmpty()) {
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth())
+                } else if (messages.isEmpty()) {
                     Column(
                         modifier = Modifier
                             .weight(1f)

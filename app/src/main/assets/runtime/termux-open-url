@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Termux-compatible URL opener bridged through CodeGram's zero-port IPC helper.
+# Termux-compatible URL opener bridged through CodeGram's zero-port IPC helper
+# (`/usr/local/bin/codegram-open-url`). Falls back to an atomic request file in
+# `/tmp/codegram-open-url` and finally OSC 777 when unavailable.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -19,9 +21,23 @@ case "$url" in
     exit 2
     ;;
 esac
+if printf '%s' "$url" | LC_ALL=C grep -q '[[:cntrl:][:space:]]'; then
+  echo "termux-open-url: invalid URL" >&2
+  exit 2
+fi
+
+spool="/tmp/codegram-open-url"
+if mkdir -p "$spool" 2>/dev/null; then
+  tmpfile="$spool/.req.$$.tmp"
+  final="$spool/req-$$-${RANDOM:-0}.url"
+  if printf '%s\n' "$url" > "$tmpfile" 2>/dev/null && mv -f "$tmpfile" "$final" 2>/dev/null; then
+    exit 0
+  fi
+  rm -f "$tmpfile" 2>/dev/null || true
+fi
 
 if [ -w /dev/tty ]; then
-  printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty
+  printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty || true
 else
-  printf '\033]777;codegram-open-url;%s\007' "$url"
+  printf '\033]777;codegram-open-url;%s\007' "$url" || true
 fi

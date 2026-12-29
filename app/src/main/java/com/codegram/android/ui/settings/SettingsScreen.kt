@@ -53,6 +53,8 @@ import com.codegram.android.ui.theme.sapphireCardShimmer
 fun SettingsScreen(
     isDarkTheme: Boolean,
     keepScreenAwake: Boolean,
+    cpuWakeLockEnabled: Boolean = true,
+    notificationsGranted: Boolean = true,
     isIgnoringBatteryOpt: Boolean,
     hasCrashLog: Boolean,
     installedAgents: List<InstalledAgent>,
@@ -73,6 +75,8 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onToggleTheme: (Boolean) -> Unit,
     onToggleKeepAwake: (Boolean) -> Unit,
+    onToggleCpuWakeLock: (Boolean) -> Unit = {},
+    onRequestNotifications: () -> Unit = {},
     onRequestBatteryExemption: () -> Unit,
     onCopyCrashLog: () -> Unit,
     onExportBackup: () -> Unit,
@@ -210,11 +214,41 @@ fun SettingsScreen(
                     }
                     SettingsDivider()
                     SettingsNavRow(
+                        iconRes = R.drawable.ic_info,
+                        title = "Notifications",
+                        subtitle = if (notificationsGranted) "Allowed" else "Allow notifications for background controls",
+                        onClick = onRequestNotifications
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
                         iconRes = R.drawable.ic_battery,
-                        title = "Background Battery Mode",
+                        title = "Battery Optimization",
                         subtitle = if (isIgnoringBatteryOpt) "Unrestricted background allowed" else "Allow unrestricted background",
                         onClick = onRequestBatteryExemption
                     )
+                    SettingsDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleCpuWakeLock(!cpuWakeLockEnabled) }
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("CPU WakeLock", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                if (cpuWakeLockEnabled) "PARTIAL_WAKE_LOCK active (no Wi-Fi lock)" else "Off",
+                                color = c.textMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = cpuWakeLockEnabled,
+                            onCheckedChange = onToggleCpuWakeLock
+                        )
+                    }
                     SettingsDivider()
                     SettingsNavRow(
                         iconRes = R.drawable.ic_info,

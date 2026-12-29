@@ -494,8 +494,8 @@ class TermuxOscInterceptor(
         }
 
         out = openUrlRegex.replace(out) { m ->
-            val url = m.groupValues[1].trim()
-            if (url.startsWith("http://") || url.startsWith("https://")) {
+            val url = com.codegram.android.data.TerminalUrlBridge.parseOscOpenUrlPayload(m.groupValues[1])
+            if (url != null) {
                 onOpenUrl(url)
             }
             ""

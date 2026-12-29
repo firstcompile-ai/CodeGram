@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.12.0 (versionCode 23) — Background Survival & GitHub OAuth Recovery Integration (`fix/background-survival-oauth-resume`)
+- Upgraded `CodeGramWorkspaceService` to a single main-process `specialUse` foreground service (`FOREGROUND_SERVICE_SPECIAL_USE`, `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`, `START_STICKY`) started on app open, keeping PTY, `agy`, MCP, and OAuth polling alive until explicit `Exit`.
+- Default-ON `PARTIAL_WAKE_LOCK` (NO Wi-Fi lock) with Settings `Switch`, live silent notification state (`WakeLock: ON/OFF`), and idempotent direct `Exit` (7-step cleanup + `finishAndRemoveTask()`).
+- Application-scoped `GitHubOAuthSessionManager` persisting encrypted `OAuthPendingTransaction` via `TokenCipher` AES-256-GCM + synchronous `.commit()` before launching `Intent.ACTION_VIEW`, with single shared idempotent recovery in `onCreate()`, `onNewIntent()`, and `onResume()`.
+- `ResumeRoutingResolver` (alive/pending -> exact active route; genuine OS process death with no live work -> Home `MAIN_CHAT`).
+- One-time dismissible `BackgroundSetupDialog` covering Notifications, Unrestricted Battery (safe Settings/App Details fallbacks), WakeLock info, and 1-line OEM hints (`Xiaomi`, `Realme`, `Vivo`, `Oppo`, `OnePlus`, `Samsung`).
+- Simple `Notifications`, `Battery Optimization`, and `CPU WakeLock` controls in `Settings`.
+- Expanded `MainActivity` `configChanges` (`orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|locale|layoutDirection`).
+- Preserved `zero-terminal-cli-auth` `/usr/local/bin/codegram-open-url` primary bridge and `ExternalUrlDispatcher` alongside atomic `/tmp/codegram-open-url` fallback.
+- Added unit tests in `BackgroundSurvivalOAuthTest.kt` and `BugFixRegressionTest.kt`.
+
 ## Unreleased (`feat/skills-manager-v2`)
 
 ### Added
