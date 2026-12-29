@@ -687,6 +687,7 @@ fun ChatScreen(
     val lastMsg = uniqueMessages.lastOrNull()
     val lastTree = if (sessionMode == SessionMode.TASK && lastMsg != null) taskExecutionTrees[lastMsg.id] else null
     var liveRevealedCharCount by remember(scrollSessionKey) { mutableIntStateOf(0) }
+    var lastAutoScrollAtMs by remember(scrollSessionKey) { mutableLongStateOf(0L) }
     var stopRequestedMsgId by remember(scrollSessionKey) { mutableStateOf<String?>(null) }
     LaunchedEffect(isGenerating, activeAssistantMsg?.id) {
         if (isGenerating && activeAssistantMsg != null && stopRequestedMsgId != null && stopRequestedMsgId != activeAssistantMsg.id) {
@@ -721,15 +722,18 @@ fun ChatScreen(
             return@LaunchedEffect
         }
         if (hasDoneInitialJump && autoFollowEnabled && !listState.isScrollInProgress) {
-            if (isGenerating) {
-                listState.scrollToItem(index = activeTargetIdx)
-            } else {
-                isProgrammaticScroll = true
-                try {
-                    listState.animateScrollToItem(index = activeTargetIdx)
-                } finally {
-                    isProgrammaticScroll = false
-                }
+            val nowMs = System.currentTimeMillis()
+            val waitMs = 250L - (nowMs - lastAutoScrollAtMs)
+            if (waitMs > 0L) {
+                kotlinx.coroutines.delay(waitMs)
+            }
+            if (!autoFollowEnabled || listState.isScrollInProgress) return@LaunchedEffect
+            lastAutoScrollAtMs = System.currentTimeMillis()
+            isProgrammaticScroll = true
+            try {
+                listState.animateScrollToItem(index = activeTargetIdx)
+            } finally {
+                isProgrammaticScroll = false
             }
         }
     }
@@ -3565,33 +3569,48 @@ private fun AssistantTurnBlock(
                 cleanDisplayContent
             }
             // Per-message SelectionContainer so Android drag handles and "Select all" stay strictly inside this 1 reply.
-            SelectionContainer {
+            val bodyContent: @Composable () -> Unit = {
+                if (bodyWithoutWarning.isNotBlank()) {
+                    val isStoppedOrErrored = isStopRequestedForMessage ||
+                        hasNetworkWarning ||
+                        taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.STOPPED ||
+                        taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.FAILED
+                    LiveStreamingMarkdownBlock(
+                        messageId = message.id,
+                        text = bodyWithoutWarning,
+                        isStreaming = isStreaming,
+                        isStoppedOrErrored = isStoppedOrErrored,
+                        startedFromBlank = startedLiveFromBlank.value,
+                        onOpenFile = onOpenFile,
+                        onRevealedLengthChanged = onRevealedLengthChanged,
+                        onRevealActiveChanged = { active ->
+                            if (isMarkdownRevealing != active) {
+                                isMarkdownRevealing = active
+                            }
+                        }
+                    )
+                }
+                if (hasNetworkWarning) {
+                    Text(
+                        text = netWarn,
+                        color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 19.sp
+                    )
+                }
+            }
+            // Keep SelectionContainer strictly OFF while streaming/revealing so live text updates
+            // never invalidate selection geometry or trigger full-screen redraw blinks.
+            if (isStreaming || isMarkdownRevealing) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (bodyWithoutWarning.isNotBlank()) {
-                        val isStoppedOrErrored = isStopRequestedForMessage ||
-                            hasNetworkWarning ||
-                            taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.STOPPED ||
-                            taskExecutionTree?.status == com.codegram.android.data.TaskRunStatus.FAILED
-                        LiveStreamingMarkdownBlock(
-                            messageId = message.id,
-                            text = bodyWithoutWarning,
-                            isStreaming = isStreaming,
-                            isStoppedOrErrored = isStoppedOrErrored,
-                            startedFromBlank = startedLiveFromBlank.value,
-                            onOpenFile = onOpenFile,
-                            onRevealedLengthChanged = onRevealedLengthChanged,
-                            onRevealActiveChanged = { active -> isMarkdownRevealing = active }
-                        )
-                    }
-                    if (hasNetworkWarning) {
-                        Text(
-                            text = netWarn,
-                            color = if (c.isDark) Color(0xFFF87171) else Color(0xFFDC2626),
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            lineHeight = 19.sp
-                        )
-                    }
+                    bodyContent()
+                }
+            } else {
+                SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    bodyContent()
+                }
                 }
             }
         }

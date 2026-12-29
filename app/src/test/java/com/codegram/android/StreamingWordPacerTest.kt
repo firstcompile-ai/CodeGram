@@ -288,18 +288,20 @@ class StreamingWordPacerTest {
         assertTrue(chatSrc.contains("startedFromBlank = startedLiveFromBlank.value"))
         assertTrue(chatSrc.contains("val showAssistantActionRow = !isStreaming && ("))
         assertTrue(chatSrc.contains("!isMarkdownRevealing && ("))
+        assertTrue(chatSrc.contains("if (isStreaming || isMarkdownRevealing) {"))
+        assertTrue(chatSrc.contains("val waitMs = 250L - (nowMs - lastAutoScrollAtMs)"))
         assertTrue(chatSrc.contains("msg.role == \"user\" && !reduceMotion && animatedMessageIds.add(msg.id)"))
         assertTrue(chatSrc.contains("liveRevealedCharCount"))
         assertFalse(chatSrc.contains("moveTaskToBack("))
 
         val mdSrc = resolveSource("java/com/codegram/android/ui/chat/MarkdownRenderer.kt").readText()
+        assertFalse(mdSrc.contains("withFrameNanos"))
+        assertFalse(mdSrc.contains("applyTailWordFade"))
         assertFalse(mdSrc.contains("cardGlideModifier"))
         assertFalse(mdSrc.contains("blockGlideModifier"))
         assertFalse(mdSrc.contains("LaunchedEffect(messageId, text, mode)"))
         assertTrue(mdSrc.contains("rememberUpdatedState(units)"))
-        assertTrue(mdSrc.contains("recordNewBirthTimes("))
-        assertTrue(mdSrc.contains("buildActiveWordFades("))
-        assertTrue(mdSrc.contains("withFrameNanos"))
+        assertTrue(mdSrc.contains("lastReportedRevealing != isVisuallyRevealing"))
         assertTrue(mdSrc.contains("onRevealActiveChanged"))
     }
 }
