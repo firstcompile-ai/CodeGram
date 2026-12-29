@@ -54,6 +54,7 @@ import com.codegram.android.data.DeliverableManager
 import com.codegram.android.data.GeneratedImageExtractor
 import com.codegram.android.data.GitHubCiAutomation
 import com.codegram.android.data.HomeHeroCopyProvider
+import com.codegram.android.data.InputBarPlanCardLogic
 import com.codegram.android.data.InterviewParser
 import com.codegram.android.data.PasteDetectionLogic
 import com.codegram.android.data.PastedPromptBlock
@@ -118,6 +119,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -125,6 +127,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -1298,19 +1301,6 @@ fun ChatScreen(
                     }
                 }
 
-                // Docked Task Checklist Pill: strictly hidden in Chat mode and when TaskExecutionTreeHud already displays the active turn's plan.
-                val lastTaskMsgId = messages.lastOrNull { it.role == "assistant" }?.id
-                val activeHudHasPlan = sessionMode == SessionMode.TASK &&
-                    lastTaskMsgId != null &&
-                    taskExecutionTrees[lastTaskMsgId]?.planSteps?.isNotEmpty() == true
-                if (!activeHudHasPlan && ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)) {
-                    DockedTaskChecklistPill(
-                        items = livePlanItems,
-                        isRunning = isGenerating,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                    )
-                }
-
                 // Safe Stop status badge while cancelling child SIGINT
                 if (isStopping) {
                     Text(
@@ -1594,6 +1584,23 @@ fun ChatScreen(
                     onSendNextQueuedPrompt = onSendNextQueuedPrompt
                 )
 
+                // Unified input-bar plan checklist state (fused to top of composer surface; expands upward as overlay).
+                val planSummary = remember(sessionMode, isGenerating, livePlanItems) {
+                    if (ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)) {
+                        InputBarPlanCardLogic.summarize(livePlanItems)
+                    } else {
+                        null
+                    }
+                }
+                var planExpanded by remember(scrollSessionKey) { mutableStateOf(false) }
+                LaunchedEffect(planSummary == null, liveVoiceState.isListening) {
+                    if (planSummary == null || liveVoiceState.isListening) {
+                        planExpanded = false
+                    }
+                }
+                var composerSurfaceHeightPx by remember { mutableIntStateOf(0) }
+                val planOverlayGapPx = with(LocalDensity.current) { 18.dp.roundToPx() }
+
                 // 2-Row Rounded OLED Composer Card (swaps seamlessly into 2C Prism Halo Voice Composer when listening)
                 if (liveVoiceState.isListening) {
                     com.codegram.android.ui.components.PrismHaloVoiceComposer(
@@ -1603,6 +1610,15 @@ fun ChatScreen(
                         onSend = onSendVoice
                     )
                 } else {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    if (planSummary != null) {
+                        InputBarPlanOverlayPopup(
+                            summary = planSummary,
+                            expanded = planExpanded,
+                            offsetAbovePx = composerSurfaceHeightPx + planOverlayGapPx,
+                            onDismiss = { planExpanded = false }
+                        )
+                    }
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = if (c.isDark) Color(0xFF090E1C) else c.composer,
@@ -1611,7 +1627,22 @@ fun ChatScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp)
                         .padding(bottom = 12.dp)
+                        .onSizeChanged { composerSurfaceHeightPx = it.height }
                 ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (planSummary != null) {
+                            InputBarPlanCardHeader(
+                                summary = planSummary,
+                                expanded = planExpanded,
+                                onToggleExpand = { planExpanded = !planExpanded }
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(if (c.isDark) Color(0xFF1B2D63).copy(alpha = 0.7f) else c.border)
+                            )
+                        }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1944,6 +1975,8 @@ fun ChatScreen(
                             }
                         }
                     }
+                    }
+                }
                 }
                 }
             }

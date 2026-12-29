@@ -6240,6 +6240,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteConversation(id: String) {
         app.sessionManager.deletePromptQueue(id)
+        app.clearSavedPlanForChat(id)
         viewModelScope.launch(Dispatchers.IO) {
             db.deleteConversation(id)
             settings.saveDraft(id, "")

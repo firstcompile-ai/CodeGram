@@ -5240,20 +5240,21 @@ class CodeGramUnitTest {
     }
 
     @Test
-    fun checklistBarIsolation_neverScrapesMarkdownAndHiddenInChatMode() {
+    fun checklistBarIsolation_neverScrapesMarkdownAndShowsForStructuredPlans() {
         val sampleItems = listOf(
             com.codegram.android.data.TaskChecklistItem("t1", "Cloud sync & user authentication", done = false, active = true)
         )
-        // Strictly hidden in Chat mode even if running with items
-        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, true, sampleItems))
-        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, false, sampleItems))
-        // Hidden in Task mode when idle or empty
-        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, false, sampleItems))
+        // Hidden whenever no structured plan exists
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, true, emptyList()))
         assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, true, emptyList()))
-        // Visible in Task mode ONLY when running with structured plan items
+        assertFalse(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, false, emptyList()))
+        // Visible in both Chat and Task modes whenever structured plan items exist
+        assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, true, sampleItems))
+        assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.CHAT, false, sampleItems))
         assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, true, sampleItems))
+        assertTrue(com.codegram.android.data.ChecklistBarPolicy.shouldShow(com.codegram.android.data.SessionMode.TASK, false, sampleItems))
 
-        // ChatScreen must NEVER scrape assistant Markdown checkboxes into the bottom task bar
+        // ChatScreen must NEVER scrape assistant Markdown checkboxes into the input-bar plan card
         val chatSrc = resolveSource("com/codegram/android/ui/chat/ChatScreen.kt").readText()
         assertFalse(chatSrc.contains("TaskChecklistParser.parseFromMarkdown("))
         assertTrue(chatSrc.contains("ChecklistBarPolicy.shouldShow(sessionMode, isGenerating, livePlanItems)"))

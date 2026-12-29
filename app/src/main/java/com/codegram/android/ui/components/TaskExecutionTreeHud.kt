@@ -267,25 +267,7 @@ fun TaskExecutionTreeHud(
                     }
                 }
 
-                if (showBodyContent && state.planSteps.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    val livePlanStatus = state.planSteps
-                        .firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }?.title
-                        ?.ifBlank { state.livePreviewText }
-                        ?: state.livePreviewText.ifBlank {
-                            if (state.status == TaskRunStatus.RUNNING) "Working" else ""
-                        }
-                    PlanChecklistTree(
-                        steps = state.planSteps,
-                        isRunning = state.status == TaskRunStatus.RUNNING,
-                        liveStatus = livePlanStatus,
-                        sapphireBright = sapphireBright,
-                        emerald = emerald,
-                        amber = amber,
-                        red = red,
-                        connectorColor = if (c.isDark) Color(0xFF243356) else Color(0xFFCBD5E1)
-                    )
-                }
+                // Plan checklist relocated to the unified input-bar plan card (Thought/commands/status stay here).
             }
         }
     }

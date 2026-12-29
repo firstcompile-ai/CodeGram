@@ -14,6 +14,7 @@ import com.codegram.android.data.Conversation
 import com.codegram.android.data.ExploredFileRecord
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.FileEditRecord
+import com.codegram.android.data.InputBarPlanCardLogic
 import com.codegram.android.data.InterruptedCheckpoint
 import com.codegram.android.data.LiveStatusTracker
 import com.codegram.android.data.NETWORK_DROP_WARNING_TEXT
@@ -82,6 +83,7 @@ interface SessionPersistence {
     suspend fun saveInterruptedCheckpoint(checkpoint: InterruptedCheckpoint) {}
     suspend fun getInterruptedCheckpoint(chatId: String): InterruptedCheckpoint? = null
     suspend fun clearInterruptedCheckpoint(chatId: String) {}
+    fun savePlanCard(chatId: String, items: List<TaskChecklistItem>) {}
 }
 
 interface SessionLifecycleCallbacks {
@@ -765,6 +767,9 @@ class SessionExecutionManager(
                         }
                         is AgentEvent.PlanUpdate -> {
                             handle.activePlanItems.value = event.items
+                            if (event.items.isNotEmpty()) {
+                                runCatching { persistence.savePlanCard(handle.chatId, event.items) }
+                            }
                             updateTaskTree(handle, flushNow = true) { tree ->
                                 TaskExecutionTreeReducer.applyPlan(tree, event.items)
                             }
@@ -782,6 +787,7 @@ class SessionExecutionManager(
                         is AgentEvent.Error -> {
                             promptQueue.pauseForTurn(handle.chatId, handle.activeTurnId)
                             syncLiveStatus(handle, handle.liveStatusTracker.clear())
+                            finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
                             if (NetworkErrorClassifier.isNetworkFailure(event.message)) {
                                 wasNetworkDrop = true
                                 finishError = NETWORK_DROP_WARNING_TEXT
@@ -797,6 +803,7 @@ class SessionExecutionManager(
                             wasStopped = true
                             promptQueue.pauseForTurn(handle.chatId, handle.activeTurnId)
                             syncLiveStatus(handle, handle.liveStatusTracker.clear())
+                            finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
                             markStoppedAndFlush(handle)
                         }
                         is AgentEvent.Done -> {
@@ -844,9 +851,11 @@ class SessionExecutionManager(
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
                 wasStopped = true
+                finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
                 markStoppedAndFlush(handle)
             } catch (t: Throwable) {
                 finishError = t.message ?: "Execution failed"
+                finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
                 appendErrorAndFlush(handle, finishError!!)
             } finally {
                 handle.pendingPersistJob?.cancel()
@@ -854,6 +863,12 @@ class SessionExecutionManager(
                     wasStopped -> TaskRunStatus.STOPPED
                     !finishError.isNullOrBlank() -> TaskRunStatus.FAILED
                     else -> TaskRunStatus.COMPLETED
+                }
+                when (finalStatus) {
+                    TaskRunStatus.FAILED -> finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
+                    TaskRunStatus.STOPPED,
+                    TaskRunStatus.COMPLETED -> finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
+                    else -> Unit
                 }
                 // Keep Stop active continuously across clean Turn N -> queued Turn N+1 handoff.
                 if (finalStatus == TaskRunStatus.COMPLETED &&
@@ -953,6 +968,7 @@ class SessionExecutionManager(
             handle.queuedSteerPrompts.clear()
         }
         cancelPendingApproval(handle)
+        finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForStopped(it) }
         turnRunner.stop(chatId)
         handle.job?.cancel()
         handle.activeThoughtBuffer.value = ""
@@ -989,6 +1005,7 @@ class SessionExecutionManager(
             updateTaskTree(handle, flushNow = true) { t ->
                 TaskExecutionTreeReducer.applyRunStatus(t, TaskRunStatus.FAILED, NETWORK_DROP_WARNING_TEXT)
             }
+            finalizeAndPersistPlan(handle) { InputBarPlanCardLogic.finalizeForFailed(it) }
             turnRunner.stop(handle.chatId)
             handle.job?.cancel()
             handle.activeThoughtBuffer.value = ""
@@ -1327,6 +1344,19 @@ class SessionExecutionManager(
         val tree = handle.executionTrees.value[msgId] ?: return
         if (!tree.hasAnyRealData && tree.status == TaskRunStatus.RUNNING) return
         runCatching { persistence.upsertTaskExecutionTree(tree) }
+    }
+
+    private fun finalizeAndPersistPlan(
+        handle: ActiveSessionHandle,
+        transform: (List<TaskChecklistItem>) -> List<TaskChecklistItem>
+    ) {
+        val current = handle.activePlanItems.value
+        if (current.isEmpty()) return
+        val updated = transform(current)
+        if (updated != current) {
+            handle.activePlanItems.value = updated
+        }
+        runCatching { persistence.savePlanCard(handle.chatId, updated) }
     }
 
     private fun releaseComposerRunningStateImmediately(handle: ActiveSessionHandle) {
