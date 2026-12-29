@@ -29,8 +29,6 @@ object IsolatedRuntimes {
     const val CACHE_GUEST_ROOT = "/root/.codegram/cache"
     const val NPM_CACHE_GUEST_DIR = "$CACHE_GUEST_ROOT/npm"
     const val UV_CACHE_GUEST_DIR = "$CACHE_GUEST_ROOT/uv"
-    const val DEFAULT_INSTALL_PATH =
-        "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     const val INSTALL_RUN_MARKER_ENV = "CODEGRAM_INSTALL_RUN_ID"
 
     // Official Astral uv ARM64 Linux static musl release (verified via api.github.com 2026-12-28).
