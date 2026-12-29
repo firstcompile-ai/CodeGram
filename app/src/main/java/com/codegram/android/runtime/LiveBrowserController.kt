@@ -80,8 +80,10 @@ class LiveBrowserController(
         val trace: BrowserTurnTrace = BrowserTurnTrace(),
         val pendingApproval: BrowserApprovalRequest? = null,
         val canGoBack: Boolean = false,
+        val canGoForward: Boolean = false,
         val webViewAlive: Boolean = false,
         val isExpanded: Boolean = true,
+        val isFullscreen: Boolean = false,
         val previewMessageId: String? = null,
         val previewUrl: String = "",
         val previewTitle: String = "",
@@ -203,6 +205,8 @@ class LiveBrowserController(
                 pendingApproval = null,
                 webViewAlive = false,
                 canGoBack = false,
+                canGoForward = false,
+                isFullscreen = false,
                 previewMessageId = null,
                 previewUrl = "",
                 previewTitle = "",
@@ -230,6 +234,20 @@ class LiveBrowserController(
 
     fun setExpanded(expanded: Boolean) {
         _uiState.value = _uiState.value.copy(isExpanded = expanded)
+    }
+
+    /**
+     * Toggles the in-app fullscreen overlay reusing the exact same live WebView instance.
+     * Default stays inline inside the message card (zero auto-fullscreen).
+     */
+    fun setFullscreen(fullscreen: Boolean) {
+        val cur = _uiState.value
+        if (!fullscreen) {
+            _uiState.value = cur.copy(isFullscreen = false)
+            return
+        }
+        if (!cur.webViewAlive || webView == null) return
+        _uiState.value = cur.copy(isFullscreen = true, isExpanded = true)
     }
 
     /**
@@ -284,7 +302,8 @@ class LiveBrowserController(
             }
             _uiState.value = _uiState.value.copy(
                 webViewAlive = true,
-                canGoBack = wv.canGoBack()
+                canGoBack = wv.canGoBack(),
+                canGoForward = wv.canGoForward()
             )
         }
         return true
@@ -303,7 +322,9 @@ class LiveBrowserController(
             previewError = "",
             webViewAlive = false,
             canGoBack = false,
-            isExpanded = false
+            canGoForward = false,
+            isExpanded = false,
+            isFullscreen = false
         )
         destroyWebViewOnMain()
     }
@@ -341,7 +362,23 @@ class LiveBrowserController(
             if (wv.canGoBack()) {
                 wv.goBack()
             }
-            _uiState.value = _uiState.value.copy(canGoBack = wv.canGoBack())
+            _uiState.value = _uiState.value.copy(
+                canGoBack = wv.canGoBack(),
+                canGoForward = wv.canGoForward()
+            )
+        }
+    }
+
+    fun userGoForward() {
+        mainHandler.post {
+            val wv = webView ?: return@post
+            if (wv.canGoForward()) {
+                wv.goForward()
+            }
+            _uiState.value = _uiState.value.copy(
+                canGoBack = wv.canGoBack(),
+                canGoForward = wv.canGoForward()
+            )
         }
     }
 
@@ -974,6 +1011,14 @@ class LiveBrowserController(
                     return false
                 }
 
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    if (view !== webView) return
+                    _uiState.value = _uiState.value.copy(
+                        canGoBack = view?.canGoBack() == true,
+                        canGoForward = view?.canGoForward() == true
+                    )
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (view !== webView) return
                     val currentUrl = url.orEmpty()
@@ -986,6 +1031,7 @@ class LiveBrowserController(
                     if (turnInProgress) {
                         _uiState.value = cur.copy(
                             canGoBack = view?.canGoBack() == true,
+                            canGoForward = view?.canGoForward() == true,
                             webViewAlive = true,
                             trace = cur.trace.copy(
                                 currentUrl = currentUrl,
@@ -997,6 +1043,7 @@ class LiveBrowserController(
                     } else if (cur.previewMessageId != null) {
                         _uiState.value = cur.copy(
                             canGoBack = view?.canGoBack() == true,
+                            canGoForward = view?.canGoForward() == true,
                             webViewAlive = true,
                             previewUrl = BrowserSecurityPolicy.redactSecrets(currentUrl),
                             previewTitle = BrowserSecurityPolicy.redactSecrets(view?.title.orEmpty()),
@@ -1010,7 +1057,7 @@ class LiveBrowserController(
         // Provide a sensible off-screen default layout size so headless screenshots work even when collapsed.
         wv.layout(0, 0, 1080, 1600)
         webView = wv
-        _uiState.value = _uiState.value.copy(webViewAlive = true, canGoBack = false)
+        _uiState.value = _uiState.value.copy(webViewAlive = true, canGoBack = false, canGoForward = false)
         return wv
     }
 
@@ -1026,7 +1073,12 @@ class LiveBrowserController(
                 wv.removeAllViews()
                 wv.destroy()
             }
-            _uiState.value = _uiState.value.copy(webViewAlive = false, canGoBack = false)
+            _uiState.value = _uiState.value.copy(
+                webViewAlive = false,
+                canGoBack = false,
+                canGoForward = false,
+                isFullscreen = false
+            )
         }
     }
 

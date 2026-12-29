@@ -3585,6 +3585,8 @@ private fun AssistantTurnBlock(
                 isLiveForThisMessage = isLiveBrowserForMsg,
                 webViewAlive = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.webViewAlive,
                 canGoBack = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.canGoBack,
+                canGoForward = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.canGoForward,
+                isFullscreen = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.isFullscreen,
                 pendingApproval = if (isLiveBrowserForMsg) liveBrowserState.pendingApproval else null,
                 controller = liveBrowserController,
                 conversationId = message.conversationId,

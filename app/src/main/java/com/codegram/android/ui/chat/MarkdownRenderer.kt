@@ -1889,25 +1889,42 @@ fun buildInlineStyled(
 ): AnnotatedString {
     val inlineCodeBg = if (isDark) Color(0xFF171E2E) else Color(0xFFE9EFF8)
     val inlineCodeFg = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
-    // Matches Markdown web links [Title](https://...), file links [Label](file:///...), bare https?:// & file:// URLs, `code`, **bold**, *italic*, and _italic_
-    val regex = Regex("""(\[[^\]]+\]\(https?://[^)\s]+\)|\[[^\]]+\]\(file://[^)\s]+\)|https?://[^\s<>()\[\]]+|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)|(?<![A-Za-z0-9_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![A-Za-z0-9_]))""")
+    // Matches Markdown web links [Title](https://...) (including single nested parens in URLs), file links, bare URLs, `code`, **bold**, *italic*, and _italic_
+    val regex = Regex("""(\[[^\]]+\]\(https?://(?:[^()\s]+|\([^()\s]*\))+\)|\[[^\]]+\]\(file://[^)\s]+\)|https?://[^\s<>()\[\]]+(?:\([^()\s]*\))*|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)|(?<![A-Za-z0-9_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![A-Za-z0-9_]))""")
 
-    return buildAnnotatedString {
+    fun AnnotatedString.Builder.appendStyledSegments(
+        segment: String,
+        segColor: Color,
+        segWeight: FontWeight,
+        segStyle: FontStyle?,
+        depth: Int
+    ) {
+        if (depth > 2 || segment.isEmpty()) {
+            val s = length
+            append(segment)
+            addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
+            return
+        }
         var cursor = 0
-        for (match in regex.findAll(text)) {
+        for (match in regex.findAll(segment)) {
             if (match.range.first > cursor) {
                 val s = length
-                append(text.substring(cursor, match.range.first))
-                addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
+                append(segment.substring(cursor, match.range.first))
+                addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
             }
             val token = match.value
             when {
                 token.startsWith("[") && (token.contains("](https://") || token.contains("](http://")) -> {
                     val labelRaw = token.substringAfter("[").substringBefore("](").trim()
+                    val cleanLabel = labelRaw
+                        .replace(Regex("""^\*\*(.+)\*\*$"""), "$1")
+                        .replace(Regex("""^\*(.+)\*$"""), "$1")
+                        .trim()
+                    val isBoldLabel = labelRaw.startsWith("**") && labelRaw.endsWith("**")
                     val targetRaw = token.substringAfter("](").removeSuffix(")").trim()
                     val safeUrl = ExternalUrlPolicy.sanitize(targetRaw)
                     if (safeUrl != null) {
-                        val displayLabel = labelRaw.ifBlank { ExternalUrlPolicy.host(safeUrl) ?: safeUrl }
+                        val displayLabel = cleanLabel.ifBlank { ExternalUrlPolicy.host(safeUrl) ?: safeUrl }
                         pushStringAnnotation(tag = "URL_LINK", annotation = safeUrl)
                         val s = length
                         append(displayLabel)
@@ -1915,7 +1932,8 @@ fun buildInlineStyled(
                             SpanStyle(
                                 color = accentColor,
                                 textDecoration = TextDecoration.Underline,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = if (isBoldLabel || segWeight == FontWeight.SemiBold) FontWeight.SemiBold else FontWeight.Medium,
+                                fontStyle = segStyle
                             ),
                             s,
                             length
@@ -1923,8 +1941,8 @@ fun buildInlineStyled(
                         pop()
                     } else {
                         val s = length
-                        append(labelRaw.ifBlank { targetRaw })
-                        addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
+                        append(cleanLabel.ifBlank { targetRaw })
+                        addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
                     }
                 }
                 token.startsWith("https://") || token.startsWith("http://") -> {
@@ -1939,7 +1957,8 @@ fun buildInlineStyled(
                             SpanStyle(
                                 color = accentColor,
                                 textDecoration = TextDecoration.Underline,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = if (segWeight == FontWeight.SemiBold) FontWeight.SemiBold else FontWeight.Medium,
+                                fontStyle = segStyle
                             ),
                             s,
                             length
@@ -1948,12 +1967,12 @@ fun buildInlineStyled(
                         if (trailingPunct.isNotEmpty()) {
                             val ps = length
                             append(trailingPunct)
-                            addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), ps, length)
+                            addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), ps, length)
                         }
                     } else {
                         val s = length
                         append(token)
-                        addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
+                        addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
                     }
                 }
                 token.startsWith("[") && token.contains("](file://") -> {
@@ -2011,31 +2030,47 @@ fun buildInlineStyled(
                 token.startsWith("**") -> {
                     val inner = token.removeSurrounding("**")
                     val boldColor = if (isDark) Color.White else Color(0xFF0F172A)
-                    val s = length
-                    append(inner)
-                    addStyle(SpanStyle(color = boldColor, fontWeight = FontWeight.SemiBold), s, length)
+                    if (inner.contains("](http://") || inner.contains("](https://") || inner.contains("http://") || inner.contains("https://")) {
+                        appendStyledSegments(inner, boldColor, FontWeight.SemiBold, segStyle, depth + 1)
+                    } else {
+                        val s = length
+                        append(inner)
+                        addStyle(SpanStyle(color = boldColor, fontWeight = FontWeight.SemiBold, fontStyle = segStyle), s, length)
+                    }
                 }
                 token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
                     val inner = token.removeSurrounding("*")
                     val italicColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
-                    val s = length
-                    append(inner)
-                    addStyle(SpanStyle(color = italicColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
+                    if (inner.contains("](http://") || inner.contains("](https://") || inner.contains("http://") || inner.contains("https://")) {
+                        appendStyledSegments(inner, italicColor, segWeight, FontStyle.Italic, depth + 1)
+                    } else {
+                        val s = length
+                        append(inner)
+                        addStyle(SpanStyle(color = italicColor, fontWeight = segWeight, fontStyle = FontStyle.Italic), s, length)
+                    }
                 }
                 token.startsWith("_") && token.endsWith("_") && token.length > 2 -> {
                     val inner = token.removeSurrounding("_")
                     val italicColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
-                    val s = length
-                    append(inner)
-                    addStyle(SpanStyle(color = italicColor, fontWeight = baseWeight, fontStyle = FontStyle.Italic), s, length)
+                    if (inner.contains("](http://") || inner.contains("](https://") || inner.contains("http://") || inner.contains("https://")) {
+                        appendStyledSegments(inner, italicColor, segWeight, FontStyle.Italic, depth + 1)
+                    } else {
+                        val s = length
+                        append(inner)
+                        addStyle(SpanStyle(color = italicColor, fontWeight = segWeight, fontStyle = FontStyle.Italic), s, length)
+                    }
                 }
             }
             cursor = match.range.last + 1
         }
-        if (cursor < text.length) {
+        if (cursor < segment.length) {
             val s = length
-            append(text.substring(cursor))
-            addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
+            append(segment.substring(cursor))
+            addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
         }
+    }
+
+    return buildAnnotatedString {
+        appendStyledSegments(text, defaultColor, baseWeight, null, depth = 0)
     }
 }

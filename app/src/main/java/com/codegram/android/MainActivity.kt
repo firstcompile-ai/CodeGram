@@ -2135,6 +2135,15 @@ class MainActivity : FragmentActivity() {
                 }
                 }
 
+                val rootBrowserController = appInstance.liveBrowserController
+                val rootBrowserState by rootBrowserController.uiState.collectAsState()
+                if (rootBrowserState.isFullscreen && rootBrowserState.webViewAlive) {
+                    com.codegram.android.ui.chat.BrowserFullscreenOverlay(
+                        state = rootBrowserState,
+                        controller = rootBrowserController
+                    )
+                }
+
                 if (state.showFullAccessWarning) {
                     com.codegram.android.ui.settings.FullAccessWarningDialog(
                         onConfirm = { viewModel.confirmFullAccessWarning() },

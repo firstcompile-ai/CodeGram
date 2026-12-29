@@ -1,6 +1,7 @@
 package com.codegram.android.ui.chat
 
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -16,11 +17,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -76,6 +80,8 @@ fun BrowserInlineCard(
     previewUrl: String = "",
     previewOauthNotice: String = "",
     previewError: String = "",
+    canGoForward: Boolean = false,
+    isFullscreen: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val c = CodeGramThemeTokens.colors
@@ -379,8 +385,9 @@ fun BrowserInlineCard(
 
             // Collapsible Live / Preview WebView (only mounted when controller owns the single recycled WebView!)
             if (showWebPreview && controller != null) {
-                // Toolbar: domain bar, Back, Reload, Open in Chrome, Collapse, Take Over / Resume AI
-                Row(
+                val isPaused = isLive && trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
+                // Clean 2-line inline toolbar so domain stays readable and all touch targets stay spacious.
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp)
@@ -388,113 +395,161 @@ fun BrowserInlineCard(
                         .clip(RoundedCornerShape(12.dp))
                         .background(subBg)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    CodeGramSvgIcon(
-                        if (activeDisplayUrl.startsWith("https://")) R.drawable.ic_lock else R.drawable.ic_globe,
-                        null,
-                        size = 13.dp,
-                        tint = if (activeDisplayUrl.startsWith("https://")) Color(0xFF10B981) else c.textMuted
-                    )
-                    Text(
-                        text = activeDisplayDomain.ifBlank { "Loading..." },
-                        color = c.textPrimary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = canGoBack) { controller.userGoBack() },
-                        contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         CodeGramSvgIcon(
-                            R.drawable.ic_arrow_left,
-                            "Back",
-                            size = 14.dp,
-                            tint = if (canGoBack) c.textPrimary else c.textMuted.copy(alpha = 0.45f)
+                            if (activeDisplayUrl.startsWith("https://")) R.drawable.ic_lock else R.drawable.ic_globe,
+                            null,
+                            size = 13.dp,
+                            tint = if (activeDisplayUrl.startsWith("https://")) Color(0xFF10B981) else c.textMuted
                         )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .clickable { controller.userReload() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CodeGramSvgIcon(R.drawable.ic_refresh, "Reload", size = 14.dp, tint = c.textPrimary)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = canOpenExternal) {
-                                ExternalUrlDispatcher.openManual(context, activeDisplayUrl)
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CodeGramSvgIcon(
-                            R.drawable.ic_external_link,
-                            "Open in Chrome",
-                            size = 14.dp,
-                            tint = if (canOpenExternal) accentInk else c.textMuted.copy(alpha = 0.45f)
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                if (webExpanded) {
-                                    webExpanded = false
-                                    if (isLive) {
-                                        controller.setExpanded(false)
-                                    } else {
-                                        controller.closePreviewIfIdle()
-                                    }
-                                } else {
-                                    webExpanded = true
-                                    controller.setExpanded(true)
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CodeGramSvgIcon(
-                            if (webExpanded) R.drawable.ic_chevron_up else R.drawable.ic_expand,
-                            if (webExpanded) "Collapse preview" else "Expand preview",
-                            size = 14.dp,
-                            tint = c.textPrimary
-                        )
-                    }
-                    val isPaused = isLive && trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
-                    Surface(
-                        shape = RoundedCornerShape(9.dp),
-                        color = when {
-                            isPaused -> Color(0xFF10B981)
-                            isLive -> accentInk
-                            else -> accentInk.copy(alpha = 0.35f)
-                        },
-                        modifier = Modifier.clickable(enabled = isLive) {
-                            if (isPaused) controller.resumeAiFromTakeOver() else controller.requestTakeOver()
-                        }
-                    ) {
                         Text(
-                            text = if (isPaused) "Resume AI" else "Take Over",
-                            color = Color.White.copy(alpha = if (isLive) 1f else 0.7f),
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                            text = activeDisplayDomain.ifBlank { "Loading..." },
+                            color = c.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = when {
+                                isPaused -> Color(0xFF10B981)
+                                isLive -> accentInk
+                                else -> accentInk.copy(alpha = 0.35f)
+                            },
+                            modifier = Modifier.clickable(enabled = isLive) {
+                                if (isPaused) controller.resumeAiFromTakeOver() else controller.requestTakeOver()
+                            }
+                        ) {
+                            Text(
+                                text = if (isPaused) "Resume AI" else "Take Over",
+                                color = Color.White.copy(alpha = if (isLive) 1f else 0.7f),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = canGoBack) { controller.userGoBack() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_arrow_left,
+                                    "Back",
+                                    size = 15.dp,
+                                    tint = if (canGoBack) c.textPrimary else c.textMuted.copy(alpha = 0.45f)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = canGoForward) { controller.userGoForward() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_arrow_right,
+                                    "Forward",
+                                    size = 15.dp,
+                                    tint = if (canGoForward) c.textPrimary else c.textMuted.copy(alpha = 0.45f)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable { controller.userReload() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(R.drawable.ic_refresh, "Reload", size = 15.dp, tint = c.textPrimary)
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = canOpenExternal) {
+                                        ExternalUrlDispatcher.openManual(context, activeDisplayUrl)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_external_link,
+                                    "Open in Chrome",
+                                    size = 15.dp,
+                                    tint = if (canOpenExternal) accentInk else c.textMuted.copy(alpha = 0.45f)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable { controller.setFullscreen(true) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_fullscreen,
+                                    "Fullscreen",
+                                    size = 15.dp,
+                                    tint = accentInk
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        if (webExpanded) {
+                                            webExpanded = false
+                                            if (isLive) {
+                                                controller.setExpanded(false)
+                                            } else {
+                                                controller.closePreviewIfIdle()
+                                            }
+                                        } else {
+                                            webExpanded = true
+                                            controller.setExpanded(true)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CodeGramSvgIcon(
+                                    if (webExpanded) R.drawable.ic_chevron_up else R.drawable.ic_expand,
+                                    if (webExpanded) "Collapse preview" else "Expand preview",
+                                    size = 15.dp,
+                                    tint = c.textPrimary
+                                )
+                            }
+                        }
                     }
                 }
 
-                // Detach-only WebView container: collapsing stops rendering here without destroying WebView.
-                if (webExpanded) {
+                // Detach-only WebView container: unmounted while fullscreen overlay owns the exact same instance.
+                if (webExpanded && !isFullscreen) {
                     var holder by remember { mutableStateOf<FrameLayout?>(null) }
                     AndroidView(
                         factory = { ctx ->
@@ -564,6 +619,252 @@ fun BrowserInlineCard(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Full-screen in-app Browser Agent overlay that reparents and reuses the exact same live
+ * WebView instance from the inline card (preserving page, scroll, cookies, Back/Forward,
+ * Reload, Take Over, and Open in Chrome with zero reload).
+ */
+@Composable
+fun BrowserFullscreenOverlay(
+    state: LiveBrowserController.LiveUiState,
+    controller: LiveBrowserController,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    val context = LocalContext.current
+    val isLive = state.trace.status == BrowserAgentStatus.RUNNING ||
+        state.trace.status == BrowserAgentStatus.WAITING_APPROVAL ||
+        state.trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
+    val isPaused = isLive && state.trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
+    val isPreview = state.previewMessageId != null
+    val activeUrl = if (isPreview && state.previewUrl.isNotBlank()) state.previewUrl else state.trace.currentUrl
+    val activeDomain = BrowserSecurityPolicy.extractDisplayDomain(activeUrl).ifBlank { state.trace.domain }
+    val oauthNotice = if (isPreview && state.previewOauthNotice.isNotBlank()) {
+        state.previewOauthNotice
+    } else {
+        state.trace.oauthBlockedNotice
+    }
+    val canOpenExternal = activeUrl.startsWith("http://") || activeUrl.startsWith("https://")
+    val barBg = if (c.isDark) Color(0xFF0A1638) else Color(0xFFFFFFFF)
+    val surfaceBg = if (c.isDark) Color(0xFF000000) else Color(0xFFF8FAFC)
+    val accentInk = if (c.isDark) Color(0xFF60A5FA) else c.accent
+    val dividerColor = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.22f) else Color(0xFFE2E8F0)
+
+    BackHandler(enabled = true) {
+        controller.setFullscreen(false)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(surfaceBg)
+    ) {
+        // Top header bar: Exit Fullscreen, lock/domain, Take Over / Resume AI
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(barBg)
+                .statusBarsPadding()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .clickable { controller.setFullscreen(false) },
+                contentAlignment = Alignment.Center
+            ) {
+                CodeGramSvgIcon(
+                    R.drawable.ic_fullscreen_exit,
+                    "Exit fullscreen",
+                    size = 18.dp,
+                    tint = c.textPrimary
+                )
+            }
+            CodeGramSvgIcon(
+                if (activeUrl.startsWith("https://")) R.drawable.ic_lock else R.drawable.ic_globe,
+                null,
+                size = 14.dp,
+                tint = if (activeUrl.startsWith("https://")) Color(0xFF10B981) else c.textMuted
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = activeDomain.ifBlank { "Browser" },
+                    color = c.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (activeUrl.isNotBlank()) {
+                    Text(
+                        text = activeUrl,
+                        color = c.textMuted,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = when {
+                    isPaused -> Color(0xFF10B981)
+                    isLive -> accentInk
+                    else -> accentInk.copy(alpha = 0.35f)
+                },
+                modifier = Modifier.clickable(enabled = isLive) {
+                    if (isPaused) controller.resumeAiFromTakeOver() else controller.requestTakeOver()
+                }
+            ) {
+                Text(
+                    text = if (isPaused) "Resume AI" else "Take Over",
+                    color = Color.White.copy(alpha = if (isLive) 1f else 0.7f),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(dividerColor)
+        )
+
+        if (oauthNotice.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFF59E0B).copy(alpha = 0.14f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CodeGramSvgIcon(R.drawable.ic_warning, "Notice", size = 16.dp, tint = Color(0xFFF59E0B))
+                Text(
+                    text = oauthNotice,
+                    color = c.textPrimary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Reuse the EXACT same live WebView instance (zero reload, scroll/cookies preserved).
+        var holder by remember { mutableStateOf<FrameLayout?>(null) }
+        AndroidView(
+            factory = { ctx ->
+                FrameLayout(ctx).also { frame ->
+                    holder = frame
+                    controller.attachWebView(frame)
+                }
+            },
+            update = { frame ->
+                controller.attachWebView(frame)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        )
+        DisposableEffect(controller) {
+            onDispose {
+                holder?.let { controller.detachWebView(it) }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(dividerColor)
+        )
+        // Bottom navigation bar: Back, Forward, Reload, Open in Chrome, Exit Fullscreen
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(barBg)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = state.canGoBack) { controller.userGoBack() },
+                contentAlignment = Alignment.Center
+            ) {
+                CodeGramSvgIcon(
+                    R.drawable.ic_arrow_left,
+                    "Back",
+                    size = 18.dp,
+                    tint = if (state.canGoBack) c.textPrimary else c.textMuted.copy(alpha = 0.4f)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = state.canGoForward) { controller.userGoForward() },
+                contentAlignment = Alignment.Center
+            ) {
+                CodeGramSvgIcon(
+                    R.drawable.ic_arrow_right,
+                    "Forward",
+                    size = 18.dp,
+                    tint = if (state.canGoForward) c.textPrimary else c.textMuted.copy(alpha = 0.4f)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable { controller.userReload() },
+                contentAlignment = Alignment.Center
+            ) {
+                CodeGramSvgIcon(R.drawable.ic_refresh, "Reload", size = 18.dp, tint = c.textPrimary)
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = canOpenExternal) {
+                        ExternalUrlDispatcher.openManual(context, activeUrl)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                CodeGramSvgIcon(
+                    R.drawable.ic_external_link,
+                    "Open in Chrome",
+                    size = 18.dp,
+                    tint = if (canOpenExternal) accentInk else c.textMuted.copy(alpha = 0.4f)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable { controller.setFullscreen(false) },
+                contentAlignment = Alignment.Center
+            ) {
+                CodeGramSvgIcon(
+                    R.drawable.ic_fullscreen_exit,
+                    "Exit fullscreen",
+                    size = 18.dp,
+                    tint = c.textPrimary
+                )
             }
         }
     }

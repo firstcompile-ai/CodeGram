@@ -287,12 +287,13 @@ class LiveBrowserAgentTest {
         assertTrue(cardSrc.contains("controller.openInlinePreview(conversationId, messageId, rawUrl)"))
         assertTrue(cardSrc.contains("if (stepHasValidUrl) base.clickable { openUrlInline(step.url) }"))
         assertTrue(cardSrc.contains("modifier = Modifier.clickable { openUrlInline(src.url) }"))
-        // Only the explicit WebView header button may launch external Chrome.
+        // Only the explicit WebView header/bottom buttons (inline card + fullscreen overlay) may launch external Chrome.
         val externalCalls = Regex("""ExternalUrlDispatcher\.openManual\(""").findAll(cardSrc).count()
-        assertEquals(1, externalCalls)
+        assertEquals(2, externalCalls)
         assertTrue(cardSrc.contains("R.drawable.ic_external_link"))
         assertTrue(cardSrc.contains("\"Open in Chrome\""))
         assertTrue(cardSrc.contains("ExternalUrlDispatcher.openManual(context, activeDisplayUrl)"))
+        assertTrue(cardSrc.contains("ExternalUrlDispatcher.openManual(context, activeUrl)"))
         assertTrue(cardSrc.contains("controller.closePreviewIfIdle()"))
 
         val controllerSrc = source("java/com/codegram/android/runtime/LiveBrowserController.kt")
@@ -308,5 +309,58 @@ class LiveBrowserAgentTest {
         assertFalse(chatSrc.contains("browser_chip"))
         assertTrue(chatSrc.contains("isPreviewForThisMessage = isPreviewBrowserForMsg"))
         assertTrue(chatSrc.contains("controller = liveBrowserController"))
+    }
+
+    @Test
+    fun fullscreenToggleReusesSingleWebViewAndNumberedListBoldLinksRenderCleanly() {
+        val cardSrc = source("java/com/codegram/android/ui/chat/BrowserInlineCard.kt")
+        assertTrue(cardSrc.contains("isFullscreen: Boolean = false"))
+        assertTrue(cardSrc.contains("R.drawable.ic_fullscreen"))
+        assertTrue(cardSrc.contains("R.drawable.ic_fullscreen_exit"))
+        assertTrue(cardSrc.contains("controller.setFullscreen(true)"))
+        assertTrue(cardSrc.contains("controller.setFullscreen(false)"))
+        assertTrue(cardSrc.contains("if (webExpanded && !isFullscreen)"))
+        assertTrue(cardSrc.contains("fun BrowserFullscreenOverlay("))
+        assertTrue(cardSrc.contains("BackHandler(enabled = true)"))
+        assertTrue(cardSrc.contains("controller.userGoForward()"))
+        assertTrue(cardSrc.contains("controller.userGoBack()"))
+        assertTrue(cardSrc.contains("controller.userReload()"))
+        // Zero new WebView construction in UI layer — exact same controller-owned instance reused.
+        assertFalse(cardSrc.contains("WebView("))
+
+        val controllerSrc = source("java/com/codegram/android/runtime/LiveBrowserController.kt")
+        assertTrue(controllerSrc.contains("val canGoForward: Boolean = false"))
+        assertTrue(controllerSrc.contains("val isFullscreen: Boolean = false"))
+        assertTrue(controllerSrc.contains("fun userGoForward()"))
+        assertTrue(controllerSrc.contains("fun setFullscreen(fullscreen: Boolean)"))
+        assertTrue(controllerSrc.contains("override fun doUpdateVisitedHistory("))
+        assertTrue(controllerSrc.contains("isFullscreen = false"))
+        assertFalse("Must never expose addJavascriptInterface", controllerSrc.contains("addJavascriptInterface("))
+        assertFalse("Must never spoof user agent", controllerSrc.contains("userAgentString ="))
+
+        val mainSrc = source("java/com/codegram/android/MainActivity.kt")
+        assertTrue(mainSrc.contains("BrowserFullscreenOverlay("))
+        assertTrue(mainSrc.contains("rootBrowserState.isFullscreen && rootBrowserState.webViewAlive"))
+
+        // Verify numbered-list bold/nested-paren Markdown links parse without leaking raw ]( syntax.
+        val numberedRaw = "1. **[Hacker News](https://news.ycombinator.com)** — top story\n2. [**Kotlin**](https://en.wikipedia.org/wiki/Kotlin_(programming_language))"
+        val blocks = com.codegram.android.ui.chat.MarkdownParser.parseBlocks(numberedRaw)
+        assertEquals(2, blocks.size)
+        val item1 = blocks[0] as com.codegram.android.ui.chat.MarkdownBlock.NumberedItem
+        val item2 = blocks[1] as com.codegram.android.ui.chat.MarkdownBlock.NumberedItem
+
+        val styled1 = com.codegram.android.ui.chat.buildInlineStyled(item1.text, isDark = true, defaultColor = androidx.compose.ui.graphics.Color.White)
+        assertFalse("Bold Markdown link must not leak raw syntax", styled1.text.contains("]("))
+        assertEquals("Hacker News — top story", styled1.text)
+        val links1 = styled1.getStringAnnotations(tag = "URL_LINK", start = 0, end = styled1.length)
+        assertEquals(1, links1.size)
+        assertEquals("https://news.ycombinator.com", links1[0].item)
+
+        val styled2 = com.codegram.android.ui.chat.buildInlineStyled(item2.text, isDark = true, defaultColor = androidx.compose.ui.graphics.Color.White)
+        assertFalse("Nested-paren URL must not leak raw syntax", styled2.text.contains("]("))
+        assertEquals("Kotlin", styled2.text)
+        val links2 = styled2.getStringAnnotations(tag = "URL_LINK", start = 0, end = styled2.length)
+        assertEquals(1, links2.size)
+        assertEquals("https://en.wikipedia.org/wiki/Kotlin_(programming_language)", links2[0].item)
     }
 }
