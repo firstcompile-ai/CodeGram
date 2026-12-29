@@ -74,7 +74,7 @@ object StartupBootstrapResolver {
                 )
             }
             hasCoreRootfs && (markedReady || cachedBaseReady) -> when {
-                (hasInstalledAgent || dbLoadTimedOut || onboardingDone) && onboardingDone -> StartupBootstrapDecision(
+                onboardingDone -> StartupBootstrapDecision(
                     readiness = BootstrapReadiness.READY,
                     targetScreen = safeResume,
                     baseRuntimeReady = true,

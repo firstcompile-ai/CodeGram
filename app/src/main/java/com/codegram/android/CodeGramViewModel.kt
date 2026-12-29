@@ -22,6 +22,7 @@ import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.data.ApprovalRule
 import com.codegram.android.data.AuthStatus
 import com.codegram.android.data.BackupManager
+import com.codegram.android.data.BootstrapReadiness
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
@@ -46,6 +47,7 @@ import com.codegram.android.data.PluginToolItem
 import com.codegram.android.data.RealPluginsCatalog
 import com.codegram.android.data.RealUsageMetrics
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.StartupBootstrapResolver
 import com.codegram.android.data.SubagentTaskInfo
 import com.codegram.android.data.ThemeMode
 import com.codegram.android.data.ToolStep
