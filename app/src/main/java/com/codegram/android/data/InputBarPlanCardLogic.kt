@@ -84,6 +84,27 @@ object InputBarPlanCardLogic {
     fun finalizeDeadTurnAfterRestart(items: List<TaskChecklistItem>): List<TaskChecklistItem> =
         finalizeForStopped(items)
 
+    /**
+     * Determines whether a step row should display the live spinning sapphire ring.
+     * Handles both explicit `in_progress` steps and running turns where the agent
+     * momentarily leaves remaining steps as `pending` between updates.
+     * Never returns true when the turn is idle, stopped, failed, or restored after restart.
+     */
+    fun isRowVisuallyActive(
+        item: TaskChecklistItem,
+        isCurrent: Boolean,
+        summary: PlanCardSummary,
+        isRunning: Boolean
+    ): Boolean {
+        if (item.done || item.failed || item.stopped) return false
+        if (item.active) return true
+        return isRunning &&
+            isCurrent &&
+            !summary.hasActive &&
+            !summary.hasFailed &&
+            !summary.hasStopped
+    }
+
     fun fromPlanStepRecords(
         records: List<PlanStepRecord>,
         finalizeDeadTurn: Boolean

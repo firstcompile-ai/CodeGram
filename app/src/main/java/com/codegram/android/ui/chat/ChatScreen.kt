@@ -1616,6 +1616,7 @@ fun ChatScreen(
                             summary = planSummary,
                             expanded = planExpanded,
                             offsetAbovePx = composerSurfaceHeightPx + planOverlayGapPx,
+                            isRunning = isGenerating,
                             onDismiss = { planExpanded = false }
                         )
                     }
@@ -1634,6 +1635,7 @@ fun ChatScreen(
                             InputBarPlanCardHeader(
                                 summary = planSummary,
                                 expanded = planExpanded,
+                                isRunning = isGenerating,
                                 onToggleExpand = { planExpanded = !planExpanded }
                             )
                             Box(

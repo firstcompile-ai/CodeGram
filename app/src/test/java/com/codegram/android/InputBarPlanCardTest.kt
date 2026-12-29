@@ -181,5 +181,50 @@ class InputBarPlanCardTest {
         assertTrue(managerSrc.contains("savePlanCard("))
         assertTrue(managerSrc.contains("finalizeForStopped("))
         assertTrue(managerSrc.contains("finalizeForFailed("))
+
+        val cardSrc = resolveSource("com/codegram/android/ui/chat/InputBarPlanCard.kt").readText()
+        // Never tint two-tone ic_check_circle solidly; use emerald circle + crisp white ic_check vector.
+        assertFalse(cardSrc.contains("ic_check_circle"))
+        assertTrue(cardSrc.contains("R.drawable.ic_check"))
+        assertTrue(cardSrc.contains("SpinningSapphireStepIndicator"))
+        assertTrue(cardSrc.contains("AnimatedContent"))
+        assertTrue(cardSrc.contains("animateContentSize"))
+        assertTrue(cardSrc.contains("rotationZ = chevronRotation"))
+    }
+
+    @Test
+    fun isRowVisuallyActive_spinsDuringRunningTurnEvenIfPending_andNeverWhenStoppedOrIdle() {
+        val pendingSteps = listOf(
+            TaskChecklistItem("1", "Create folder", done = true, active = false),
+            TaskChecklistItem("2", "Run and verify hello.py", done = false, active = false),
+            TaskChecklistItem("3", "Summarize", done = false, active = false)
+        )
+        val pendingSummary = InputBarPlanCardLogic.summarize(pendingSteps)!!
+        assertEquals(1, pendingSummary.currentStepIndex)
+        assertFalse(pendingSummary.hasActive)
+
+        // Running turn with no explicit active step: current pending row spins, later pending row stays idle.
+        assertTrue(InputBarPlanCardLogic.isRowVisuallyActive(pendingSteps[1], isCurrent = true, pendingSummary, isRunning = true))
+        assertFalse(InputBarPlanCardLogic.isRowVisuallyActive(pendingSteps[2], isCurrent = false, pendingSummary, isRunning = true))
+        assertFalse(InputBarPlanCardLogic.isRowVisuallyActive(pendingSteps[0], isCurrent = false, pendingSummary, isRunning = true))
+
+        // Idle / stopped / restarted turn: NEVER spin a pending row.
+        assertFalse(InputBarPlanCardLogic.isRowVisuallyActive(pendingSteps[1], isCurrent = true, pendingSummary, isRunning = false))
+
+        // Explicit active step wins even if isRunning toggles false momentarily.
+        val explicitSteps = listOf(
+            TaskChecklistItem("1", "Create folder", done = true, active = false),
+            TaskChecklistItem("2", "Run hello.py", done = false, active = false),
+            TaskChecklistItem("3", "Verify", done = false, active = true)
+        )
+        val explicitSummary = InputBarPlanCardLogic.summarize(explicitSteps)!!
+        assertFalse(InputBarPlanCardLogic.isRowVisuallyActive(explicitSteps[1], isCurrent = false, explicitSummary, isRunning = true))
+        assertTrue(InputBarPlanCardLogic.isRowVisuallyActive(explicitSteps[2], isCurrent = true, explicitSummary, isRunning = true))
+
+        // Stopped/failed plan: NEVER spin any row.
+        val stoppedSteps = InputBarPlanCardLogic.finalizeForStopped(explicitSteps)
+        val stoppedSummary = InputBarPlanCardLogic.summarize(stoppedSteps)!!
+        assertFalse(InputBarPlanCardLogic.isRowVisuallyActive(stoppedSteps[1], isCurrent = false, stoppedSummary, isRunning = true))
+        assertFalse(InputBarPlanCardLogic.isRowVisuallyActive(stoppedSteps[2], isCurrent = true, stoppedSummary, isRunning = true))
     }
 }
