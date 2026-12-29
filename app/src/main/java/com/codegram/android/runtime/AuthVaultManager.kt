@@ -788,7 +788,7 @@ class AuthVaultManager(
             // Stage all new files first before deleting/replacing anything live.
             for ((entry, dest) in validatedTargets) {
                 dest.parentFile?.mkdirs()
-                val tmp = File(dest.parentFile, ".${dest.name}.cg_swap_tmp")
+                val tmp = File(dest.parentFile, ".${dest.name}.cg_swap.tmp")
                 FileOutputStream(tmp).use { fos ->
                     fos.write(entry.bytes)
                     fos.flush()
@@ -799,11 +799,15 @@ class AuthVaultManager(
                 }
                 stagedPairs += tmp to dest
             }
+            val stagedTmpPaths = stagedPairs.mapNotNull { (tmp, _) ->
+                runCatching { tmp.canonicalPath }.getOrNull()
+            }.toSet()
 
             // Remove old credential files not present in the new account's snapshot.
             for (existingFile in collectLiveCredentialFiles()) {
                 val rel = existingFile.relativeTo(vaultRoot).invariantSeparatorsPath
-                if (rel !in targetRelSet) {
+                val canon = runCatching { existingFile.canonicalPath }.getOrNull()
+                if (rel !in targetRelSet && canon !in stagedTmpPaths) {
                     existingFile.delete()
                 }
             }
