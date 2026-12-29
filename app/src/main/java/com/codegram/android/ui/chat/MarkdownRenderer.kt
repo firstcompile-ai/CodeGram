@@ -954,8 +954,10 @@ fun LiveStreamingMarkdownBlock(
     text: String,
     isStreaming: Boolean,
     isStoppedOrErrored: Boolean = false,
+    startedFromBlank: Boolean = false,
     onOpenFile: (String) -> Unit = {},
     onRevealedLengthChanged: ((Int) -> Unit)? = null,
+    onRevealActiveChanged: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val reduceMotion = LocalCodeGramReduceMotion.current
@@ -974,7 +976,12 @@ fun LiveStreamingMarkdownBlock(
     var revealedCount by remember(messageId) {
         mutableIntStateOf(
             if (everStreamedHere.value && !reduceMotion) {
-                StreamingWordPacer.initialRevealedUnitCount(text, isStreaming, units)
+                StreamingWordPacer.initialRevealedUnitCount(
+                    text = text,
+                    isStreaming = isStreaming,
+                    units = units,
+                    startedFromBlank = startedFromBlank
+                )
             } else {
                 0
             }
@@ -992,6 +999,10 @@ fun LiveStreamingMarkdownBlock(
         reduceMotion = reduceMotion,
         hasBacklog = hasBacklog
     )
+    val isVisuallyRevealing = mode == StreamRevealMode.LIVE_PROGRESSIVE || mode == StreamRevealMode.DRAIN_ON_DONE
+    LaunchedEffect(messageId, isVisuallyRevealing) {
+        onRevealActiveChanged?.invoke(isVisuallyRevealing)
+    }
 
     // Capture exact visual prefix immediately on Stop / Cancel / Error.
     if (mode == StreamRevealMode.FROZEN_ON_STOP && frozenEndOffset < 0) {

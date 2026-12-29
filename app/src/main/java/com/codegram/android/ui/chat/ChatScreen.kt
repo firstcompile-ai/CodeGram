@@ -3547,6 +3547,15 @@ private fun AssistantTurnBlock(
             }
         }
 
+        val startedLiveFromBlank = remember(message.id) { mutableStateOf(isStreaming && cleanDisplayContent.isBlank()) }
+        if (isStreaming && cleanDisplayContent.isBlank()) {
+            startedLiveFromBlank.value = true
+        }
+        var isMarkdownRevealing by remember(message.id) { mutableStateOf(false) }
+        if (cleanDisplayContent.isBlank() && isMarkdownRevealing) {
+            isMarkdownRevealing = false
+        }
+
         if (cleanDisplayContent.isNotBlank()) {
             val netWarn = com.codegram.android.data.NETWORK_DROP_WARNING_TEXT
             val hasNetworkWarning = cleanDisplayContent.contains(netWarn)
@@ -3568,8 +3577,10 @@ private fun AssistantTurnBlock(
                             text = bodyWithoutWarning,
                             isStreaming = isStreaming,
                             isStoppedOrErrored = isStoppedOrErrored,
+                            startedFromBlank = startedLiveFromBlank.value,
                             onOpenFile = onOpenFile,
-                            onRevealedLengthChanged = onRevealedLengthChanged
+                            onRevealedLengthChanged = onRevealedLengthChanged,
+                            onRevealActiveChanged = { active -> isMarkdownRevealing = active }
                         )
                     }
                     if (hasNetworkWarning) {
@@ -3817,8 +3828,8 @@ private fun AssistantTurnBlock(
             }
         }
 
-        // Minimal Gemini-style icon-only action row below completed assistant replies (hidden while streaming).
-        val showAssistantActionRow = !isStreaming && (
+        // Minimal Gemini-style icon-only action row below completed assistant replies (hidden while streaming or smoothly revealing).
+        val showAssistantActionRow = !isStreaming && !isMarkdownRevealing && (
             singleCopyText.isNotBlank() ||
                 (!hasUnparsedInterview && (generatedImages.isNotEmpty() || canvasArtifacts.isNotEmpty()))
             )

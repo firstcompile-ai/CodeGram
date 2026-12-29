@@ -41,15 +41,17 @@ data class WordFadeSpan(
  * Zero Compose/Android framework dependencies so every boundary & timing rule is unit-testable.
  */
 object StreamingWordPacer {
-    const val WORD_DELAY_MS = 30L
-    const val HEADING_WORD_DELAY_MS = 68L
-    const val LINE_BREAK_DELAY_MS = 42L
-    const val INLINE_CODE_DELAY_MS = 32L
-    const val CODE_BLOCK_LINE_DELAY_MS = 22L
-    const val TABLE_ROW_DELAY_MS = 34L
+    const val WORD_DELAY_MS = 62L
+    const val HEADING_WORD_DELAY_MS = 130L
+    const val LINE_BREAK_DELAY_MS = 95L
+    const val INLINE_CODE_DELAY_MS = 66L
+    const val CODE_BLOCK_LINE_DELAY_MS = 52L
+    const val TABLE_ROW_DELAY_MS = 78L
+    const val MIN_CATCHUP_DELAY_MS = 38L
+    const val CATCHUP_BACKLOG_THRESHOLD = 120
 
-    const val FADE_DURATION_MS = 220L
-    const val GLIDE_OFFSET_DP = 3f
+    const val FADE_DURATION_MS = 300L
+    const val GLIDE_OFFSET_DP = 4f
     const val MAX_FADING_WINDOW = 16
     const val MID_TURN_RESUME_SEED_THRESHOLD_CHARS = 60
 
@@ -63,30 +65,21 @@ object StreamingWordPacer {
     }
 
     /**
-     * Adaptive catch-up pacing: keeps normal streaming at exact reference cadence while
-     * accelerating smoothly when a large burst chunk arrives from `agy` so long replies
-     * never stall behind a huge backlog.
+     * Calm, clearly visible live word-by-word pacing.
+     * Keeps `batchCount = 1` ALWAYS — never dumps whole paragraphs or bursts in one frame,
+     * even after `TurnDone` arrives with buffered words remaining.
+     * Only applies a mild speedup (strictly floored at 38ms) when backlog exceeds 120 units.
      */
     fun pacingFor(
         kind: RevealUnitKind,
         remainingUnits: Int,
-        isDrainingOnDone: Boolean = false
+        @Suppress("UNUSED_PARAMETER") isDrainingOnDone: Boolean = false
     ): PaceStep {
         val base = baseDelayMs(kind)
-        val step = when {
-            remainingUnits <= 10 -> PaceStep(base, 1)
-            remainingUnits <= 28 -> PaceStep(maxOf(14L, (base * 65L) / 100L), 1)
-            remainingUnits <= 65 -> PaceStep(maxOf(10L, (base * 40L) / 100L), 2)
-            remainingUnits <= 140 -> PaceStep(12L, 3)
-            else -> PaceStep(10L, 5)
-        }
-        return if (isDrainingOnDone) {
-            PaceStep(
-                delayMs = minOf(step.delayMs, 16L),
-                batchCount = if (remainingUnits > 24) maxOf(step.batchCount, 3) else step.batchCount
-            )
+        return if (remainingUnits <= CATCHUP_BACKLOG_THRESHOLD) {
+            PaceStep(base, 1)
         } else {
-            step
+            PaceStep(maxOf(MIN_CATCHUP_DELAY_MS, (base * 65L) / 100L), 1)
         }
     }
 
@@ -106,16 +99,19 @@ object StreamingWordPacer {
     }
 
     /**
-     * When mounting a brand-new streaming message (<= 60 chars), start from 0 so the opening
-     * words fade in smoothly. If re-attaching mid-turn to an already long reply, seed to the
-     * existing length so old paragraphs never replay from scratch.
+     * When a live turn was observed starting from blank (`startedFromBlank = true`), ALWAYS start
+     * from unit 0 even if the very first chunk arriving from `agy` is large (prevents frame-0 dump).
+     * If re-attaching mid-turn to an already-long reply without seeing it blank, seed to the end
+     * so earlier paragraphs never replay from scratch.
      */
     fun initialRevealedUnitCount(
         text: String,
         isStreaming: Boolean,
-        units: List<RevealUnit>
+        units: List<RevealUnit>,
+        startedFromBlank: Boolean = false
     ): Int {
         if (!isStreaming) return units.size
+        if (startedFromBlank) return 0
         return if (text.length > MID_TURN_RESUME_SEED_THRESHOLD_CHARS) units.size else 0
     }
 
