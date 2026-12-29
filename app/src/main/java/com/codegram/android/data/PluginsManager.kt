@@ -299,6 +299,8 @@ object PluginsLogic {
             val envJson = JSONArray()
                 .put(JSONObject().put("name", "HOME").put("value", "/root"))
                 .put(JSONObject().put("name", "XDG_CONFIG_HOME").put("value", "/root/.config"))
+                .put(JSONObject().put("name", "UV_CACHE_DIR").put("value", IsolatedRuntimes.UV_CACHE_GUEST_DIR))
+                .put(JSONObject().put("name", "npm_config_cache").put("value", IsolatedRuntimes.NPM_CACHE_GUEST_DIR))
             arr.put(
                 JSONObject().apply {
                     put("name", m.id)
@@ -352,7 +354,9 @@ object PluginsLogic {
             val envArr = JSONArray()
             val mergedEnv = linkedMapOf<String, String>(
                 "HOME" to "/root",
-                "XDG_CONFIG_HOME" to "/root/.config"
+                "XDG_CONFIG_HOME" to "/root/.config",
+                "UV_CACHE_DIR" to IsolatedRuntimes.UV_CACHE_GUEST_DIR,
+                "npm_config_cache" to IsolatedRuntimes.NPM_CACHE_GUEST_DIR
             )
             if (plugin.persistentDataDir.isNotBlank() && plugin.manifest.id == "mcp-server-memory") {
                 mergedEnv["MEMORY_FILE_PATH"] = plugin.persistentDataDir

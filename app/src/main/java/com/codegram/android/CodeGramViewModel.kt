@@ -1592,8 +1592,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     private var pendingGitHubStagingDir: java.io.File? = null
     private val activePluginHealthProcs = java.util.concurrent.ConcurrentHashMap<String, Process>()
     private val presetInstallJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val presetInstallTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val presetDownloadCalls = java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
     private val presetActiveProcs = java.util.concurrent.ConcurrentHashMap<String, Process>()
+    private val presetActiveRunMarkers = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val runtimeHttpClient: okhttp3.OkHttpClient by lazy {
         okhttp3.OkHttpClient.Builder()
             .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
@@ -1721,17 +1723,37 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     private fun setPresetState(presetId: String, newState: com.codegram.android.data.PresetInstallState) {
         _uiState.update { state ->
-            state.copy(presetInstallStates = state.presetInstallStates + (presetId to newState))
+            val prev = state.presetInstallStates[presetId]
+            val prevLogs = when (prev) {
+                is com.codegram.android.data.PresetInstallState.Installing -> prev.logLines
+                is com.codegram.android.data.PresetInstallState.Failed -> prev.logLines
+                else -> emptyList()
+            }
+            val merged = when (newState) {
+                is com.codegram.android.data.PresetInstallState.Installing ->
+                    if (newState.logLines.isEmpty() && prevLogs.isNotEmpty()) newState.copy(logLines = prevLogs) else newState
+                is com.codegram.android.data.PresetInstallState.Failed ->
+                    if (newState.logLines.isEmpty() && prevLogs.isNotEmpty()) newState.copy(logLines = prevLogs) else newState
+                else -> newState
+            }
+            state.copy(presetInstallStates = state.presetInstallStates + (presetId to merged))
         }
     }
 
+    private fun setPresetStateFor(presetId: String, token: Long, newState: com.codegram.android.data.PresetInstallState) {
+        if (presetInstallTokens[presetId] != token) return
+        setPresetState(presetId, newState)
+    }
+
     fun cancelPresetInstall(presetId: String) {
+        // Invalidate the active install generation and cancel any in-flight HTTP download.
+        presetInstallTokens.remove(presetId)
         presetDownloadCalls.remove(presetId)?.cancel()
-        presetActiveProcs.remove(presetId)?.let { p ->
-            runCatching { p.destroy() }
-            if (p.isAlive) runCatching { p.destroyForcibly() }
-        }
-        presetInstallJobs.remove(presetId)?.cancel()
+        // Genuinely terminate the whole PRoot child process tree (npm/node/uvx), not just UI.
+        val proc = presetActiveProcs.remove(presetId)
+        val marker = presetActiveRunMarkers.remove(presetId)
+        app.prootLauncher.killProcessTree(proc, marker)
+        presetInstallJobs[presetId]?.cancel()
         setPresetState(presetId, com.codegram.android.data.PresetInstallState.Idle)
         _uiState.update { state -> state.copy(statusToast = "Install cancelled") }
     }
@@ -1759,18 +1781,37 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun appendSystemLog(logs: MutableList<String>, text: String) {
+        synchronized(logs) {
+            com.codegram.android.data.PresetInstallLogic.appendLogLine(logs, "[codegram] $text")
+        }
+    }
+
+    private fun snapshotLogs(logs: MutableList<String>): List<String> =
+        synchronized(logs) { com.codegram.android.data.PresetInstallLogic.tailLogs(logs) }
+
     private fun downloadVerifiedArchive(
         presetId: String,
         label: String,
         tarballUrl: String,
         checksumUrl: String,
         archiveName: String,
-        destFile: java.io.File
+        destFile: java.io.File,
+        token: Long,
+        logs: MutableList<String>
     ) {
         require(com.codegram.android.data.IsolatedRuntimes.isApprovedDownloadUrl(tarballUrl)) {
             "Blocked unapproved download host."
         }
-        setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing("Fetching $label checksum..."))
+        appendSystemLog(logs, "Fetching $label checksum...")
+        setPresetStateFor(
+            presetId,
+            token,
+            com.codegram.android.data.PresetInstallTransitions.installing(
+                "Fetching $label checksum...",
+                snapshotLogs(logs)
+            )
+        )
         val checksumText = fetchSmallHttpsText(checksumUrl, presetId)
         val expectedSha = com.codegram.android.data.IsolatedRuntimes
             .parseExpectedSha256(checksumText, archiveName)
@@ -1794,7 +1835,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val buf = ByteArray(16 * 1024)
                         var n = inp.read(buf)
                         while (n > 0) {
-                            if (presetInstallJobs[presetId]?.isActive == false) {
+                            if (presetInstallTokens[presetId] != token || presetInstallJobs[presetId]?.isActive == false) {
                                 throw java.util.concurrent.CancellationException("Cancelled")
                             }
                             out.write(buf, 0, n)
@@ -1810,13 +1851,25 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                                 } else {
                                     "Downloading $label ($mbDone MB)..."
                                 }
-                                setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing(txt, pct))
+                                setPresetStateFor(
+                                    presetId,
+                                    token,
+                                    com.codegram.android.data.PresetInstallTransitions.installing(txt, snapshotLogs(logs), pct)
+                                )
                             }
                             n = inp.read(buf)
                         }
                     }
                 }
-                setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing("Verifying $label SHA-256..."))
+                appendSystemLog(logs, "Verifying $label SHA-256...")
+                setPresetStateFor(
+                    presetId,
+                    token,
+                    com.codegram.android.data.PresetInstallTransitions.installing(
+                        "Verifying $label SHA-256...",
+                        snapshotLogs(logs)
+                    )
+                )
                 val actualSha = md.digest().joinToString("") { "%02x".format(it) }
                 if (!actualSha.equals(expectedSha, ignoreCase = true)) {
                     destFile.delete()
@@ -1831,67 +1884,280 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /**
+     * Runs a PRoot command with live stdout+stderr line capture, ANSI/spinner cleanup,
+     * phase updates, overall + stall timeouts, and true process-tree cancellation.
+     */
     private fun runPresetGuestProcess(
         presetId: String,
         command: List<String>,
         timeoutSeconds: Long,
         extraEnv: Map<String, String> = emptyMap(),
-        progressLabel: String
+        progressLabel: String,
+        idleTimeoutSeconds: Long = 120L,
+        token: Long,
+        logs: MutableList<String>
+    ): String {
+        val runMarker = "cginstall-${presetId}-${System.nanoTime()}"
+        val mergedEnv = com.codegram.android.data.IsolatedRuntimes.buildSharedInstallEnv() +
+            extraEnv +
+            mapOf(com.codegram.android.data.IsolatedRuntimes.INSTALL_RUN_MARKER_ENV to runMarker)
+        appendSystemLog(logs, "\$ ${command.joinToString(" ")}")
+        setPresetStateFor(
+            presetId,
+            token,
+            com.codegram.android.data.PresetInstallTransitions.installing(progressLabel, snapshotLogs(logs))
+        )
+        val lastUiMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val currentPhase = java.util.concurrent.atomic.AtomicReference(progressLabel)
+        val startedProc = java.util.concurrent.atomic.AtomicReference<Process?>(null)
+
+        fun flushUi(force: Boolean) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastUiMs.get() < 120L) return
+            lastUiMs.set(now)
+            setPresetStateFor(
+                presetId,
+                token,
+                com.codegram.android.data.PresetInstallTransitions.installing(
+                    currentPhase.get(),
+                    snapshotLogs(logs)
+                )
+            )
+        }
+
+        try {
+            val result = com.codegram.android.data.PresetInstallLogic.runProcess(
+                startProcess = {
+                    app.prootLauncher.buildProcessBuilder(
+                        guestCommand = command,
+                        guestCwd = "/root/workspace",
+                        extraEnv = mergedEnv,
+                        mergeStderr = false
+                    ).start()
+                },
+                timeoutMs = timeoutSeconds * 1000L,
+                idleTimeoutMs = idleTimeoutSeconds * 1000L,
+                killProcessTree = { proc -> app.prootLauncher.killProcessTree(proc, runMarker) },
+                onProcessStarted = { proc ->
+                    startedProc.set(proc)
+                    presetActiveProcs[presetId] = proc
+                    presetActiveRunMarkers[presetId] = runMarker
+                },
+                isCancelled = {
+                    presetInstallTokens[presetId] != token ||
+                        presetInstallJobs[presetId]?.isActive == false
+                },
+                onLine = { line ->
+                    synchronized(logs) {
+                        com.codegram.android.data.PresetInstallLogic.appendLogLine(logs, line)
+                    }
+                    val mapped =
+                        com.codegram.android.data.PresetInstallLogic.phaseForLogLine(line, currentPhase.get())
+                    if (mapped != currentPhase.get()) {
+                        currentPhase.set(mapped)
+                        flushUi(true)
+                    } else {
+                        flushUi(false)
+                    }
+                }
+            )
+            if (result.cancelled || presetInstallTokens[presetId] != token) {
+                throw kotlinx.coroutines.CancellationException("Install cancelled")
+            }
+            if (result.stalled) {
+                val msg = "Install stalled for ${idleTimeoutSeconds}s with no output. Tap Retry."
+                appendSystemLog(logs, msg)
+                throw IllegalStateException(msg)
+            }
+            if (result.timedOut) {
+                val msg = "Install timed out after ${timeoutSeconds}s. Tap Retry."
+                appendSystemLog(logs, msg)
+                throw IllegalStateException(msg)
+            }
+            if (result.exitCode != 0) {
+                val logged = snapshotLogs(logs)
+                val concise = com.codegram.android.data.PresetInstallLogic.conciseErrorMessage(
+                    explicitError = null,
+                    logLines = logged,
+                    exitCode = result.exitCode,
+                    fallback = "${command.firstOrNull() ?: "Command"} failed (exit ${result.exitCode})."
+                )
+                appendSystemLog(logs, "Exit code ${result.exitCode}: $concise")
+                throw IllegalStateException(concise)
+            }
+            flushUi(true)
+            return result.lines.joinToString("\n")
+        } finally {
+            runCatching { app.prootLauncher.killProcessTree(startedProc.get(), runMarker) }
+            startedProc.get()?.let { proc -> presetActiveProcs.remove(presetId, proc) }
+            presetActiveRunMarkers.remove(presetId, runMarker)
+        }
+    }
+
+    private fun verifyFirebaseMcpPreset(
+        presetId: String,
+        jsPath: String,
+        preset: com.codegram.android.data.OfficialPluginPreset,
+        token: Long,
+        logs: MutableList<String>
     ) {
-        setPresetState(presetId, com.codegram.android.data.PresetInstallState.Installing(progressLabel))
+        val runMarker = "cgverify-${preset.id}-${System.nanoTime()}"
+        val mergedEnv = com.codegram.android.data.IsolatedRuntimes.buildSharedInstallEnv() +
+            mapOf(com.codegram.android.data.IsolatedRuntimes.INSTALL_RUN_MARKER_ENV to runMarker)
+        appendSystemLog(logs, "Verifying MCP initialize (id=1) + tools/list (id=2)...")
+        setPresetStateFor(
+            presetId,
+            token,
+            com.codegram.android.data.PresetInstallTransitions.installing(
+                com.codegram.android.data.PresetInstallLogic.PHASE_VERIFY_MCP,
+                snapshotLogs(logs)
+            )
+        )
         val pb = app.prootLauncher.buildProcessBuilder(
-            guestCommand = command,
+            guestCommand = listOf("python3", "/opt/codegram/plugin_mcp_supervisor.py", "--run"),
             guestCwd = "/root/workspace",
-            extraEnv = extraEnv,
-            mergeStderr = true
+            extraEnv = mergedEnv,
+            mergeStderr = false
         )
         val proc = pb.start()
         presetActiveProcs[presetId] = proc
+        presetActiveRunMarkers[presetId] = runMarker
         try {
-            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            if (!proc.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
-                proc.destroyForcibly()
-                error("$progressLabel timed out after ${timeoutSeconds}s.")
+            val childEnv = mapOf(
+                "HOME" to "/root",
+                "XDG_CONFIG_HOME" to "/root/.config",
+                "UV_CACHE_DIR" to com.codegram.android.data.IsolatedRuntimes.UV_CACHE_GUEST_DIR,
+                "npm_config_cache" to com.codegram.android.data.IsolatedRuntimes.NPM_CACHE_GUEST_DIR
+            )
+            val launchObj = org.json.JSONObject()
+                .put("command", "node")
+                .put(
+                    "args",
+                    org.json.JSONArray(
+                        listOf(jsPath, "mcp", "--only", "auth,firestore,database,crashlytics")
+                    )
+                )
+                .put("cwd", "/root/workspace")
+                .put("env", org.json.JSONObject(childEnv as Map<*, *>))
+            proc.outputStream.write((launchObj.toString() + "\n").toByteArray(Charsets.UTF_8))
+            proc.outputStream.flush()
+            val result = com.codegram.android.data.PresetInstallLogic.verifyMcpInitializeAndToolsList(
+                stdout = proc.inputStream,
+                stdin = proc.outputStream,
+                stderr = proc.errorStream,
+                onLogLine = { line ->
+                    synchronized(logs) {
+                        com.codegram.android.data.PresetInstallLogic.appendLogLine(logs, line)
+                    }
+                    setPresetStateFor(
+                        presetId,
+                        token,
+                        com.codegram.android.data.PresetInstallTransitions.installing(
+                            com.codegram.android.data.PresetInstallLogic.PHASE_VERIFY_MCP,
+                            snapshotLogs(logs)
+                        )
+                    )
+                },
+                responseTimeoutMs = 120_000L,
+                totalTimeoutMs = 240_000L,
+                cancelCheck = {
+                    presetInstallTokens[presetId] != token ||
+                        presetInstallJobs[presetId]?.isActive == false
+                }
+            )
+            if (!result.ok) {
+                val msg = "MCP verification failed: ${result.errorMessage}"
+                appendSystemLog(logs, msg)
+                throw IllegalStateException(msg)
             }
-            if (proc.exitValue() != 0) {
-                error("${out.trim().takeLast(320).ifBlank { "Exit code ${proc.exitValue()}" }}")
-            }
+            appendSystemLog(
+                logs,
+                "MCP verified: server=${result.serverName} version=${result.serverVersion} " +
+                    "protocol=${result.protocolVersion} tools=${result.toolCount} " +
+                    "(initialize id=1, tools/list id=2)"
+            )
+            setPresetStateFor(
+                presetId,
+                token,
+                com.codegram.android.data.PresetInstallTransitions.installing(
+                    com.codegram.android.data.PresetInstallLogic.PHASE_VERIFY_MCP,
+                    snapshotLogs(logs)
+                )
+            )
         } finally {
+            runCatching { proc.outputStream.close() }
+            app.prootLauncher.killProcessTree(proc, runMarker)
             presetActiveProcs.remove(presetId, proc)
+            presetActiveRunMarkers.remove(presetId, runMarker)
         }
     }
 
     fun installOfficialPreset(preset: com.codegram.android.data.OfficialPluginPreset) {
         if (presetInstallJobs[preset.id]?.isActive == true) return
+        val token = System.nanoTime()
+        presetInstallTokens[preset.id] = token
+        val logs: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf<String>())
+        fun stateFor(next: com.codegram.android.data.PresetInstallState) =
+            setPresetStateFor(preset.id, token, next)
         val job = viewModelScope.launch(Dispatchers.IO) {
-            if (!app.prootLauncher.isRootfsReady()) {
-                setPresetState(
-                    preset.id,
-                    com.codegram.android.data.PresetInstallState.Failed("Linux runtime is not ready.")
-                )
-                return@launch
-            }
-            app.prootLauncher.ensureBridgeAssets()
-            _uiState.update { state -> state.copy(pluginsErrorMessage = "") }
+            val selfJob = coroutineContext[Job]
             try {
+                if (!app.prootLauncher.isRootfsReady()) {
+                    stateFor(com.codegram.android.data.PresetInstallState.Failed("Linux runtime is not ready."))
+                    return@launch
+                }
+                app.prootLauncher.ensureBridgeAssets()
+                com.codegram.android.data.IsolatedRuntimes.ensureInstallCacheDirs(app.prootLauncher.rootfsDir)
+                _uiState.update { state -> state.copy(pluginsErrorMessage = "") }
+                appendSystemLog(logs, "Preparing ${preset.name} v${preset.pinnedVersion}...")
+                stateFor(
+                    com.codegram.android.data.PresetInstallTransitions.installing(
+                        "Preparing ${preset.name}...",
+                        snapshotLogs(logs)
+                    )
+                )
                 val configuredPreset = when (preset.id) {
                     "firebase-mcp" -> {
+                        val pkgLabel = com.codegram.android.data.IsolatedRuntimes.compactPackageLabel(preset.packageName)
                         val rtDir = com.codegram.android.data.IsolatedRuntimes.FIREBASE_RUNTIME_GUEST_DIR
                         java.io.File(app.prootLauncher.rootfsDir, rtDir.removePrefix("/")).mkdirs()
                         runPresetGuestProcess(
                             presetId = preset.id,
-                            command = listOf(
-                                "npm", "install",
-                                "--prefix", rtDir,
-                                "--no-audit", "--no-fund", "--omit=dev",
-                                "firebase-tools@${preset.pinnedVersion}"
+                            command = com.codegram.android.data.IsolatedRuntimes.buildNpmInstallCommand(
+                                npmCmd = "npm",
+                                prefixGuestDir = rtDir,
+                                packageSpec = "firebase-tools@${preset.pinnedVersion}"
                             ),
-                            timeoutSeconds = 240L,
-                            progressLabel = "Caching firebase-tools@${preset.pinnedVersion}..."
+                            timeoutSeconds = 900L,
+                            idleTimeoutSeconds = 180L,
+                            progressLabel = "Installing $pkgLabel@${preset.pinnedVersion}...",
+                            token = token,
+                            logs = logs
                         )
                         val jsPath = com.codegram.android.data.IsolatedRuntimes
                             .findCachedFirebaseJsGuestPath(app.prootLauncher.rootfsDir)
                             ?: error("Installed firebase-tools binary entrypoint not found.")
+                        appendSystemLog(logs, "Verifying firebase-tools@${preset.pinnedVersion} --version...")
+                        stateFor(
+                            com.codegram.android.data.PresetInstallTransitions.installing(
+                                "Verifying firebase-tools@${preset.pinnedVersion}...",
+                                snapshotLogs(logs)
+                            )
+                        )
+                        val versionOutput = runPresetGuestProcess(
+                            presetId = preset.id,
+                            command = listOf("node", jsPath, "--version"),
+                            timeoutSeconds = 90L,
+                            idleTimeoutSeconds = 60L,
+                            progressLabel = "Verifying firebase-tools@${preset.pinnedVersion}...",
+                            token = token,
+                            logs = logs
+                        )
+                        if (!versionOutput.contains(preset.pinnedVersion)) {
+                            error("firebase-tools version check failed: expected ${preset.pinnedVersion}.")
+                        }
+                        verifyFirebaseMcpPreset(preset.id, jsPath, preset, token, logs)
                         preset.copy(
                             command = "node",
                             args = listOf(jsPath, "mcp", "--only", "auth,firestore,database,crashlytics")
@@ -1914,7 +2180,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                                     tarballUrl = com.codegram.android.data.IsolatedRuntimes.UV_TARBALL_URL,
                                     checksumUrl = com.codegram.android.data.IsolatedRuntimes.UV_SHA256_URL,
                                     archiveName = com.codegram.android.data.IsolatedRuntimes.UV_ARCHIVE_NAME,
-                                    destFile = stageHost
+                                    destFile = stageHost,
+                                    token = token,
+                                    logs = logs
                                 )
                                 runPresetGuestProcess(
                                     presetId = preset.id,
@@ -1925,10 +2193,12 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                                         com.codegram.android.data.IsolatedRuntimes.UV_GUEST_DIR,
                                         "1"
                                     ),
-                                    timeoutSeconds = 60L,
-                                    progressLabel = "Extracting isolated uv runtime..."
+                                    timeoutSeconds = 120L,
+                                    idleTimeoutSeconds = 60L,
+                                    progressLabel = "Extracting isolated uv runtime...",
+                                    token = token,
+                                    logs = logs
                                 )
-                                // Ensure binaries are executable
                                 java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/uv/uv").setExecutable(true, false)
                                 java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/uv/uvx").setExecutable(true, false)
                             } finally {
@@ -1938,6 +2208,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val uvxCmd = if (com.codegram.android.data.IsolatedRuntimes.hasIsolatedUvx(app.prootLauncher.rootfsDir)) {
                             com.codegram.android.data.IsolatedRuntimes.UVX_GUEST_BIN
                         } else "uvx"
+                        runPresetGuestProcess(
+                            presetId = preset.id,
+                            command = com.codegram.android.data.IsolatedRuntimes.buildFetchPrewarmCommand(
+                                uvxCmd = uvxCmd,
+                                version = preset.pinnedVersion
+                            ),
+                            timeoutSeconds = 600L,
+                            idleTimeoutSeconds = 150L,
+                            progressLabel = "Caching mcp-server-fetch==${preset.pinnedVersion}...",
+                            token = token,
+                            logs = logs
+                        )
                         preset.copy(
                             command = uvxCmd,
                             args = listOf("--from", "mcp-server-fetch==${preset.pinnedVersion}", "mcp-server-fetch")
@@ -1961,7 +2243,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                                     tarballUrl = com.codegram.android.data.IsolatedRuntimes.NODE24_TARBALL_URL,
                                     checksumUrl = com.codegram.android.data.IsolatedRuntimes.NODE24_SHASUMS_URL,
                                     archiveName = com.codegram.android.data.IsolatedRuntimes.NODE24_ARCHIVE_NAME,
-                                    destFile = stageHost
+                                    destFile = stageHost,
+                                    token = token,
+                                    logs = logs
                                 )
                                 runPresetGuestProcess(
                                     presetId = preset.id,
@@ -1972,8 +2256,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                                         com.codegram.android.data.IsolatedRuntimes.NODE24_GUEST_DIR,
                                         "1"
                                     ),
-                                    timeoutSeconds = 120L,
-                                    progressLabel = "Extracting isolated Node 24 LTS..."
+                                    timeoutSeconds = 180L,
+                                    idleTimeoutSeconds = 90L,
+                                    progressLabel = "Extracting isolated Node 24 LTS...",
+                                    token = token,
+                                    logs = logs
                                 )
                                 java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/node24/bin/node").setExecutable(true, false)
                                 java.io.File(app.prootLauncher.rootfsDir, "root/.codegram/runtimes/node24/bin/npm").setExecutable(true, false)
@@ -1990,17 +2277,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val nodePathPrefix = if (useIso) {
                             "${com.codegram.android.data.IsolatedRuntimes.NODE24_GUEST_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
                         } else "/usr/local/bin:/usr/bin:/bin"
+                        val pkgLabel = com.codegram.android.data.IsolatedRuntimes.compactPackageLabel(preset.packageName)
                         runPresetGuestProcess(
                             presetId = preset.id,
-                            command = listOf(
-                                npmCmd, "install",
-                                "--prefix", memDir,
-                                "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev",
-                                "@modelcontextprotocol/server-memory@${preset.pinnedVersion}"
+                            command = com.codegram.android.data.IsolatedRuntimes.buildNpmInstallCommand(
+                                npmCmd = npmCmd,
+                                prefixGuestDir = memDir,
+                                packageSpec = "@modelcontextprotocol/server-memory@${preset.pinnedVersion}"
                             ),
-                            timeoutSeconds = 180L,
+                            timeoutSeconds = 600L,
+                            idleTimeoutSeconds = 150L,
                             extraEnv = mapOf("PATH" to nodePathPrefix),
-                            progressLabel = "Installing server-memory@${preset.pinnedVersion}..."
+                            progressLabel = "Installing $pkgLabel@${preset.pinnedVersion}...",
+                            token = token,
+                            logs = logs
                         )
                         val memJs = com.codegram.android.data.IsolatedRuntimes
                             .findCachedMemoryJsGuestPath(app.prootLauncher.rootfsDir)
@@ -2013,11 +2303,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     else -> preset
                 }
 
-                setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Installing("Registering ${preset.name}..."))
+                appendSystemLog(logs, "Registering ${preset.name}...")
+                stateFor(
+                    com.codegram.android.data.PresetInstallTransitions.installing(
+                        "Registering ${preset.name}...",
+                        snapshotLogs(logs)
+                    )
+                )
                 val out = app.pluginsDiskManager.installPreset(configuredPreset).getOrThrow()
                 val list = app.pluginsDiskManager.listPlugins()
                 val freshInfo = probeRuntimeSync()
-                setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Idle)
+                setPresetStateFor(preset.id, token, com.codegram.android.data.PresetInstallState.Idle)
                 _uiState.update { state ->
                     state.copy(
                         installedPlugins = list,
@@ -2026,16 +2322,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
-                setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Idle)
+                stateFor(com.codegram.android.data.PresetInstallState.Idle)
             } catch (err: Exception) {
-                setPresetState(
-                    preset.id,
-                    com.codegram.android.data.PresetInstallState.Failed(
-                        err.message?.take(280) ?: "Installation failed."
+                val msg = err.message?.trim()?.take(260)?.ifBlank { null } ?: "Installation failed."
+                appendSystemLog(logs, "Failed: $msg")
+                stateFor(
+                    com.codegram.android.data.PresetInstallTransitions.failed(
+                        error = msg,
+                        logLines = snapshotLogs(logs)
                     )
                 )
             } finally {
-                presetInstallJobs.remove(preset.id)
+                presetInstallTokens.remove(preset.id, token)
+                if (selfJob != null) presetInstallJobs.remove(preset.id, selfJob)
             }
         }
         presetInstallJobs[preset.id] = job
@@ -2312,6 +2611,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.prootLauncher.ensureBridgeAssets()
             val secretLoad = app.pluginSecretStore.loadForSpawn(plugin.manifest.id)
             val envMap = linkedMapOf<String, String>()
+            envMap["UV_CACHE_DIR"] = com.codegram.android.data.IsolatedRuntimes.UV_CACHE_GUEST_DIR
+            envMap["npm_config_cache"] = com.codegram.android.data.IsolatedRuntimes.NPM_CACHE_GUEST_DIR
             if (plugin.persistentDataDir.isNotBlank() && plugin.manifest.id == "mcp-server-memory") {
                 envMap["MEMORY_FILE_PATH"] = plugin.persistentDataDir
             }

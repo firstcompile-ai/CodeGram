@@ -11,7 +11,9 @@ import com.codegram.android.data.PluginKeyCipherBackend
 import com.codegram.android.data.PluginManifest
 import com.codegram.android.data.PluginSecretStore
 import com.codegram.android.data.PluginsLogic
+import com.codegram.android.data.PresetInstallLogic
 import com.codegram.android.data.PresetInstallState
+import com.codegram.android.data.PresetInstallTransitions
 import com.codegram.android.data.RuntimeCompatibilityChecker
 import com.codegram.android.data.RuntimeToolchainInfo
 import com.codegram.android.data.SecretLoadStatus
@@ -26,6 +28,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
@@ -37,6 +40,43 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class PluginsV2SecurityTest {
+
+    private fun killTestProcessTree(p: Process, marker: String) {
+        val ppidByPid = mutableMapOf<Int, Int>()
+        val roots = mutableSetOf<Int>()
+        File("/proc").listFiles()?.forEach { dir ->
+            val pid = dir.name.toIntOrNull() ?: return@forEach
+            val cmdline = runCatching { File(dir, "cmdline").readBytes().toString(Charsets.UTF_8) }.getOrDefault("")
+            if (marker.isNotBlank() && cmdline.contains(marker)) roots.add(pid)
+            val stat = runCatching { File(dir, "stat").readText() }.getOrNull() ?: return@forEach
+            val rp = stat.lastIndexOf(')')
+            if (rp >= 0) {
+                val parts = stat.substring(rp + 2).trim().split(Regex("\\s+"))
+                parts.getOrNull(1)?.toIntOrNull()?.let { ppidByPid[pid] = it }
+            }
+        }
+        val killSet = roots.toMutableSet()
+        var changed = true
+        while (changed) {
+            changed = false
+            ppidByPid.forEach { (pid, ppid) ->
+                if (ppid in killSet && killSet.add(pid)) changed = true
+            }
+        }
+        if (killSet.isNotEmpty()) {
+            val cmd = "kill -9 " + killSet.joinToString(" ")
+            runCatching { ProcessBuilder("sh", "-c", cmd).start().waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        }
+        runCatching { p.destroyForcibly() }
+    }
+
+    private fun isTestPidAlive(pid: Int): Boolean {
+        val stat = runCatching { File("/proc/$pid/stat").readText() }.getOrNull() ?: return false
+        val rp = stat.lastIndexOf(')')
+        if (rp < 0) return false
+        val state = stat.substring(rp + 2).trim().split(Regex("\\s+")).firstOrNull()
+        return state != null && state != "Z"
+    }
 
     private class InMemoryAesCipherBackend : PluginKeyCipherBackend {
         val keys = mutableMapOf<String, SecretKey>()
@@ -541,4 +581,263 @@ class PluginsV2SecurityTest {
         assertTrue(screenKt.contains("Modifier.size(48.dp)"))
         assertFalse(screenKt.contains("compat.warningMessage"))
     }
+
+    @Test
+    fun presetInstaller_parsesAnsiCarriageReturnsAndBrailleSpinners() {
+        val raw = "\u001B[32m\u280B\u001B[0m npm http fetch GET 200 https://registry.npmjs.org/firebase-tools 123ms\r"
+        assertEquals(
+            "npm http fetch GET 200 https://registry.npmjs.org/firebase-tools 123ms",
+            PresetInstallLogic.sanitizeLogLine(raw)
+        )
+        val split = PresetInstallLogic.splitCleanLines(
+            "\u280B\u001B[2Kprogress 10%\rprogress 50%\r\n\u001B[31mERR\u001B[0m"
+        )
+        assertEquals(listOf("progress 10%", "progress 50%", "ERR"), split)
+
+        val streamed = mutableListOf<String>()
+        val input = ByteArrayInputStream(
+            "\u001B[33m\u28FF\u001B[0mDownloading packages...\r\n\u001B[32madded 580 packages\u001B[0m\n"
+                .toByteArray(Charsets.UTF_8)
+        )
+        PresetInstallLogic.readCleanLines(input) { streamed.add(it) }
+        assertEquals(listOf("Downloading packages...", "added 580 packages"), streamed)
+
+        val logs = mutableListOf<String>()
+        repeat(PresetInstallLogic.MAX_LOG_LINES + 5) { i ->
+            PresetInstallLogic.appendLogLine(logs, "line $i")
+        }
+        assertEquals(PresetInstallLogic.MAX_LOG_LINES, logs.size)
+        assertEquals("line ${PresetInstallLogic.MAX_LOG_LINES + 4}", logs.last())
+
+        // Shared clean env, non-interactive npm flags and short package label.
+        val env = IsolatedRuntimes.buildSharedInstallEnv()
+        assertEquals("/root", env["HOME"])
+        assertEquals(IsolatedRuntimes.NPM_CACHE_GUEST_DIR, env["npm_config_cache"])
+        assertEquals(IsolatedRuntimes.DEFAULT_INSTALL_PATH, env["PATH"])
+        assertEquals("1", env["NO_COLOR"])
+        assertEquals("false", env["npm_config_progress"])
+        assertEquals(IsolatedRuntimes.UV_CACHE_GUEST_DIR, env["UV_CACHE_DIR"])
+        val cmd = IsolatedRuntimes.buildNpmInstallCommand("npm", "/root/.codegram/runtimes/firebase", "firebase-tools@16.0.1")
+        assertTrue(cmd.containsAll(listOf("install", "--prefix", "--no-audit", "--no-fund", "--ignore-scripts", "--omit=dev")))
+        assertTrue(cmd.contains("firebase-tools@16.0.1"))
+        assertEquals("server-memory", IsolatedRuntimes.compactPackageLabel("@modelcontextprotocol/server-memory"))
+        assertEquals("firebase-tools", IsolatedRuntimes.compactPackageLabel("firebase-tools"))
+        assertTrue(IsolatedRuntimes.buildFetchPrewarmCommand("uvx").contains("mcp-server-fetch==2026.12.25"))
+    }
+
+    @Test
+    fun presetInstaller_timeoutAndNonZeroFailToRetryWhilePreservingLog() {
+        val marker1 = "cg-preset-test-${System.nanoTime()}-1"
+        val killTree1: (Process) -> Unit = { p -> killTestProcessTree(p, marker1) }
+
+        // Non-zero exit with npm-style DNS error: concise actionable error + full log preserved.
+        val failedRun = PresetInstallLogic.runProcess(
+            startProcess = {
+                ProcessBuilder(
+                    "sh",
+                    "-c",
+                    "echo 'npm error code EAI_AGAIN'; echo 'npm error errno EAI_AGAIN'; " +
+                        "echo 'npm error request to https://registry.npmjs.org/firebase-tools failed, reason: getaddrinfo EAI_AGAIN'; " +
+                        "echo 'npm error A complete log of this run can be found in: /root/.codegram/cache/npm/_logs/debug.log'; exit 3; # $marker1"
+                ).start()
+            },
+            timeoutMs = 10_000L,
+            idleTimeoutMs = 10_000L,
+            killProcessTree = killTree1
+        )
+        assertEquals(3, failedRun.exitCode)
+        assertFalse(failedRun.timedOut)
+        assertFalse(failedRun.cancelled)
+        val failedState = PresetInstallTransitions.failed(
+            error = null,
+            logLines = failedRun.lines,
+            exitCode = failedRun.exitCode
+        )
+        assertTrue(failedState is PresetInstallState.Failed)
+        val failed = failedState as PresetInstallState.Failed
+        assertTrue(failed.errorMessage.contains("getaddrinfo EAI_AGAIN"))
+        assertTrue(failed.errorMessage.contains("exit 3"))
+        assertFalse(failed.errorMessage.contains("complete log"))
+        assertTrue(failed.logLines.any { it.contains("EAI_AGAIN") })
+        assertTrue(failed.logLines.any { it.contains("request to https://registry.npmjs.org/firebase-tools failed") })
+
+        // Stalled/timed-out process is killed, spinner state transitions to Failed with logs retained.
+        val marker2 = "cg-preset-test-${System.nanoTime()}-2"
+        val killTree2: (Process) -> Unit = { p -> killTestProcessTree(p, marker2) }
+        val started = System.currentTimeMillis()
+        val timedOutRun = PresetInstallLogic.runProcess(
+            startProcess = {
+                ProcessBuilder("sh", "-c", "echo 'npm http fetch GET 200 https://registry.npmjs.org/pkg'; sleep 10; # $marker2").start()
+            },
+            timeoutMs = 500L,
+            idleTimeoutMs = 10_000L,
+            killProcessTree = killTree2
+        )
+        val elapsed = System.currentTimeMillis() - started
+        assertTrue("timeout must kill child promptly, took ${elapsed}ms", elapsed < 4_000L)
+        assertTrue(timedOutRun.timedOut)
+        assertTrue(timedOutRun.exitCode != 0)
+        val timeoutState = PresetInstallTransitions.failed(
+            error = "Install timed out after 0s. Tap Retry.",
+            logLines = timedOutRun.lines,
+            exitCode = timedOutRun.exitCode
+        )
+        assertTrue(timeoutState is PresetInstallState.Failed)
+        val timedOut = timeoutState as PresetInstallState.Failed
+        assertTrue(timedOut.errorMessage.contains("timed out"))
+        assertTrue(timedOut.logLines.any { it.contains("npm http fetch GET 200") })
+        // UI exposes Retry + View Log and 20dp/2dp spinner beside Cancel.
+        val screenKt = listOf(
+            File("src/main/java/com/codegram/android/ui/settings/PluginsManagerScreen.kt"),
+            File("app/src/main/java/com/codegram/android/ui/settings/PluginsManagerScreen.kt")
+        ).first { it.exists() }.readText()
+        assertTrue(screenKt.contains("View Log"))
+        assertTrue(screenKt.contains("Retry"))
+        assertTrue(screenKt.contains("size(20.dp)"))
+        assertTrue(screenKt.contains("strokeWidth = 2.dp"))
+        assertTrue(screenKt.contains("compactPackageLabel"))
+    }
+
+    @Test
+    fun presetInstaller_cancelKillsProcessTreeClearsActiveStateAndPreservesLog() {
+        val activeState = java.util.concurrent.atomic.AtomicReference<PresetInstallState>(
+            PresetInstallState.Installing("Installing...", null, listOf("start"))
+        )
+        val activeProc = java.util.concurrent.atomic.AtomicReference<Process?>()
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val childPid = java.util.concurrent.atomic.AtomicInteger(-1)
+        val marker = "cg-preset-test-${System.nanoTime()}-cancel"
+        val killTree: (Process) -> Unit = { p -> killTestProcessTree(p, marker) }
+        val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val future = pool.submit<PresetInstallState> {
+                val res = PresetInstallLogic.runProcess(
+                    startProcess = {
+                        ProcessBuilder("sh", "-c", "echo started; sleep 30 & echo CHILD:\$!; wait; # $marker").start()
+                    },
+                    timeoutMs = 30_000L,
+                    idleTimeoutMs = 30_000L,
+                    killProcessTree = killTree,
+                    onProcessStarted = { p -> activeProc.set(p) },
+                    isCancelled = { cancelled.get() },
+                    onLine = { line ->
+                        if (line.startsWith("CHILD:")) {
+                            childPid.set(line.removePrefix("CHILD:").trim().toIntOrNull() ?: -1)
+                        }
+                    }
+                )
+                when {
+                    res.cancelled -> PresetInstallTransitions.cancelled()
+                    res.timedOut -> PresetInstallTransitions.failed("timed out", res.lines)
+                    res.exitCode != 0 -> PresetInstallTransitions.failed(null, res.lines, res.exitCode)
+                    else -> PresetInstallState.Idle
+                }
+            }
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (childPid.get() <= 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25L)
+            }
+            val child = childPid.get()
+            assertTrue("child process must spawn before cancel", child > 0)
+            // Simulate real Cancel: kill entire process tree, clear active proc and reset card to Idle.
+            cancelled.set(true)
+            activeProc.get()?.let { p -> killTree(p) }
+            activeProc.set(null)
+            activeState.set(PresetInstallTransitions.cancelled())
+            val finalState = future.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(finalState is PresetInstallState.Idle)
+            assertTrue(activeState.get() is PresetInstallState.Idle)
+            assertEquals(null, activeProc.get())
+            var childAlive = true
+            val childDeadline = System.currentTimeMillis() + 3_000L
+            while (childAlive && System.currentTimeMillis() < childDeadline) {
+                childAlive = isTestPidAlive(child)
+                if (childAlive) Thread.sleep(50L)
+            }
+            assertFalse("cancel must kill descendants, not just UI state", childAlive)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun presetInstaller_verifiesMcpInitializeId1AndToolsListId2WithLongPayload() {
+        val serverIn = PipedInputStream()
+        val clientOut = PipedOutputStream(serverIn)
+        val clientIn = PipedInputStream()
+        val serverOut = PipedOutputStream(clientIn)
+        var sawInitialize = false
+        var sawToolsList = false
+        val serverThread = Thread {
+            try {
+                val reader = serverIn.bufferedReader(Charsets.UTF_8)
+                val writer = serverOut.bufferedWriter(Charsets.UTF_8)
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val req = JSONObject(line)
+                    if (req.optInt("id") == 1 && req.optString("method") == "initialize") {
+                        sawInitialize = true
+                        writer.write(
+                            JSONObject()
+                                .put("jsonrpc", "2.0")
+                                .put("id", 1)
+                                .put(
+                                    "result",
+                                    JSONObject()
+                                        .put("protocolVersion", "2025-11-25")
+                                        .put("serverInfo", JSONObject().put("name", "firebase-mcp").put("version", "0.3.0"))
+                                )
+                                .toString()
+                        )
+                        writer.write("\n")
+                        writer.flush()
+                    } else if (req.optInt("id") == 2 && req.optString("method") == "tools/list") {
+                        sawToolsList = true
+                        val tools = org.json.JSONArray()
+                        repeat(60) { i ->
+                            tools.put(
+                                JSONObject()
+                                    .put("name", "firestore_tool_$i")
+                                    .put("description", "x".repeat(400))
+                                    .put("inputSchema", JSONObject().put("type", "object"))
+                            )
+                        }
+                        writer.write(
+                            JSONObject()
+                                .put("jsonrpc", "2.0")
+                                .put("id", 2)
+                                .put("result", JSONObject().put("tools", tools))
+                                .toString()
+                        )
+                        writer.write("\n")
+                        writer.flush()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            val result = PresetInstallLogic.verifyMcpInitializeAndToolsList(
+                stdout = clientIn,
+                stdin = clientOut,
+                responseTimeoutMs = 3_000L,
+                totalTimeoutMs = 6_000L
+            )
+            assertTrue(result.ok)
+            assertEquals("firebase-mcp", result.serverName)
+            assertEquals("0.3.0", result.serverVersion)
+            assertEquals("2025-11-25", result.protocolVersion)
+            assertEquals(60, result.toolCount)
+            assertTrue(sawInitialize)
+            assertTrue(sawToolsList)
+        } finally {
+            runCatching { clientOut.close() }
+            runCatching { serverOut.close() }
+            serverThread.join(500L)
+        }
+    }
+
 }

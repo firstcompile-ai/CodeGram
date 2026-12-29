@@ -337,8 +337,29 @@ def _terminate_tree(proc: subprocess.Popen, own_pgid: int) -> None:
         pass
 
 
+def _read_stdin_line_unbuffered() -> bytes:
+    """Reads one newline-terminated launch frame without buffering past the newline.
+
+    Any MCP initialize JSON written immediately after the launch frame must remain
+    in the pipe for the stdin relay thread; using Python's buffered sys.stdin.readline()
+    can read ahead and drop those bytes.
+    """
+    buf = bytearray()
+    while len(buf) < 1024 * 1024:
+        try:
+            chunk = os.read(sys.stdin.fileno(), 1)
+        except InterruptedError:
+            continue
+        if not chunk:
+            break
+        buf += chunk
+        if chunk == b"\n":
+            break
+    return bytes(buf)
+
+
 def run_supervised() -> int:
-    raw_boot = sys.stdin.readline()
+    raw_boot = _read_stdin_line_unbuffered().decode("utf-8", errors="replace")
     if not raw_boot:
         sys.stderr.write("Missing launch frame on stdin.\n")
         return 2
