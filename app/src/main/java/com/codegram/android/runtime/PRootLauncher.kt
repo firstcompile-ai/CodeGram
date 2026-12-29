@@ -300,7 +300,9 @@ class PRootLauncher(private val context: Context) {
             "termux-clipboard-set",
             "termux-clipboard-get",
             "termux-open-url",
-            "codegram-open-url"
+            "codegram-open-url",
+            "codegram-browser",
+            "browser"
         )
         for (name in helperScripts) {
             val outScript = File(usrLocalBin, name)

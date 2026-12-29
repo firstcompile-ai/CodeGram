@@ -42,6 +42,8 @@ class BrowserBridgeServer(
     val reqDir: File = File(sessionDir, BrowserBridgeProtocol.REQ_DIR_NAME)
     val resDir: File = File(sessionDir, BrowserBridgeProtocol.RES_DIR_NAME)
     val guestSessionDir: String = "${BrowserBridgeProtocol.GUEST_BROWSER_ROOT}/$sessionId"
+    private val browserRootDir: File = File(cliBridgeDir, BrowserBridgeProtocol.HOST_BROWSER_DIR_NAME)
+    private val activeSessionFile: File = File(browserRootDir, "active_session.json")
 
     private val running = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -56,11 +58,14 @@ class BrowserBridgeServer(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         runCatching {
+            browserRootDir.mkdirs()
             reqDir.mkdirs()
             resDir.mkdirs()
+            chmodWorldReadableDir(browserRootDir)
             chmodWorldReadableDir(sessionDir)
             chmodWorldReadableDir(reqDir)
             chmodWorldReadableDir(resDir)
+            writeActiveSessionFile()
         }
         startUnixSocketListener()
         startFileQueueFallback()
@@ -192,7 +197,34 @@ class BrowserBridgeServer(
         runCatching { android.system.Os.chmod(dir.absolutePath, 0b111_000_000) }
     }
 
+    private fun writeActiveSessionFile() {
+        val obj = JSONObject()
+            .put("socket", socketName)
+            .put("dir", guestSessionDir)
+            .put("session_id", sessionId)
+            .put("token", sessionToken)
+        val tmp = File(browserRootDir, ".active_session.tmp")
+        tmp.writeText(obj.toString(), Charsets.UTF_8)
+        runCatching { android.system.Os.chmod(tmp.absolutePath, 0b110_000_000) }
+        if (!tmp.renameTo(activeSessionFile)) {
+            tmp.copyTo(activeSessionFile, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    private fun clearActiveSessionFile() {
+        runCatching {
+            if (activeSessionFile.exists()) {
+                val raw = runCatching { activeSessionFile.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+                if (raw.isBlank() || raw.contains(sessionId)) {
+                    activeSessionFile.delete()
+                }
+            }
+        }
+    }
+
     fun cleanupTempFiles() {
+        clearActiveSessionFile()
         runCatching { sessionDir.deleteRecursively() }
     }
 

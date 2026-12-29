@@ -195,4 +195,57 @@ class LiveBrowserAgentTest {
         val settingsSrc = source("java/com/codegram/android/ui/settings/SettingsScreen.kt")
         assertTrue(settingsSrc.contains("Clear Browser Data"))
     }
+
+    @Test
+    fun browserCliWrapperActiveSessionAndPromptInjectionAreWired() {
+        val cliWrapper = source("assets/runtime/codegram-browser")
+        assertTrue(cliWrapper.contains("codegram_browser_mcp.py --cli"))
+        val shortAlias = source("assets/runtime/browser")
+        assertTrue(shortAlias.contains("/usr/local/bin/codegram-browser"))
+
+        val prootSrc = source("java/com/codegram/android/runtime/PRootLauncher.kt")
+        assertTrue(prootSrc.contains("\"codegram-browser\""))
+        assertTrue(prootSrc.contains("\"browser\""))
+
+        val mcpPy = source("assets/runtime/codegram_browser_mcp.py")
+        assertTrue(mcpPy.contains("ACTIVE_SESSION_FILE = \"/run/codegram/browser/active_session.json\""))
+        assertTrue(mcpPy.contains("def _run_cli("))
+        assertTrue(mcpPy.contains("sub.add_parser(\"probe\")"))
+
+        val bridgeSrc = source("java/com/codegram/android/runtime/BrowserBridgeServer.kt")
+        assertTrue(bridgeSrc.contains("active_session.json"))
+        assertTrue(bridgeSrc.contains("clearActiveSessionFile()"))
+
+        val appSrc = source("java/com/codegram/android/CodeGramApp.kt")
+        assertTrue(appSrc.contains("codegram-browser open <https://url>"))
+        assertTrue(appSrc.contains("codegram-browser scroll"))
+        assertTrue(appSrc.contains("codegram-browser read_text"))
+        assertTrue(appSrc.contains("codegram-browser screenshot"))
+
+        val acpSrc = source("assets/runtime/agy_acp_client.py")
+        assertTrue(acpSrc.contains("codegram-browser"))
+        assertTrue(acpSrc.contains("browser_screenshot"))
+    }
+
+    @Test
+    fun markdownLinksRenderCleanHyperlinksWithoutRawSyntax() {
+        val mdSrc = source("java/com/codegram/android/ui/chat/MarkdownRenderer.kt")
+        assertTrue(mdSrc.contains("URL_LINK"))
+        assertTrue(mdSrc.contains("LocalUriHandler"))
+        assertTrue(mdSrc.contains("ExternalUrlDispatcher.openManual"))
+        assertTrue(mdSrc.contains("TextDecoration.Underline"))
+
+        val styled = com.codegram.android.ui.chat.buildInlineStyled(
+            text = "Check [Kotlin Docs](https://kotlinlang.org/docs/home.html) and https://example.com.",
+            isDark = true,
+            defaultColor = androidx.compose.ui.graphics.Color.White
+        )
+        assertEquals("Check Kotlin Docs and https://example.com.", styled.text)
+        assertFalse(styled.text.contains("]("))
+
+        val urlAnns = styled.getStringAnnotations(tag = "URL_LINK", start = 0, end = styled.length)
+        assertEquals(2, urlAnns.size)
+        assertEquals("https://kotlinlang.org/docs/home.html", urlAnns[0].item)
+        assertEquals("https://example.com", urlAnns[1].item)
+    }
 }

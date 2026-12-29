@@ -64,7 +64,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -72,7 +74,10 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import com.codegram.android.runtime.ExternalUrlDispatcher
+import com.codegram.android.runtime.ExternalUrlPolicy
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
@@ -1666,6 +1671,8 @@ private fun InlineLinkedText(
     onOpenFile: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val styled = remember(raw, isDark, defaultColor, accentColor, fontWeight) {
         buildInlineStyled(raw, isDark, defaultColor, accentColor, fontWeight)
     }
@@ -1679,6 +1686,16 @@ private fun InlineLinkedText(
         ),
         modifier = modifier,
         onClick = { offset ->
+            val webLink = styled.getStringAnnotations(tag = "URL_LINK", start = offset, end = offset).firstOrNull()
+            if (webLink != null) {
+                val safeUrl = ExternalUrlPolicy.sanitize(webLink.item)
+                if (safeUrl != null) {
+                    if (!ExternalUrlDispatcher.openManual(context, safeUrl)) {
+                        runCatching { uriHandler.openUri(safeUrl) }
+                    }
+                }
+                return@ClickableText
+            }
             styled.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset)
                 .firstOrNull()?.let { ann ->
                     onOpenFile(ann.item)
@@ -1872,8 +1889,8 @@ fun buildInlineStyled(
 ): AnnotatedString {
     val inlineCodeBg = if (isDark) Color(0xFF171E2E) else Color(0xFFE9EFF8)
     val inlineCodeFg = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
-    // Matches Markdown file links [Label](file:///...), bare file:/// URLs, `code`, **bold**, *italic*, and _italic_
-    val regex = Regex("""(\[[^\]]+\]\(file://[^)\s]+\)|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)|(?<![A-Za-z0-9_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![A-Za-z0-9_]))""")
+    // Matches Markdown web links [Title](https://...), file links [Label](file:///...), bare https?:// & file:// URLs, `code`, **bold**, *italic*, and _italic_
+    val regex = Regex("""(\[[^\]]+\]\(https?://[^)\s]+\)|\[[^\]]+\]\(file://[^)\s]+\)|https?://[^\s<>()\[\]]+|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)|(?<![A-Za-z0-9_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![A-Za-z0-9_]))""")
 
     return buildAnnotatedString {
         var cursor = 0
@@ -1885,6 +1902,60 @@ fun buildInlineStyled(
             }
             val token = match.value
             when {
+                token.startsWith("[") && (token.contains("](https://") || token.contains("](http://")) -> {
+                    val labelRaw = token.substringAfter("[").substringBefore("](").trim()
+                    val targetRaw = token.substringAfter("](").removeSuffix(")").trim()
+                    val safeUrl = ExternalUrlPolicy.sanitize(targetRaw)
+                    if (safeUrl != null) {
+                        val displayLabel = labelRaw.ifBlank { ExternalUrlPolicy.host(safeUrl) ?: safeUrl }
+                        pushStringAnnotation(tag = "URL_LINK", annotation = safeUrl)
+                        val s = length
+                        append(displayLabel)
+                        addStyle(
+                            SpanStyle(
+                                color = accentColor,
+                                textDecoration = TextDecoration.Underline,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            s,
+                            length
+                        )
+                        pop()
+                    } else {
+                        val s = length
+                        append(labelRaw.ifBlank { targetRaw })
+                        addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
+                    }
+                }
+                token.startsWith("https://") || token.startsWith("http://") -> {
+                    val trimmedUrl = token.trimEnd('.', ',', ';', ':', '!', '?')
+                    val trailingPunct = token.removePrefix(trimmedUrl)
+                    val safeUrl = ExternalUrlPolicy.sanitize(trimmedUrl)
+                    if (safeUrl != null) {
+                        pushStringAnnotation(tag = "URL_LINK", annotation = safeUrl)
+                        val s = length
+                        append(trimmedUrl)
+                        addStyle(
+                            SpanStyle(
+                                color = accentColor,
+                                textDecoration = TextDecoration.Underline,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            s,
+                            length
+                        )
+                        pop()
+                        if (trailingPunct.isNotEmpty()) {
+                            val ps = length
+                            append(trailingPunct)
+                            addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), ps, length)
+                        }
+                    } else {
+                        val s = length
+                        append(token)
+                        addStyle(SpanStyle(color = defaultColor, fontWeight = baseWeight), s, length)
+                    }
+                }
                 token.startsWith("[") && token.contains("](file://") -> {
                     val labelRaw = token.substringAfter("[").substringBefore("](")
                     val targetRaw = token.substringAfter("](").removeSuffix(")")

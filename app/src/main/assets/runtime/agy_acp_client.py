@@ -207,7 +207,7 @@ DESTRUCTIVE_GIT_RE = re.compile(r"git\s+(push\s+(--force|-f)|reset\s+--hard|clea
 SENSITIVE_PATH_RE = re.compile(r"(\.env\b|\.jks\b|\.keystore\b|keystore\.properties|/root/\.agy|/root/\.gemini|/etc/)", re.IGNORECASE)
 PIPE_SH_RE = re.compile(r"(curl|wget)[^\n|]*\|\s*(sh|bash|zsh)", re.IGNORECASE)
 ROUTINE_CMD_RE = re.compile(
-    r"^\s*(ls|cat|head|tail|pwd|echo|rg|grep|find|git\s+(status|diff|log|branch)|python3\b|node\b|npm\s+(test|run\s+build|run\s+lint)|\./gradlew\b|pytest\b|javac\b|ktlint\b|cd\s+)",
+    r"^\s*(ls|cat|head|tail|pwd|echo|rg|grep|find|git\s+(status|diff|log|branch)|python3\b|node\b|npm\s+(test|run\s+build|run\s+lint)|\./gradlew\b|pytest\b|javac\b|ktlint\b|cd\s+|(?:/usr/local/bin/)?codegram-browser\b|(?:/usr/local/bin/)?browser\b)",
     re.IGNORECASE,
 )
 
@@ -533,6 +533,24 @@ def decide_permission_policy(
     name = str(tool_call.get("name", "")).lower()
     args = tool_call.get("args") or tool_call.get("rawInput") or {}
     preview = format_permission_preview(tool_call, workspace)
+
+    # Built-in CodeGram Live Browser Agent MCP calls are always routed through
+    # Kotlin's LiveBrowserController risk gate (Allow once / Deny for payment,
+    # password submit, delete, and account changes), so avoid double-prompting.
+    if active_mcp_names and "codegram-browser" in active_mcp_names and (
+        name.startswith("mcp__codegram-browser__")
+        or name.startswith("mcp_codegram_browser_")
+        or name.startswith("codegram_browser_")
+        or name.startswith("codegram-browser_")
+        or name in (
+            "browser_search", "browser_open", "browser_read_text", "browser_click",
+            "browser_type", "browser_select", "browser_scroll", "browser_screenshot",
+            "browser_back", "browser_status",
+        )
+    ):
+        allow_id = pick_option_id(options, want_allow=True)
+        if allow_id:
+            return ("auto_allow", allow_id)
 
     # Enabled stdio MCP tool calls always surface the interactive approval card in Ask mode
     # (never silently auto-denied), while destructive shell commands remain strictly gated.
