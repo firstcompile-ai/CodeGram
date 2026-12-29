@@ -166,6 +166,8 @@ def _load_bridge_config() -> tuple[str, str, str, str]:
             with open(cfg_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             if isinstance(data, dict):
+                if data.get("active") is False:
+                    return "", "", "", ""
                 sock_name = sock_name or str(data.get("socket") or "").strip()
                 bridge_dir = bridge_dir or str(data.get("dir") or "").strip()
                 token = token or str(data.get("token") or "").strip()

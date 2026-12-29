@@ -72,7 +72,8 @@ data class SessionTurnRequest(
     val isExistingLockedProject: Boolean = false,
     val isTurn1: Boolean = false,
     val userMessageId: String? = null,
-    val onUserMessagePersisted: (() -> Unit)? = null
+    val onUserMessagePersisted: (() -> Unit)? = null,
+    val browserEnabled: Boolean = false
 )
 
 interface SessionPersistence {

@@ -61,12 +61,12 @@ class BrowserBridgeServer(
             browserRootDir.mkdirs()
             reqDir.mkdirs()
             resDir.mkdirs()
-            chmodWorldReadableDir(browserRootDir)
-            chmodWorldReadableDir(sessionDir)
-            chmodWorldReadableDir(reqDir)
-            chmodWorldReadableDir(resDir)
-            writeActiveSessionFile()
+            chmodOwnerDir(browserRootDir)
+            chmodOwnerDir(sessionDir)
+            chmodOwnerDir(reqDir)
+            chmodOwnerDir(resDir)
         }
+        writeActiveSessionFile()
         startUnixSocketListener()
         startFileQueueFallback()
     }
@@ -193,22 +193,31 @@ class BrowserBridgeServer(
         }
     }
 
-    private fun chmodWorldReadableDir(dir: File) {
+    private fun chmodOwnerDir(dir: File) {
         runCatching { android.system.Os.chmod(dir.absolutePath, 0b111_000_000) }
     }
 
+    fun isActiveSessionFilePresent(): Boolean =
+        activeSessionFile.isFile && activeSessionFile.length() > 0L
+
     private fun writeActiveSessionFile() {
-        val obj = JSONObject()
-            .put("socket", socketName)
-            .put("dir", guestSessionDir)
-            .put("session_id", sessionId)
-            .put("token", sessionToken)
-        val tmp = File(browserRootDir, ".active_session.tmp")
-        tmp.writeText(obj.toString(), Charsets.UTF_8)
-        runCatching { android.system.Os.chmod(tmp.absolutePath, 0b110_000_000) }
-        if (!tmp.renameTo(activeSessionFile)) {
-            tmp.copyTo(activeSessionFile, overwrite = true)
-            tmp.delete()
+        runCatching {
+            browserRootDir.mkdirs()
+            val obj = JSONObject()
+                .put("active", true)
+                .put("socket", socketName)
+                .put("dir", guestSessionDir)
+                .put("session_id", sessionId)
+                .put("token", sessionToken)
+            val payload = obj.toString()
+            val tmp = File(browserRootDir, ".active_session_${sessionId}.tmp")
+            tmp.writeText(payload, Charsets.UTF_8)
+            runCatching { android.system.Os.chmod(tmp.absolutePath, 0b110_000_000) }
+            if (!tmp.renameTo(activeSessionFile)) {
+                activeSessionFile.writeText(payload, Charsets.UTF_8)
+                runCatching { android.system.Os.chmod(activeSessionFile.absolutePath, 0b110_000_000) }
+                tmp.delete()
+            }
         }
     }
 

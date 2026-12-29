@@ -103,6 +103,10 @@ class LiveBrowserController(
     private var idleJob: Job? = null
     @Volatile
     private var sessionCancelled = false
+    @Volatile
+    private var turnInProgress = false
+
+    fun isTurnActive(): Boolean = turnInProgress && activeCreds != null && !sessionCancelled
 
     private val recentSignatures = mutableListOf<String>()
     private val readSources = mutableListOf<BrowserSourceItem>()
@@ -113,6 +117,7 @@ class LiveBrowserController(
     fun startTurnSession(conversationId: String, messageId: String): SessionCredentials {
         stopActiveSession(markStatus = BrowserAgentStatus.STOPPED, persist = false)
         sessionCancelled = false
+        turnInProgress = true
         recentSignatures.clear()
         readSources.clear()
         steps.clear()
@@ -147,13 +152,17 @@ class LiveBrowserController(
             ),
             isExpanded = true
         )
-        resetIdleTimer()
+        // Never arm idle destruction while a Browser-ON turn is actively running.
+        // active_session.json clears strictly on TurnDone / Stop / Error / Exit.
+        idleJob?.cancel()
+        idleJob = null
         return creds
     }
 
     fun finishTurn(conversationId: String, status: BrowserAgentStatus = BrowserAgentStatus.COMPLETED, summary: String = "") {
         val current = _uiState.value
         if (current.activeConversationId != conversationId) return
+        turnInProgress = false
         stopActiveSession(markStatus = status, summary = summary, persist = true)
     }
 
@@ -163,6 +172,7 @@ class LiveBrowserController(
         persist: Boolean = true
     ) {
         sessionCancelled = true
+        turnInProgress = false
         idleJob?.cancel()
         idleJob = null
         approvalWaiter?.complete(false)
@@ -312,9 +322,13 @@ class LiveBrowserController(
 
     private fun resetIdleTimer() {
         idleJob?.cancel()
+        if (turnInProgress) {
+            idleJob = null
+            return
+        }
         idleJob = scope.launch {
             delay(BrowserSecurityPolicy.IDLE_DESTROY_TIMEOUT_MS)
-            if (takeOverWaiter == null && approvalWaiter == null) {
+            if (!turnInProgress && takeOverWaiter == null && approvalWaiter == null) {
                 stopActiveSession(markStatus = BrowserAgentStatus.COMPLETED, persist = true)
             }
         }

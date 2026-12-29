@@ -225,6 +225,7 @@ class PRootLauncher(private val context: Context) {
         prootLibsDir.mkdirs()
         cliBridgeDir.mkdirs()
         File(cliBridgeDir, CliBridgeProtocol.HOST_URL_SPOOL_DIR_NAME).mkdirs()
+        File(cliBridgeDir, com.codegram.android.data.BrowserBridgeProtocol.HOST_BROWSER_DIR_NAME).mkdirs()
         authVault.ensureDirectories()
         ensureVersionedLibSymlinks()
         ensureResolvConf()

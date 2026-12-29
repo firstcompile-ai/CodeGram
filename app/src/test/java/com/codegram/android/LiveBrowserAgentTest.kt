@@ -248,4 +248,35 @@ class LiveBrowserAgentTest {
         assertEquals("https://kotlinlang.org/docs/home.html", urlAnns[0].item)
         assertEquals("https://example.com", urlAnns[1].item)
     }
+
+    @Test
+    fun activeTurnFlagPropagatesAndClearsOnlyOnTurnFinishOrStop() {
+        val reqSrc = source("java/com/codegram/android/pty/SessionExecutionManager.kt")
+        assertTrue(reqSrc.contains("val browserEnabled: Boolean = false"))
+
+        val appSrc = source("java/com/codegram/android/CodeGramApp.kt")
+        assertTrue(appSrc.contains("val resolvedBrowserEnabled = browserEnabled ?: (existing?.browserEnabled == true)"))
+        assertTrue(appSrc.contains("database.updateConversationBrowserEnabled(convId, resolvedBrowserEnabled)"))
+        assertTrue(appSrc.contains("browserEnabled = request.browserEnabled"))
+        assertTrue(appSrc.contains("val convBrowserEnabled = browserEnabled || runCatching"))
+        assertTrue(appSrc.contains("browserEnabled = convBrowserEnabled"))
+        assertTrue(appSrc.contains("Prefer calling `/usr/local/bin/codegram-browser`"))
+        assertTrue(appSrc.contains("Do NOT fall back to static curl/fetch/urllib"))
+
+        val controllerSrc = source("java/com/codegram/android/runtime/LiveBrowserController.kt")
+        assertTrue(controllerSrc.contains("private var turnInProgress = false"))
+        assertTrue(controllerSrc.contains("fun isTurnActive(): Boolean"))
+        assertTrue(controllerSrc.contains("if (turnInProgress) {"))
+
+        val bridgeSrc = source("java/com/codegram/android/runtime/BrowserBridgeServer.kt")
+        assertTrue(bridgeSrc.contains(".put(\"active\", true)"))
+        assertTrue(bridgeSrc.contains("fun isActiveSessionFilePresent()"))
+
+        val prootSrc = source("java/com/codegram/android/runtime/PRootLauncher.kt")
+        assertTrue(prootSrc.contains("BrowserBridgeProtocol.HOST_BROWSER_DIR_NAME"))
+
+        // Verify disabled state when active_session.json is absent or marked active=false.
+        val mcpPy = source("assets/runtime/codegram_browser_mcp.py")
+        assertTrue(mcpPy.contains("if data.get(\"active\") is False:"))
+    }
 }

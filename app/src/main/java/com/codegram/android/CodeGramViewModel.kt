@@ -7653,7 +7653,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 db.updateConversationBrowserEnabled(convId, next)
             }
         }
-        if (!next) {
+        if (!next && (convId == null || app.liveBrowserController.uiState.value.activeConversationId == convId)) {
             app.liveBrowserController.stopActiveSession()
         }
     }
