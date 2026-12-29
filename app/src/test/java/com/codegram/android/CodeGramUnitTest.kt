@@ -2337,7 +2337,7 @@ class CodeGramUnitTest {
         // 6. Clean /etc/group startup GID fix & Termux helper scripts provisioned
         val ptySrc = File("src/main/assets/runtime/pty_shell.py").takeIf { it.exists() } ?: File("app/src/main/assets/runtime/pty_shell.py")
         assertTrue(ptySrc.readText().contains("_register_unmapped_android_gids"))
-        for (helper in listOf("pkg", "termux-clipboard-set", "termux-clipboard-get", "termux-open-url")) {
+        for (helper in listOf("pkg", "termux-clipboard-set", "termux-clipboard-get", "termux-open-url", "codegram-open-url")) {
             val f = File("src/main/assets/runtime/$helper").takeIf { it.exists() } ?: File("app/src/main/assets/runtime/$helper")
             assertTrue("Missing helper script: $helper", f.exists())
             assertFalse("Helper must not use localhost HTTP ports: $helper", f.readText().contains("localhost"))

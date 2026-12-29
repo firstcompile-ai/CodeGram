@@ -1,5 +1,6 @@
 package com.codegram.android.data
 
+import com.codegram.android.runtime.RuntimeEnvironment
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -297,8 +298,9 @@ object PluginsLogic {
             val argsJson = JSONArray()
             args.forEach { argsJson.put(it) }
             val envJson = JSONArray()
-                .put(JSONObject().put("name", "HOME").put("value", "/root"))
-                .put(JSONObject().put("name", "XDG_CONFIG_HOME").put("value", "/root/.config"))
+            RuntimeEnvironment.sharedGuestEnv().forEach { (k, v) ->
+                envJson.put(JSONObject().put("name", k).put("value", v))
+            }
             arr.put(
                 JSONObject().apply {
                     put("name", m.id)
@@ -350,10 +352,8 @@ object PluginsLogic {
         val arr = JSONArray()
         filterActiveForTurn(plugins, sessionMode).forEach { plugin ->
             val envArr = JSONArray()
-            val mergedEnv = linkedMapOf<String, String>(
-                "HOME" to "/root",
-                "XDG_CONFIG_HOME" to "/root/.config"
-            )
+            val mergedEnv = linkedMapOf<String, String>()
+            mergedEnv.putAll(RuntimeEnvironment.sharedGuestEnv())
             if (plugin.persistentDataDir.isNotBlank() && plugin.manifest.id == "mcp-server-memory") {
                 mergedEnv["MEMORY_FILE_PATH"] = plugin.persistentDataDir
             }

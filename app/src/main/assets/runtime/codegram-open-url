@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# CodeGram URL opener bridge (zero listening network ports).
+# Phase 1 emits the existing OSC 777 signal; Phase 2 adds the filesystem spool bridge.
+set -euo pipefail
+
+if [ "$#" -lt 1 ]; then
+  echo "Usage: codegram-open-url <https://...>" >&2
+  exit 1
+fi
+
+url="$1"
+if [ -w /dev/tty ]; then
+  printf '\033]777;codegram-open-url;%s\007' "$url" > /dev/tty
+else
+  printf '\033]777;codegram-open-url;%s\007' "$url"
+fi

@@ -23,6 +23,8 @@ import sys
 import termios
 import tty
 
+from codegram_env import apply_shared_env
+
 
 def emit(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -102,7 +104,8 @@ def _detect_java_and_android_env(env: dict[str, str]) -> None:
             except OSError:
                 pass
 
-    for extra in ("/usr/local/bin", "/root/.local/bin"):
+    # Keep /usr/local/bin ahead of /root/.local/bin so CodeGram CLI wrappers win.
+    for extra in ("/root/.local/bin", "/usr/local/bin"):
         _prepend_path(extra)
     env["PATH"] = ":".join(path_parts)
 
@@ -169,7 +172,7 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
     except Exception:
         pass
 
-    env = os.environ.copy()
+    env = apply_shared_env(os.environ.copy())
     env.setdefault("TERM", "xterm-256color")
     env.setdefault("COLORTERM", "truecolor")
     env.setdefault("HOME", "/root" if os.path.isdir("/root") else os.getcwd())
@@ -186,7 +189,6 @@ def run_pty(cmd: list[str], cwd: str, cols: int, rows: int, framed: bool) -> int
         'esac; '
         r"PS1='\[\033[38;2;34;211;238m\]${_cg_d}\[\033[0m\] \[\033[38;2;232;67;255m\]$\[\033[0m\] '"
     )
-    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     try:
         _detect_java_and_android_env(env)
     except Exception:

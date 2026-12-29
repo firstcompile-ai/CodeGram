@@ -1892,6 +1892,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val jsPath = com.codegram.android.data.IsolatedRuntimes
                             .findCachedFirebaseJsGuestPath(app.prootLauncher.rootfsDir)
                             ?: error("Installed firebase-tools binary entrypoint not found.")
+                        com.codegram.android.data.IsolatedRuntimes.writeFirebaseWrapper(
+                            app.prootLauncher.rootfsDir,
+                            jsPath
+                        )
+                        runPresetGuestProcess(
+                            presetId = preset.id,
+                            command = listOf("firebase", "--version"),
+                            timeoutSeconds = 60L,
+                            progressLabel = "Verifying firebase CLI on PATH..."
+                        )
                         preset.copy(
                             command = "node",
                             args = listOf(jsPath, "mcp", "--only", "auth,firestore,database,crashlytics")
@@ -1987,9 +1997,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val npmCmd = if (useIso) com.codegram.android.data.IsolatedRuntimes.NODE24_NPM_GUEST_BIN else "npm"
                         val memDir = com.codegram.android.data.IsolatedRuntimes.MEMORY_RUNTIME_GUEST_DIR
                         java.io.File(app.prootLauncher.rootfsDir, memDir.removePrefix("/")).mkdirs()
+                        val sharedPath = com.codegram.android.runtime.RuntimeEnvironment.GUEST_PATH
                         val nodePathPrefix = if (useIso) {
-                            "${com.codegram.android.data.IsolatedRuntimes.NODE24_GUEST_DIR}/bin:/usr/local/bin:/usr/bin:/bin"
-                        } else "/usr/local/bin:/usr/bin:/bin"
+                            "${com.codegram.android.data.IsolatedRuntimes.NODE24_GUEST_DIR}/bin:$sharedPath"
+                        } else sharedPath
                         runPresetGuestProcess(
                             presetId = preset.id,
                             command = listOf(
@@ -2015,6 +2026,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
                 setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Installing("Registering ${preset.name}..."))
                 val out = app.pluginsDiskManager.installPreset(configuredPreset).getOrThrow()
+                com.codegram.android.data.IsolatedRuntimes.refreshCliWrappers(app.prootLauncher.rootfsDir)
                 val list = app.pluginsDiskManager.listPlugins()
                 val freshInfo = probeRuntimeSync()
                 setPresetState(preset.id, com.codegram.android.data.PresetInstallState.Idle)

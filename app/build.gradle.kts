@@ -25,8 +25,8 @@ android {
         applicationId = "com.codegram.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "2.2.0"
+        versionCode = 12
+        versionName = "2.4.0"
 
         buildConfigField("String", "GITHUB_OAUTH_CLIENT_ID", "\"Ov23linfrrBmcK9iivW5\"")
 

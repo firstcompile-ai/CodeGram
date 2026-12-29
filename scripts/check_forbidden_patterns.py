@@ -42,7 +42,9 @@ ALLOWED_FIREBASE_PRESET_LINE = re.compile(
     r"FIREBASE_TOOLS_VERSION|\"firebase-tools\"|runtimes/firebase|RUNTIMES_GUEST_ROOT/firebase|"
     r"firebase\.js|_find_cached_firebase_js|has_firebase_cached|firebase_cached_js|"
     r"hasFirebaseCached|firebaseCachedJs|findCachedFirebaseJs|buildFirebaseLoginCommand|"
-    r"launchFirebaseLogin|onSignInFirebase|Sign in to Firebase",
+    r"launchFirebaseLogin|onSignInFirebase|Sign in to Firebase|"
+    r"/usr/local/bin/firebase|FIREBASE_WRAPPER_GUEST_PATH|buildFirebaseWrapperScript|"
+    r"writeFirebaseWrapper|firebase --version|listOf\(\"firebase\", \"--version\"\)",
     re.IGNORECASE,
 )
 

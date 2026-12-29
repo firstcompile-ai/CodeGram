@@ -28,6 +28,7 @@ import uuid
 _RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
 if _RUNNER_DIR not in sys.path:
     sys.path.insert(0, _RUNNER_DIR)
+from codegram_env import apply_shared_env
 from agy_acp_client import AgyAcpClient
 
 OUTPUT_LOCK = threading.Lock()
@@ -117,19 +118,11 @@ def sanitize_output(text: str) -> str:
 
 
 def build_agent_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.setdefault("HOME", "/root")
+    env = apply_shared_env(os.environ.copy())
     env.setdefault("TERM", "xterm-256color")
     env.setdefault("LANG", "C.UTF-8")
-    env.setdefault("NO_COLOR", "1")
+    env["NO_COLOR"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
-    path = env.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    extras = ["/root/.local/bin", "/usr/local/bin"]
-    parts = path.split(":")
-    for item in reversed(extras):
-        if item not in parts:
-            parts.insert(0, item)
-    env["PATH"] = ":".join(parts)
     return env
 
 
