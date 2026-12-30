@@ -94,8 +94,10 @@ fun SettingsScreen(
     onOpenAppearance: () -> Unit = {},
     onOpenSecurity: () -> Unit = {},
     onOpenVoice: () -> Unit = {},
+    onOpenJarvis: () -> Unit = {},
     onClearBrowserData: () -> Unit = {},
     voiceSummaryLabel: String = "Android SpeechRecognizer · Auto Mix",
+    jarvisSummaryLabel: String = "Gemini Live 1 · Charon",
     includePrereleaseUpdates: Boolean = false,
     onToggleIncludePrereleaseUpdates: (Boolean) -> Unit = {},
     updateStatusLabel: String = "Check for Updates",
@@ -187,6 +189,16 @@ fun SettingsScreen(
                     SettingsNavRow(R.drawable.ic_lock, "Security", "Keystore encryption & Biometric Guard", onClick = onOpenSecurity)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_mic, "Voice & Transcription", voiceSummaryLabel, onClick = onOpenVoice)
+                }
+
+                // Dedicated Standalone Jarvis Voice Assistant Section
+                SettingsSection(title = "JARVIS VOICE ASSISTANT") {
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_jarvis_wave,
+                        title = "Jarvis Live Hub",
+                        subtitle = "$jarvisSummaryLabel · Dedicated live voice section",
+                        onClick = onOpenJarvis
+                    )
                 }
 
                 // Diagnostics & Runtime

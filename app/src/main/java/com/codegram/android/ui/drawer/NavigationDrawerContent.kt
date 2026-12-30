@@ -83,6 +83,7 @@ fun NavigationDrawerContent(
     filter: ConversationFilter,
     conversations: List<Conversation>,
     activeTerminalCount: Int = 0,
+    isJarvisActive: Boolean = false,
     activeConversationId: String? = null,
     generatingConversationId: String? = null,
     runningConversationIds: Set<String> = emptySet(),
@@ -245,6 +246,14 @@ fun NavigationDrawerContent(
                             iconRes = R.drawable.ic_git_branch,
                             label = "Git",
                             onClick = onOpenGit
+                        )
+                    }
+                    item(key = "ws-jarvis") {
+                        MenuWorkspaceRow(
+                            iconRes = R.drawable.ic_jarvis_wave,
+                            label = "Jarvis",
+                            showActiveDot = isJarvisActive,
+                            onClick = { onNavigate(AppScreen.JARVIS_LIVE) }
                         )
                     }
                     item(key = "ws-more") {

@@ -141,6 +141,142 @@ class CodeGramApp : Application() {
         }
     }
 
+    interface JarvisUiBridge {
+        suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?>
+        suspend fun stopActiveTurn(): Map<String, Any?>
+        suspend fun getAppStatus(): Map<String, Any?>
+        suspend fun listSavedAccounts(): Map<String, Any?>
+        suspend fun switchAccount(query: String): Map<String, Any?>
+        suspend fun openScreen(screen: String): Map<String, Any?>
+        suspend fun readActiveFile(): Map<String, Any?>
+        suspend fun runBuildCheck(): Map<String, Any?>
+        suspend fun triggerCi(reason: String): Map<String, Any?>
+    }
+
+    @Volatile
+    var jarvisUiBridge: JarvisUiBridge? = null
+
+    @Volatile
+    var isAppInForeground: Boolean = false
+
+    val jarvisOverlayManager: com.codegram.android.voice.JarvisOverlayManager by lazy {
+        com.codegram.android.voice.JarvisOverlayManager(
+            context = this,
+            onToggleMute = { jarvisLiveController.toggleMute() },
+            onInterrupt = { jarvisLiveController.interruptSpeaking() },
+            onEnd = { jarvisLiveController.stopSession(keepTranscripts = true) }
+        )
+    }
+
+    val jarvisLiveController: com.codegram.android.runtime.JarvisLiveController by lazy {
+        com.codegram.android.runtime.JarvisLiveController(
+            context = this,
+            settings = settings,
+            toolHost = object : com.codegram.android.runtime.JarvisToolHost {
+                override suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?> =
+                    jarvisUiBridge?.sendToAgy(prompt, mode) ?: run {
+                        val sessionMode = if (mode == "task") SessionMode.TASK else SessionMode.CHAT
+                        _activeSessionMode.value = sessionMode
+                        sendCodingPrompt(prompt, emptyList(), AgentId.AGY)
+                        mapOf("ok" to true, "status" to "dispatched_background", "mode" to mode)
+                    }
+
+                override suspend fun stopActiveTurn(): Map<String, Any?> =
+                    jarvisUiBridge?.stopActiveTurn() ?: run {
+                        stopActiveTurn()
+                        mapOf("ok" to true, "status" to "stop_requested")
+                    }
+
+                override suspend fun getAppStatus(): Map<String, Any?> =
+                    jarvisUiBridge?.getAppStatus() ?: mapOf(
+                        "ok" to true,
+                        "mode" to _activeSessionMode.value.value,
+                        "is_turn_running" to (_isGenerating.value || _activeCiStatus.value.isNotBlank()),
+                        "repo" to settings.githubRepoSlug.ifBlank { "None" },
+                        "branch" to settings.activeBranch,
+                        "workspace" to _activeWorkspacePath.value
+                    )
+
+                override suspend fun listSavedAccounts(): Map<String, Any?> =
+                    jarvisUiBridge?.listSavedAccounts() ?: mapOf(
+                        "ok" to true,
+                        "accounts" to prootLauncher.authVault.loadVaultState(prootLauncher.rootfsDir).accounts
+                            .joinToString("; ") { it.displayTitle }
+                            .ifBlank { "No saved accounts" }
+                    )
+
+                override suspend fun switchAccount(query: String): Map<String, Any?> =
+                    jarvisUiBridge?.switchAccount(query)
+                        ?: mapOf("ok" to false, "error" to "Open CodeGram to switch accounts safely.")
+
+                override suspend fun openScreen(screen: String): Map<String, Any?> =
+                    jarvisUiBridge?.openScreen(screen)
+                        ?: mapOf("ok" to false, "error" to "Open CodeGram to navigate screens.")
+
+                override suspend fun readTerminalTail(): Map<String, Any?> {
+                    val activeId = _activeTerminalTabId.value ?: terminalEmulators.keys.firstOrNull()
+                        ?: return mapOf("ok" to false, "error" to "No active terminal session.")
+                    val raw = terminalEmulators[activeId]?.getCopyableText().orEmpty()
+                    val tail = com.codegram.android.runtime.JarvisToolOutputSanitizer.tailTerminalLines(raw, maxLines = 40)
+                    return if (tail.isBlank()) {
+                        mapOf("ok" to true, "lines" to 0, "output" to "Terminal buffer is empty.")
+                    } else {
+                        mapOf("ok" to true, "lines" to tail.lines().size, "output" to tail)
+                    }
+                }
+
+                override suspend fun getGitStatusAndDiff(path: String?): Map<String, Any?> {
+                    val cwd = _activeWorkspacePath.value.ifBlank { "/root/workspace" }
+                    val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(prootLauncher, cwd)
+                    if (!snap.isRepo) {
+                        return mapOf("ok" to false, "error" to "Current workspace ($cwd) is not a Git repository.")
+                    }
+                    val diffRaw = com.codegram.android.workspace.GitWorkspaceManager.getDiff(prootLauncher, cwd, path, staged = false)
+                    val entriesSummary = snap.entries.take(25).joinToString(", ") { "${it.badge}:${it.path}" }
+                    return mapOf(
+                        "ok" to true,
+                        "branch" to snap.branch,
+                        "ahead" to snap.ahead,
+                        "behind" to snap.behind,
+                        "changed_count" to snap.entries.size,
+                        "files" to entriesSummary.ifBlank { "Working tree clean" },
+                        "diff" to com.codegram.android.runtime.JarvisToolOutputSanitizer.redactAndTruncate(diffRaw, 2500)
+                    )
+                }
+
+                override suspend fun readActiveFile(): Map<String, Any?> =
+                    jarvisUiBridge?.readActiveFile()
+                        ?: mapOf("ok" to false, "error" to "No file currently open in editor.")
+
+                override suspend fun runBuildCheck(): Map<String, Any?> =
+                    jarvisUiBridge?.runBuildCheck() ?: mapOf(
+                        "ok" to true,
+                        "is_build_running" to isWorkspaceBuildRunning,
+                        "ci_status" to _activeCiStatus.value.ifBlank { "Idle" },
+                        "detected_apks" to _detectedBuiltApks.value.size
+                    )
+
+                override suspend fun triggerCi(reason: String): Map<String, Any?> =
+                    jarvisUiBridge?.triggerCi(reason)
+                        ?: mapOf("ok" to false, "error" to "Open CodeGram UI to trigger CI safely.")
+            },
+            lifecycleCallbacks = object : com.codegram.android.runtime.JarvisLifecycleCallbacks {
+                override fun onSessionActiveChanged(isActive: Boolean, isMuted: Boolean, statusText: String) {
+                    if (isActive) {
+                        com.codegram.android.voice.JarvisLiveService.startOrUpdate(this@CodeGramApp, isMuted, statusText)
+                        if (!isAppInForeground && jarvisOverlayManager.canDrawOverlays()) {
+                            jarvisOverlayManager.showOrUpdate(jarvisLiveController.state.value.connectionState, isMuted)
+                        }
+                    } else {
+                        jarvisOverlayManager.hide()
+                        com.codegram.android.voice.JarvisLiveService.stop(this@CodeGramApp)
+                    }
+                    com.codegram.android.voice.JarvisQuickTileService.requestTileUpdate(this@CodeGramApp)
+                }
+            }
+        )
+    }
+
     private class ManagedTerminalSession(
         val session: DirectPtySession,
         val userSentInput: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
@@ -434,6 +570,10 @@ class CodeGramApp : Application() {
                         title = notifTitle,
                         body = "$title — $summary",
                         isError = isError
+                    )
+                    jarvisLiveController.enqueueProactiveAlert(
+                        com.codegram.android.runtime.JarvisAlertPriority.BUILD,
+                        "$notifTitle: $title"
                     )
                     val activeHandle = sessionManager.getHandle(chatId)
                     val taskGuestWorkspace = activeHandle?.workspacePath
@@ -1414,6 +1554,9 @@ class CodeGramApp : Application() {
      * and notifies MainActivity to finishAndRemoveTask() without holding any Activity ref.
      */
     fun performFullGracefulExitCleanup(finishTask: Boolean = true) {
+        runCatching { jarvisLiveController.stopSession(keepTranscripts = true) }
+        runCatching { jarvisOverlayManager.hide() }
+        runCatching { com.codegram.android.voice.JarvisLiveService.stop(this) }
         runCatching { gitHubOAuthManager.stopPollingForExit() }
         runCatching { liveBrowserController.stopActiveSession() }
         runCatching { sessionManager.stopAllSessions() }
@@ -1868,6 +2011,12 @@ class CodeGramApp : Application() {
                             diffText = event.diffText
                         )
                         upsertAssistantStep(step)
+                        if (step.label.isNotBlank()) {
+                            jarvisLiveController.enqueueProactiveAlert(
+                                com.codegram.android.runtime.JarvisAlertPriority.STEP,
+                                "Step done: ${step.label.take(60)}"
+                            )
+                        }
                     }
                     is AgentEvent.Step -> {
                         if (event.toolStep.kind == "thinking" || event.toolStep.label.equals("Thinking", ignoreCase = true)) {
@@ -3473,12 +3622,24 @@ $promptText"""
                                         }
                                     }.trim()
                                     sessionManager.appendSystemSummaryMessage(activeHandle, summary)
+                                    jarvisLiveController.enqueueProactiveAlert(
+                                        com.codegram.android.runtime.JarvisAlertPriority.CI,
+                                        "CI build green for $repoSlug run ${outcome.run.runNumber}."
+                                    )
                                 }
                                 is com.codegram.android.data.CiLoopOutcome.Stopped -> {
                                     sessionManager.appendSystemSummaryMessage(activeHandle, outcome.reason)
+                                    jarvisLiveController.enqueueProactiveAlert(
+                                        com.codegram.android.runtime.JarvisAlertPriority.CI,
+                                        "CI watch stopped."
+                                    )
                                 }
                                 is com.codegram.android.data.CiLoopOutcome.Error -> {
                                     sessionManager.appendSystemSummaryMessage(activeHandle, "CI Watch: ${outcome.message}")
+                                    jarvisLiveController.enqueueProactiveAlert(
+                                        com.codegram.android.runtime.JarvisAlertPriority.CI,
+                                        "CI failed: ${outcome.message.take(70)}"
+                                    )
                                 }
                             }
                         }

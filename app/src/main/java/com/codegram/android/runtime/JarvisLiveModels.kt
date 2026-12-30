@@ -1,0 +1,678 @@
+package com.codegram.android.runtime
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Official Gemini Live API bidirectional audio models ONLY.
+ * Excludes STT-only (`*-transcribe-*`), TTS-only (`*-tts`), third-party voices,
+ * and default Android `TextToSpeech` (never used anywhere in Jarvis).
+ */
+enum class JarvisLiveModel(
+    val modelId: String,
+    val displayName: String,
+    val badge: String,
+    val subtitle: String,
+    val supportsThinkingLevel: Boolean = false
+) {
+    GEMINI_LIVE_1(
+        modelId = "gemini-live-1",
+        displayName = "Gemini Live 1",
+        badge = "GA",
+        subtitle = "Stable production voice engine · 70+ languages"
+    ),
+    GEMINI_LIVE_DUPLEX_1(
+        modelId = "gemini-live-duplex-1",
+        displayName = "Gemini Live Duplex 1",
+        badge = "Duplex",
+        subtitle = "Full-duplex simultaneous listen, speak & barge-in"
+    ),
+    GEMINI_4_LIVE(
+        modelId = "gemini-4-live",
+        displayName = "Gemini 4 Live",
+        badge = "Reasoning",
+        subtitle = "Unified real-time audio with background thinking",
+        supportsThinkingLevel = true
+    ),
+    GEMINI_3_8_LIVE(
+        modelId = "gemini-3.8-live",
+        displayName = "Gemini 3.8 Live",
+        badge = "Multilingual",
+        subtitle = "Low-latency affective dialogue & dynamic EN/HI switch"
+    ),
+    GEMINI_3_1_FLASH_LIVE(
+        modelId = "gemini-3.1-flash-live-preview",
+        displayName = "Gemini 3.1 Flash Live",
+        badge = "Preview",
+        subtitle = "Fast real-time voice preview over BidiGenerateContent"
+    );
+
+    companion object {
+        fun fromId(raw: String?): JarvisLiveModel {
+            val clean = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.modelId.equals(clean, ignoreCase = true) } ?: GEMINI_LIVE_1
+        }
+    }
+}
+
+enum class JarvisThinkingLevel(val apiValue: String, val label: String) {
+    LOW("LOW", "Low"),
+    MEDIUM("MEDIUM", "Medium"),
+    HIGH("HIGH", "High");
+
+    companion object {
+        fun fromId(raw: String?): JarvisThinkingLevel =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) } ?: LOW
+    }
+}
+
+/**
+ * Complete official list of 30 Gemini prebuilt neural voices (`prebuiltVoiceConfig.voiceName`).
+ */
+enum class JarvisVoicePreset(val voiceName: String, val style: String) {
+    CHARON("Charon", "Informative"),
+    ORUS("Orus", "Firm"),
+    PUCK("Puck", "Upbeat"),
+    ZEPHYR("Zephyr", "Bright"),
+    KORE("Kore", "Firm"),
+    FENRIR("Fenrir", "Excitable"),
+    LEDA("Leda", "Youthful"),
+    AOEDE("Aoede", "Breezy"),
+    CALLIRRHOE("Callirrhoe", "Easy-going"),
+    AUTONOE("Autonoe", "Bright"),
+    ENCELADUS("Enceladus", "Breathy"),
+    IAPETUS("Iapetus", "Clear"),
+    UMBRIEL("Umbriel", "Easy-going"),
+    ALGIEBA("Algieba", "Smooth"),
+    DESPINA("Despina", "Smooth"),
+    ERINOME("Erinome", "Clear"),
+    ALGENIB("Algenib", "Gravelly"),
+    RASALGETHI("Rasalgethi", "Informative"),
+    LAOMEDEIA("Laomedeia", "Upbeat"),
+    ACHERNAR("Achernar", "Soft"),
+    ALNILAM("Alnilam", "Firm"),
+    SCHEDAR("Schedar", "Even"),
+    GACRUX("Gacrux", "Mature"),
+    PULCHERRIMA("Pulcherrima", "Forward"),
+    ACHIRD("Achird", "Friendly"),
+    ZUBENELGENUBI("Zubenelgenubi", "Casual"),
+    VINDEMIATRIX("Vindemiatrix", "Gentle"),
+    SADACHBIA("Sadachbia", "Lively"),
+    SADALTAGER("Sadaltager", "Knowledgeable"),
+    SULAFAT("Sulafat", "Warm");
+
+    companion object {
+        fun fromName(raw: String?): JarvisVoicePreset =
+            entries.firstOrNull { it.voiceName.equals(raw?.trim(), ignoreCase = true) } ?: CHARON
+    }
+}
+
+enum class JarvisIdleTimeoutOption(val id: String, val label: String, val timeoutSeconds: Int) {
+    MIN_3("3m", "3 min", 180),
+    MIN_5("5m", "5 min", 300),
+    MIN_10("10m", "10 min", 600),
+    OFF("off", "Off", 0);
+
+    companion object {
+        fun fromId(raw: String?): JarvisIdleTimeoutOption =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: MIN_5
+    }
+}
+
+enum class JarvisConnectionState(val label: String) {
+    IDLE("Ready"),
+    CONNECTING("Connecting..."),
+    LISTENING("Listening"),
+    SPEAKING("Speaking"),
+    THINKING("Thinking..."),
+    TOOL_RUNNING("Running tool..."),
+    RESUMING("Resuming..."),
+    KEY_MISSING("Key Missing"),
+    ERROR("Error")
+}
+
+data class JarvisTranscriptEntry(
+    val id: String,
+    val isUser: Boolean,
+    val text: String,
+    val isFinal: Boolean = false
+)
+
+data class JarvisToolCall(
+    val id: String,
+    val name: String,
+    val args: Map<String, String>
+)
+
+data class JarvisModelProbeResult(
+    val model: JarvisLiveModel,
+    val reachable: Boolean,
+    val httpCode: Int? = null,
+    val latencyMs: Long = 0L,
+    val detail: String = ""
+)
+
+data class JarvisDiagnosticsSnapshot(
+    val setupMode: String = "Full",
+    val setupCompleted: Boolean = false,
+    val txAudioChunks: Long = 0L,
+    val rxTextFrames: Long = 0L,
+    val rxBinaryFrames: Long = 0L,
+    val rxAudioBytes: Long = 0L,
+    val audioRoute: String = "Default",
+    val memoriesLoadedCount: Int = 0,
+    val enabledToolsCount: Int = 0,
+    val eventLog: List<String> = emptyList()
+)
+
+data class JarvisLiveUiState(
+    val connectionState: JarvisConnectionState = JarvisConnectionState.IDLE,
+    val surfaceMode: JarvisSurfaceMode = JarvisSurfaceMode.HIDDEN,
+    val activeModel: JarvisLiveModel = JarvisLiveModel.GEMINI_LIVE_1,
+    val activeVoice: JarvisVoicePreset = JarvisVoicePreset.CHARON,
+    val thinkingLevel: JarvisThinkingLevel = JarvisThinkingLevel.LOW,
+    val languageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO,
+    val idleTimeout: JarvisIdleTimeoutOption = JarvisIdleTimeoutOption.MIN_5,
+    val brainConfig: JarvisBrainConfig = JarvisBrainConfig(),
+    val memories: List<JarvisMemoryItem> = emptyList(),
+    val sessionJournal: List<JarvisSessionJournalEntry> = emptyList(),
+    val pendingConfirmation: JarvisPendingConfirmation? = null,
+    val pendingAlertsCount: Int = 0,
+    val isMuted: Boolean = false,
+    val micRms: Float = 0f,
+    val outputRms: Float = 0f,
+    val elapsedSeconds: Int = 0,
+    val idleSecondsRemaining: Int? = null,
+    val activeToolLabel: String = "",
+    val statusDetail: String = "",
+    val errorMessage: String = "",
+    val transcripts: List<JarvisTranscriptEntry> = emptyList(),
+    val modelProbes: Map<JarvisLiveModel, JarvisModelProbeResult> = emptyMap(),
+    val isProbingModels: Boolean = false,
+    val sessionResumedCount: Int = 0,
+    val diagnostics: JarvisDiagnosticsSnapshot = JarvisDiagnosticsSnapshot()
+)
+
+sealed interface JarvisServerEvent {
+    data object SetupComplete : JarvisServerEvent
+    data class AudioChunk(val base64Pcm24k: String) : JarvisServerEvent
+    data class InputTranscript(val text: String) : JarvisServerEvent
+    data class OutputTranscript(val text: String) : JarvisServerEvent
+    data object Interrupted : JarvisServerEvent
+    data object TurnComplete : JarvisServerEvent
+    data class ResumptionUpdate(val newHandle: String, val resumable: Boolean) : JarvisServerEvent
+    data class GoAway(val timeLeftRaw: String) : JarvisServerEvent
+    data class ToolCalls(val calls: List<JarvisToolCall>) : JarvisServerEvent
+    data class Error(val message: String) : JarvisServerEvent
+}
+
+/**
+ * Pure JVM-testable protocol serializer/parser for Gemini Live API (`BidiGenerateContent`).
+ */
+object JarvisLiveProtocol {
+    const val INPUT_SAMPLE_RATE_HZ = 16_000
+    const val OUTPUT_SAMPLE_RATE_HZ = 24_000
+    const val LIVE_WS_URL =
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    const val MODELS_BASE_URL =
+        "https://generativelanguage.googleapis.com/v1beta/models"
+
+    const val TOOL_SEND_TO_AGY = "send_to_agy"
+    const val TOOL_STOP_ACTIVE_TURN = "stop_active_turn"
+    const val TOOL_GET_APP_STATUS = "get_app_status"
+    const val TOOL_LIST_SAVED_ACCOUNTS = "list_saved_accounts"
+    const val TOOL_SWITCH_ACCOUNT = "switch_account"
+    const val TOOL_OPEN_SCREEN = "open_screen"
+    const val TOOL_REMEMBER_MEMORY = "remember_memory"
+    const val TOOL_RECALL_MEMORY = "recall_memory"
+    const val TOOL_FORGET_MEMORY = "forget_memory"
+    const val TOOL_READ_TERMINAL_TAIL = "read_terminal_tail"
+    const val TOOL_GET_GIT_STATUS_AND_DIFF = "get_git_status_and_diff"
+    const val TOOL_READ_ACTIVE_FILE = "read_active_file"
+    const val TOOL_RUN_BUILD_CHECK = "run_build_check"
+    const val TOOL_TRIGGER_CI = "trigger_ci"
+
+    val ALL_TOOL_NAMES: Set<String> = linkedSetOf(
+        TOOL_SEND_TO_AGY,
+        TOOL_STOP_ACTIVE_TURN,
+        TOOL_GET_APP_STATUS,
+        TOOL_LIST_SAVED_ACCOUNTS,
+        TOOL_SWITCH_ACCOUNT,
+        TOOL_OPEN_SCREEN,
+        TOOL_REMEMBER_MEMORY,
+        TOOL_RECALL_MEMORY,
+        TOOL_FORGET_MEMORY,
+        TOOL_READ_TERMINAL_TAIL,
+        TOOL_GET_GIT_STATUS_AND_DIFF,
+        TOOL_READ_ACTIVE_FILE,
+        TOOL_RUN_BUILD_CHECK,
+        TOOL_TRIGGER_CI
+    )
+
+    fun buildSystemInstruction(
+        languageMode: VoiceLanguageMode,
+        customPersonaNote: String = ""
+    ): String {
+        val langHint = when (languageMode) {
+            VoiceLanguageMode.AUTO -> "Match the user's language naturally across English, Hindi, and Hinglish."
+            VoiceLanguageMode.ENGLISH -> "Respond in clear, natural English."
+            VoiceLanguageMode.HINDI -> "Respond in natural conversational Hindi (clear Hinglish is fine for technical terms)."
+        }
+        val extra = customPersonaNote.trim().take(600)
+        return buildString {
+            append("You are Jarvis, the real-time voice assistant built inside CodeGram on Android. ")
+            append("CodeGram drives Antigravity CLI (agy) locally on the user's device. ")
+            append("Keep spoken replies concise, calm, direct, and easy to follow without markdown bullets or symbols. ")
+            append(langHint).append(' ')
+            append("Use the provided NON_BLOCKING tools whenever the user asks to run a coding prompt, stop an active turn, check status/quota, list or switch saved accounts, or open a screen. ")
+            append("Never claim an action succeeded unless a tool response confirms it. ")
+            append("Never ask for or repeat API keys, passwords, or OAuth tokens.")
+            if (extra.isNotEmpty()) {
+                append(" User note: ").append(extra)
+            }
+        }
+    }
+
+    fun buildToolDeclarations(enabledTools: Set<String> = ALL_TOOL_NAMES): JSONArray {
+        fun stringProp(desc: String): JSONObject =
+            JSONObject().put("type", "STRING").put("description", desc)
+
+        fun intProp(desc: String): JSONObject =
+            JSONObject().put("type", "INTEGER").put("description", desc)
+
+        fun fn(
+            name: String,
+            desc: String,
+            props: JSONObject,
+            required: List<String> = emptyList()
+        ): JSONObject {
+            return JSONObject()
+                .put("name", name)
+                .put("description", desc)
+                .put("behavior", "NON_BLOCKING")
+                .put(
+                    "parameters",
+                    JSONObject()
+                        .put("type", "OBJECT")
+                        .put("properties", props)
+                        .apply {
+                            if (required.isNotEmpty()) {
+                                put("required", JSONArray(required))
+                            }
+                        }
+                )
+        }
+
+        val allDefs = listOf(
+            fn(
+                name = TOOL_SEND_TO_AGY,
+                desc = "Dispatch a coding or chat prompt to Antigravity CLI (agy) inside CodeGram.",
+                props = JSONObject()
+                    .put("prompt", stringProp("The exact user request to send to agy."))
+                    .put("mode", stringProp("Optional session mode: 'chat' or 'task'.")),
+                required = listOf("prompt")
+            ),
+            fn(
+                name = TOOL_STOP_ACTIVE_TURN,
+                desc = "Immediately stop the currently running agy coding or chat turn.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_GET_APP_STATUS,
+                desc = "Read current CodeGram status including active screen, mode, turn running state, active account label, repo/branch, and cached quota.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_LIST_SAVED_ACCOUNTS,
+                desc = "List saved Google accounts in the Auth Vault (labels and active flag only, never secrets).",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_SWITCH_ACCOUNT,
+                desc = "Switch to a saved inactive Google account if no agy turn is currently running.",
+                props = JSONObject()
+                    .put("account_query", stringProp("Saved account ID, email, or display label.")),
+                required = listOf("account_query")
+            ),
+            fn(
+                name = TOOL_OPEN_SCREEN,
+                desc = "Navigate CodeGram UI to a screen: chat, jarvis, terminal, files, git, preview, usage, accounts, voice, or settings.",
+                props = JSONObject()
+                    .put("screen", stringProp("Target screen name.")),
+                required = listOf("screen")
+            ),
+            fn(
+                name = TOOL_REMEMBER_MEMORY,
+                desc = "Save a durable non-secret fact, preference, project note, routine, or decision to Jarvis long-term memory.",
+                props = JSONObject()
+                    .put("content", stringProp("Concise fact or preference to remember (never secrets/keys/passwords)."))
+                    .put("category", stringProp("One of: fact, preference, project, routine, decision."))
+                    .put("importance", intProp("Importance from 1 (low) to 5 (critical).")),
+                required = listOf("content")
+            ),
+            fn(
+                name = TOOL_RECALL_MEMORY,
+                desc = "Search Jarvis long-term memory for previously saved facts or preferences.",
+                props = JSONObject()
+                    .put("query", stringProp("Keyword or topic to recall.")),
+                required = listOf("query")
+            ),
+            fn(
+                name = TOOL_FORGET_MEMORY,
+                desc = "Remove a matching memory entry from Jarvis long-term memory when the user asks to forget it.",
+                props = JSONObject()
+                    .put("query", stringProp("Topic or exact phrase to forget.")),
+                required = listOf("query")
+            ),
+            fn(
+                name = TOOL_READ_TERMINAL_TAIL,
+                desc = "Read the last 40 redacted lines of the active CodeGram terminal session to explain errors or output.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_GET_GIT_STATUS_AND_DIFF,
+                desc = "Inspect current Git branch, changed files, and a truncated redacted diff in the active workspace.",
+                props = JSONObject()
+                    .put("path", stringProp("Optional single file path to diff."))
+            ),
+            fn(
+                name = TOOL_READ_ACTIVE_FILE,
+                desc = "Read the currently open file in CodeGram's Files editor (redacted and bounded).",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_RUN_BUILD_CHECK,
+                desc = "Inspect live build/CI run status and local workspace build health without triggering new CI.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_TRIGGER_CI,
+                desc = "Request triggering or re-running GitHub Actions CI. ALWAYS requires BOTH spoken confirmation and on-screen user approval before running.",
+                props = JSONObject()
+                    .put("reason", stringProp("Short reason or workflow label for triggering CI.")),
+                required = listOf("reason")
+            )
+        )
+
+        val declarations = JSONArray()
+        allDefs.filter { it.getString("name") in enabledTools }.forEach { declarations.put(it) }
+        return if (declarations.length() == 0) {
+            JSONArray()
+        } else {
+            JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+        }
+    }
+
+    /**
+     * Builds the initial `BidiGenerateContentSetup` payload.
+     * When [minimal] is true, optional/preview fields (`thinkingConfig`, `contextWindowCompression`,
+     * `sessionResumption`, `tools`) are omitted so any model that rejects preview fields still connects
+     * cleanly with full 24 kHz native audio output + dual captions.
+     */
+    fun buildSetupPayload(
+        model: JarvisLiveModel,
+        voice: JarvisVoicePreset,
+        languageMode: VoiceLanguageMode,
+        thinkingLevel: JarvisThinkingLevel = JarvisThinkingLevel.LOW,
+        resumptionHandle: String? = null,
+        customPersonaNote: String = "",
+        minimal: Boolean = false,
+        systemInstructionOverride: String? = null,
+        enabledTools: Set<String> = ALL_TOOL_NAMES
+    ): String {
+        val genConfig = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put(
+                "speechConfig",
+                JSONObject().put(
+                    "voiceConfig",
+                    JSONObject().put(
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", voice.voiceName)
+                    )
+                )
+            )
+        if (!minimal && model.supportsThinkingLevel) {
+            genConfig.put(
+                "thinkingConfig",
+                JSONObject().put("thinkingLevel", thinkingLevel.apiValue)
+            )
+        }
+
+        val resolvedSysInstruction = systemInstructionOverride?.takeIf { it.isNotBlank() }
+            ?: buildSystemInstruction(languageMode, customPersonaNote)
+
+        val setup = JSONObject()
+            .put("model", "models/${model.modelId}")
+            .put("generationConfig", genConfig)
+            .put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(
+                        JSONObject().put("text", resolvedSysInstruction)
+                    )
+                )
+            )
+            .put("inputAudioTranscription", JSONObject())
+            .put("outputAudioTranscription", JSONObject())
+
+        if (!minimal) {
+            val resumption = JSONObject()
+            val cleanHandle = resumptionHandle?.trim().orEmpty()
+            if (cleanHandle.isNotEmpty()) {
+                resumption.put("handle", cleanHandle)
+            }
+            setup
+                .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+                .put("sessionResumption", resumption)
+            val toolsArr = buildToolDeclarations(enabledTools)
+            if (toolsArr.length() > 0) {
+                setup.put("tools", toolsArr)
+            }
+        }
+
+        return JSONObject().put("setup", setup).toString()
+    }
+
+    /**
+     * Uses the current non-deprecated `realtimeInput.audio` field required by newer Gemini Live models.
+     */
+    fun buildRealtimeAudioMessage(base64Pcm16k: String): String =
+        JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "audio",
+                JSONObject()
+                    .put("mimeType", "audio/pcm;rate=$INPUT_SAMPLE_RATE_HZ")
+                    .put("data", base64Pcm16k)
+            )
+        ).toString()
+
+    /**
+     * Tells the server the mic stream paused (e.g. muted) so cached speech flushes cleanly.
+     */
+    fun buildAudioStreamEndMessage(): String =
+        JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("audioStreamEnd", true)
+        ).toString()
+
+    fun buildToolResponseMessage(
+        id: String,
+        name: String,
+        responseFields: Map<String, Any?>
+    ): String {
+        val respJson = JSONObject()
+        responseFields.forEach { (k, v) ->
+            respJson.put(k, v ?: JSONObject.NULL)
+        }
+        return JSONObject().put(
+            "toolResponse",
+            JSONObject().put(
+                "functionResponses",
+                JSONArray().put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("name", name)
+                        .put("response", respJson)
+                )
+            )
+        ).toString()
+    }
+
+    fun buildTextTurnMessage(text: String): String =
+        JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", text.trim())))
+                    )
+                )
+                .put("turnComplete", true)
+        ).toString()
+
+    fun parseServerFrame(rawJson: String): List<JarvisServerEvent> {
+        if (rawJson.isBlank()) return emptyList()
+        val events = mutableListOf<JarvisServerEvent>()
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+
+        root.optJSONObject("error")?.let { err ->
+            val code = err.optInt("code", 0)
+            val msg = err.optString("message", "").trim().ifBlank { "Live API error" }
+            val formatted = if (code > 0) "HTTP $code: $msg" else msg
+            events += JarvisServerEvent.Error(formatted)
+            return events
+        }
+
+        if (root.has("setupComplete")) {
+            events += JarvisServerEvent.SetupComplete
+        }
+
+        root.optJSONObject("sessionResumptionUpdate")?.let { upd ->
+            val handle = upd.optString("newHandle", "").trim()
+            val resumable = upd.optBoolean("resumable", false)
+            if (handle.isNotEmpty()) {
+                events += JarvisServerEvent.ResumptionUpdate(handle, resumable)
+            }
+        }
+
+        root.optJSONObject("goAway")?.let { ga ->
+            events += JarvisServerEvent.GoAway(ga.optString("timeLeft", "").trim())
+        }
+
+        root.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { arr ->
+            val calls = mutableListOf<JarvisToolCall>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val name = item.optString("name", "").trim()
+                if (name.isEmpty()) continue
+                val id = item.optString("id", "").trim().ifBlank { "call_$i" }
+                val argsObj = item.optJSONObject("args")
+                val argsMap = linkedMapOf<String, String>()
+                if (argsObj != null) {
+                    val keys = argsObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        argsMap[k] = argsObj.opt(k)?.toString().orEmpty()
+                    }
+                }
+                calls += JarvisToolCall(id = id, name = name, args = argsMap)
+            }
+            if (calls.isNotEmpty()) {
+                events += JarvisServerEvent.ToolCalls(calls)
+            }
+        }
+
+        root.optJSONObject("serverContent")?.let { sc ->
+            if (sc.optBoolean("interrupted", false)) {
+                events += JarvisServerEvent.Interrupted
+            }
+
+            sc.optJSONObject("inputTranscription")?.optString("text", "")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { events += JarvisServerEvent.InputTranscript(it) }
+
+            val outputTrans = sc.optJSONObject("outputTranscription")?.optString("text", "")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (outputTrans != null) {
+                events += JarvisServerEvent.OutputTranscript(outputTrans)
+            }
+
+            val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    val inlineData = part.optJSONObject("inlineData") ?: continue
+                    val mime = inlineData.optString("mimeType", "").lowercase()
+                    val data = inlineData.optString("data", "").trim()
+                    if (data.isNotEmpty() && (mime.isEmpty() || mime.startsWith("audio/pcm") || mime.startsWith("audio/l16") || mime.startsWith("audio/"))) {
+                        events += JarvisServerEvent.AudioChunk(data)
+                    }
+                }
+            }
+
+            if (sc.optBoolean("turnComplete", false)) {
+                events += JarvisServerEvent.TurnComplete
+            }
+        }
+
+        return events
+    }
+
+    fun redactApiKey(message: String, apiKey: String): String {
+        val cleanKey = apiKey.trim()
+        var out = message
+        if (cleanKey.isNotEmpty()) {
+            out = out.replace(cleanKey, "[REDACTED]")
+        }
+        out = out.replace(Regex("""([?&]key=)[^&\s]+"""), "$1[REDACTED]")
+        return out
+    }
+}
+
+/**
+ * Pure JVM helper for validating Jarvis tool calls without leaking secrets or bypassing guards.
+ */
+object JarvisToolPolicy {
+    data class AccountRef(
+        val accountId: String,
+        val displayTitle: String,
+        val email: String,
+        val isActive: Boolean
+    )
+
+    fun parseTargetScreen(raw: String): String? = when (raw.trim().lowercase()) {
+        "chat", "home", "main", "main_chat" -> "MAIN_CHAT"
+        "jarvis", "live", "assistant" -> "JARVIS_LIVE"
+        "terminal", "shell", "pty" -> "TERMINAL"
+        "files", "explorer", "editor" -> "FILES"
+        "git", "changes", "diff" -> "GIT"
+        "preview", "web", "browser" -> "PREVIEW"
+        "usage", "quota", "limits" -> "SETTINGS_USAGE"
+        "accounts", "account", "auth", "vault" -> "AGENT_ACCOUNT_AUTH"
+        "voice", "transcription" -> "SETTINGS_VOICE"
+        "settings", "prefs", "preferences" -> "SETTINGS"
+        else -> null
+    }
+
+    fun canSwitchAccountNow(isTurnRunning: Boolean): Boolean = !isTurnRunning
+
+    fun resolveAccountByQuery(accounts: List<AccountRef>, query: String): AccountRef? {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return null
+        return accounts.firstOrNull { it.accountId.lowercase() == q }
+            ?: accounts.firstOrNull { it.email.lowercase() == q }
+            ?: accounts.firstOrNull { it.displayTitle.lowercase() == q }
+            ?: accounts.firstOrNull {
+                it.email.lowercase().contains(q) || it.displayTitle.lowercase().contains(q)
+            }
+    }
+
+    fun parseSessionMode(raw: String?): String =
+        if (raw?.trim().equals("task", ignoreCase = true)) "task" else "chat"
+}
