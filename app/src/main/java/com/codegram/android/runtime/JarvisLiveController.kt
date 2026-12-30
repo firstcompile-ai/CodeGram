@@ -113,7 +113,8 @@ class JarvisLiveController(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 ) {
-    private val audioEngine = JarvisAudioEngine(context)
+    private val appContext = context.applicationContext
+    private val audioEngine = JarvisAudioEngine(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val alertQueue = JarvisProactiveAlertQueue()
 
