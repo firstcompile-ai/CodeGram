@@ -510,6 +510,181 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_JARVIS_PROACTIVE_ALERTS, true)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_PROACTIVE_ALERTS, value).apply()
 
+    var jarvisHinglishRegister: com.codegram.android.runtime.JarvisHinglishRegister
+        get() = com.codegram.android.runtime.JarvisHinglishRegister.fromId(
+            prefs.getString(KEY_JARVIS_HINGLISH_REGISTER, com.codegram.android.runtime.JarvisHinglishRegister.PROFESSIONAL_AAP.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_HINGLISH_REGISTER, value.id).apply()
+
+    var jarvisTechMixLevel: com.codegram.android.runtime.JarvisTechMixLevel
+        get() = com.codegram.android.runtime.JarvisTechMixLevel.fromId(
+            prefs.getString(KEY_JARVIS_TECH_MIX, com.codegram.android.runtime.JarvisTechMixLevel.BALANCED.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_TECH_MIX, value.id).apply()
+
+    var jarvisHumanStyleEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_HUMAN_STYLE, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_HUMAN_STYLE, value).apply()
+
+    var jarvisHumanVibe: com.codegram.android.runtime.JarvisHumanVoiceVibe
+        get() = com.codegram.android.runtime.JarvisHumanVoiceVibe.fromId(
+            prefs.getString(KEY_JARVIS_HUMAN_VIBE, com.codegram.android.runtime.JarvisHumanVoiceVibe.NATURAL_HUMAN.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_HUMAN_VIBE, value.id).apply()
+
+    var jarvisNaturalTurnPauses: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_NATURAL_PAUSES, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_NATURAL_PAUSES, value).apply()
+
+    var jarvisHumanAcknowledgments: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_HUMAN_ACKS, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_HUMAN_ACKS, value).apply()
+
+    var jarvisEmotionMirroring: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_EMOTION_MIRROR, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_EMOTION_MIRROR, value).apply()
+
+    var jarvisProactiveFollowUp: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_PROACTIVE_FOLLOWUP, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_PROACTIVE_FOLLOWUP, value).apply()
+
+    var jarvisTurnPauseMs: Int
+        get() = prefs.getInt(KEY_JARVIS_TURN_PAUSE_MS, 750).coerceIn(450, 1200)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_TURN_PAUSE_MS, value.coerceIn(450, 1200)).apply()
+
+    var jarvisReactionLevel: com.codegram.android.runtime.JarvisReactionLevel
+        get() = com.codegram.android.runtime.JarvisReactionLevel.fromId(
+            prefs.getString(KEY_JARVIS_REACTION_LEVEL, com.codegram.android.runtime.JarvisReactionLevel.NATURAL.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_REACTION_LEVEL, value.id).apply()
+
+    var jarvisDuplexMode: com.codegram.android.runtime.JarvisDuplexMode
+        get() = com.codegram.android.runtime.JarvisDuplexMode.fromId(
+            prefs.getString(KEY_JARVIS_DUPLEX_MODE, com.codegram.android.runtime.JarvisDuplexMode.AUTO.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_DUPLEX_MODE, value.id).apply()
+
+    var jarvisBargeInChunks: Int
+        get() = prefs.getInt(KEY_JARVIS_BARGE_IN_CHUNKS, 2).coerceIn(1, 3)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_BARGE_IN_CHUNKS, value.coerceIn(1, 3)).apply()
+
+    var jarvisOrbStyle: com.codegram.android.runtime.JarvisOrbStyle
+        get() = com.codegram.android.runtime.JarvisOrbStyle.fromId(
+            prefs.getString(KEY_JARVIS_ORB_STYLE, com.codegram.android.runtime.JarvisOrbStyle.AURORA_CORE.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_ORB_STYLE, value.id).apply()
+
+    var jarvisSphereSize: com.codegram.android.runtime.JarvisSphereSize
+        get() = com.codegram.android.runtime.JarvisSphereSize.fromId(
+            prefs.getString(KEY_JARVIS_SPHERE_SIZE, com.codegram.android.runtime.JarvisSphereSize.MEDIUM.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_SPHERE_SIZE, value.id).apply()
+
+    var jarvisGlowIntensity: Float
+        get() = prefs.getFloat(KEY_JARVIS_GLOW_INTENSITY, 0.85f).coerceIn(0.3f, 1.3f)
+        set(value) = prefs.edit().putFloat(KEY_JARVIS_GLOW_INTENSITY, value.coerceIn(0.3f, 1.3f)).apply()
+
+    var jarvisBubbleRestitution: Float
+        get() = prefs.getFloat(KEY_JARVIS_BUBBLE_RESTITUTION, com.codegram.android.runtime.JarvisLiquidSpherePhysics.DEFAULT_RESTITUTION).coerceIn(0.25f, 0.85f)
+        set(value) = prefs.edit().putFloat(KEY_JARVIS_BUBBLE_RESTITUTION, value.coerceIn(0.25f, 0.85f)).apply()
+
+    var jarvisBubbleTrailCount: Int
+        get() = prefs.getInt(KEY_JARVIS_BUBBLE_TRAIL_COUNT, 4).coerceIn(0, 4)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_BUBBLE_TRAIL_COUNT, value.coerceIn(0, 4)).apply()
+
+    var jarvisBubbleIdleDimEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_BUBBLE_IDLE_DIM_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_BUBBLE_IDLE_DIM_ENABLED, value).apply()
+
+    var jarvisBubbleIdleDimDelaySec: Int
+        get() = prefs.getInt(KEY_JARVIS_BUBBLE_IDLE_DIM_SEC, 5).coerceIn(3, 12)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_BUBBLE_IDLE_DIM_SEC, value.coerceIn(3, 12)).apply()
+
+    var jarvisMiniPillCollapseSec: Int
+        get() = prefs.getInt(KEY_JARVIS_MINI_PILL_COLLAPSE_SEC, 4).coerceIn(2, 8)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_MINI_PILL_COLLAPSE_SEC, value.coerceIn(2, 8)).apply()
+
+    var jarvisCaptionSize: com.codegram.android.runtime.JarvisCaptionSize
+        get() = com.codegram.android.runtime.JarvisCaptionSize.fromId(
+            prefs.getString(KEY_JARVIS_CAPTION_SIZE, com.codegram.android.runtime.JarvisCaptionSize.NORMAL.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_CAPTION_SIZE, value.id).apply()
+
+    var jarvisShowTranscripts: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_SHOW_TRANSCRIPTS, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_SHOW_TRANSCRIPTS, value).apply()
+
+    var jarvisShowTelemetryChips: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_SHOW_CHIPS, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_SHOW_CHIPS, value).apply()
+
+    var jarvisHapticsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_HAPTICS, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_HAPTICS, value).apply()
+
+    var jarvisAnimIntensity: com.codegram.android.runtime.JarvisAnimIntensity
+        get() = com.codegram.android.runtime.JarvisAnimIntensity.fromId(
+            prefs.getString(KEY_JARVIS_ANIM_INTENSITY, com.codegram.android.runtime.JarvisAnimIntensity.FULL.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_ANIM_INTENSITY, value.id).apply()
+
+    var jarvisCompactStageLayout: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_COMPACT_STAGE, false)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_COMPACT_STAGE, value).apply()
+
+    var jarvisNoiseShieldMode: com.codegram.android.runtime.JarvisNoiseShieldMode
+        get() = com.codegram.android.runtime.JarvisNoiseShieldMode.fromId(
+            prefs.getString(KEY_JARVIS_NOISE_SHIELD, com.codegram.android.runtime.JarvisNoiseShieldMode.AGGRESSIVE.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_NOISE_SHIELD, value.id).apply()
+
+    var jarvisNoiseSensitivity: Float
+        get() = prefs.getFloat(KEY_JARVIS_NOISE_SENSITIVITY, 0.65f).coerceIn(0f, 1f)
+        set(value) = prefs.edit().putFloat(KEY_JARVIS_NOISE_SENSITIVITY, value.coerceIn(0f, 1f)).apply()
+
+    var jarvisNoiseFloorRms: Float
+        get() = prefs.getFloat(KEY_JARVIS_NOISE_FLOOR_RMS, 0.018f).coerceIn(0.004f, 0.12f)
+        set(value) = prefs.edit().putFloat(KEY_JARVIS_NOISE_FLOOR_RMS, value.coerceIn(0.004f, 0.12f)).apply()
+
+    var jarvisEchoCooldownMs: Int
+        get() = prefs.getInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 350).coerceIn(150, 800)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, value.coerceIn(150, 800)).apply()
+
+    var jarvisBargeInThreshold: Float
+        get() = prefs.getFloat(KEY_JARVIS_BARGE_IN_THRESHOLD, com.codegram.android.runtime.JarvisBargeInController.DEFAULT_SPEECH_THRESHOLD_RMS).coerceIn(0.18f, 0.55f)
+        set(value) = prefs.edit().putFloat(KEY_JARVIS_BARGE_IN_THRESHOLD, value.coerceIn(0.18f, 0.55f)).apply()
+
+    var jarvisOwnerVoiceLockEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_OWNER_LOCK_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_OWNER_LOCK_ENABLED, value).apply()
+
+    var jarvisOwnerVoiceThreshold: Float
+        get() = prefs.getFloat(KEY_JARVIS_OWNER_LOCK_THRESHOLD, com.codegram.android.runtime.JarvisOwnerVoiceprint.DEFAULT_MATCH_THRESHOLD).coerceIn(0.55f, 0.95f)
+        set(value) = prefs.edit().putFloat(KEY_JARVIS_OWNER_LOCK_THRESHOLD, value.coerceIn(0.55f, 0.95f)).apply()
+
+    var jarvisOwnerVoiceprintJson: String
+        get() {
+            val enc = prefs.getString(KEY_JARVIS_OWNER_VOICEPRINT_ENC, "") ?: ""
+            return if (enc.isBlank()) "" else runCatching { TokenCipher.decrypt(enc) }.getOrDefault("")
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) prefs.edit().remove(KEY_JARVIS_OWNER_VOICEPRINT_ENC).commit()
+            else prefs.edit().putString(KEY_JARVIS_OWNER_VOICEPRINT_ENC, TokenCipher.encrypt(clean)).commit()
+        }
+
+    var jarvisStartupBriefingEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_STARTUP_BRIEFING, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_STARTUP_BRIEFING, value).apply()
+
+    var jarvisLowQuotaAutopilotEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_LOW_QUOTA_AUTOPILOT, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_LOW_QUOTA_AUTOPILOT, value).apply()
+
+    var jarvisLowQuotaThresholdPct: Int
+        get() = prefs.getInt(KEY_JARVIS_LOW_QUOTA_THRESHOLD, com.codegram.android.runtime.JarvisQuotaAutopilot.LOW_QUOTA_THRESHOLD_PCT).coerceIn(5, 40)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_LOW_QUOTA_THRESHOLD, value.coerceIn(5, 40)).apply()
+
     var jarvisOverlayPromptedOnce: Boolean
         get() = prefs.getBoolean(KEY_JARVIS_OVERLAY_PROMPTED, false)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_OVERLAY_PROMPTED, value).apply()
@@ -681,6 +856,43 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_OVERLAY_PROMPTED = "jarvis_overlay_prompted_once"
         private const val KEY_JARVIS_DISABLED_TOOLS = "jarvis_disabled_tools_csv"
         private const val KEY_JARVIS_ENABLED_TOOLS = "jarvis_enabled_tools_csv"
+        private const val KEY_JARVIS_HINGLISH_REGISTER = "jarvis_hinglish_register"
+        private const val KEY_JARVIS_TECH_MIX = "jarvis_tech_mix"
+        private const val KEY_JARVIS_HUMAN_STYLE = "jarvis_human_style"
+        private const val KEY_JARVIS_HUMAN_VIBE = "jarvis_human_vibe"
+        private const val KEY_JARVIS_NATURAL_PAUSES = "jarvis_natural_turn_pauses"
+        private const val KEY_JARVIS_HUMAN_ACKS = "jarvis_human_acks"
+        private const val KEY_JARVIS_EMOTION_MIRROR = "jarvis_emotion_mirroring"
+        private const val KEY_JARVIS_PROACTIVE_FOLLOWUP = "jarvis_proactive_followup"
+        private const val KEY_JARVIS_TURN_PAUSE_MS = "jarvis_turn_pause_ms"
+        private const val KEY_JARVIS_REACTION_LEVEL = "jarvis_reaction_level"
+        private const val KEY_JARVIS_DUPLEX_MODE = "jarvis_duplex_mode"
+        private const val KEY_JARVIS_BARGE_IN_CHUNKS = "jarvis_barge_in_chunks"
+        private const val KEY_JARVIS_ORB_STYLE = "jarvis_orb_style"
+        private const val KEY_JARVIS_SPHERE_SIZE = "jarvis_sphere_size"
+        private const val KEY_JARVIS_GLOW_INTENSITY = "jarvis_glow_intensity"
+        private const val KEY_JARVIS_BUBBLE_RESTITUTION = "jarvis_bubble_restitution"
+        private const val KEY_JARVIS_BUBBLE_TRAIL_COUNT = "jarvis_bubble_trail_count"
+        private const val KEY_JARVIS_BUBBLE_IDLE_DIM_ENABLED = "jarvis_bubble_idle_dim_enabled"
+        private const val KEY_JARVIS_BUBBLE_IDLE_DIM_SEC = "jarvis_bubble_idle_dim_sec"
+        private const val KEY_JARVIS_MINI_PILL_COLLAPSE_SEC = "jarvis_mini_pill_collapse_sec"
+        private const val KEY_JARVIS_CAPTION_SIZE = "jarvis_caption_size"
+        private const val KEY_JARVIS_SHOW_TRANSCRIPTS = "jarvis_show_transcripts"
+        private const val KEY_JARVIS_SHOW_CHIPS = "jarvis_show_telemetry_chips"
+        private const val KEY_JARVIS_HAPTICS = "jarvis_haptics_enabled"
+        private const val KEY_JARVIS_ANIM_INTENSITY = "jarvis_anim_intensity"
+        private const val KEY_JARVIS_COMPACT_STAGE = "jarvis_compact_stage"
+        private const val KEY_JARVIS_NOISE_SHIELD = "jarvis_noise_shield_mode"
+        private const val KEY_JARVIS_NOISE_SENSITIVITY = "jarvis_noise_sensitivity"
+        private const val KEY_JARVIS_NOISE_FLOOR_RMS = "jarvis_noise_floor_rms"
+        private const val KEY_JARVIS_ECHO_COOLDOWN_MS = "jarvis_echo_cooldown_ms"
+        private const val KEY_JARVIS_BARGE_IN_THRESHOLD = "jarvis_barge_in_threshold"
+        private const val KEY_JARVIS_OWNER_LOCK_ENABLED = "jarvis_owner_voice_lock_enabled"
+        private const val KEY_JARVIS_OWNER_LOCK_THRESHOLD = "jarvis_owner_voice_threshold"
+        private const val KEY_JARVIS_OWNER_VOICEPRINT_ENC = "jarvis_owner_voiceprint_enc"
+        private const val KEY_JARVIS_STARTUP_BRIEFING = "jarvis_startup_briefing"
+        private const val KEY_JARVIS_LOW_QUOTA_AUTOPILOT = "jarvis_low_quota_autopilot"
+        private const val KEY_JARVIS_LOW_QUOTA_THRESHOLD = "jarvis_low_quota_threshold_pct"
         private const val KEY_JARVIS_MEMORY_ENC = "jarvis_long_term_memory_enc"
         private const val KEY_JARVIS_JOURNAL_ENC = "jarvis_session_journal_enc"
         private const val KEY_JARVIS_DIRECTOR_PLAN_ENC = "jarvis_director_plan_enc"

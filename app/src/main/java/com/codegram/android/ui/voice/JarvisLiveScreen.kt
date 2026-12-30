@@ -278,42 +278,46 @@ private fun JarvisCleanStage(
             }
         }
 
-        // Sleek Live Telemetry Micro-Chips Row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            GlassMicroChip(
-                text = toolChipLabel,
-                accent = toolChipColor,
-                onClick = { onOpenSettings(JarvisSettingsSection.DIAGNOSTICS) }
-            )
-            if (isSessionActive) {
-                Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+        // Sleek Live Telemetry Micro-Chips Row (respects Customization toggle)
+        if (uiState.brainConfig.showTelemetryChips) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 GlassMicroChip(
-                    text = "${formatJarvisTime(uiState.elapsedSeconds)} · ${uiState.diagnostics.audioRoute}",
-                    accent = if (c.isDark) Color(0xFF93C5FD) else c.accent,
-                    monospace = true,
-                    onClick = { onOpenSettings(JarvisSettingsSection.VOICE) }
+                    text = toolChipLabel,
+                    accent = toolChipColor,
+                    onClick = { onOpenSettings(JarvisSettingsSection.DIAGNOSTICS) }
                 )
-            } else if (uiState.memories.isNotEmpty() && uiState.brainConfig.injectMemories) {
-                Spacer(modifier = Modifier.padding(horizontal = 4.dp))
-                GlassMicroChip(
-                    text = "${uiState.memories.size} memories",
-                    accent = if (c.isDark) Color(0xFFA78BFA) else c.accent,
-                    onClick = { onOpenSettings(JarvisSettingsSection.MEMORY) }
-                )
+                if (isSessionActive) {
+                    Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                    GlassMicroChip(
+                        text = "${formatJarvisTime(uiState.elapsedSeconds)} · ${uiState.diagnostics.audioRoute}",
+                        accent = if (c.isDark) Color(0xFF93C5FD) else c.accent,
+                        monospace = true,
+                        onClick = { onOpenSettings(JarvisSettingsSection.VOICE) }
+                    )
+                } else if (uiState.memories.isNotEmpty() && uiState.brainConfig.injectMemories) {
+                    Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                    GlassMicroChip(
+                        text = "${uiState.memories.size} memories",
+                        accent = if (c.isDark) Color(0xFFA78BFA) else c.accent,
+                        onClick = { onOpenSettings(JarvisSettingsSection.MEMORY) }
+                    )
+                }
             }
         }
 
-        // 3D Glassmorphic Living Aurora Core
+        val effectiveReduceMotion = reduceMotion || uiState.brainConfig.animIntensity == com.codegram.android.runtime.JarvisAnimIntensity.MINIMAL
+        val stageOrbHeight = if (uiState.brainConfig.compactStageLayout) 196.dp else 258.dp
+        // 3D Glassmorphic Living Aurora Core (honors Orb Style, Glow, Anim Intensity & Compact Layout)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(258.dp),
+                .height(stageOrbHeight),
             contentAlignment = Alignment.Center
         ) {
             JarvisLivingAuroraOrb(
@@ -321,7 +325,9 @@ private fun JarvisCleanStage(
                 micRms = uiState.micRms,
                 outputRms = uiState.outputRms,
                 isDark = c.isDark,
-                reduceMotion = reduceMotion
+                reduceMotion = effectiveReduceMotion,
+                orbStyle = uiState.brainConfig.orbStyle,
+                glowIntensity = uiState.brainConfig.glowIntensity
             )
         }
 
@@ -433,7 +439,7 @@ private fun JarvisCleanStage(
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
         ) {
-            if (uiState.transcripts.isEmpty()) {
+            if (!uiState.brainConfig.showTranscripts || uiState.transcripts.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
@@ -458,7 +464,7 @@ private fun JarvisCleanStage(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(uiState.transcripts, key = { it.id }) { entry ->
-                        JarvisCaptionBubble(entry)
+                        JarvisCaptionBubble(entry, uiState.brainConfig.captionSize.spValue)
                     }
                 }
             }
@@ -594,7 +600,9 @@ private fun JarvisLivingAuroraOrb(
     micRms: Float,
     outputRms: Float,
     isDark: Boolean,
-    reduceMotion: Boolean
+    reduceMotion: Boolean,
+    orbStyle: com.codegram.android.runtime.JarvisOrbStyle = com.codegram.android.runtime.JarvisOrbStyle.AURORA_CORE,
+    glowIntensity: Float = 0.85f
 ) {
     val energy = when (connectionState) {
         JarvisConnectionState.SPEAKING -> outputRms.coerceIn(0.24f, 1f)
@@ -652,12 +660,13 @@ private fun JarvisLivingAuroraOrb(
         val breathePx = breathe * 6.dp.toPx()
         val coreRadius = coreBase + energyPx * 0.42f + breathePx * 0.4f
 
-        // 1. Wide luminous aurora halo
+        // 1. Wide luminous aurora halo (scaled by glowIntensity preference)
+        val glowAlpha = glowIntensity.coerceIn(0.3f, 1.3f)
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    palette.first.copy(alpha = 0.28f + energy * 0.20f),
-                    palette.second.copy(alpha = 0.12f + energy * 0.08f),
+                    palette.first.copy(alpha = ((0.28f + energy * 0.20f) * glowAlpha).coerceIn(0.05f, 0.72f)),
+                    palette.second.copy(alpha = ((0.12f + energy * 0.08f) * glowAlpha).coerceIn(0.02f, 0.40f)),
                     Color.Transparent
                 ),
                 center = center,
@@ -667,27 +676,41 @@ private fun JarvisLivingAuroraOrb(
             center = center
         )
 
-        // 2. Dual rotating orbital glass arcs
+        // 2. Dual rotating orbital glass arcs (or HUD segments / minimal ring by orbStyle)
         val arcR1 = coreRadius + 30.dp.toPx() + energyPx * 0.45f
         val arcR2 = coreRadius + 40.dp.toPx() + energyPx * 0.35f
-        drawArc(
-            color = palette.first.copy(alpha = 0.45f),
-            startAngle = orbitDeg,
-            sweepAngle = 110f,
-            useCenter = false,
-            topLeft = Offset(center.x - arcR1, center.y - arcR1),
-            size = Size(arcR1 * 2f, arcR1 * 2f),
-            style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
-        )
-        drawArc(
-            color = palette.second.copy(alpha = 0.35f),
-            startAngle = -orbitDeg * 0.7f + 160f,
-            sweepAngle = 95f,
-            useCenter = false,
-            topLeft = Offset(center.x - arcR2, center.y - arcR2),
-            size = Size(arcR2 * 2f, arcR2 * 2f),
-            style = Stroke(width = 1.2.dp.toPx(), cap = StrokeCap.Round)
-        )
+        if (orbStyle == com.codegram.android.runtime.JarvisOrbStyle.HUD_PULSE) {
+            for (seg in 0 until 6) {
+                drawArc(
+                    color = (if (seg % 2 == 0) palette.first else Color.White).copy(alpha = 0.72f),
+                    startAngle = orbitDeg + seg * 60f,
+                    sweepAngle = 34f,
+                    useCenter = false,
+                    topLeft = Offset(center.x - arcR1, center.y - arcR1),
+                    size = Size(arcR1 * 2f, arcR1 * 2f),
+                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
+        } else if (orbStyle != com.codegram.android.runtime.JarvisOrbStyle.MINIMAL_RING) {
+            drawArc(
+                color = palette.first.copy(alpha = 0.45f),
+                startAngle = orbitDeg,
+                sweepAngle = 110f,
+                useCenter = false,
+                topLeft = Offset(center.x - arcR1, center.y - arcR1),
+                size = Size(arcR1 * 2f, arcR1 * 2f),
+                style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+            )
+            drawArc(
+                color = palette.second.copy(alpha = 0.35f),
+                startAngle = -orbitDeg * 0.7f + 160f,
+                sweepAngle = 95f,
+                useCenter = false,
+                topLeft = Offset(center.x - arcR2, center.y - arcR2),
+                size = Size(arcR2 * 2f, arcR2 * 2f),
+                style = Stroke(width = 1.2.dp.toPx(), cap = StrokeCap.Round)
+            )
+        }
 
         // 3. Soft harmonic inner rings
         for (ring in 0..1) {
@@ -844,7 +867,7 @@ private fun InlineNoticeCard(
 }
 
 @Composable
-private fun JarvisCaptionBubble(entry: JarvisTranscriptEntry) {
+private fun JarvisCaptionBubble(entry: JarvisTranscriptEntry, fontSizeSp: Float = 13.5f) {
     val c = CodeGramThemeTokens.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -866,8 +889,8 @@ private fun JarvisCaptionBubble(entry: JarvisTranscriptEntry) {
             Text(
                 text = entry.text,
                 color = c.textPrimary,
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
+                fontSize = fontSizeSp.sp,
+                lineHeight = (fontSizeSp + 5.5f).sp,
                 modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
             )
         }

@@ -127,32 +127,40 @@ fun JarvisMiniBubbleOverlay(
     var initializedPos by remember { mutableStateOf(false) }
     val ripple = remember { Animatable(0f) }
 
+    val brain = uiState.brainConfig
+    val effectiveReduceMotion = reduceMotion || brain.animIntensity == com.codegram.android.runtime.JarvisAnimIntensity.MINIMAL
     val visualMode = JarvisLiquidSpherePhysics.resolveVisualMode(uiState.connectionState, uiState.isMuted)
 
-    // Auto-collapse mini pill after 4s of idle (reset on any tap inside the pill)
-    LaunchedEffect(expanded, lastPillInteractMs) {
+    // Auto-collapse mini pill after user-configured idle delay (default 4s)
+    LaunchedEffect(expanded, lastPillInteractMs, brain.miniPillCollapseSec) {
         if (expanded) {
-            delay(JarvisLiquidSpherePhysics.MINI_PILL_AUTO_COLLAPSE_MS)
+            delay(brain.miniPillCollapseSec.coerceIn(2, 8) * 1000L)
             expanded = false
         }
     }
 
-    // Idle soft dim after 5s of calm Listening/Idle without touch
-    LaunchedEffect(uiState.connectionState, uiState.isMuted, isDragging, expanded, lastActiveMs) {
+    // Idle soft dim after configured delay (default 5s)
+    LaunchedEffect(uiState.connectionState, uiState.isMuted, isDragging, expanded, lastActiveMs, brain.bubbleIdleDimEnabled, brain.bubbleIdleDimDelaySec) {
+        if (!brain.bubbleIdleDimEnabled) {
+            isDimmed = false
+            return@LaunchedEffect
+        }
+        val dimDelayMs = brain.bubbleIdleDimDelaySec.coerceIn(3, 12) * 1000L
         val instantAlpha = JarvisLiquidSpherePhysics.resolveIdleAlpha(
             state = uiState.connectionState,
             isMuted = uiState.isMuted,
             isInteracting = isDragging,
             isExpanded = expanded,
             lastActiveAtMs = lastActiveMs,
-            nowMs = System.currentTimeMillis()
+            nowMs = System.currentTimeMillis(),
+            dimDelayMs = dimDelayMs
         )
         if (instantAlpha >= 0.99f) {
             isDimmed = false
             val canDimLater = !isDragging && !expanded && !uiState.isMuted &&
                 uiState.connectionState in setOf(JarvisConnectionState.LISTENING, JarvisConnectionState.IDLE)
             if (canDimLater) {
-                delay(JarvisLiquidSpherePhysics.IDLE_DIM_DELAY_MS)
+                delay(dimDelayMs)
                 isDimmed = true
             }
         } else {
@@ -169,7 +177,7 @@ fun JarvisMiniBubbleOverlay(
     BoxWithConstraints(modifier = Modifier.fillMaxSize().imePadding()) {
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
-        val orbSizeDp = 58.dp
+        val orbSizeDp = brain.sphereSize.dpValue.dp
         val orbSizePx = with(density) { orbSizeDp.toPx() }
         val marginPx = with(density) { 10.dp.toPx() }
         val topSafePx = with(density) { 64.dp.toPx() }
@@ -324,7 +332,7 @@ fun JarvisMiniBubbleOverlay(
                                     hitRadiusPx = dismissHitRadiusPx
                                 )
                                 if (dismissEval.isInside && !overDismiss) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
                                 overDismiss = dismissEval.isInside
                                 posX.floatValue = dismissEval.snappedX
@@ -335,8 +343,8 @@ fun JarvisMiniBubbleOverlay(
                                 } else {
                                     JarvisLiquidSpherePhysics.computeWobble(v.x, v.y)
                                 }
-                                if (!reduceMotion && JarvisLiquidSpherePhysics.shouldEmitTrail(v.x, v.y)) {
-                                    trail = JarvisLiquidSpherePhysics.pushTrailPoint(trail, posX.floatValue, posY.floatValue)
+                                if (!effectiveReduceMotion && brain.bubbleTrailCount > 0 && JarvisLiquidSpherePhysics.shouldEmitTrail(v.x, v.y)) {
+                                    trail = JarvisLiquidSpherePhysics.pushTrailPoint(trail, posX.floatValue, posY.floatValue, maxSize = brain.bubbleTrailCount)
                                 }
                             },
                             onDragCancel = {
@@ -354,7 +362,7 @@ fun JarvisMiniBubbleOverlay(
                                 if (wasDismiss) {
                                     trail = emptyList()
                                     wobble = JarvisLiquidSpherePhysics.WobbleState(1f, 1f, 0f)
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onEndSession()
                                     return@detectDragGestures
                                 }
@@ -379,20 +387,23 @@ fun JarvisMiniBubbleOverlay(
                                         val now = withFrameNanos { it }
                                         val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0.004f, 0.04f)
                                         lastNanos = now
-                                        val step = JarvisLiquidSpherePhysics.stepFling(posX.floatValue, posY.floatValue, vx, vy, dt, bounds)
+                                        val step = JarvisLiquidSpherePhysics.stepFling(
+                                            posX.floatValue, posY.floatValue, vx, vy, dt, bounds,
+                                            restitution = brain.bubbleRestitution
+                                        )
                                         posX.floatValue = step.x
                                         posY.floatValue = step.y
                                         vx = step.vx
                                         vy = step.vy
                                         if (step.bounced && step.bounceStrength > 0.14f) {
                                             bounceSquish = step.bounceStrength
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         } else {
                                             bounceSquish *= 0.80f
                                         }
                                         wobble = JarvisLiquidSpherePhysics.computeWobble(vx, vy, bounceSquish)
-                                        trail = if (JarvisLiquidSpherePhysics.shouldEmitTrail(vx, vy)) {
-                                            JarvisLiquidSpherePhysics.pushTrailPoint(trail, posX.floatValue, posY.floatValue)
+                                        trail = if (brain.bubbleTrailCount > 0 && JarvisLiquidSpherePhysics.shouldEmitTrail(vx, vy)) {
+                                            JarvisLiquidSpherePhysics.pushTrailPoint(trail, posX.floatValue, posY.floatValue, maxSize = brain.bubbleTrailCount)
                                         } else if (trail.isNotEmpty()) {
                                             trail.drop(1)
                                         } else {
@@ -436,7 +447,7 @@ fun JarvisMiniBubbleOverlay(
                             lastActiveMs = System.currentTimeMillis()
                             lastPillInteractMs = lastActiveMs
                             isDimmed = false
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
                                 ripple.snapTo(0f)
                                 ripple.animateTo(1f, tween(320))
@@ -447,7 +458,7 @@ fun JarvisMiniBubbleOverlay(
                         onDoubleTap = {
                             lastActiveMs = System.currentTimeMillis()
                             isDimmed = false
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             scope.launch {
                                 ripple.snapTo(0f)
                                 ripple.animateTo(1f, tween(340))

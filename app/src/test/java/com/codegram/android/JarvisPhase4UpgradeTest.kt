@@ -111,7 +111,7 @@ class JarvisPhase4UpgradeTest {
         assertFalse("Confirmation card must be removed from JarvisLiveScreen", stageSrc.contains("JarvisSafetyConfirmCard("))
         assertFalse("Confirmation card must be removed from JarvisMiniBubbleOverlay", bubbleSrc.contains("JarvisSafetyConfirmCard("))
 
-        assertEquals(34, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
+        assertEquals(35, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
         JarvisLiveProtocol.ALL_TOOL_NAMES.forEach { name ->
             assertNotNull("Missing tool spec for $name", JarvisToolRegistry.specFor(name))
         }

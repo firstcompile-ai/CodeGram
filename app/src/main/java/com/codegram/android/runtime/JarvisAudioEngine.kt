@@ -40,6 +40,137 @@ class JarvisAudioEngine(context: Context) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     val bargeInController = JarvisBargeInController()
+    val noiseGate = JarvisVoiceActivityGate()
+
+    @Volatile
+    var ownerVoiceprint: JarvisOwnerVoiceprint? = null
+    @Volatile
+    var ownerVoiceLockEnabled: Boolean = false
+    @Volatile
+    var ownerVoiceThreshold: Float = JarvisOwnerVoiceprint.DEFAULT_MATCH_THRESHOLD
+    @Volatile
+    var duplexMode: JarvisDuplexMode = JarvisDuplexMode.AUTO
+    @Volatile
+    private var configuredBargeInThreshold: Float = JarvisBargeInController.DEFAULT_SPEECH_THRESHOLD_RMS
+    @Volatile
+    private var configuredBargeInChunks: Int = 2
+    @Volatile
+    private var configuredEchoCooldownMs: Long = 350L
+    @Volatile
+    private var currentRouteLabel: String = "Speaker"
+    @Volatile
+    private var lastOwnerMatched: Boolean = true
+    @Volatile
+    private var lastOwnerScore: Float = 0f
+    @Volatile
+    private var lastOwnerCheckMs: Long = 0L
+
+    fun isLastSpeakerOwner(): Boolean = !ownerVoiceLockEnabled || ownerVoiceprint == null || lastOwnerMatched
+
+    fun isPureFullDuplexActive(): Boolean = when (duplexMode) {
+        JarvisDuplexMode.PURE_HEADSET -> true
+        JarvisDuplexMode.ECHO_SAFE -> false
+        JarvisDuplexMode.AUTO -> currentRouteLabel == "Bluetooth" || currentRouteLabel == "Headset"
+    }
+
+    fun updateNoiseAndOwnerConfig(
+        mode: JarvisNoiseShieldMode,
+        sensitivity: Float,
+        baselineFloor: Float,
+        echoCooldownMs: Long,
+        turnPauseMs: Long,
+        bargeInThreshold: Float,
+        bargeInChunks: Int,
+        duplex: JarvisDuplexMode,
+        ownerLock: Boolean,
+        ownerThreshold: Float,
+        profile: JarvisOwnerVoiceprint?
+    ) {
+        duplexMode = duplex
+        configuredBargeInThreshold = bargeInThreshold
+        configuredBargeInChunks = bargeInChunks.coerceIn(1, 3)
+        configuredEchoCooldownMs = echoCooldownMs
+        noiseGate.mode = mode
+        noiseGate.sensitivity = sensitivity
+        noiseGate.resetBaseline(baselineFloor)
+        noiseGate.hangoverMs = turnPauseMs
+        applyEffectiveDuplexTuning()
+        ownerVoiceLockEnabled = ownerLock
+        ownerVoiceThreshold = ownerThreshold
+        ownerVoiceprint = profile
+        if (!ownerLock || profile == null) {
+            lastOwnerMatched = true
+        }
+    }
+
+    private fun applyEffectiveDuplexTuning() {
+        if (isPureFullDuplexActive()) {
+            // Earbuds/BT or explicit Pure Full-Duplex: zero echo cooldown & instant 1-chunk soft barge-in!
+            noiseGate.echoCooldownMs = 0L
+            bargeInController.setSpeechThreshold(minOf(configuredBargeInThreshold, 0.16f))
+            bargeInController.setRequiredChunks(1)
+        } else {
+            // Loudspeaker Echo-Safe Duplex: protects against self-interruption while keeping natural interrupt!
+            noiseGate.echoCooldownMs = configuredEchoCooldownMs
+            bargeInController.setSpeechThreshold(configuredBargeInThreshold)
+            bargeInController.setRequiredChunks(configuredBargeInChunks)
+        }
+    }
+
+    /**
+     * One-shot offline microphone capture (used for Owner Voice enrollment, verification test,
+     * and room Noise Floor auto-calibration). Zero cloud traffic.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun captureVoiceSample(
+        durationMs: Long = 2_200L,
+        onProgress: (Float) -> Unit = {}
+    ): Pair<FloatArray?, List<Float>> {
+        val sampleRate = JarvisLiveProtocol.INPUT_SAMPLE_RATE_HZ
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) return null to emptyList()
+        val rec = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                (minBuf * 2).coerceAtLeast(sampleRate / 2)
+            )
+        }.getOrNull() ?: return null to emptyList()
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { rec.release() }
+            return null to emptyList()
+        }
+        val collectedVectors = mutableListOf<FloatArray>()
+        val rmsValues = mutableListOf<Float>()
+        val buf = ByteArray(MIC_CHUNK_BYTES_100MS)
+        val totalChunks = (durationMs / 100L).toInt().coerceIn(5, 40)
+        return try {
+            attachAudioEffects(rec.audioSessionId)
+            rec.startRecording()
+            for (step in 0 until totalChunks) {
+                val read = runCatching { rec.read(buf, 0, buf.size) }.getOrDefault(-1)
+                if (read <= 0) continue
+                val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(buf, read)
+                rmsValues += rms
+                if (rms >= 0.025f) {
+                    JarvisVoiceprintFeatureExtractor.extractNormalized(buf, read, sampleRate)?.let {
+                        collectedVectors += it
+                    }
+                }
+                onProgress((step + 1).toFloat() / totalChunks.toFloat())
+            }
+            val avg = JarvisVoiceprintFeatureExtractor.averageVectors(collectedVectors)?.toFloatArray()
+            avg to rmsValues
+        } finally {
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+            releaseAudioEffects()
+        }
+    }
 
     @Volatile
     private var recorder: AudioRecord? = null
@@ -74,11 +205,15 @@ class JarvisAudioEngine(context: Context) {
         onMicRms: (Float) -> Unit,
         onOutputRms: (Float) -> Unit,
         onRouteChanged: (String) -> Unit,
+        onNoiseTelemetry: (Boolean, Float) -> Unit = { _, _ -> },
+        onOwnerTelemetry: (Float, Boolean) -> Unit = { _, _ -> },
         onError: (String) -> Unit
     ): Boolean {
         if (running.getAndSet(true)) return true
 
         val routeLabel = configureCommunicationRouting(preferSpeaker)
+        currentRouteLabel = routeLabel
+        applyEffectiveDuplexTuning()
         onRouteChanged(routeLabel)
 
         val track = createOutputTrack()
@@ -183,11 +318,37 @@ class JarvisAudioEngine(context: Context) {
                     }
                     if (muted.get()) {
                         onMicRms(0f)
+                        onNoiseTelemetry(false, noiseGate.currentNoiseFloor())
                         continue
                     }
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(chunk, read)
                     onMicRms(rms)
-                    if (bargeInController.onLocalMicRms(rms, isSpeakingProvider(), autoBargeInProvider())) {
+                    val isSpeakingNow = isSpeakingProvider()
+                    val gate = noiseGate.evaluate(chunk, read, rms, isSpeakingNow)
+                    onNoiseTelemetry(gate.allowTx, gate.noiseFloor)
+                    if (!gate.allowTx) {
+                        // Drop fan/traffic/TV background noise before sending to Gemini Live!
+                        continue
+                    }
+                    val profile = ownerVoiceprint
+                    if (ownerVoiceLockEnabled && profile != null && gate.isSpeechFrame) {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastOwnerCheckMs >= 180L) {
+                            lastOwnerCheckMs = nowMs
+                            val vec = JarvisVoiceprintFeatureExtractor.extractNormalized(chunk, read)
+                            if (vec != null) {
+                                val score = JarvisVoiceprintFeatureExtractor.cosineSimilarity(vec.toList(), profile.features)
+                                lastOwnerScore = score
+                                lastOwnerMatched = score >= ownerVoiceThreshold
+                                onOwnerTelemetry(score, lastOwnerMatched)
+                            }
+                        }
+                        if (!lastOwnerMatched) {
+                            // Reject unknown voice / TV chatter when Owner Voice Lock is ON!
+                            continue
+                        }
+                    }
+                    if (bargeInController.onLocalMicRms(rms, isSpeakingNow, autoBargeInProvider())) {
                         onLocalSpeechBargeIn()
                     }
                     val slice = if (read == chunk.size) chunk else chunk.copyOf(read)

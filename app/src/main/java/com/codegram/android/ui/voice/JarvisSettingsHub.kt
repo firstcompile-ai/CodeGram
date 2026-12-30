@@ -62,8 +62,12 @@ import com.codegram.android.runtime.JarvisMemoryItem
 import com.codegram.android.runtime.JarvisPersonaPreset
 import com.codegram.android.runtime.JarvisResponseStyle
 import com.codegram.android.runtime.JarvisThinkingLevel
+import com.codegram.android.runtime.JarvisVoiceCatalog
 import com.codegram.android.runtime.JarvisVoicePreset
 import com.codegram.android.runtime.JarvisVoiceStyleGroup
+import com.codegram.android.runtime.JarvisVoiceTab
+import com.codegram.android.runtime.JarvisDuplexMode
+import com.codegram.android.data.SettingsStore
 import com.codegram.android.runtime.VoiceLanguageMode
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.theme.CodeGramThemeTokens
@@ -74,11 +78,18 @@ import java.util.Locale
 
 internal enum class JarvisSettingsSection(val title: String) {
     HUB("Jarvis Settings"),
-    MODELS("Models & API Key"),
-    VOICE("Voice & Audio"),
+    PERSONA("Persona & Human Style"),
+    ORB_BUBBLE("Orb & Bubble"),
+    CUSTOMIZATION("Customization"),
+    VOICE("Voices & Full-Duplex"),
+    NOISE("Noise & Hearing"),
+    OWNER_VOICE("Owner Voice ID"),
+    LANGUAGE("Language"),
     MEMORY("Long-Term Memory"),
     BRAIN("AI Smart Brain"),
-    TOOLS("Tools & Permissions"),
+    MODELS("Models & API Key"),
+    TOOLS("Tools & Security"),
+    BRIEFINGS("Briefings & Automation"),
     DIAGNOSTICS("Live Diagnostics")
 }
 
@@ -111,7 +122,13 @@ data class JarvisSettingsActions(
     val onExportMemories: () -> Unit,
     val onClearSessionJournal: () -> Unit,
     val onSendTestHello: () -> Unit,
-    val onCopyDiagnostics: () -> Unit
+    val onCopyDiagnostics: () -> Unit,
+    val onUpdateConfigValue: ((SettingsStore) -> Unit) -> Unit = {},
+    val onRecordOwnerSample: suspend ((Float) -> Unit) -> FloatArray? = { null },
+    val onSaveOwnerVoiceprint: (List<FloatArray>) -> Boolean = { false },
+    val onTestOwnerVoice: suspend ((Float) -> Unit) -> Pair<Float, Boolean>? = { null },
+    val onClearOwnerVoiceprint: () -> Unit = {},
+    val onCalibrateNoiseFloor: suspend ((Float) -> Unit) -> Float? = { null }
 )
 
 @Composable
@@ -179,6 +196,14 @@ internal fun JarvisSettingsRouter(
                     onOpen = { section = it }
                 )
 
+                JarvisSettingsSection.PERSONA -> JarvisPersonaSection(uiState, actions)
+                JarvisSettingsSection.ORB_BUBBLE -> JarvisOrbBubbleSection(uiState, actions)
+                JarvisSettingsSection.CUSTOMIZATION -> JarvisCustomizationSection(uiState, actions)
+                JarvisSettingsSection.NOISE -> JarvisNoiseHearingSection(uiState, isSessionActive, actions)
+                JarvisSettingsSection.OWNER_VOICE -> JarvisOwnerVoiceSection(uiState, isSessionActive, actions)
+                JarvisSettingsSection.LANGUAGE -> JarvisLanguageSection(uiState, actions)
+                JarvisSettingsSection.BRIEFINGS -> JarvisBriefingsSection(uiState, actions)
+
                 JarvisSettingsSection.MODELS -> JarvisModelsSection(
                     uiState = uiState,
                     geminiSavedKey = geminiSavedKey,
@@ -198,7 +223,8 @@ internal fun JarvisSettingsRouter(
                     onSelectIdle = actions.onSelectIdleTimeout,
                     onToggleSpeaker = actions.onTogglePreferSpeaker,
                     onToggleBargeIn = actions.onToggleAutoBargeIn,
-                    onToggleProactiveAlerts = actions.onToggleProactiveAlerts
+                    onToggleProactiveAlerts = actions.onToggleProactiveAlerts,
+                    onUpdateConfigValue = actions.onUpdateConfigValue
                 )
 
                 JarvisSettingsSection.MEMORY -> JarvisMemorySection(
@@ -305,52 +331,38 @@ private fun JarvisHubIndex(
             }
         }
 
-        JarvisCardGroup(title = "INTELLIGENCE & MEMORY") {
-            JarvisNavRow(
-                iconRes = R.drawable.ic_brain,
-                title = "Long-Term Memory",
-                subtitle = "${uiState.memories.size} saved · $pinnedCount pinned · Keystore encrypted",
-                onClick = { onOpen(JarvisSettingsSection.MEMORY) }
-            )
+        JarvisCardGroup(title = "PERSONALITY, LOOK & FEEL") {
+            JarvisNavRow(R.drawable.ic_sparkle, "Persona & Human Style", "${uiState.brainConfig.persona.label} · ${uiState.brainConfig.humanVibe.label} · ${uiState.brainConfig.reactionLevel.label}", { onOpen(JarvisSettingsSection.PERSONA) })
             JarvisDivider()
-            JarvisNavRow(
-                iconRes = R.drawable.ic_sparkle,
-                title = "AI Smart Brain",
-                subtitle = "${uiState.brainConfig.persona.label} · ${if (uiState.brainConfig.autoLearn) "Auto-Learn ON" else "Manual"} · ${uiState.sessionJournal.size} sessions",
-                onClick = { onOpen(JarvisSettingsSection.BRAIN) }
-            )
+            JarvisNavRow(R.drawable.ic_jarvis_wave, "Orb & Bubble", "${uiState.brainConfig.orbStyle.label} · ${uiState.brainConfig.sphereSize.label} · ${uiState.brainConfig.miniPillCollapseSec}s pill", { onOpen(JarvisSettingsSection.ORB_BUBBLE) })
+            JarvisDivider()
+            JarvisNavRow(R.drawable.ic_edit, "Customization", "${uiState.brainConfig.captionSize.label} text · ${uiState.brainConfig.animIntensity.label} motion", { onOpen(JarvisSettingsSection.CUSTOMIZATION) })
         }
 
-        JarvisCardGroup(title = "ENGINE & AUDIO") {
-            JarvisNavRow(
-                iconRes = R.drawable.ic_lock,
-                title = "Models & API Key",
-                subtitle = "${JarvisLiveModel.entries.size} Gemini Live models · ${uiState.activeModel.modelId}",
-                onClick = { onOpen(JarvisSettingsSection.MODELS) }
-            )
+        JarvisCardGroup(title = "FULL-DUPLEX VOICE, HEARING & LANGUAGE") {
+            JarvisNavRow(R.drawable.ic_mic, "Voices (Male / Female) & Duplex", "${uiState.activeVoice.voiceName} (${JarvisVoiceCatalog.genderOf(uiState.activeVoice).label}) · ${uiState.brainConfig.duplexMode.label}", { onOpen(JarvisSettingsSection.VOICE) })
             JarvisDivider()
-            JarvisNavRow(
-                iconRes = R.drawable.ic_mic,
-                title = "Voice & Audio",
-                subtitle = "${uiState.activeVoice.voiceName} (${uiState.activeVoice.style}) · ${uiState.languageMode.shortLabel} · ${if (uiState.brainConfig.preferSpeaker) "Speaker" else "Earpiece"}",
-                onClick = { onOpen(JarvisSettingsSection.VOICE) }
-            )
+            JarvisNavRow(R.drawable.ic_shield_lock, "Noise & Hearing", "${uiState.brainConfig.noiseShieldMode.label} shield · ${uiState.brainConfig.turnPauseMs}ms pause", { onOpen(JarvisSettingsSection.NOISE) })
+            JarvisDivider()
+            JarvisNavRow(R.drawable.ic_person_add, "Owner Voice ID", if (uiState.brainConfig.ownerVoiceLockEnabled && uiState.diagnostics.ownerVoiceEnrolled) "Lock ON (enrolled)" else if (uiState.diagnostics.ownerVoiceEnrolled) "Enrolled · Lock OFF" else "Not enrolled (OFF)", { onOpen(JarvisSettingsSection.OWNER_VOICE) })
+            JarvisDivider()
+            JarvisNavRow(R.drawable.ic_globe, "Language", "Strict Hinglish LOCKED · ${uiState.brainConfig.hinglishRegister.label}", { onOpen(JarvisSettingsSection.LANGUAGE) })
         }
 
-        JarvisCardGroup(title = "CAPABILITIES & HEALTH") {
-            JarvisNavRow(
-                iconRes = R.drawable.ic_shield_lock,
-                title = "Tools & Permissions",
-                subtitle = "${uiState.brainConfig.enabledTools.size}/${JarvisLiveProtocol.ALL_TOOL_NAMES.size} NON_BLOCKING tools enabled",
-                onClick = { onOpen(JarvisSettingsSection.TOOLS) }
-            )
+        JarvisCardGroup(title = "BRAIN, MEMORY & MODELS") {
+            JarvisNavRow(R.drawable.ic_brain, "Long-Term Memory", "${uiState.memories.size} saved · $pinnedCount pinned · per-repo SQLite", { onOpen(JarvisSettingsSection.MEMORY) })
             JarvisDivider()
-            JarvisNavRow(
-                iconRes = R.drawable.ic_info,
-                title = "Live Diagnostics",
-                subtitle = "Frames, audio route, setup mode & redacted log",
-                onClick = { onOpen(JarvisSettingsSection.DIAGNOSTICS) }
-            )
+            JarvisNavRow(R.drawable.ic_sparkle, "AI Smart Brain", "${uiState.brainConfig.responseStyle.label} · ${uiState.sessionJournal.size} sessions", { onOpen(JarvisSettingsSection.BRAIN) })
+            JarvisDivider()
+            JarvisNavRow(R.drawable.ic_lock, "Models & API Key", "${JarvisLiveModel.entries.size} models · ${uiState.activeModel.modelId}", { onOpen(JarvisSettingsSection.MODELS) })
+        }
+
+        JarvisCardGroup(title = "TOOLS, AUTOMATION & HEALTH") {
+            JarvisNavRow(R.drawable.ic_shield_alert, "Tools & Security", "${uiState.brainConfig.enabledTools.size}/${JarvisLiveProtocol.ALL_TOOL_NAMES.size} tools · Natural voice confirm", { onOpen(JarvisSettingsSection.TOOLS) })
+            JarvisDivider()
+            JarvisNavRow(R.drawable.ic_refresh, "Briefings & Automation", "Startup brief · Low-quota ${uiState.brainConfig.lowQuotaThresholdPct}%", { onOpen(JarvisSettingsSection.BRIEFINGS) })
+            JarvisDivider()
+            JarvisNavRow(R.drawable.ic_info, "Live Diagnostics", "VAD gate, owner match %, frames & redacted log", { onOpen(JarvisSettingsSection.DIAGNOSTICS) })
         }
         Spacer(modifier = Modifier.height(14.dp))
     }
@@ -491,12 +503,17 @@ private fun JarvisVoiceAudioSection(
     onSelectIdle: (JarvisIdleTimeoutOption) -> Unit,
     onToggleSpeaker: (Boolean) -> Unit,
     onToggleBargeIn: (Boolean) -> Unit,
-    onToggleProactiveAlerts: (Boolean) -> Unit
+    onToggleProactiveAlerts: (Boolean) -> Unit,
+    onUpdateConfigValue: ((SettingsStore) -> Unit) -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     var search by remember { mutableStateOf("") }
+    var voiceTab by remember { mutableStateOf(JarvisVoiceTab.MALE) }
     var group by remember { mutableStateOf(JarvisVoiceStyleGroup.ALL) }
-    val filteredVoices = remember(search, group) { JarvisBrainEngine.filterVoices(search, group) }
+    val filteredVoices = remember(voiceTab, search, group) {
+        JarvisVoiceCatalog.filterVoices(voiceTab, search, group)
+    }
+    val brain = uiState.brainConfig
 
     Column(
         modifier = Modifier
@@ -505,64 +522,46 @@ private fun JarvisVoiceAudioSection(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        JarvisCardGroup(title = "AUDIO & CONVERSATION") {
-            JarvisToggleRow(
-                title = "Prefer Loudspeaker",
-                subtitle = "Routes voice to main speaker when no headset/BT is connected",
-                checked = uiState.brainConfig.preferSpeaker,
-                onCheckedChange = onToggleSpeaker
-            )
-            JarvisDivider()
-            JarvisToggleRow(
-                title = "Auto Barge-In",
-                subtitle = "Stops Jarvis instantly when you speak over it",
-                checked = uiState.brainConfig.autoBargeIn,
-                onCheckedChange = onToggleBargeIn
-            )
-            JarvisDivider()
-            JarvisToggleRow(
-                title = "Proactive Voice Alerts",
-                subtitle = "Concise neural updates when steps, builds, or CI finish",
-                checked = uiState.brainConfig.proactiveAlerts,
-                onCheckedChange = onToggleProactiveAlerts
-            )
-        }
-
-        SectionCaption("LANGUAGE")
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            VoiceLanguageMode.entries.forEach { mode ->
-                JarvisChoiceChip(
-                    modifier = Modifier.weight(1f),
-                    label = if (mode == VoiceLanguageMode.AUTO) "Auto Mix" else mode.displayName,
-                    active = mode == uiState.languageMode
-                ) { onSelectLanguage(mode) }
-            }
-        }
-
-        SectionCaption("RESPONSE LENGTH")
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            JarvisResponseStyle.entries.forEach { st ->
-                JarvisChoiceChip(Modifier.weight(1f), st.label, st == uiState.brainConfig.responseStyle) {
-                    onSelectStyle(st)
+        JarvisCardGroup(title = "TRUE FULL-DUPLEX (LISTEN + SPEAK TOGETHER)") {
+            JarvisDuplexMode.entries.forEachIndexed { idx, dm ->
+                if (idx > 0) JarvisDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onUpdateConfigValue { it.jarvisDuplexMode = dm } }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(dm.label, color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(dm.subtitle, color = c.textMuted, fontSize = 11.5.sp)
+                    }
+                    if (dm == brain.duplexMode) CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = c.accent)
                 }
             }
-        }
-
-        SectionCaption("IDLE AUTO-PAUSE")
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            JarvisIdleTimeoutOption.entries.forEach { opt ->
-                JarvisChoiceChip(Modifier.weight(1f), opt.label, opt == uiState.idleTimeout) {
-                    onSelectIdle(opt)
-                }
+            JarvisDivider()
+            JarvisSliderRow("Turn-Taking Pause", "${brain.turnPauseMs} ms", brain.turnPauseMs.toFloat(), 450f..1200f) { v ->
+                onUpdateConfigValue { it.jarvisTurnPauseMs = v.toInt().coerceIn(450, 1200) }
+            }
+            JarvisDivider()
+            JarvisSliderRow("Barge-In Trigger Chunks", "${brain.bargeInChunks}", brain.bargeInChunks.toFloat(), 1f..3f, steps = 1) { v ->
+                onUpdateConfigValue { it.jarvisBargeInChunks = v.toInt().coerceIn(1, 3) }
             }
         }
 
-        SectionCaption("GEMINI NEURAL VOICES (${filteredVoices.size}/${JarvisVoicePreset.entries.size})")
-        JarvisTextInput(
-            value = search,
-            placeholder = "Search voice name or tone...",
-            onValueChange = { search = it }
-        )
+        JarvisCardGroup(title = "AUDIO ROUTING") {
+            JarvisToggleRow("Prefer Loudspeaker", "Main speaker when no headset/BT is connected", brain.preferSpeaker, onToggleSpeaker)
+            JarvisDivider()
+            JarvisToggleRow("Instant Soft Barge-In", "Stops Jarvis smoothly whenever you speak", brain.autoBargeIn, onToggleBargeIn)
+        }
+
+        SectionCaption("GEMINI NEURAL VOICES (${filteredVoices.size}) · STRICT VOICE LOCK")
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            JarvisChoiceChip(Modifier.weight(1f), "Male (15)", voiceTab == JarvisVoiceTab.MALE) { voiceTab = JarvisVoiceTab.MALE }
+            JarvisChoiceChip(Modifier.weight(1f), "Female (14)", voiceTab == JarvisVoiceTab.FEMALE) { voiceTab = JarvisVoiceTab.FEMALE }
+            JarvisChoiceChip(Modifier.weight(1f), "All (30)", voiceTab == JarvisVoiceTab.ALL) { voiceTab = JarvisVoiceTab.ALL }
+        }
+        JarvisTextInput(value = search, placeholder = "Search voice name or tone...", onValueChange = { search = it })
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -966,7 +965,8 @@ private fun JarvisToolsSection(
         Triple(JarvisLiveProtocol.TOOL_GET_APP_INFO, "Get App Info", "Read package name & version of an app"),
         Triple(JarvisLiveProtocol.TOOL_LAUNCH_APP, "Launch App", "Open any launcher-visible app by voice"),
         Triple(JarvisLiveProtocol.TOOL_UNINSTALL_APP, "Uninstall App", "Open Android system uninstall dialog (voice confirm)"),
-        Triple(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, "System Telemetry", "Battery, charging, thermal, storage, RAM & swap")
+        Triple(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, "System Telemetry", "Battery, charging, thermal, storage, RAM & swap"),
+        Triple(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION, "Natural Intent Confirm", "Approves/cancels pending action from natural user speech")
     )
 
     Column(
@@ -1013,9 +1013,12 @@ private fun JarvisDiagSection(
     ) {
         JarvisCardGroup(title = "PROTOCOL COUNTERS") {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                DiagMetric("Setup mode", d.setupMode, if (d.setupMode == "Minimal") amber else c.textPrimary)
+                DiagMetric("Setup mode", d.setupMode, if (d.setupMode == "Minimal Audio") amber else c.textPrimary)
                 DiagMetric("setupComplete", if (d.setupCompleted) "YES" else "NO", if (d.setupCompleted) emerald else c.textMuted)
                 DiagMetric("Audio route", d.audioRoute, if (d.audioRoute != "Default") emerald else c.textPrimary)
+                DiagMetric("Noise gate", if (d.noiseGateOpen) "OPEN" else "CLOSED", if (d.noiseGateOpen) emerald else c.textMuted)
+                DiagMetric("Noise floor", "%.3f".format(d.noiseFloorRms), c.textPrimary)
+                DiagMetric("Owner voice", if (d.ownerVoiceEnrolled) "${(d.ownerMatchScore * 100).toInt()}% (${if (d.ownerVoiceMatched) "OK" else "BLOCK"})" else "Not enrolled", if (d.ownerVoiceMatched) emerald else c.danger)
                 DiagMetric("Barge-in flush", "${d.bargeInLatencyMs} ms", if (d.bargeInLatencyMs in 1..300) emerald else c.textPrimary)
                 DiagMetric("Adaptive style", d.effectiveStyleLabel, c.textPrimary)
                 DiagMetric("Project bucket", d.activeProjectRepoKey, c.accent)
@@ -1058,7 +1061,7 @@ private fun JarvisDiagSection(
 }
 
 @Composable
-private fun JarvisCardGroup(title: String? = null, content: @Composable () -> Unit) {
+internal fun JarvisCardGroup(title: String? = null, content: @Composable () -> Unit) {
     val c = CodeGramThemeTokens.colors
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         if (!title.isNullOrBlank()) SectionCaption(title)
@@ -1074,7 +1077,7 @@ private fun JarvisCardGroup(title: String? = null, content: @Composable () -> Un
 }
 
 @Composable
-private fun SectionCaption(text: String) {
+internal fun SectionCaption(text: String) {
     Text(
         text = text,
         color = CodeGramThemeTokens.colors.textMuted,
@@ -1086,7 +1089,7 @@ private fun SectionCaption(text: String) {
 }
 
 @Composable
-private fun JarvisDivider() {
+internal fun JarvisDivider() {
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1116,7 +1119,7 @@ private fun JarvisNavRow(iconRes: Int, title: String, subtitle: String, onClick:
 }
 
 @Composable
-private fun JarvisToggleRow(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+internal fun JarvisToggleRow(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     val c = CodeGramThemeTokens.colors
     Row(
         modifier = Modifier
@@ -1143,7 +1146,7 @@ private fun DiagMetric(label: String, value: String, valueColor: Color) {
 }
 
 @Composable
-private fun JarvisTextInput(
+internal fun JarvisTextInput(
     value: String,
     placeholder: String,
     monospace: Boolean = false,
@@ -1195,7 +1198,7 @@ private fun JarvisTextInput(
 }
 
 @Composable
-private fun JarvisChoiceChip(
+internal fun JarvisChoiceChip(
     modifier: Modifier = Modifier,
     label: String,
     active: Boolean,
@@ -1237,7 +1240,7 @@ private fun JarvisPill(text: String, fg: Color, bg: Color) {
 }
 
 @Composable
-private fun JarvisActionButton(label: String, bg: Color, fg: Color, onClick: () -> Unit) {
+internal fun JarvisActionButton(label: String, bg: Color, fg: Color, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(9.dp),
         color = bg,

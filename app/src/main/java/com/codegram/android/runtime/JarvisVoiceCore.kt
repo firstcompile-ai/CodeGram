@@ -85,9 +85,16 @@ object JarvisReconnectBackoff {
  * immediately and speaker echo bursts do not falsely self-interrupt Jarvis.
  */
 class JarvisBargeInController(
-    private val speechThresholdRms: Float = DEFAULT_SPEECH_THRESHOLD_RMS,
-    private val requiredConsecutiveChunks: Int = REQUIRED_CONSECUTIVE_CHUNKS
+    @Volatile private var speechThresholdRms: Float = DEFAULT_SPEECH_THRESHOLD_RMS,
+    @Volatile private var requiredConsecutiveChunks: Int = REQUIRED_CONSECUTIVE_CHUNKS
 ) {
+    fun setSpeechThreshold(value: Float) {
+        speechThresholdRms = value.coerceIn(0.14f, 0.55f)
+    }
+
+    fun setRequiredChunks(value: Int) {
+        requiredConsecutiveChunks = value.coerceIn(1, 3)
+    }
     private val epoch = AtomicLong(0L)
     @Volatile
     private var consecutiveSpeechChunks = 0

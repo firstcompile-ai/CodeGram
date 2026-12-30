@@ -115,10 +115,74 @@ class JarvisLiveController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val alertQueue = JarvisProactiveAlertQueue()
 
+    private fun loadOwnerVoiceprint(): JarvisOwnerVoiceprint? =
+        JarvisOwnerVoiceprint.fromJson(settings.jarvisOwnerVoiceprintJson)
+
+    private fun pushAudioEngineConfig(config: JarvisBrainConfig = _state.value.brainConfig) {
+        val profile = loadOwnerVoiceprint()
+        audioEngine.updateNoiseAndOwnerConfig(
+            mode = config.noiseShieldMode,
+            sensitivity = config.noiseSensitivity,
+            baselineFloor = config.noiseFloorRms,
+            echoCooldownMs = config.echoCooldownMs.toLong(),
+            turnPauseMs = config.turnPauseMs.toLong(),
+            bargeInThreshold = config.bargeInThreshold,
+            bargeInChunks = config.bargeInChunks,
+            duplex = config.duplexMode,
+            ownerLock = config.ownerVoiceLockEnabled,
+            ownerThreshold = config.ownerVoiceThreshold,
+            profile = profile
+        )
+        _state.update {
+            it.copy(
+                diagnostics = it.diagnostics.copy(
+                    ownerVoiceEnrolled = profile != null,
+                    noiseFloorRms = config.noiseFloorRms
+                )
+            )
+        }
+    }
+
     private fun loadBrainConfigFromSettings(): JarvisBrainConfig = JarvisBrainConfig(
         persona = settings.jarvisPersonaPreset,
         customDirective = settings.jarvisCustomDirective,
         responseStyle = settings.jarvisResponseStyle,
+        hinglishRegister = settings.jarvisHinglishRegister,
+        techMixLevel = settings.jarvisTechMixLevel,
+        humanStyleEnabled = settings.jarvisHumanStyleEnabled,
+        humanVibe = settings.jarvisHumanVibe,
+        reactionLevel = settings.jarvisReactionLevel,
+        duplexMode = settings.jarvisDuplexMode,
+        bargeInChunks = settings.jarvisBargeInChunks,
+        naturalTurnPauses = settings.jarvisNaturalTurnPauses,
+        humanAcknowledgments = settings.jarvisHumanAcknowledgments,
+        emotionMirroring = settings.jarvisEmotionMirroring,
+        proactiveFollowUp = settings.jarvisProactiveFollowUp,
+        turnPauseMs = settings.jarvisTurnPauseMs,
+        noiseShieldMode = settings.jarvisNoiseShieldMode,
+        noiseSensitivity = settings.jarvisNoiseSensitivity,
+        noiseFloorRms = settings.jarvisNoiseFloorRms,
+        echoCooldownMs = settings.jarvisEchoCooldownMs,
+        bargeInThreshold = settings.jarvisBargeInThreshold,
+        ownerVoiceLockEnabled = settings.jarvisOwnerVoiceLockEnabled,
+        ownerVoiceThreshold = settings.jarvisOwnerVoiceThreshold,
+        orbStyle = settings.jarvisOrbStyle,
+        sphereSize = settings.jarvisSphereSize,
+        glowIntensity = settings.jarvisGlowIntensity,
+        bubbleRestitution = settings.jarvisBubbleRestitution,
+        bubbleTrailCount = settings.jarvisBubbleTrailCount,
+        bubbleIdleDimEnabled = settings.jarvisBubbleIdleDimEnabled,
+        bubbleIdleDimDelaySec = settings.jarvisBubbleIdleDimDelaySec,
+        miniPillCollapseSec = settings.jarvisMiniPillCollapseSec,
+        captionSize = settings.jarvisCaptionSize,
+        showTranscripts = settings.jarvisShowTranscripts,
+        showTelemetryChips = settings.jarvisShowTelemetryChips,
+        hapticsEnabled = settings.jarvisHapticsEnabled,
+        animIntensity = settings.jarvisAnimIntensity,
+        compactStageLayout = settings.jarvisCompactStageLayout,
+        startupBriefingEnabled = settings.jarvisStartupBriefingEnabled,
+        lowQuotaAutopilotEnabled = settings.jarvisLowQuotaAutopilotEnabled,
+        lowQuotaThresholdPct = settings.jarvisLowQuotaThresholdPct,
         autoLearn = settings.jarvisAutoLearn,
         injectMemories = settings.jarvisInjectMemories,
         injectCustomInstructions = settings.jarvisInjectCustomInstructions,
@@ -384,6 +448,73 @@ class JarvisLiveController(
         autoBargeIn?.let { settings.jarvisAutoBargeIn = it }
         proactiveAlerts?.let { settings.jarvisProactiveAlerts = it }
         _state.update { it.copy(brainConfig = loadBrainConfigFromSettings()) }
+        pushAudioEngineConfig()
+    }
+
+    fun updateFullConfig(apply: () -> Unit) {
+        apply()
+        val next = loadBrainConfigFromSettings()
+        _state.update { it.copy(brainConfig = next) }
+        pushAudioEngineConfig(next)
+    }
+
+    suspend fun captureOwnerEnrollSample(onProgress: (Float) -> Unit = {}): FloatArray? {
+        if (sessionActive.get()) return null
+        val (vec, _) = audioEngine.captureVoiceSample(durationMs = 2_200L, onProgress = onProgress)
+        return vec
+    }
+
+    fun saveEnrolledOwnerVoiceprint(samples: List<FloatArray>): Boolean {
+        val avg = JarvisVoiceprintFeatureExtractor.averageVectors(samples) ?: return false
+        val profile = JarvisOwnerVoiceprint(
+            features = avg,
+            sampleCount = samples.size,
+            enrolledAtMs = System.currentTimeMillis()
+        )
+        settings.jarvisOwnerVoiceprintJson = profile.toJson()
+        pushAudioEngineConfig()
+        logEvent("Owner voiceprint enrolled (${samples.size} samples)")
+        return true
+    }
+
+    suspend fun testOwnerVoiceSample(onProgress: (Float) -> Unit = {}): Pair<Float, Boolean>? {
+        if (sessionActive.get()) return null
+        val profile = loadOwnerVoiceprint() ?: return null
+        val (vec, _) = audioEngine.captureVoiceSample(durationMs = 2_000L, onProgress = onProgress)
+        if (vec == null) return 0f to false
+        val score = JarvisVoiceprintFeatureExtractor.cosineSimilarity(vec.toList(), profile.features)
+        val matched = score >= settings.jarvisOwnerVoiceThreshold
+        _state.update {
+            it.copy(diagnostics = it.diagnostics.copy(ownerMatchScore = score, ownerVoiceMatched = matched))
+        }
+        return score to matched
+    }
+
+    fun clearOwnerVoiceprint() {
+        settings.jarvisOwnerVoiceprintJson = ""
+        settings.jarvisOwnerVoiceLockEnabled = false
+        val next = loadBrainConfigFromSettings()
+        _state.update {
+            it.copy(
+                brainConfig = next,
+                diagnostics = it.diagnostics.copy(ownerVoiceEnrolled = false, ownerMatchScore = 0f, ownerVoiceMatched = true)
+            )
+        }
+        pushAudioEngineConfig(next)
+        logEvent("Owner voiceprint cleared")
+    }
+
+    suspend fun calibrateRoomNoiseFloor(onProgress: (Float) -> Unit = {}): Float? {
+        if (sessionActive.get()) return null
+        val (_, rmsSamples) = audioEngine.captureVoiceSample(durationMs = 2_000L, onProgress = onProgress)
+        if (rmsSamples.isEmpty()) return null
+        val floor = JarvisVoiceActivityGate.calibrateNoiseFloor(rmsSamples)
+        settings.jarvisNoiseFloorRms = floor
+        val next = loadBrainConfigFromSettings()
+        _state.update { it.copy(brainConfig = next) }
+        pushAudioEngineConfig(next)
+        logEvent("Noise floor calibrated: ${"%.3f".format(floor)}")
+        return floor
     }
 
     fun isSessionActive(): Boolean = sessionActive.get()
@@ -1121,14 +1252,18 @@ class JarvisLiveController(
                             voice = liveSnap.activeVoice,
                             languageMode = liveSnap.languageMode,
                             thinkingLevel = liveSnap.thinkingLevel,
-                            resumptionHandle = if (JarvisReconnectBackoff.supportsBidiResumptionHandle(liveSnap.activeModel)) {
+                            // Strict Voice Lock: never carry a resumption handle when voice could drift across tiers/reconnects
+                            resumptionHandle = if (tier == JarvisSetupTier.FULL &&
+                                JarvisReconnectBackoff.supportsBidiResumptionHandle(liveSnap.activeModel)
+                            ) {
                                 handleToResume
                             } else {
                                 null
                             },
                             systemInstructionOverride = sysPrompt,
                             enabledTools = brain.enabledTools,
-                            setupTier = tier
+                            setupTier = tier,
+                            turnSilenceDurationMs = if (tier == JarvisSetupTier.FULL) brain.turnPauseMs else null
                         )
                         val declaredToolCount = when (tier) {
                             JarvisSetupTier.MINIMAL -> 0
@@ -1271,7 +1406,10 @@ class JarvisLiveController(
                         )
                     }
                     lifecycleCallbacks?.onSessionActiveChanged(true, _state.value.isMuted, "Listening")
-                    if (startupBriefingSentForGen != gen && _state.value.brainConfig.proactiveAlerts) {
+                    if (startupBriefingSentForGen != gen &&
+                        _state.value.brainConfig.proactiveAlerts &&
+                        _state.value.brainConfig.startupBriefingEnabled
+                    ) {
                         startupBriefingSentForGen = gen
                         scope.launch {
                             delay(650L)
@@ -1321,34 +1459,22 @@ class JarvisLiveController(
 
                 is JarvisServerEvent.InputTranscript -> {
                     touchActivity()
+                    if (!audioEngine.isLastSpeakerOwner()) {
+                        logEvent("Blocked non-owner voice command")
+                        return
+                    }
                     appendTranscriptChunk(isUser = true, text = event.text)
-                    val detected = JarvisLanguageMirror.detectFromUtterance(event.text)
-                    lastDetectedLanguage = detected
-                    _state.update { it.copy(diagnostics = it.diagnostics.copy(detectedLanguageLabel = detected.label)) }
+                    _state.update { it.copy(diagnostics = it.diagnostics.copy(detectedLanguageLabel = "Strict Hinglish")) }
                     val nowTs = System.currentTimeMillis()
                     val activeTurnText = _state.value.transcripts.lastOrNull { it.isUser && !it.isFinal }?.text.orEmpty()
                     val combinedUtterance = if (activeTurnText.length >= event.text.length) activeTurnText else event.text
 
-                    // Option B: Full Voice-Only Confirmation (zero popup card!)
+                    // Natural Intent Confirmation runs via Gemini Live `resolve_pending_confirmation` tool
+                    // (zero hardcoded catchphrases!). We still check 60s expiry cleanly here.
                     val pending = _state.value.pendingConfirmation
                     if (pending != null) {
-                        val now = System.currentTimeMillis()
-                        if (JarvisSafetyGate.isExpired(pending, now)) {
+                        if (JarvisSafetyGate.isExpired(pending, nowTs)) {
                             denyPendingConfirmation("Confirmation expired after 60 seconds.")
-                        } else if (JarvisSafetyGate.isSpokenCancel(event.text, source = "user_mic") ||
-                            JarvisSafetyGate.isSpokenCancel(combinedUtterance, source = "user_mic")
-                        ) {
-                            denyPendingConfirmation("Cancelled by spoken command.")
-                        } else if (!pending.spokenConfirmed &&
-                            (JarvisSafetyGate.isStrictVoiceOnlyConfirmation(event.text, source = "user_mic") ||
-                                JarvisSafetyGate.isStrictVoiceOnlyConfirmation(combinedUtterance, source = "user_mic"))
-                        ) {
-                            val updated = pending.copy(spokenConfirmed = true, needsReAskAfterReconnect = false)
-                            _state.update { it.copy(pendingConfirmation = updated) }
-                            logEvent("Strict voice confirmation accepted for ${updated.actionType}")
-                            if (JarvisSafetyGate.canExecuteVoiceOnly(updated, updated.actionType, updated.target, now)) {
-                                executeApprovedPending(updated)
-                            }
                         }
                         return
                     }
@@ -1426,6 +1552,7 @@ class JarvisLiveController(
     private fun ensureAudioEngineStarted(gen: Long) {
         if (audioStartedForGen == gen) return
         audioStartedForGen = gen
+        pushAudioEngineConfig()
         val ok = audioEngine.start(
             preferSpeaker = _state.value.brainConfig.preferSpeaker,
             isSpeakingProvider = {
@@ -1458,8 +1585,20 @@ class JarvisLiveController(
                 _state.update { it.copy(outputRms = rms) }
             },
             onRouteChanged = { route ->
-                logEvent("Audio route: $route")
+                logEvent("Audio route: $route (pureDuplex=${audioEngine.isPureFullDuplexActive()})")
                 _state.update { it.copy(diagnostics = it.diagnostics.copy(audioRoute = route)) }
+            },
+            onNoiseTelemetry = { gateOpen, floor ->
+                if (!sessionActive.get()) return@start
+                _state.update {
+                    it.copy(diagnostics = it.diagnostics.copy(noiseGateOpen = gateOpen, noiseFloorRms = floor))
+                }
+            },
+            onOwnerTelemetry = { score, matched ->
+                if (!sessionActive.get()) return@start
+                _state.update {
+                    it.copy(diagnostics = it.diagnostics.copy(ownerMatchScore = score, ownerVoiceMatched = matched))
+                }
             },
             onError = { err ->
                 if (sessionActive.get()) {
@@ -1518,13 +1657,13 @@ class JarvisLiveController(
             _state.update {
                 it.copy(
                     pendingConfirmation = pending,
-                    activeToolLabel = "Say 'haan confirm' or 'cancel'",
-                    statusDetail = "Voice confirmation required (60s)"
+                    activeToolLabel = "Waiting for voice approval",
+                    statusDetail = "Natural voice confirmation (60s)"
                 )
             }
             logEvent("Voice-only safety gate holding ${call.name} ($sensitiveType, target=${pending.target.take(40)})")
-            // Prompt Gemini immediately to ask the user clearly by voice (zero popup card!)
-            val askMsg = "Ask the user in one concise sentence to say 'haan confirm' to proceed or 'cancel' to abort: $title (${pending.detail.take(80)})."
+            // Prompt Gemini in unscripted natural Hinglish (zero fixed catchphrase!)
+            val askMsg = "Ask the user briefly in your own natural Hinglish words whether to proceed or cancel this action: $title (${pending.detail.take(80)}). Then wait and call resolve_pending_confirmation based on their answer."
             runCatching { webSocket.send(JarvisLiveProtocol.buildTextTurnMessage(askMsg)) }
             return
         }
@@ -1609,6 +1748,34 @@ class JarvisLiveController(
                         mapOf("ok" to false, "error" to "Blocked: voice confirmation required")
                     JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS ->
                         toolHost.getSystemStats()
+                    JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION -> {
+                        if (!audioEngine.isLastSpeakerOwner()) {
+                            mapOf("ok" to false, "error" to "Blocked: speaker voice did not match enrolled owner.")
+                        } else {
+                            val pending = _state.value.pendingConfirmation
+                                ?: return@runCatching mapOf("ok" to false, "error" to "No pending action to resolve.")
+                            val now = System.currentTimeMillis()
+                            if (JarvisSafetyGate.isExpired(pending, now)) {
+                                denyPendingConfirmation("Confirmation expired after 60 seconds.")
+                                mapOf("ok" to false, "error" to "Confirmation expired after 60 seconds.")
+                            } else {
+                                val decision = call.args["decision"].orEmpty().trim().lowercase(Locale.US)
+                                when (decision) {
+                                    "approve", "yes", "confirm", "proceed" -> {
+                                        val approved = pending.copy(spokenConfirmed = true, needsReAskAfterReconnect = false)
+                                        _state.update { it.copy(pendingConfirmation = approved) }
+                                        executeApprovedPending(approved)
+                                        mapOf("ok" to true, "resolved" to "approved", "action" to pending.actionType)
+                                    }
+                                    "cancel", "deny", "no", "abort", "reject" -> {
+                                        denyPendingConfirmation("Cancelled by user intent.")
+                                        mapOf("ok" to true, "resolved" to "cancelled", "action" to pending.actionType)
+                                    }
+                                    else -> mapOf("ok" to false, "error" to "Decision must be 'approve' or 'cancel'.")
+                                }
+                            }
+                        }
+                    }
                     JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN ->
                         mapOf("ok" to false, "error" to "Blocked: plan approval required")
                     JarvisLiveProtocol.TOOL_START_PROJECT_DISCOVERY -> {
@@ -1991,13 +2158,11 @@ class JarvisLiveController(
         val fiveHourPct = accounts["active_5h_pct"] as? Int
         val healthyInactive = (accounts["healthy_inactive_count"] as? Int) ?: 0
         val turnRunning = status["is_turn_running"] == true
-        val offerSwitch = JarvisQuotaAutopilot.shouldOfferBackupSwitch(
-            weeklyRemainingPct = weeklyPct,
-            fiveHourRemainingPct = fiveHourPct,
-            inactiveHealthyAccountCount = healthyInactive,
-            isTurnRunning = turnRunning,
-            alreadyOfferedThisSession = lowQuotaOfferedThisSession
-        )
+        val offerSwitch = _state.value.brainConfig.lowQuotaAutopilotEnabled &&
+            !lowQuotaOfferedThisSession && !turnRunning && healthyInactive > 0 && (
+            (weeklyPct != null && weeklyPct <= _state.value.brainConfig.lowQuotaThresholdPct) ||
+                (fiveHourPct != null && fiveHourPct <= _state.value.brainConfig.lowQuotaThresholdPct)
+            )
         if (offerSwitch) {
             lowQuotaOfferedThisSession = true
         }
@@ -2045,11 +2210,11 @@ class JarvisLiveController(
                         _state.update {
                             it.copy(
                                 pendingConfirmation = pending,
-                                activeToolLabel = "Say 'haan confirm' or 'cancel'",
+                                activeToolLabel = "Waiting for voice approval",
                                 statusDetail = "Confirm account switch by voice (60s)"
                             )
                         }
-                        "Ask user concisely to say 'haan confirm' to switch to '${action.query}' account, or 'cancel'."
+                        "Ask the user briefly in your own natural Hinglish words whether to switch to the '${action.query}' account, then call resolve_pending_confirmation based on their answer."
                     }
                     is JarvisFastPathAction.OpenScreen -> {
                         val res = toolHost.openScreen(action.screen)

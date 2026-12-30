@@ -2754,6 +2754,25 @@ class MainActivity : FragmentActivity() {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("CodeGram Jarvis Diagnostics", report))
                     viewModel.showToast("Jarvis diagnostics copied")
+                },
+                onUpdateConfigValue = { applyFn ->
+                    jarvisLiveController.updateFullConfig { applyFn(settings) }
+                },
+                onRecordOwnerSample = { onProgress ->
+                    jarvisLiveController.captureOwnerEnrollSample(onProgress)
+                },
+                onSaveOwnerVoiceprint = { samples ->
+                    jarvisLiveController.saveEnrolledOwnerVoiceprint(samples)
+                },
+                onTestOwnerVoice = { onProgress ->
+                    jarvisLiveController.testOwnerVoiceSample(onProgress)
+                },
+                onClearOwnerVoiceprint = {
+                    jarvisLiveController.clearOwnerVoiceprint()
+                    viewModel.showToast("Owner voiceprint cleared")
+                },
+                onCalibrateNoiseFloor = { onProgress ->
+                    jarvisLiveController.calibrateRoomNoiseFloor(onProgress)
                 }
             )
         }

@@ -104,7 +104,7 @@ class JarvisLiveTest {
         assertTrue(sysText.contains("Keep answers crisp."))
 
         val declarations = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
-        assertEquals(34, declarations.length())
+        assertEquals(35, declarations.length())
         for (i in 0 until declarations.length()) {
             assertEquals("NON_BLOCKING", declarations.getJSONObject(i).getString("behavior"))
         }
@@ -376,7 +376,8 @@ class JarvisLiveTest {
         assertTrue(sysPrompt.contains("co-founder"))
         assertTrue(sysPrompt.contains("Always push back on bloat."))
         assertTrue(sysPrompt.contains("remember_memory"))
-        assertTrue(sysPrompt.contains("CodeGram Android app"))
+        assertTrue(sysPrompt.contains("CodeGram on Android"))
+        assertTrue(sysPrompt.contains("Hinglish"))
         assertTrue(sysPrompt.contains("Never skip unit tests."))
         assertTrue(sysPrompt.contains("Repo=firstcompile-ai/CodeGram"))
         assertTrue(sysPrompt.contains("CI green hai"))

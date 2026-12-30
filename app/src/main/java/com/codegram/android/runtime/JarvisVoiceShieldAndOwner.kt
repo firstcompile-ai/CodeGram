@@ -1,0 +1,437 @@
+package com.codegram.android.runtime
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+enum class JarvisVoiceGender(val label: String) {
+    MALE("Male"),
+    FEMALE("Female"),
+    NEUTRAL("Neutral")
+}
+
+enum class JarvisVoiceTab(val label: String) {
+    MALE("Male"),
+    FEMALE("Female"),
+    ALL("All")
+}
+
+object JarvisVoiceCatalog {
+    private val FEMALE_NAMES = setOf(
+        "Achernar", "Aoede", "Autonoe", "Callirrhoe", "Despina", "Erinome", "Gacrux",
+        "Kore", "Laomedeia", "Leda", "Pulcherrima", "Sulafat", "Vindemiatrix", "Zephyr"
+    )
+    private val MALE_NAMES = setOf(
+        "Achird", "Algenib", "Algieba", "Alnilam", "Charon", "Enceladus", "Fenrir",
+        "Iapetus", "Orus", "Puck", "Rasalgethi", "Sadachbia", "Sadaltager", "Schedar", "Umbriel"
+    )
+
+    fun genderOf(voice: JarvisVoicePreset): JarvisVoiceGender = when (voice.voiceName) {
+        in FEMALE_NAMES -> JarvisVoiceGender.FEMALE
+        in MALE_NAMES -> JarvisVoiceGender.MALE
+        else -> JarvisVoiceGender.NEUTRAL
+    }
+
+    fun filterVoices(
+        tab: JarvisVoiceTab,
+        query: String = "",
+        group: JarvisVoiceStyleGroup = JarvisVoiceStyleGroup.ALL
+    ): List<JarvisVoicePreset> {
+        val q = query.trim().lowercase(Locale.US)
+        return JarvisVoicePreset.entries.filter { v ->
+            val genderOk = when (tab) {
+                JarvisVoiceTab.ALL -> true
+                JarvisVoiceTab.MALE -> genderOf(v) == JarvisVoiceGender.MALE
+                JarvisVoiceTab.FEMALE -> genderOf(v) == JarvisVoiceGender.FEMALE
+            }
+            val groupOk = group == JarvisVoiceStyleGroup.ALL || v.style.contains(group.label, ignoreCase = true)
+            val queryOk = q.isEmpty() || v.voiceName.lowercase(Locale.US).contains(q) || v.style.lowercase(Locale.US).contains(q)
+            genderOk && groupOk && queryOk
+        }
+    }
+}
+
+enum class JarvisDuplexMode(val id: String, val label: String, val subtitle: String) {
+    AUTO("auto", "Auto Smart", "Pure Full-Duplex on Headset/BT, Echo-Safe on Speaker"),
+    PURE_HEADSET("pure", "Pure Full-Duplex", "Maximum overlap sensitivity for earbuds/Bluetooth"),
+    ECHO_SAFE("echo_safe", "Echo-Safe Duplex", "Guards against loudspeaker self-interruption");
+
+    companion object {
+        fun fromId(raw: String?): JarvisDuplexMode =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
+enum class JarvisReactionLevel(val id: String, val label: String, val rule: String) {
+    NATURAL("natural", "Natural Balanced", "Express organic human voice reactions (gentle thoughtful murmurs, warm empathy, light chuckles, soft active-listening cues) naturally without over-acting or using scripted catchphrases."),
+    EXPRESSIVE("expressive", "Expressive Rich", "Bring lively warm energy, natural laughs, bright excitement on wins, and deeply gentle reassurance on setbacks without forced scripts."),
+    MINIMAL("minimal", "Minimal Pro", "Keep reactions rare and understated, focusing mainly on calm, crisp spoken clarity.");
+
+    companion object {
+        fun fromId(raw: String?): JarvisReactionLevel =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: NATURAL
+    }
+}
+
+enum class JarvisOrbStyle(val id: String, val label: String) {
+    AURORA_CORE("aurora", "Aurora Core"),
+    GLASS_LIQUID("glass", "Glass Liquid"),
+    MINIMAL_RING("ring", "Minimal Ring"),
+    HUD_PULSE("hud", "HUD Pulse");
+
+    companion object {
+        fun fromId(raw: String?): JarvisOrbStyle =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: AURORA_CORE
+    }
+}
+
+enum class JarvisSphereSize(val id: String, val label: String, val dpValue: Int) {
+    SMALL("small", "Small", 50),
+    MEDIUM("medium", "Medium", 58),
+    LARGE("large", "Large", 68);
+
+    companion object {
+        fun fromId(raw: String?): JarvisSphereSize =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: MEDIUM
+    }
+}
+
+enum class JarvisCaptionSize(val id: String, val label: String, val spValue: Float) {
+    SMALL("small", "Small", 12.5f),
+    NORMAL("normal", "Normal", 13.5f),
+    LARGE("large", "Large", 15.5f);
+
+    companion object {
+        fun fromId(raw: String?): JarvisCaptionSize =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: NORMAL
+    }
+}
+
+enum class JarvisAnimIntensity(val id: String, val label: String) {
+    FULL("full", "Full"),
+    CALM("calm", "Calm"),
+    MINIMAL("minimal", "Minimal");
+
+    companion object {
+        fun fromId(raw: String?): JarvisAnimIntensity =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: FULL
+    }
+}
+
+enum class JarvisHumanVoiceVibe(val id: String, val label: String, val subtitle: String, val rule: String) {
+    NATURAL_HUMAN("natural", "Natural Human", "Warm, lively, natural rhythm & subtle empathy", "Sound like a warm, lively, emotionally intelligent human talking live in Hinglish: short 1-3 sentence turns, natural rhythm, light empathy and occasional subtle humor."),
+    TONY_PARTNER("jarvis", "Calm Partner", "Composed, confident, witty Jarvis vibe", "Sound composed, razor-sharp, confident, and quietly witty with zero wasted words."),
+    CODING_BUDDY("buddy", "Coding Buddy", "High-energy casual friend ('bhai/yaar')", "Sound like an excited close coding buddy using warm casual Hinglish ('bhai', 'yaar') with crisp energy."),
+    CALM_COACH("coach", "Calm Coach", "Soft, steady, unhurried reassuring tone", "Sound soft, steady, unhurried, and reassuring with gentle natural pacing.");
+
+    companion object {
+        fun fromId(raw: String?): JarvisHumanVoiceVibe =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: NATURAL_HUMAN
+    }
+}
+
+enum class JarvisNoiseShieldMode(val id: String, val label: String, val subtitle: String, val baseFloorMultiplier: Float, val minRms: Float) {
+    AGGRESSIVE("aggressive", "Aggressive", "Strong filter for traffic, fan, TV & crowd noise", 2.8f, 0.055f),
+    BALANCED("balanced", "Balanced", "Clean daily filter preserving soft speech", 2.0f, 0.036f),
+    ADAPTIVE("adaptive", "Adaptive", "Auto-tightens in loud rooms, relaxes in quiet rooms", 2.3f, 0.042f);
+
+    companion object {
+        fun fromId(raw: String?): JarvisNoiseShieldMode =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: AGGRESSIVE
+    }
+}
+
+enum class JarvisHinglishRegister(val id: String, val label: String, val rule: String) {
+    PROFESSIONAL_AAP("aap", "Professional (Aap)", "Use polite, respectful Hinglish with 'aap' (e.g., 'Ji, main abhi check kar raha hoon')."),
+    FRIENDLY_BHAI("bhai", "Friendly (Bhai)", "Use natural warm Hinglish with 'bhai' / 'tum' like a sharp teammate."),
+    EXECUTIVE_SHARP("exec", "Executive Sharp", "Use crisp, zero-fluff senior-engineer Hinglish straight to facts and next steps.");
+
+    companion object {
+        fun fromId(raw: String?): JarvisHinglishRegister =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: PROFESSIONAL_AAP
+    }
+}
+
+enum class JarvisTechMixLevel(val id: String, val label: String, val rule: String) {
+    LOW("low", "Simple", "Prefer everyday Hinglish words; keep jargon minimal."),
+    BALANCED("balanced", "Balanced", "Use natural Hinglish with standard English dev terms like build, branch, error."),
+    HIGH("high", "Pro Dev", "Use dense accurate engineering terms inside fluent Hinglish sentences.");
+
+    companion object {
+        fun fromId(raw: String?): JarvisTechMixLevel =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: BALANCED
+    }
+}
+
+/**
+ * Real-time lightweight Voice Activity Detection (VAD) + Noise Shield gate.
+ * Filters fan/traffic/TV noise before sending PCM chunks to Gemini Live, with hangover frames
+ * so word endings never clip and echo cooldown after Jarvis speaks.
+ */
+class JarvisVoiceActivityGate(
+    @Volatile var mode: JarvisNoiseShieldMode = JarvisNoiseShieldMode.AGGRESSIVE,
+    @Volatile var sensitivity: Float = 0.65f, // 0 = strictest, 1 = most sensitive
+    @Volatile var baselineNoiseFloor: Float = 0.018f,
+    @Volatile var echoCooldownMs: Long = 350L,
+    @Volatile var hangoverMs: Long = DEFAULT_HANGOVER_MS
+) {
+    data class Decision(
+        val allowTx: Boolean,
+        val isSpeechFrame: Boolean,
+        val noiseFloor: Float,
+        val zeroCrossingRate: Float
+    )
+
+    @Volatile
+    private var lastSpeechFrameMs: Long = 0L
+    @Volatile
+    private var lastSpeakingEndedMs: Long = 0L
+    @Volatile
+    private var wasSpeaking: Boolean = false
+    @Volatile
+    private var adaptiveFloor: Float = baselineNoiseFloor.coerceIn(0.004f, 0.12f)
+
+    fun currentNoiseFloor(): Float = adaptiveFloor
+
+    fun resetBaseline(floorRms: Float) {
+        val safe = floorRms.coerceIn(0.004f, 0.12f)
+        baselineNoiseFloor = safe
+        adaptiveFloor = safe
+    }
+
+    fun evaluate(
+        pcm16Le: ByteArray,
+        length: Int,
+        rms: Float,
+        isJarvisSpeaking: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Decision {
+        if (wasSpeaking && !isJarvisSpeaking) {
+            lastSpeakingEndedMs = nowMs
+        }
+        wasSpeaking = isJarvisSpeaking
+
+        val zcr = JarvisVoiceprintFeatureExtractor.computeZeroCrossingRate(pcm16Le, length)
+        val clampedSens = sensitivity.coerceIn(0f, 1f)
+        // Higher sensitivity lowers threshold multiplier smoothly.
+        val multAdjustment = 1.45f - (clampedSens * 0.75f)
+        val effectiveMinRms = mode.minRms * (1.35f - clampedSens * 0.65f)
+        val snrThreshold = maxOf(effectiveMinRms, adaptiveFloor * mode.baseFloorMultiplier * multAdjustment)
+        val inEchoCooldown = !isJarvisSpeaking && lastSpeakingEndedMs > 0L && (nowMs - lastSpeakingEndedMs) < echoCooldownMs
+        val speechBandOk = zcr in 0.015f..0.46f
+
+        val isSpeech = !inEchoCooldown && rms >= snrThreshold && speechBandOk
+        if (isSpeech) {
+            lastSpeechFrameMs = nowMs
+        } else if (!isJarvisSpeaking && rms > 0.001f) {
+            // Track room noise slowly only during non-speech gaps
+            val rate = if (mode == JarvisNoiseShieldMode.ADAPTIVE) 0.10f else 0.04f
+            adaptiveFloor = (adaptiveFloor * (1f - rate) + rms * rate).coerceIn(0.004f, 0.12f)
+        }
+
+        // Hangover keeps mid-sentence pauses and word endings intact (default 750ms natural turn-taking)
+        val inHangover = lastSpeechFrameMs > 0L && (nowMs - lastSpeechFrameMs) <= hangoverMs.coerceIn(300L, 1_400L)
+        val allowTx = isSpeech || inHangover
+        return Decision(
+            allowTx = allowTx,
+            isSpeechFrame = isSpeech,
+            noiseFloor = adaptiveFloor,
+            zeroCrossingRate = zcr
+        )
+    }
+
+    companion object {
+        const val DEFAULT_HANGOVER_MS = 750L
+        const val HANGOVER_MS = DEFAULT_HANGOVER_MS
+
+        fun calibrateNoiseFloor(rmsSamples: List<Float>): Float {
+            if (rmsSamples.isEmpty()) return 0.018f
+            val sorted = rmsSamples.filter { it >= 0f }.sorted()
+            if (sorted.isEmpty()) return 0.018f
+            // 70th percentile avoids accidental spikes while reflecting actual room noise
+            val idx = ((sorted.size - 1) * 0.70f).toInt().coerceIn(0, sorted.lastIndex)
+            return sorted[idx].coerceIn(0.004f, 0.12f)
+        }
+    }
+}
+
+/**
+ * Compact 10-feature offline DSP voiceprint engine (zero cloud, zero heavy ML SDKs, <1ms per chunk).
+ * Note: Blocks casual/background voices & TV chatter effectively; NOT a bank-grade biometric lock.
+ */
+data class JarvisOwnerVoiceprint(
+    val features: List<Float>,
+    val sampleCount: Int,
+    val enrolledAtMs: Long
+) {
+    fun toJson(): String = JSONObject()
+        .put("v", 1)
+        .put("sampleCount", sampleCount)
+        .put("enrolledAtMs", enrolledAtMs)
+        .put("features", JSONArray(features.map { it.toDouble() }))
+        .toString()
+
+    companion object {
+        const val DEFAULT_MATCH_THRESHOLD = 0.78f
+        const val MIN_ENROLL_SAMPLES = 3
+        const val MAX_ENROLL_SAMPLES = 5
+
+        fun fromJson(raw: String): JarvisOwnerVoiceprint? = runCatching {
+            if (raw.isBlank()) return null
+            val o = JSONObject(raw)
+            val arr = o.optJSONArray("features") ?: return null
+            if (arr.length() != JarvisVoiceprintFeatureExtractor.FEATURE_DIM) return null
+            val vec = List(arr.length()) { i -> arr.optDouble(i, 0.0).toFloat() }
+            JarvisOwnerVoiceprint(
+                features = vec,
+                sampleCount = o.optInt("sampleCount", 0),
+                enrolledAtMs = o.optLong("enrolledAtMs", 0L)
+            )
+        }.getOrNull()
+    }
+}
+
+object JarvisVoiceprintFeatureExtractor {
+    const val FEATURE_DIM = 10
+    private val BAND_FREQS_HZ = floatArrayOf(180f, 360f, 700f, 1200f, 2000f, 3000f)
+
+    fun extractNormalized(pcm16Le: ByteArray, length: Int, sampleRateHz: Int = JarvisLiveProtocol.INPUT_SAMPLE_RATE_HZ): FloatArray? {
+        val sampleCount = minOf(length, pcm16Le.size) / 2
+        if (sampleCount < 256) return null
+        val samples = FloatArray(sampleCount)
+        var sumSq = 0.0
+        for (i in 0 until sampleCount) {
+            val lo = pcm16Le[i * 2].toInt() and 0xFF
+            val hi = pcm16Le[i * 2 + 1].toInt()
+            val s = ((hi shl 8) or lo).toShort() / 32768f
+            samples[i] = s
+            sumSq += s * s
+        }
+        val rms = sqrt(sumSq / sampleCount).toFloat()
+        if (rms < 0.015f) return null
+
+        val out = FloatArray(FEATURE_DIM)
+        var bandSum = 0.0
+        var weightedFreqSum = 0.0
+        var highBandEnergy = 0.0
+        for (b in BAND_FREQS_HZ.indices) {
+            val power = goertzelPower(samples, BAND_FREQS_HZ[b], sampleRateHz)
+            val logE = ln(1.0 + power * 4.0).toFloat()
+            out[b] = logE
+            bandSum += logE
+            weightedFreqSum += logE * BAND_FREQS_HZ[b]
+            if (b >= 3) highBandEnergy += logE
+        }
+
+        // Normalize spectral bands + add pitch proxy, centroid, high-band ratio, ZCR
+        val pitchHz = estimatePitchHz(samples, sampleRateHz)
+        val centroidNorm = if (bandSum > 1e-5) (weightedFreqSum / bandSum / 3200.0).toFloat().coerceIn(0f, 1f) else 0f
+        val highRatio = if (bandSum > 1e-5) (highBandEnergy / bandSum).toFloat().coerceIn(0f, 1f) else 0f
+        val zcr = computeZeroCrossingRate(pcm16Le, length)
+
+        out[6] = ((pitchHz - 70f) / 290f).coerceIn(0f, 1f)
+        out[7] = centroidNorm
+        out[8] = highRatio
+        out[9] = (zcr * 2.2f).coerceIn(0f, 1f)
+        return l2Normalize(out)
+    }
+
+    fun averageVectors(samples: List<FloatArray>): List<Float>? {
+        val valid = samples.filter { it.size == FEATURE_DIM }
+        if (valid.isEmpty()) return null
+        val acc = FloatArray(FEATURE_DIM)
+        valid.forEach { vec ->
+            for (i in 0 until FEATURE_DIM) acc[i] += vec[i]
+        }
+        val inv = 1f / valid.size.toFloat()
+        for (i in 0 until FEATURE_DIM) acc[i] *= inv
+        return l2Normalize(acc).toList()
+    }
+
+    fun cosineSimilarity(a: List<Float>, b: List<Float>): Float {
+        if (a.size != b.size || a.isEmpty()) return 0f
+        var dot = 0.0
+        var na = 0.0
+        var nb = 0.0
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        val denom = sqrt(na * nb)
+        return if (denom < 1e-6) 0f else (dot / denom).toFloat().coerceIn(-1f, 1f)
+    }
+
+    fun matchesOwner(candidate: List<Float>, profile: JarvisOwnerVoiceprint, threshold: Float): Boolean =
+        cosineSimilarity(candidate, profile.features) >= threshold.coerceIn(0.55f, 0.95f)
+
+    fun computeZeroCrossingRate(pcm16Le: ByteArray, length: Int): Float {
+        val count = minOf(length, pcm16Le.size) / 2
+        if (count < 2) return 0f
+        var crossings = 0
+        var prev = ((pcm16Le[1].toInt() shl 8) or (pcm16Le[0].toInt() and 0xFF)).toShort()
+        for (i in 1 until count) {
+            val cur = ((pcm16Le[i * 2 + 1].toInt() shl 8) or (pcm16Le[i * 2].toInt() and 0xFF)).toShort()
+            if ((prev >= 0 && cur < 0) || (prev < 0 && cur >= 0)) crossings++
+            prev = cur
+        }
+        return crossings.toFloat() / (count - 1).toFloat()
+    }
+
+    private fun goertzelPower(samples: FloatArray, targetHz: Float, sampleRateHz: Int): Double {
+        val k = (0.5 + (samples.size * targetHz / sampleRateHz)).toInt()
+        val omega = (2.0 * PI * k) / samples.size
+        val coeff = 2.0 * cos(omega)
+        var sPrev = 0.0
+        var sPrev2 = 0.0
+        val step = if (samples.size > 1600) 2 else 1
+        var n = 0
+        var i = 0
+        while (i < samples.size) {
+            val s = samples[i] + coeff * sPrev - sPrev2
+            sPrev2 = sPrev
+            sPrev = s
+            n++
+            i += step
+        }
+        val power = sPrev2 * sPrev2 + sPrev * sPrev - coeff * sPrev * sPrev2
+        return (power / (n.coerceAtLeast(1) * n.coerceAtLeast(1))).coerceAtLeast(0.0)
+    }
+
+    private fun estimatePitchHz(samples: FloatArray, sampleRateHz: Int): Float {
+        val win = minOf(samples.size, 800)
+        val minLag = (sampleRateHz / 360).coerceAtLeast(10)
+        val maxLag = (sampleRateHz / 70).coerceAtMost(win / 2)
+        if (maxLag <= minLag) return 150f
+        var bestLag = minLag
+        var bestCorr = -1.0
+        var lag = minLag
+        while (lag <= maxLag) {
+            var corr = 0.0
+            var i = 0
+            while (i < win - lag) {
+                corr += samples[i] * samples[i + lag]
+                i += 2
+            }
+            if (corr > bestCorr) {
+                bestCorr = corr
+                bestLag = lag
+            }
+            lag++
+        }
+        return (sampleRateHz.toFloat() / bestLag.toFloat()).coerceIn(70f, 360f)
+    }
+
+    private fun l2Normalize(vec: FloatArray): FloatArray {
+        var normSq = 0.0
+        for (v in vec) normSq += v * v
+        val norm = sqrt(normSq).toFloat()
+        if (norm < 1e-6f) return vec
+        return FloatArray(vec.size) { i -> vec[i] / norm }
+    }
+}
