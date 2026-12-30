@@ -101,6 +101,7 @@ data class JarvisSettingsActions(
     val onToggleSaveSessionJournal: (Boolean) -> Unit,
     val onTogglePreferSpeaker: (Boolean) -> Unit,
     val onToggleAutoBargeIn: (Boolean) -> Unit,
+    val onToggleProactiveAlerts: (Boolean) -> Unit,
     val onToggleToolEnabled: (String, Boolean) -> Unit,
     val onAddMemory: (String, JarvisMemoryCategory, Int, Boolean) -> Boolean,
     val onUpdateMemory: (String, String, JarvisMemoryCategory, Int, Boolean) -> Boolean,
@@ -196,7 +197,8 @@ internal fun JarvisSettingsRouter(
                     onSelectStyle = actions.onSelectResponseStyle,
                     onSelectIdle = actions.onSelectIdleTimeout,
                     onToggleSpeaker = actions.onTogglePreferSpeaker,
-                    onToggleBargeIn = actions.onToggleAutoBargeIn
+                    onToggleBargeIn = actions.onToggleAutoBargeIn,
+                    onToggleProactiveAlerts = actions.onToggleProactiveAlerts
                 )
 
                 JarvisSettingsSection.MEMORY -> JarvisMemorySection(
@@ -488,7 +490,8 @@ private fun JarvisVoiceAudioSection(
     onSelectStyle: (JarvisResponseStyle) -> Unit,
     onSelectIdle: (JarvisIdleTimeoutOption) -> Unit,
     onToggleSpeaker: (Boolean) -> Unit,
-    onToggleBargeIn: (Boolean) -> Unit
+    onToggleBargeIn: (Boolean) -> Unit,
+    onToggleProactiveAlerts: (Boolean) -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     var search by remember { mutableStateOf("") }
@@ -515,6 +518,13 @@ private fun JarvisVoiceAudioSection(
                 subtitle = "Stops Jarvis instantly when you speak over it",
                 checked = uiState.brainConfig.autoBargeIn,
                 onCheckedChange = onToggleBargeIn
+            )
+            JarvisDivider()
+            JarvisToggleRow(
+                title = "Proactive Voice Alerts",
+                subtitle = "Concise neural updates when steps, builds, or CI finish",
+                checked = uiState.brainConfig.proactiveAlerts,
+                onCheckedChange = onToggleProactiveAlerts
             )
         }
 
@@ -931,7 +941,12 @@ private fun JarvisToolsSection(
         Triple(JarvisLiveProtocol.TOOL_OPEN_SCREEN, "Navigate Screens", "Open Chat, Terminal, Files, Git, Usage, Settings"),
         Triple(JarvisLiveProtocol.TOOL_REMEMBER_MEMORY, "Save Memory", "Store durable non-secret facts automatically"),
         Triple(JarvisLiveProtocol.TOOL_RECALL_MEMORY, "Recall Memory", "Search encrypted long-term memory mid-call"),
-        Triple(JarvisLiveProtocol.TOOL_FORGET_MEMORY, "Forget Memory", "Delete matching memories on voice request")
+        Triple(JarvisLiveProtocol.TOOL_FORGET_MEMORY, "Forget Memory", "Delete matching memories on voice request"),
+        Triple(JarvisLiveProtocol.TOOL_READ_TERMINAL_TAIL, "Read Terminal Tail", "Inspect last 40 redacted terminal lines"),
+        Triple(JarvisLiveProtocol.TOOL_GET_GIT_STATUS_AND_DIFF, "Git Status & Diff", "Read branch, changes & truncated diff"),
+        Triple(JarvisLiveProtocol.TOOL_READ_ACTIVE_FILE, "Read Active File", "Inspect open file in Files editor"),
+        Triple(JarvisLiveProtocol.TOOL_RUN_BUILD_CHECK, "Run Build Check", "Read live build/CI status snapshot"),
+        Triple(JarvisLiveProtocol.TOOL_TRIGGER_CI, "Trigger CI (Dual Confirm)", "Always requires spoken + on-screen approval")
     )
 
     Column(

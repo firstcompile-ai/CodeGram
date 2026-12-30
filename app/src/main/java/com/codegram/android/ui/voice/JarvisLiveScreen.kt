@@ -87,6 +87,8 @@ fun JarvisLiveScreen(
     onStop: () -> Unit,
     onToggleMute: () -> Unit,
     onInterrupt: () -> Unit,
+    onApproveOnScreen: () -> Unit = {},
+    onDenyPending: () -> Unit = {},
     settingsActions: JarvisSettingsActions,
     onBack: () -> Unit
 ) {
@@ -157,6 +159,8 @@ fun JarvisLiveScreen(
                         onStop = onStop,
                         onToggleMute = onToggleMute,
                         onInterrupt = onInterrupt,
+                        onApproveOnScreen = onApproveOnScreen,
+                        onDenyPending = onDenyPending,
                         onSendTestHello = settingsActions.onSendTestHello
                     )
                 }
@@ -180,6 +184,8 @@ private fun JarvisCleanStage(
     onStop: () -> Unit,
     onToggleMute: () -> Unit,
     onInterrupt: () -> Unit,
+    onApproveOnScreen: () -> Unit,
+    onDenyPending: () -> Unit,
     onSendTestHello: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -318,7 +324,16 @@ private fun JarvisCleanStage(
         Spacer(modifier = Modifier.height(12.dp))
 
         // Quiet Inline Alert only when action is needed
-        if (!hasGeminiKey || uiState.connectionState == JarvisConnectionState.KEY_MISSING) {
+        val pendingConfirm = uiState.pendingConfirmation
+        if (pendingConfirm != null) {
+            JarvisSafetyConfirmCard(
+                pending = pendingConfirm,
+                onApprove = onApproveOnScreen,
+                onDeny = onDenyPending,
+                modifier = Modifier.padding(horizontal = 18.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        } else if (!hasGeminiKey || uiState.connectionState == JarvisConnectionState.KEY_MISSING) {
             InlineNoticeCard(
                 title = "Gemini API Key Needed",
                 body = "Add your key inside Jarvis Settings to connect live 24 kHz voice (zero Android TTS).",

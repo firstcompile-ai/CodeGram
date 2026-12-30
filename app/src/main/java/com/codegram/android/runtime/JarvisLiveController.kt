@@ -42,6 +42,15 @@ interface JarvisToolHost {
     suspend fun listSavedAccounts(): Map<String, Any?>
     suspend fun switchAccount(query: String): Map<String, Any?>
     suspend fun openScreen(screen: String): Map<String, Any?>
+    suspend fun readTerminalTail(): Map<String, Any?> = mapOf("ok" to false, "error" to "Terminal unavailable")
+    suspend fun getGitStatusAndDiff(path: String?): Map<String, Any?> = mapOf("ok" to false, "error" to "Git unavailable")
+    suspend fun readActiveFile(): Map<String, Any?> = mapOf("ok" to false, "error" to "No active file")
+    suspend fun runBuildCheck(): Map<String, Any?> = mapOf("ok" to false, "error" to "Build status unavailable")
+    suspend fun triggerCi(reason: String): Map<String, Any?> = mapOf("ok" to false, "error" to "CI trigger unavailable")
+}
+
+interface JarvisLifecycleCallbacks {
+    fun onSessionActiveChanged(isActive: Boolean, isMuted: Boolean, statusText: String)
 }
 
 /**
@@ -59,6 +68,7 @@ class JarvisLiveController(
     context: Context,
     private val settings: SettingsStore,
     private val toolHost: JarvisToolHost,
+    private val lifecycleCallbacks: JarvisLifecycleCallbacks? = null,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -67,6 +77,7 @@ class JarvisLiveController(
 ) {
     private val audioEngine = JarvisAudioEngine(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val alertQueue = JarvisProactiveAlertQueue()
 
     private fun loadBrainConfigFromSettings(): JarvisBrainConfig = JarvisBrainConfig(
         persona = settings.jarvisPersonaPreset,
@@ -79,6 +90,7 @@ class JarvisLiveController(
         saveSessionJournal = settings.jarvisSaveSessionJournal,
         preferSpeaker = settings.jarvisPreferSpeaker,
         autoBargeIn = settings.jarvisAutoBargeIn,
+        proactiveAlerts = settings.jarvisProactiveAlerts,
         enabledTools = settings.jarvisEnabledTools
     )
 
@@ -245,7 +257,8 @@ class JarvisLiveController(
         injectAppContext: Boolean? = null,
         saveSessionJournal: Boolean? = null,
         preferSpeaker: Boolean? = null,
-        autoBargeIn: Boolean? = null
+        autoBargeIn: Boolean? = null,
+        proactiveAlerts: Boolean? = null
     ) {
         autoLearn?.let { settings.jarvisAutoLearn = it }
         injectMemories?.let { settings.jarvisInjectMemories = it }
@@ -254,7 +267,76 @@ class JarvisLiveController(
         saveSessionJournal?.let { settings.jarvisSaveSessionJournal = it }
         preferSpeaker?.let { settings.jarvisPreferSpeaker = it }
         autoBargeIn?.let { settings.jarvisAutoBargeIn = it }
+        proactiveAlerts?.let { settings.jarvisProactiveAlerts = it }
         _state.update { it.copy(brainConfig = loadBrainConfigFromSettings()) }
+    }
+
+    fun isSessionActive(): Boolean = sessionActive.get()
+
+    fun setSurfaceMode(mode: JarvisSurfaceMode) {
+        _state.update { it.copy(surfaceMode = mode) }
+    }
+
+    fun toggleMiniPill() {
+        _state.update { it.copy(surfaceMode = JarvisSurfaceTransitions.onOrbTapped(it.surfaceMode)) }
+    }
+
+    fun enqueueProactiveAlert(priority: JarvisAlertPriority, message: String) {
+        if (!sessionActive.get() || !_state.value.brainConfig.proactiveAlerts) return
+        alertQueue.enqueue(priority, message)
+        _state.update { it.copy(pendingAlertsCount = alertQueue.pendingCount()) }
+    }
+
+    fun approvePendingOnScreen() {
+        val current = _state.value.pendingConfirmation ?: return
+        val updated = current.copy(onScreenApproved = true)
+        _state.update { it.copy(pendingConfirmation = updated) }
+        logEvent("On-screen approval granted for ${updated.actionType}")
+        if (JarvisSafetyGate.isFullyApproved(updated)) {
+            executeApprovedPending(updated)
+        }
+    }
+
+    fun denyPendingConfirmation(reason: String = "User denied the action.") {
+        val current = _state.value.pendingConfirmation ?: return
+        _state.update { it.copy(pendingConfirmation = null) }
+        logEvent("Action denied: ${current.actionType}")
+        activeSocket?.let { ws ->
+            val msg = JarvisLiveProtocol.buildToolResponseMessage(
+                current.toolCallId,
+                current.toolName,
+                mapOf("ok" to false, "denied" to true, "message" to reason)
+            )
+            runCatching { ws.send(msg) }
+        }
+    }
+
+    private fun executeApprovedPending(pending: JarvisPendingConfirmation) {
+        _state.update { it.copy(pendingConfirmation = null) }
+        logEvent("Dual confirmation complete -> executing ${pending.toolName}")
+        val ws = activeSocket ?: return
+        val gen = generation.get()
+        scope.launch {
+            val resultMap: Map<String, Any?> = runCatching {
+                when (pending.toolName) {
+                    JarvisLiveProtocol.TOOL_TRIGGER_CI ->
+                        toolHost.triggerCi(pending.args["reason"].orEmpty())
+                    JarvisLiveProtocol.TOOL_SEND_TO_AGY -> {
+                        val prompt = pending.args["prompt"].orEmpty().trim()
+                        val mode = JarvisToolPolicy.parseSessionMode(pending.args["mode"])
+                        toolHost.sendToAgy(prompt, mode)
+                    }
+                    else -> mapOf("ok" to false, "error" to "Unsupported gated action")
+                }
+            }.getOrElse { err ->
+                mapOf("ok" to false, "error" to JarvisLiveProtocol.redactApiKey(err.message ?: "Execution failed", activeApiKey))
+            }
+            if (gen == generation.get() && sessionActive.get()) {
+                val msg = JarvisLiveProtocol.buildToolResponseMessage(pending.toolCallId, pending.toolName, resultMap)
+                runCatching { ws.send(msg) }
+                logEvent("TX toolResponse (approved): ${pending.toolName}")
+            }
+        }
     }
 
     fun toggleToolEnabled(toolName: String, enabled: Boolean) {
@@ -359,6 +441,7 @@ class JarvisLiveController(
             )
         }
         logEvent("Starting WS for ${_state.value.activeModel.modelId} (${_state.value.activeVoice.voiceName})")
+        lifecycleCallbacks?.onSessionActiveChanged(true, false, "Connecting...")
         startTimerLoop()
         openWebSocket(gen, handleToResume = null, minimal = false)
     }
@@ -411,6 +494,9 @@ class JarvisLiveController(
         _state.update {
             it.copy(
                 connectionState = JarvisConnectionState.IDLE,
+                surfaceMode = JarvisSurfaceMode.HIDDEN,
+                pendingConfirmation = null,
+                pendingAlertsCount = 0,
                 micRms = 0f,
                 outputRms = 0f,
                 activeToolLabel = "",
@@ -421,6 +507,8 @@ class JarvisLiveController(
                 diagnostics = it.diagnostics.copy(setupCompleted = false)
             )
         }
+        alertQueue.clear()
+        lifecycleCallbacks?.onSessionActiveChanged(false, false, "Off")
     }
 
     fun toggleMute() {
@@ -433,6 +521,9 @@ class JarvisLiveController(
             logEvent("Mic unmuted")
         }
         _state.update { it.copy(isMuted = next, micRms = if (next) 0f else it.micRms) }
+        if (sessionActive.get()) {
+            lifecycleCallbacks?.onSessionActiveChanged(true, next, if (next) "Muted" else _state.value.connectionState.label)
+        }
     }
 
     fun interruptSpeaking() {
@@ -741,6 +832,7 @@ class JarvisLiveController(
                             )
                         )
                     }
+                    lifecycleCallbacks?.onSessionActiveChanged(true, _state.value.isMuted, "Listening")
                 }
 
                 is JarvisServerEvent.ResumptionUpdate -> {
@@ -784,6 +876,19 @@ class JarvisLiveController(
                 is JarvisServerEvent.InputTranscript -> {
                     touchActivity()
                     appendTranscriptChunk(isUser = true, text = event.text)
+                    val pending = _state.value.pendingConfirmation
+                    if (pending != null) {
+                        if (JarvisSafetyGate.isSpokenCancel(event.text)) {
+                            denyPendingConfirmation("Cancelled by spoken command.")
+                        } else if (!pending.spokenConfirmed && JarvisSafetyGate.isSpokenConfirmation(event.text)) {
+                            val updated = pending.copy(spokenConfirmed = true)
+                            _state.update { it.copy(pendingConfirmation = updated) }
+                            logEvent("Spoken confirmation captured for ${updated.actionType}")
+                            if (JarvisSafetyGate.isFullyApproved(updated)) {
+                                executeApprovedPending(updated)
+                            }
+                        }
+                    }
                 }
 
                 is JarvisServerEvent.OutputTranscript -> {
@@ -876,6 +981,37 @@ class JarvisLiveController(
     }
 
     private fun dispatchToolCall(gen: Long, webSocket: WebSocket, call: JarvisToolCall) {
+        val sensitiveType = JarvisSafetyGate.classifySensitiveAction(call.name, call.args)
+        if (sensitiveType != null) {
+            val title = when (sensitiveType) {
+                "trigger_ci" -> "Trigger GitHub Actions CI?"
+                "destructive_git" -> "Destructive Git Action"
+                else -> "Write / Mutating Command"
+            }
+            val detail = call.args["reason"]
+                ?: call.args["prompt"]
+                ?: call.args["command"]
+                ?: call.name
+            val pending = JarvisPendingConfirmation(
+                id = "jc_${UUID.randomUUID().toString().take(8)}",
+                toolCallId = call.id,
+                toolName = call.name,
+                actionType = sensitiveType,
+                title = title,
+                detail = JarvisToolOutputSanitizer.redactAndTruncate(detail, 260),
+                args = call.args
+            )
+            _state.update {
+                it.copy(
+                    pendingConfirmation = pending,
+                    activeToolLabel = "Awaiting confirmation",
+                    statusDetail = "Approve on-screen AND say confirm"
+                )
+            }
+            logEvent("Safety gate holding ${call.name} ($sensitiveType)")
+            return
+        }
+
         _state.update {
             it.copy(
                 connectionState = JarvisConnectionState.TOOL_RUNNING,
@@ -908,6 +1044,14 @@ class JarvisLiveController(
                         val screen = call.args["screen"].orEmpty().trim()
                         toolHost.openScreen(screen)
                     }
+
+                    JarvisLiveProtocol.TOOL_READ_TERMINAL_TAIL -> toolHost.readTerminalTail()
+                    JarvisLiveProtocol.TOOL_GET_GIT_STATUS_AND_DIFF ->
+                        toolHost.getGitStatusAndDiff(call.args["path"]?.takeIf { it.isNotBlank() })
+                    JarvisLiveProtocol.TOOL_READ_ACTIVE_FILE -> toolHost.readActiveFile()
+                    JarvisLiveProtocol.TOOL_RUN_BUILD_CHECK -> toolHost.runBuildCheck()
+                    JarvisLiveProtocol.TOOL_TRIGGER_CI ->
+                        mapOf("ok" to false, "error" to "Blocked: dual confirmation required")
 
                     JarvisLiveProtocol.TOOL_REMEMBER_MEMORY -> {
                         val content = call.args["content"].orEmpty().trim()
@@ -1020,6 +1164,9 @@ class JarvisLiveController(
         _state.update {
             it.copy(
                 connectionState = JarvisConnectionState.ERROR,
+                surfaceMode = JarvisSurfaceMode.HIDDEN,
+                pendingConfirmation = null,
+                pendingAlertsCount = 0,
                 errorMessage = safe,
                 statusDetail = "Disconnected",
                 micRms = 0f,
@@ -1029,6 +1176,8 @@ class JarvisLiveController(
                 diagnostics = it.diagnostics.copy(setupCompleted = false)
             )
         }
+        alertQueue.clear()
+        lifecycleCallbacks?.onSessionActiveChanged(false, false, "Error")
     }
 
     private fun startTimerLoop() {
@@ -1043,8 +1192,32 @@ class JarvisLiveController(
                 } else {
                     null
                 }
+                val snap = _state.value
+                val readyAlert = if (setupCompleted.get() && snap.brainConfig.proactiveAlerts) {
+                    val isSpeaking = snap.connectionState == JarvisConnectionState.SPEAKING || snap.outputRms > 0.04f
+                    val isMidTurn = snap.connectionState in setOf(
+                        JarvisConnectionState.THINKING,
+                        JarvisConnectionState.TOOL_RUNNING,
+                        JarvisConnectionState.RESUMING
+                    ) || snap.pendingConfirmation != null
+                    alertQueue.pollNextIfReady(isSpeaking, isMidTurn, now)
+                } else {
+                    null
+                }
+                if (readyAlert != null) {
+                    val ws = activeSocket
+                    if (ws != null) {
+                        val prompt = "Give one very short calm spoken update (under 14 words, no markdown): ${readyAlert.message}"
+                        runCatching { ws.send(JarvisLiveProtocol.buildTextTurnMessage(prompt)) }
+                        logEvent("Proactive alert spoken (${readyAlert.priority.name})")
+                    }
+                }
                 _state.update {
-                    it.copy(elapsedSeconds = elapsed, idleSecondsRemaining = remaining)
+                    it.copy(
+                        elapsedSeconds = elapsed,
+                        idleSecondsRemaining = remaining,
+                        pendingAlertsCount = alertQueue.pendingCount()
+                    )
                 }
                 if (remaining != null && remaining <= 0) {
                     stopSession(keepTranscripts = true)

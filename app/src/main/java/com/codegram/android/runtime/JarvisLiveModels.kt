@@ -167,6 +167,7 @@ data class JarvisDiagnosticsSnapshot(
 
 data class JarvisLiveUiState(
     val connectionState: JarvisConnectionState = JarvisConnectionState.IDLE,
+    val surfaceMode: JarvisSurfaceMode = JarvisSurfaceMode.HIDDEN,
     val activeModel: JarvisLiveModel = JarvisLiveModel.GEMINI_LIVE_1,
     val activeVoice: JarvisVoicePreset = JarvisVoicePreset.CHARON,
     val thinkingLevel: JarvisThinkingLevel = JarvisThinkingLevel.LOW,
@@ -175,6 +176,8 @@ data class JarvisLiveUiState(
     val brainConfig: JarvisBrainConfig = JarvisBrainConfig(),
     val memories: List<JarvisMemoryItem> = emptyList(),
     val sessionJournal: List<JarvisSessionJournalEntry> = emptyList(),
+    val pendingConfirmation: JarvisPendingConfirmation? = null,
+    val pendingAlertsCount: Int = 0,
     val isMuted: Boolean = false,
     val micRms: Float = 0f,
     val outputRms: Float = 0f,
@@ -223,6 +226,11 @@ object JarvisLiveProtocol {
     const val TOOL_REMEMBER_MEMORY = "remember_memory"
     const val TOOL_RECALL_MEMORY = "recall_memory"
     const val TOOL_FORGET_MEMORY = "forget_memory"
+    const val TOOL_READ_TERMINAL_TAIL = "read_terminal_tail"
+    const val TOOL_GET_GIT_STATUS_AND_DIFF = "get_git_status_and_diff"
+    const val TOOL_READ_ACTIVE_FILE = "read_active_file"
+    const val TOOL_RUN_BUILD_CHECK = "run_build_check"
+    const val TOOL_TRIGGER_CI = "trigger_ci"
 
     val ALL_TOOL_NAMES: Set<String> = linkedSetOf(
         TOOL_SEND_TO_AGY,
@@ -233,7 +241,12 @@ object JarvisLiveProtocol {
         TOOL_OPEN_SCREEN,
         TOOL_REMEMBER_MEMORY,
         TOOL_RECALL_MEMORY,
-        TOOL_FORGET_MEMORY
+        TOOL_FORGET_MEMORY,
+        TOOL_READ_TERMINAL_TAIL,
+        TOOL_GET_GIT_STATUS_AND_DIFF,
+        TOOL_READ_ACTIVE_FILE,
+        TOOL_RUN_BUILD_CHECK,
+        TOOL_TRIGGER_CI
     )
 
     fun buildSystemInstruction(
@@ -350,6 +363,34 @@ object JarvisLiveProtocol {
                 props = JSONObject()
                     .put("query", stringProp("Topic or exact phrase to forget.")),
                 required = listOf("query")
+            ),
+            fn(
+                name = TOOL_READ_TERMINAL_TAIL,
+                desc = "Read the last 40 redacted lines of the active CodeGram terminal session to explain errors or output.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_GET_GIT_STATUS_AND_DIFF,
+                desc = "Inspect current Git branch, changed files, and a truncated redacted diff in the active workspace.",
+                props = JSONObject()
+                    .put("path", stringProp("Optional single file path to diff."))
+            ),
+            fn(
+                name = TOOL_READ_ACTIVE_FILE,
+                desc = "Read the currently open file in CodeGram's Files editor (redacted and bounded).",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_RUN_BUILD_CHECK,
+                desc = "Inspect live build/CI run status and local workspace build health without triggering new CI.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_TRIGGER_CI,
+                desc = "Request triggering or re-running GitHub Actions CI. ALWAYS requires BOTH spoken confirmation and on-screen user approval before running.",
+                props = JSONObject()
+                    .put("reason", stringProp("Short reason or workflow label for triggering CI.")),
+                required = listOf("reason")
             )
         )
 

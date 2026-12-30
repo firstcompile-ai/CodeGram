@@ -136,109 +136,171 @@ class MainActivity : FragmentActivity() {
             viewModel.showToast(msg)
         }
     }
-    private val jarvisLiveController by lazy {
+    private val jarvisLiveController: com.codegram.android.runtime.JarvisLiveController
+        get() = (application as CodeGramApp).jarvisLiveController
+
+    private var showJarvisOverlayPromptDialog = mutableStateOf(false)
+
+    private fun attachJarvisUiBridge() {
         val cgApp = application as CodeGramApp
-        com.codegram.android.runtime.JarvisLiveController(
-            context = this,
-            settings = cgApp.settings,
-            toolHost = object : com.codegram.android.runtime.JarvisToolHost {
-                override suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?> =
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        val sessionMode = if (mode == "task") {
-                            com.codegram.android.data.SessionMode.TASK
-                        } else {
-                            com.codegram.android.data.SessionMode.CHAT
-                        }
-                        viewModel.setSessionMode(sessionMode)
-                        viewModel.sendPrompt(prompt)
-                        mapOf(
-                            "ok" to true,
-                            "status" to "dispatched",
-                            "mode" to mode,
-                            "prompt_preview" to prompt.take(120)
-                        )
+        cgApp.jarvisUiBridge = object : CodeGramApp.JarvisUiBridge {
+            override suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?> =
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    val sessionMode = if (mode == "task") {
+                        com.codegram.android.data.SessionMode.TASK
+                    } else {
+                        com.codegram.android.data.SessionMode.CHAT
                     }
-
-                override suspend fun stopActiveTurn(): Map<String, Any?> =
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        viewModel.stopActiveTurn()
-                        mapOf("ok" to true, "status" to "stop_requested")
-                    }
-
-                override suspend fun getAppStatus(): Map<String, Any?> {
-                    val s = viewModel.uiState.value
-                    val activeAcct = s.savedAuthAccounts.firstOrNull { it.accountId == s.activeAuthAccountId }
-                    val quotaSummary = s.agyQuota?.let { q ->
-                        listOfNotNull(
-                            q.weekly?.let { "weekly ${it.remainingPercent}% remaining" },
-                            q.fiveHour?.let { "5h ${it.remainingPercent}% remaining" }
-                        ).joinToString(", ")
-                    }.orEmpty().ifBlank { "Not cached yet" }
-                    return mapOf(
-                        "ok" to true,
-                        "screen" to s.currentScreen.name,
-                        "mode" to s.sessionMode.value,
-                        "is_turn_running" to (s.isGenerating || s.activeCiStatus.isNotBlank()),
-                        "active_account" to (activeAcct?.displayTitle ?: "None"),
-                        "saved_account_count" to s.savedAuthAccounts.size,
-                        "repo" to s.githubRepoSlug.ifBlank { "None" },
-                        "branch" to s.activeBranch,
-                        "quota_summary" to quotaSummary
-                    )
+                    viewModel.setSessionMode(sessionMode)
+                    viewModel.sendPrompt(prompt)
+                    mapOf("ok" to true, "status" to "dispatched", "mode" to mode, "prompt_preview" to prompt.take(120))
                 }
 
-                override suspend fun listSavedAccounts(): Map<String, Any?> {
-                    val s = viewModel.uiState.value
-                    val items = s.savedAuthAccounts.map { acct ->
-                        "${acct.displayTitle} (id=${acct.accountId}, active=${acct.accountId == s.activeAuthAccountId}, needs_reauth=${acct.needsReauth})"
-                    }
-                    return mapOf(
-                        "ok" to true,
-                        "count" to items.size,
-                        "accounts" to items.joinToString("; ").ifBlank { "No saved accounts" }
-                    )
+            override suspend fun stopActiveTurn(): Map<String, Any?> =
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    viewModel.stopActiveTurn()
+                    mapOf("ok" to true, "status" to "stop_requested")
                 }
 
-                override suspend fun switchAccount(query: String): Map<String, Any?> {
-                    val s = viewModel.uiState.value
-                    val running = s.isGenerating || s.activeCiStatus.isNotBlank()
-                    if (!com.codegram.android.runtime.JarvisToolPolicy.canSwitchAccountNow(running)) {
-                        return mapOf(
-                            "ok" to false,
-                            "error" to "An agy turn is currently running. Ask the user to stop it before switching accounts."
-                        )
-                    }
-                    val refs = s.savedAuthAccounts.map {
-                        com.codegram.android.runtime.JarvisToolPolicy.AccountRef(
-                            accountId = it.accountId,
-                            displayTitle = it.displayTitle,
-                            email = it.email,
-                            isActive = it.accountId == s.activeAuthAccountId
-                        )
-                    }
-                    val match = com.codegram.android.runtime.JarvisToolPolicy.resolveAccountByQuery(refs, query)
-                        ?: return mapOf("ok" to false, "error" to "No saved account matched '$query'.")
-                    if (match.isActive) {
-                        return mapOf("ok" to true, "status" to "already_active", "account" to match.displayTitle)
-                    }
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        viewModel.switchAgyAccount(match.accountId)
-                    }
-                    return mapOf("ok" to true, "status" to "switched", "account" to match.displayTitle)
-                }
-
-                override suspend fun openScreen(screen: String): Map<String, Any?> {
-                    val targetName = com.codegram.android.runtime.JarvisToolPolicy.parseTargetScreen(screen)
-                        ?: return mapOf("ok" to false, "error" to "Unknown screen '$screen'.")
-                    val target = runCatching { AppScreen.valueOf(targetName) }.getOrNull()
-                        ?: return mapOf("ok" to false, "error" to "Unavailable screen '$targetName'.")
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        viewModel.navigateTo(target)
-                    }
-                    return mapOf("ok" to true, "screen" to target.name)
-                }
+            override suspend fun getAppStatus(): Map<String, Any?> {
+                val s = viewModel.uiState.value
+                val activeAcct = s.savedAuthAccounts.firstOrNull { it.accountId == s.activeAuthAccountId }
+                val quotaSummary = s.agyQuota?.let { q ->
+                    listOfNotNull(
+                        q.weekly?.let { "weekly ${it.remainingPercent}% remaining" },
+                        q.fiveHour?.let { "5h ${it.remainingPercent}% remaining" }
+                    ).joinToString(", ")
+                }.orEmpty().ifBlank { "Not cached yet" }
+                return mapOf(
+                    "ok" to true,
+                    "screen" to s.currentScreen.name,
+                    "mode" to s.sessionMode.value,
+                    "is_turn_running" to (s.isGenerating || s.activeCiStatus.isNotBlank()),
+                    "active_account" to (activeAcct?.displayTitle ?: "None"),
+                    "saved_account_count" to s.savedAuthAccounts.size,
+                    "repo" to s.githubRepoSlug.ifBlank { "None" },
+                    "branch" to s.activeBranch,
+                    "quota_summary" to quotaSummary
+                )
             }
+
+            override suspend fun listSavedAccounts(): Map<String, Any?> {
+                val s = viewModel.uiState.value
+                val items = s.savedAuthAccounts.map { acct ->
+                    "${acct.displayTitle} (id=${acct.accountId}, active=${acct.accountId == s.activeAuthAccountId}, needs_reauth=${acct.needsReauth})"
+                }
+                return mapOf("ok" to true, "count" to items.size, "accounts" to items.joinToString("; ").ifBlank { "No saved accounts" })
+            }
+
+            override suspend fun switchAccount(query: String): Map<String, Any?> {
+                val s = viewModel.uiState.value
+                val running = s.isGenerating || s.activeCiStatus.isNotBlank()
+                if (!com.codegram.android.runtime.JarvisToolPolicy.canSwitchAccountNow(running)) {
+                    return mapOf("ok" to false, "error" to "An agy turn is currently running. Ask the user to stop it before switching accounts.")
+                }
+                val refs = s.savedAuthAccounts.map {
+                    com.codegram.android.runtime.JarvisToolPolicy.AccountRef(
+                        accountId = it.accountId,
+                        displayTitle = it.displayTitle,
+                        email = it.email,
+                        isActive = it.accountId == s.activeAuthAccountId
+                    )
+                }
+                val match = com.codegram.android.runtime.JarvisToolPolicy.resolveAccountByQuery(refs, query)
+                    ?: return mapOf("ok" to false, "error" to "No saved account matched '$query'.")
+                if (match.isActive) {
+                    return mapOf("ok" to true, "status" to "already_active", "account" to match.displayTitle)
+                }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    viewModel.switchAgyAccount(match.accountId)
+                }
+                return mapOf("ok" to true, "status" to "switched", "account" to match.displayTitle)
+            }
+
+            override suspend fun openScreen(screen: String): Map<String, Any?> {
+                val targetName = com.codegram.android.runtime.JarvisToolPolicy.parseTargetScreen(screen)
+                    ?: return mapOf("ok" to false, "error" to "Unknown screen '$screen'.")
+                val target = runCatching { AppScreen.valueOf(targetName) }.getOrNull()
+                    ?: return mapOf("ok" to false, "error" to "Unavailable screen '$targetName'.")
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    viewModel.navigateTo(target)
+                }
+                return mapOf("ok" to true, "screen" to target.name)
+            }
+
+            override suspend fun readActiveFile(): Map<String, Any?> {
+                val s = viewModel.uiState.value
+                val path = s.editorOpenFilePath?.takeIf { it.isNotBlank() }
+                    ?: return mapOf("ok" to false, "error" to "No file currently open in Files editor.")
+                val sanitized = com.codegram.android.runtime.JarvisToolOutputSanitizer.redactAndTruncate(s.editorText, 3200)
+                return mapOf(
+                    "ok" to true,
+                    "path" to path,
+                    "line_count" to s.editorText.lines().size,
+                    "content" to sanitized
+                )
+            }
+
+            override suspend fun runBuildCheck(): Map<String, Any?> {
+                val s = viewModel.uiState.value
+                val snap = s.liveBuildSnapshot
+                return mapOf(
+                    "ok" to true,
+                    "is_generating" to s.isGenerating,
+                    "active_ci_status" to s.activeCiStatus.ifBlank { "Idle" },
+                    "repo" to snap.repoSlug.ifBlank { s.githubRepoSlug.ifBlank { "None" } },
+                    "latest_run_number" to snap.runNumber,
+                    "latest_status" to snap.status.ifBlank { "unknown" },
+                    "latest_conclusion" to snap.conclusion.ifBlank { "none" },
+                    "is_auto_fixing" to snap.isAutoFixing,
+                    "detected_apks" to s.detectedBuiltApks.size
+                )
+            }
+
+            override suspend fun triggerCi(reason: String): Map<String, Any?> {
+                val s = viewModel.uiState.value
+                val snap = s.liveBuildSnapshot
+                val slug = snap.repoSlug.ifBlank { s.githubRepoSlug }.trim()
+                if (slug.isBlank()) {
+                    return mapOf("ok" to false, "error" to "No GitHub repository connected.")
+                }
+                if (snap.runId > 0L) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        viewModel.rerunCurrentBuildRun()
+                    }
+                    return mapOf("ok" to true, "status" to "ci_rerun_requested", "repo" to slug, "run_number" to snap.runNumber, "reason" to reason)
+                }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    viewModel.refreshBuildStatusOnce()
+                }
+                return mapOf("ok" to true, "status" to "ci_refresh_requested", "repo" to slug, "reason" to reason)
+            }
+        }
+    }
+
+    private fun maybePromptOverlayPermissionOnce() {
+        val cgApp = application as CodeGramApp
+        val shouldPrompt = com.codegram.android.runtime.JarvisOverlayPolicy.shouldPromptOverlayOnce(
+            alreadyPrompted = cgApp.settings.jarvisOverlayPromptedOnce,
+            canDrawOverlays = cgApp.jarvisOverlayManager.canDrawOverlays(),
+            sdkInt = android.os.Build.VERSION.SDK_INT
         )
+        if (shouldPrompt) {
+            cgApp.settings.jarvisOverlayPromptedOnce = true
+            showJarvisOverlayPromptDialog.value = true
+        }
+    }
+
+    private fun openOverlayPermissionSettingsSafely() {
+        runCatching {
+            val intent = Intent(
+                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        }.onFailure {
+            viewModel.showToast("Overlay settings unavailable — using in-app Jarvis bubble")
+        }
     }
     private val biometricGuardController by lazy {
         BiometricGuardController(
@@ -848,8 +910,12 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        (application as CodeGramApp).ensureCliBridgeStarted()
-        biometricGuardController.onConfigChanged((application as CodeGramApp).settings.biometricLockEnabled)
+        val cgApp = application as CodeGramApp
+        cgApp.isAppInForeground = true
+        attachJarvisUiBridge()
+        cgApp.jarvisOverlayManager.hide()
+        cgApp.ensureCliBridgeStarted()
+        biometricGuardController.onConfigChanged(cgApp.settings.biometricLockEnabled)
         if (biometricGuardController.isLocked) {
             triggerBiometricPrompt(manual = false)
         }
@@ -876,6 +942,12 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        val cgApp = application as CodeGramApp
+        cgApp.isAppInForeground = false
+        if (cgApp.jarvisLiveController.isSessionActive() && cgApp.jarvisOverlayManager.canDrawOverlays()) {
+            val st = cgApp.jarvisLiveController.state.value
+            cgApp.jarvisOverlayManager.showOrUpdate(st.connectionState, st.isMuted)
+        }
         endVoicePreservingDraft()
         viewModel.flushCurrentDraftNow()
         // Re-lock on background without interrupting foreground-service background builds.
@@ -884,15 +956,18 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        val cgApp = application as CodeGramApp
+        cgApp.jarvisUiBridge = null
         viewModel.flushCurrentDraftNow()
         liveVoiceTranscriber.destroy()
-        jarvisLiveController.destroy()
         super.onDestroy()
     }
 
     private fun openJarvisLive() {
         endVoiceBeforeThreadChange()
         jarvisLiveController.syncPreferences()
+        jarvisLiveController.setSurfaceMode(com.codegram.android.runtime.JarvisSurfaceMode.FULL_STAGE)
+        maybePromptOverlayPermissionOnce()
         viewModel.navigateTo(AppScreen.JARVIS_LIVE)
     }
 
@@ -914,6 +989,9 @@ class MainActivity : FragmentActivity() {
             trigger = trigger,
             callbackState = incoming.data?.getQueryParameter("state")
         )
+        if (incoming.getBooleanExtra(EXTRA_OPEN_JARVIS, false)) {
+            openJarvisLive()
+        }
         if (incoming.getBooleanExtra(AppUpdateDownloadService.EXTRA_OPEN_UPDATE_SCREEN, false)) {
             app.appUpdateManager.reopenUpdateScreenIfActive()
             return
@@ -2311,6 +2389,50 @@ class MainActivity : FragmentActivity() {
                     )
                 }
 
+                // In-App Draggable Mini Aurora Orb Bubble floating over Chat/Terminal/Files/Git/Preview
+                val rootJarvisState by jarvisLiveController.state.collectAsState()
+                val showInAppJarvisBubble = com.codegram.android.runtime.JarvisSurfaceTransitions.shouldShowInAppBubble(
+                    isOnJarvisScreen = state.currentScreen == AppScreen.JARVIS_LIVE,
+                    isSessionActive = jarvisLiveController.isSessionActive(),
+                    hasSystemOverlayVisible = (application as CodeGramApp).jarvisOverlayManager.isShowing()
+                )
+                if (showInAppJarvisBubble) {
+                    com.codegram.android.ui.voice.JarvisMiniBubbleOverlay(
+                        uiState = rootJarvisState,
+                        onToggleMute = { jarvisLiveController.toggleMute() },
+                        onInterrupt = { jarvisLiveController.interruptSpeaking() },
+                        onEndSession = { jarvisLiveController.stopSession(keepTranscripts = true) },
+                        onExpandFullStage = { openJarvisLive() },
+                        onApproveOnScreen = { jarvisLiveController.approvePendingOnScreen() },
+                        onDenyPending = { jarvisLiveController.denyPendingConfirmation() }
+                    )
+                }
+
+                if (showJarvisOverlayPromptDialog.value) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { showJarvisOverlayPromptDialog.value = false },
+                        title = { androidx.compose.material3.Text("Floating Jarvis Bubble (Optional)") },
+                        text = {
+                            androidx.compose.material3.Text(
+                                "Allow 'Display over other apps' to keep the mini Jarvis orb visible while using other apps. If skipped, the in-app floating bubble still works across Chat, Terminal, Files, Git, and Preview."
+                            )
+                        },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    showJarvisOverlayPromptDialog.value = false
+                                    openOverlayPermissionSettingsSafely()
+                                }
+                            ) { androidx.compose.material3.Text("Allow") }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = { showJarvisOverlayPromptDialog.value = false }
+                            ) { androidx.compose.material3.Text("Not Now") }
+                        }
+                    )
+                }
+
                 AnimatedVisibility(
                     visible = showSplashOverlay,
                     enter = androidx.compose.animation.EnterTransition.None,
@@ -2524,6 +2646,7 @@ class MainActivity : FragmentActivity() {
                 onToggleSaveSessionJournal = { jarvisLiveController.updateBrainToggle(saveSessionJournal = it) },
                 onTogglePreferSpeaker = { jarvisLiveController.updateBrainToggle(preferSpeaker = it) },
                 onToggleAutoBargeIn = { jarvisLiveController.updateBrainToggle(autoBargeIn = it) },
+                onToggleProactiveAlerts = { jarvisLiveController.updateBrainToggle(proactiveAlerts = it) },
                 onToggleToolEnabled = { tool, enabled -> jarvisLiveController.toggleToolEnabled(tool, enabled) },
                 onAddMemory = { content, category, importance, pinned ->
                     val saved = jarvisLiveController.addMemory(content, category, importance, pinned, source = "user")
@@ -2571,9 +2694,15 @@ class MainActivity : FragmentActivity() {
             onStop = { jarvisLiveController.stopSession(keepTranscripts = true) },
             onToggleMute = { jarvisLiveController.toggleMute() },
             onInterrupt = { jarvisLiveController.interruptSpeaking() },
+            onApproveOnScreen = { jarvisLiveController.approvePendingOnScreen() },
+            onDenyPending = { jarvisLiveController.denyPendingConfirmation() },
             settingsActions = actions,
             onBack = {
-                jarvisLiveController.stopSession(keepTranscripts = true)
+                jarvisLiveController.setSurfaceMode(
+                    com.codegram.android.runtime.JarvisSurfaceTransitions.onLeaveFullStage(
+                        jarvisLiveController.isSessionActive()
+                    )
+                )
                 viewModel.navigateTo(AppScreen.MAIN_CHAT)
             }
         )
@@ -2785,6 +2914,10 @@ class MainActivity : FragmentActivity() {
             onCheckForUpdates = onCheckForUpdates,
             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
         )
+    }
+
+    companion object {
+        const val EXTRA_OPEN_JARVIS = "extra_open_jarvis"
     }
 }
 

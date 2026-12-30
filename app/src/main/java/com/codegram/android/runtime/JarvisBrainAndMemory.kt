@@ -102,6 +102,7 @@ data class JarvisBrainConfig(
     val saveSessionJournal: Boolean = true,
     val preferSpeaker: Boolean = true,
     val autoBargeIn: Boolean = true,
+    val proactiveAlerts: Boolean = true,
     val enabledTools: Set<String> = JarvisLiveProtocol.ALL_TOOL_NAMES
 )
 
@@ -369,6 +370,7 @@ object JarvisBrainEngine {
 
             if (brainConfig.enabledTools.isNotEmpty()) {
                 append("Use only the enabled NON_BLOCKING tools when needed. Never claim an action succeeded before a tool response confirms it. ")
+                append("For trigger_ci, destructive git commands, or write commands, wait for BOTH spoken confirmation and on-screen approval — never assume approval. ")
             }
             if (brainConfig.autoLearn && JarvisLiveProtocol.TOOL_REMEMBER_MEMORY in brainConfig.enabledTools) {
                 append("When the user shares durable personal preferences, goals, name, tech stack, or key project decisions, proactively call remember_memory silently (never store API keys, passwords, or tokens). ")

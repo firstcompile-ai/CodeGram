@@ -506,6 +506,14 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_JARVIS_AUTO_BARGE_IN, true)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_AUTO_BARGE_IN, value).apply()
 
+    var jarvisProactiveAlerts: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_PROACTIVE_ALERTS, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_PROACTIVE_ALERTS, value).apply()
+
+    var jarvisOverlayPromptedOnce: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_OVERLAY_PROMPTED, false)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_OVERLAY_PROMPTED, value).apply()
+
     var jarvisEnabledTools: Set<String>
         get() {
             val raw = prefs.getString(KEY_JARVIS_ENABLED_TOOLS, null)
@@ -657,6 +665,8 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_SAVE_JOURNAL = "jarvis_save_session_journal"
         private const val KEY_JARVIS_PREFER_SPEAKER = "jarvis_prefer_speaker"
         private const val KEY_JARVIS_AUTO_BARGE_IN = "jarvis_auto_barge_in"
+        private const val KEY_JARVIS_PROACTIVE_ALERTS = "jarvis_proactive_alerts"
+        private const val KEY_JARVIS_OVERLAY_PROMPTED = "jarvis_overlay_prompted_once"
         private const val KEY_JARVIS_ENABLED_TOOLS = "jarvis_enabled_tools_csv"
         private const val KEY_JARVIS_MEMORY_ENC = "jarvis_long_term_memory_enc"
         private const val KEY_JARVIS_JOURNAL_ENC = "jarvis_session_journal_enc"
