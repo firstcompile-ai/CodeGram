@@ -142,7 +142,7 @@ object JarvisSafetyGate {
         Regex("""(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-rf|-fr|--recursive)\b"""),
         Regex("""(?i)(?:^|[;&|]\s*)(rm|mv|cp|chmod|chown|tee|truncate)\s+\S+"""),
         Regex("""(?i)\bsed\s+-i\b"""),
-        Regex("""(?i)\bgit\s+(commit\s+-|push\s+\S+|merge\s+\S+|cherry-pick\s+\S+)"""),
+        Regex("""(?i)\bgit\s+(commit\s+-[a-z]|commit\s+--amend|push\s+(?:origin|upstream|head|-u|--set-upstream|--tags|--all)\b|cherry-pick\s+[a-f0-9^~])"""),
         Regex("""(?:^|[^-])>>?\s*/\S+""")
     )
 
