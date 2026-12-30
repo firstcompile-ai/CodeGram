@@ -140,4 +140,73 @@ class JarvisDirectorPhase3Test {
             assertNotNull("Missing tool spec for $name", spec)
         }
     }
+
+    @Test
+    fun toolsCompatTierKeepsAllToolsWithoutNonBlockingAndOmitsSchedulingWhenNull() {
+        val compatTier = com.codegram.android.runtime.JarvisSetupTier.FULL.nextFallback()
+        assertEquals(com.codegram.android.runtime.JarvisSetupTier.TOOLS_COMPAT, compatTier)
+        assertEquals(
+            com.codegram.android.runtime.JarvisSetupTier.MINIMAL,
+            compatTier!!.nextFallback()
+        )
+        assertEquals(null, com.codegram.android.runtime.JarvisSetupTier.MINIMAL.nextFallback())
+
+        val raw = JarvisLiveProtocol.buildSetupPayload(
+            model = com.codegram.android.runtime.JarvisLiveModel.GEMINI_LIVE_1,
+            voice = com.codegram.android.runtime.JarvisVoicePreset.CHARON,
+            languageMode = com.codegram.android.runtime.VoiceLanguageMode.AUTO,
+            setupTier = com.codegram.android.runtime.JarvisSetupTier.TOOLS_COMPAT
+        )
+        val setup = org.json.JSONObject(raw).getJSONObject("setup")
+        assertFalse(setup.has("contextWindowCompression"))
+        assertFalse(setup.has("sessionResumption"))
+        val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        assertEquals(26, decls.length())
+        assertFalse(decls.getJSONObject(0).has("behavior"))
+
+        val compatResp = org.json.JSONObject(
+            JarvisLiveProtocol.buildToolResponseMessage("c1", "open_screen", mapOf("ok" to true), scheduling = null)
+        )
+        val fr = compatResp.getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
+        assertFalse(fr.has("scheduling"))
+    }
+
+    @Test
+    fun masterPromptIntentDetectsAutoSheetTriggersAndSafetyGateAvoidsFalsePositives() {
+        assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("bhai mujhe apna khud ka prompt dena hai"))
+        assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("I have a detailed master prompt to paste"))
+        assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("mera bada prompt bhejna hai"))
+        assertFalse(JarvisMasterPromptIntake.isMasterPromptRequest("what is a prompt"))
+        assertFalse(JarvisMasterPromptIntake.isMasterPromptRequest("show my last prompt"))
+
+        // Harmless coding requests MUST NOT get trapped inside confirmation gates
+        assertEquals(
+            null,
+            JarvisSafetyGate.classifySensitiveAction(
+                JarvisLiveProtocol.TOOL_SEND_TO_AGY,
+                mapOf("prompt" to "explain how to deploy this app cleanly")
+            )
+        )
+        assertEquals(
+            null,
+            JarvisSafetyGate.classifySensitiveAction(
+                JarvisLiveProtocol.TOOL_SEND_TO_AGY,
+                mapOf("prompt" to "explain git push workflow to me")
+            )
+        )
+        assertEquals(
+            null,
+            JarvisSafetyGate.classifySensitiveAction(
+                JarvisLiveProtocol.TOOL_SEND_TO_AGY,
+                mapOf("prompt" to "fix the arrow -> icon alignment in Compose")
+            )
+        )
+        assertEquals(
+            "write_command",
+            JarvisSafetyGate.classifySensitiveAction(
+                JarvisLiveProtocol.TOOL_SEND_TO_AGY,
+                mapOf("prompt" to "git push origin feat/demo")
+            )
+        )
+    }
 }

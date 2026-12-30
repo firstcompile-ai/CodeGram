@@ -200,6 +200,18 @@ data class JarvisLiveUiState(
     val diagnostics: JarvisDiagnosticsSnapshot = JarvisDiagnosticsSnapshot()
 )
 
+enum class JarvisSetupTier(val label: String) {
+    FULL("Full"),
+    TOOLS_COMPAT("Tools Compat"),
+    MINIMAL("Minimal Audio");
+
+    fun nextFallback(): JarvisSetupTier? = when (this) {
+        FULL -> TOOLS_COMPAT
+        TOOLS_COMPAT -> MINIMAL
+        MINIMAL -> null
+    }
+}
+
 sealed interface JarvisServerEvent {
     data object SetupComplete : JarvisServerEvent
     data class AudioChunk(val base64Pcm24k: String) : JarvisServerEvent
@@ -304,7 +316,10 @@ object JarvisLiveProtocol {
         }
     }
 
-    fun buildToolDeclarations(enabledTools: Set<String> = ALL_TOOL_NAMES): JSONArray {
+    fun buildToolDeclarations(
+        enabledTools: Set<String> = ALL_TOOL_NAMES,
+        includeNonBlockingBehavior: Boolean = true
+    ): JSONArray {
         fun stringProp(desc: String): JSONObject =
             JSONObject().put("type", "STRING").put("description", desc)
 
@@ -320,7 +335,11 @@ object JarvisLiveProtocol {
             return JSONObject()
                 .put("name", name)
                 .put("description", desc)
-                .put("behavior", "NON_BLOCKING")
+                .apply {
+                    if (includeNonBlockingBehavior) {
+                        put("behavior", "NON_BLOCKING")
+                    }
+                }
                 .put(
                     "parameters",
                     JSONObject()
@@ -512,10 +531,10 @@ object JarvisLiveProtocol {
     }
 
     /**
-     * Builds the initial `BidiGenerateContentSetup` payload.
-     * When [minimal] is true, optional/preview fields (`thinkingConfig`, `contextWindowCompression`,
-     * `sessionResumption`, `tools`) are omitted so any model that rejects preview fields still connects
-     * cleanly with full 24 kHz native audio output + dual captions.
+     * Builds the initial `BidiGenerateContentSetup` payload using a 3-tier fallback ladder:
+     * - [JarvisSetupTier.FULL]: all preview fields + `NON_BLOCKING` tools
+     * - [JarvisSetupTier.TOOLS_COMPAT]: drops preview fields & `behavior: NON_BLOCKING`, **keeps ALL enabled tools**
+     * - [JarvisSetupTier.MINIMAL]: last-resort audio-only setup (no optional fields, no tools)
      */
     fun buildSetupPayload(
         model: JarvisLiveModel,
@@ -526,8 +545,10 @@ object JarvisLiveProtocol {
         customPersonaNote: String = "",
         minimal: Boolean = false,
         systemInstructionOverride: String? = null,
-        enabledTools: Set<String> = ALL_TOOL_NAMES
+        enabledTools: Set<String> = ALL_TOOL_NAMES,
+        setupTier: JarvisSetupTier = if (minimal) JarvisSetupTier.MINIMAL else JarvisSetupTier.FULL
     ): String {
+        val effectiveTier = if (minimal) JarvisSetupTier.MINIMAL else setupTier
         val genConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
             .put(
@@ -540,7 +561,7 @@ object JarvisLiveProtocol {
                     )
                 )
             )
-        if (!minimal && model.supportsThinkingLevel) {
+        if (effectiveTier == JarvisSetupTier.FULL && model.supportsThinkingLevel) {
             genConfig.put(
                 "thinkingConfig",
                 JSONObject().put("thinkingLevel", thinkingLevel.apiValue)
@@ -565,19 +586,28 @@ object JarvisLiveProtocol {
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
 
-        if (!minimal) {
-            val resumption = JSONObject()
-            val cleanHandle = resumptionHandle?.trim().orEmpty()
-            if (cleanHandle.isNotEmpty()) {
-                resumption.put("handle", cleanHandle)
+        when (effectiveTier) {
+            JarvisSetupTier.FULL -> {
+                val resumption = JSONObject()
+                val cleanHandle = resumptionHandle?.trim().orEmpty()
+                if (cleanHandle.isNotEmpty()) {
+                    resumption.put("handle", cleanHandle)
+                }
+                setup
+                    .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+                    .put("sessionResumption", resumption)
+                val toolsArr = buildToolDeclarations(enabledTools, includeNonBlockingBehavior = true)
+                if (toolsArr.length() > 0) {
+                    setup.put("tools", toolsArr)
+                }
             }
-            setup
-                .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
-                .put("sessionResumption", resumption)
-            val toolsArr = buildToolDeclarations(enabledTools)
-            if (toolsArr.length() > 0) {
-                setup.put("tools", toolsArr)
+            JarvisSetupTier.TOOLS_COMPAT -> {
+                val toolsArr = buildToolDeclarations(enabledTools, includeNonBlockingBehavior = false)
+                if (toolsArr.length() > 0) {
+                    setup.put("tools", toolsArr)
+                }
             }
+            JarvisSetupTier.MINIMAL -> Unit
         }
 
         return JSONObject().put("setup", setup).toString()

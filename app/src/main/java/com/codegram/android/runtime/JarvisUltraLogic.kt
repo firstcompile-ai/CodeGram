@@ -131,17 +131,19 @@ object JarvisSafetyGate {
     )
 
     private val MERGE_PATTERNS = listOf(Regex("""(?i)\b(merge\s+pr|git\s+merge|gh\s+pr\s+merge)\b"""))
-    private val DEPLOY_PATTERNS = listOf(Regex("""(?i)\b(\w+\s+deploy|deploy\s+to\s+prod|vercel\s+--prod|netlify\s+deploy)\b"""))
+    private val DEPLOY_PATTERNS = listOf(
+        Regex("""(?i)\b(deploy\s+to\s+prod|deploy\s+now|run\s+deploy|vercel\s+--prod|netlify\s+deploy|wrangler\s+deploy|heroku\s+deploy|flyctl?\s+deploy|railway\s+deploy|gcloud\s+\S+\s+deploy|npm\s+run\s+deploy|pnpm\s+deploy)\b""")
+    )
     private val DELETE_PATTERNS = listOf(Regex("""(?i)\b(rm\s+-rf|rm\s+-fr|delete\s+apk|delete\s+file|delete\s+repo)\b"""))
     private val UNINSTALL_PATTERNS = listOf(Regex("""(?i)\b(uninstall\s+app|pm\s+uninstall)\b"""))
     private val INSTALL_PATTERNS = listOf(Regex("""(?i)\b(install\s+apk|pm\s+install)\b"""))
 
     private val WRITE_COMMAND_PATTERNS = listOf(
         Regex("""(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-rf|-fr|--recursive)\b"""),
-        Regex("""(?i)\b(rm|mv|cp|chmod|chown|tee|truncate)\s+"""),
+        Regex("""(?i)(?:^|[;&|]\s*)(rm|mv|cp|chmod|chown|tee|truncate)\s+\S+"""),
         Regex("""(?i)\bsed\s+-i\b"""),
-        Regex("""(?i)\bgit\s+(commit|push|merge|cherry-pick)\b"""),
-        Regex("""(?:^|[^-])>{1,2}\s*\S+""")
+        Regex("""(?i)\bgit\s+(commit\s+-|push\s+\S+|merge\s+\S+|cherry-pick\s+\S+)"""),
+        Regex("""(?:^|[^-])>>?\s*/\S+""")
     )
 
     private val CONFIRM_PHRASES = listOf(

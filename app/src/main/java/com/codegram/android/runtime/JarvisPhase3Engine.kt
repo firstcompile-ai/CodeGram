@@ -150,6 +150,58 @@ data class JarvisMasterPromptMeta(
 )
 
 object JarvisMasterPromptIntake {
+    private val MASTER_PROMPT_PHRASES = listOf(
+        "master prompt",
+        "detail prompt",
+        "detailed prompt",
+        "paste prompt",
+        "paste my prompt",
+        "prompt sheet",
+        "prompt box",
+        "apna prompt",
+        "khud ka prompt",
+        "apna khud ka prompt",
+        "mera prompt",
+        "bada prompt",
+        "lamba prompt",
+        "poora prompt",
+        "pura prompt",
+        "full prompt",
+        "own prompt",
+        "long prompt",
+        "custom prompt",
+        "write my prompt"
+    )
+
+    private val EXCLUDED_INFO_QUESTIONS = listOf(
+        "prompt kya hota",
+        "what is a prompt",
+        "last prompt",
+        "previous prompt",
+        "pichla prompt"
+    )
+
+    /**
+     * Detects when the user asks Jarvis to take their own detailed / pasted prompt,
+     * triggering the root bottom popup sheet automatically with zero manual header button.
+     */
+    fun isMasterPromptRequest(utterance: String): Boolean {
+        val norm = utterance.lowercase(Locale.US)
+            .replace(Regex("""[^a-z0-9\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (norm.length < 8) return false
+        if (EXCLUDED_INFO_QUESTIONS.any { norm.contains(it) }) return false
+        if (MASTER_PROMPT_PHRASES.any { norm.contains(it) }) return true
+        val hasPromptWord = norm.contains("prompt")
+        val hasGiveIntent = norm.contains("paste") || norm.contains("dena") || norm.contains("dunga") ||
+            norm.contains("doonga") || norm.contains("send") || norm.contains("bhej") ||
+            norm.contains("open") || norm.contains("khol") || norm.contains("type") || norm.contains("likh")
+        val hasOwnHint = norm.contains("apna") || norm.contains("khud") || norm.contains("mera") ||
+            norm.contains("my ") || norm.contains("detail") || norm.contains("full") || norm.contains("master")
+        return hasPromptWord && hasGiveIntent && hasOwnHint
+    }
+
     fun inspect(rawPrompt: String): JarvisMasterPromptMeta {
         val clean = rawPrompt.trim()
         val words = if (clean.isEmpty()) 0 else clean.split(Regex("""\s+""")).size

@@ -133,6 +133,8 @@ class JarvisLiveController(
     private var lastDetectedLanguage: JarvisDetectedLanguage = JarvisDetectedLanguage.ENGLISH
     @Volatile
     private var ciAttemptsUsed: Int = 0
+    @Volatile
+    private var lastMasterPromptDismissedAtMs: Long = 0L
 
     init {
         migrateLegacyJarvisMemoriesIntoSqliteOnce()
@@ -181,9 +183,7 @@ class JarvisLiveController(
     @Volatile
     private var reconnectAttempts: Int = 0
     @Volatile
-    private var triedMinimalSetup: Boolean = false
-    @Volatile
-    private var useMinimalSetup: Boolean = false
+    private var activeSetupTier: JarvisSetupTier = JarvisSetupTier.FULL
     @Volatile
     private var isResumingPending: Boolean = false
     @Volatile
@@ -395,15 +395,26 @@ class JarvisLiveController(
 
     fun denyPendingConfirmation(reason: String = "User denied the action.") {
         val current = _state.value.pendingConfirmation ?: return
-        _state.update { it.copy(pendingConfirmation = null) }
+        _state.update {
+            it.copy(
+                pendingConfirmation = null,
+                activeToolLabel = "",
+                connectionState = if (it.outputRms > 0.02f) {
+                    JarvisConnectionState.SPEAKING
+                } else {
+                    JarvisConnectionState.LISTENING
+                },
+                statusDetail = "Listening"
+            )
+        }
         logEvent("Action denied: ${current.actionType}")
         activeSocket?.let { ws ->
-            val msg = JarvisLiveProtocol.buildToolResponseMessage(
-                current.toolCallId,
-                current.toolName,
-                mapOf("ok" to false, "denied" to true, "message" to reason)
+            sendToolResponse(
+                ws = ws,
+                id = current.toolCallId,
+                name = current.toolName,
+                fields = mapOf("ok" to false, "denied" to true, "message" to reason)
             )
-            runCatching { ws.send(msg) }
         }
     }
 
@@ -418,6 +429,7 @@ class JarvisLiveController(
     }
 
     fun dismissMasterPromptSheet() {
+        lastMasterPromptDismissedAtMs = System.currentTimeMillis()
         _state.update { it.copy(masterPromptSheetRequestNote = null) }
     }
 
@@ -607,10 +619,20 @@ class JarvisLiveController(
             return
         }
         // Single-use consumption before async execution so duplicate signals can never re-run.
-        _state.update { it.copy(pendingConfirmation = null) }
         val consumed = pending.copy(consumed = true)
+        _state.update {
+            it.copy(
+                pendingConfirmation = null,
+                connectionState = JarvisConnectionState.TOOL_RUNNING,
+                activeToolLabel = consumed.toolName.replace('_', ' '),
+                statusDetail = "Running ${consumed.toolName}..."
+            )
+        }
         logEvent("Confirmation consumed -> executing ${consumed.toolName} (${consumed.target})")
-        val ws = activeSocket ?: return
+        val ws = activeSocket ?: run {
+            resetIdleListeningState()
+            return
+        }
         val gen = generation.get()
         scope.launch {
             val resultMap: Map<String, Any?> = runCatching {
@@ -656,10 +678,45 @@ class JarvisLiveController(
                 mapOf("ok" to false, "error" to JarvisLiveProtocol.redactApiKey(err.message ?: "Execution failed", activeApiKey))
             }
             if (gen == generation.get() && sessionActive.get()) {
-                val msg = JarvisLiveProtocol.buildToolResponseMessage(consumed.toolCallId, consumed.toolName, resultMap)
-                runCatching { ws.send(msg) }
-                logEvent("TX toolResponse (approved): ${consumed.toolName}")
+                sendToolResponse(ws, consumed.toolCallId, consumed.toolName, resultMap, tag = "approved")
+                resetIdleListeningState()
             }
+        }
+    }
+
+    private fun resetIdleListeningState() {
+        _state.update {
+            it.copy(
+                activeToolLabel = "",
+                connectionState = if (it.outputRms > 0.02f) {
+                    JarvisConnectionState.SPEAKING
+                } else {
+                    JarvisConnectionState.LISTENING
+                },
+                statusDetail = if (activeSetupTier == JarvisSetupTier.MINIMAL) {
+                    "Voice-only (tools unsupported on model)"
+                } else {
+                    "Listening"
+                }
+            )
+        }
+    }
+
+    private fun sendToolResponse(
+        ws: WebSocket,
+        id: String,
+        name: String,
+        fields: Map<String, Any?>,
+        tag: String = ""
+    ) {
+        val scheduling = if (activeSetupTier == JarvisSetupTier.FULL) "WHEN_IDLE" else null
+        val msg = JarvisLiveProtocol.buildToolResponseMessage(id, name, fields, scheduling = scheduling)
+        val ok = runCatching { ws.send(msg) }.getOrDefault(false)
+        val suffix = if (tag.isNotBlank()) " ($tag)" else ""
+        if (ok) {
+            logEvent("TX toolResponse$suffix: $name")
+        } else {
+            logEvent("TX toolResponse DROPPED$suffix: $name")
         }
     }
 
@@ -676,8 +733,7 @@ class JarvisLiveController(
         logEvent("Model selected: ${model.modelId}")
         if (sessionActive.get()) {
             resumptionHandle = null
-            triedMinimalSetup = false
-            useMinimalSetup = false
+            activeSetupTier = JarvisSetupTier.FULL
             reconnectFresh()
         }
     }
@@ -739,9 +795,9 @@ class JarvisLiveController(
         activeApiKey = key
         resumptionHandle = null
         reconnectAttempts = 0
-        triedMinimalSetup = false
-        useMinimalSetup = false
+        activeSetupTier = JarvisSetupTier.FULL
         isResumingPending = false
+        lastMasterPromptDismissedAtMs = 0L
         setupCompleted.set(false)
         txChunks.set(0L)
         rxText.set(0L)
@@ -761,13 +817,13 @@ class JarvisLiveController(
                 elapsedSeconds = 0,
                 sessionResumedCount = 0,
                 idleSecondsRemaining = it.idleTimeout.timeoutSeconds.takeIf { s -> s > 0 },
-                diagnostics = JarvisDiagnosticsSnapshot(setupMode = "Full")
+                diagnostics = JarvisDiagnosticsSnapshot(setupMode = JarvisSetupTier.FULL.label)
             )
         }
         logEvent("Starting WS for ${_state.value.activeModel.modelId} (${_state.value.activeVoice.voiceName})")
         lifecycleCallbacks?.onSessionActiveChanged(true, false, "Connecting...")
         startTimerLoop()
-        openWebSocket(gen, handleToResume = null, minimal = false)
+        openWebSocket(gen, handleToResume = null, tier = JarvisSetupTier.FULL)
     }
 
     fun stopSession(keepTranscripts: Boolean = true) {
@@ -976,19 +1032,18 @@ class JarvisLiveController(
                 connectionState = JarvisConnectionState.RESUMING,
                 statusDetail = "Switching to ${it.activeModel.modelId}...",
                 diagnostics = it.diagnostics.copy(
-                    setupMode = if (useMinimalSetup) "Minimal" else "Full",
+                    setupMode = activeSetupTier.label,
                     setupCompleted = false
                 )
             )
         }
-        openWebSocket(gen, handleToResume = null, minimal = useMinimalSetup)
+        openWebSocket(gen, handleToResume = null, tier = activeSetupTier)
     }
 
-    private fun openWebSocket(gen: Long, handleToResume: String?, minimal: Boolean) {
+    private fun openWebSocket(gen: Long, handleToResume: String?, tier: JarvisSetupTier) {
         val key = activeApiKey
         if (key.isEmpty() || !sessionActive.get() || gen != generation.get()) return
 
-        val snap = _state.value
         val wsUrl = "${JarvisLiveProtocol.LIVE_WS_URL}?key=$key"
         val req = Request.Builder()
             .url(wsUrl)
@@ -1005,7 +1060,8 @@ class JarvisLiveController(
                     }
                     scope.launch {
                         if (gen != generation.get() || !sessionActive.get()) return@launch
-                        val brain = _state.value.brainConfig
+                        val liveSnap = _state.value
+                        val brain = liveSnap.brainConfig
                         val appCtxSummary = if (brain.injectAppContext) {
                             runCatching {
                                 val st = toolHost.getAppStatus()
@@ -1015,7 +1071,7 @@ class JarvisLiveController(
                             ""
                         }
                         val memoriesForSession = if (brain.injectMemories) loadProjectScopedMemories() else emptyList()
-                        val journalForSession = if (brain.saveSessionJournal) _state.value.sessionJournal else emptyList()
+                        val journalForSession = if (brain.saveSessionJournal) liveSnap.sessionJournal else emptyList()
                         val effectiveStyle = JarvisAdaptiveStyleResolver.resolveEffectiveStyle(
                             configured = JarvisAdaptiveStyleMode.AUTO,
                             isBuildOrDebugActive = isBuildOrDebugActiveProvider(),
@@ -1023,7 +1079,7 @@ class JarvisLiveController(
                         )
                         val sysPrompt = JarvisBrainEngine.buildFullSystemInstruction(
                             brainConfig = brain,
-                            languageMode = snap.languageMode,
+                            languageMode = liveSnap.languageMode,
                             memories = memoriesForSession,
                             journal = journalForSession,
                             customInstructions = settings.activeCustomInstructions(),
@@ -1031,31 +1087,33 @@ class JarvisLiveController(
                         ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
                             "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)."
                         val setup = JarvisLiveProtocol.buildSetupPayload(
-                            model = snap.activeModel,
-                            voice = snap.activeVoice,
-                            languageMode = snap.languageMode,
-                            thinkingLevel = snap.thinkingLevel,
-                            resumptionHandle = if (JarvisReconnectBackoff.supportsBidiResumptionHandle(snap.activeModel)) {
+                            model = liveSnap.activeModel,
+                            voice = liveSnap.activeVoice,
+                            languageMode = liveSnap.languageMode,
+                            thinkingLevel = liveSnap.thinkingLevel,
+                            resumptionHandle = if (JarvisReconnectBackoff.supportsBidiResumptionHandle(liveSnap.activeModel)) {
                                 handleToResume
                             } else {
                                 null
                             },
-                            minimal = minimal,
                             systemInstructionOverride = sysPrompt,
-                            enabledTools = brain.enabledTools
+                            enabledTools = brain.enabledTools,
+                            setupTier = tier
                         )
+                        val declaredToolCount = if (tier == JarvisSetupTier.MINIMAL) 0 else brain.enabledTools.size
                         _state.update {
                             it.copy(
                                 memories = memoriesForSession,
                                 diagnostics = it.diagnostics.copy(
+                                    setupMode = tier.label,
                                     memoriesLoadedCount = memoriesForSession.size,
-                                    enabledToolsCount = if (minimal) 0 else brain.enabledTools.size,
+                                    enabledToolsCount = declaredToolCount,
                                     effectiveStyleLabel = effectiveStyle.label,
                                     activeProjectRepoKey = currentRepoKey()
                                 )
                             )
                         }
-                        logEvent("WS open (HTTP ${response.code}), ${if (minimal) "MINIMAL" else "FULL"} setup (mem=${memoriesForSession.size}, tools=${if (minimal) 0 else brain.enabledTools.size})")
+                        logEvent("WS open (HTTP ${response.code}), ${tier.label.uppercase(Locale.US)} setup (mem=${memoriesForSession.size}, tools=$declaredToolCount)")
                         webSocket.send(setup)
                     }
                 }
@@ -1079,8 +1137,8 @@ class JarvisLiveController(
                     if (gen != generation.get() || !sessionActive.get()) return
                     val cleanReason = JarvisLiveProtocol.redactApiKey(reason, activeApiKey)
                     logEvent("WS closing ($code): ${cleanReason.ifBlank { "no reason" }}")
-                    if (!setupCompleted.get() && !triedMinimalSetup) {
-                        retryWithMinimalSetup(gen, "Server closed ($code: ${cleanReason.ifBlank { "rejected" }})")
+                    if (!setupCompleted.get() && activeSetupTier.nextFallback() != null) {
+                        retryWithNextSetupTier(gen, "Server closed ($code: ${cleanReason.ifBlank { "rejected" }})")
                     } else if (isResumingPending && !resumptionHandle.isNullOrBlank()) {
                         scheduleResume(gen)
                     } else if (code != 1000 && reconnectAttempts < JarvisReconnectBackoff.MAX_ATTEMPTS) {
@@ -1098,8 +1156,8 @@ class JarvisLiveController(
                         activeApiKey
                     )
                     logEvent("WS failure: $msg")
-                    if (!setupCompleted.get() && !triedMinimalSetup && response?.code in listOf(400, 404)) {
-                        retryWithMinimalSetup(gen, msg)
+                    if (!setupCompleted.get() && activeSetupTier.nextFallback() != null && response?.code in listOf(400, 404)) {
+                        retryWithNextSetupTier(gen, msg)
                     } else if (reconnectAttempts < JarvisReconnectBackoff.MAX_ATTEMPTS) {
                         scheduleResume(gen)
                     } else {
@@ -1111,28 +1169,28 @@ class JarvisLiveController(
         activeSocket = ws
     }
 
-    private fun retryWithMinimalSetup(previousGen: Long, reason: String) {
+    private fun retryWithNextSetupTier(previousGen: Long, reason: String) {
         if (!sessionActive.get() || previousGen != generation.get()) return
-        triedMinimalSetup = true
-        useMinimalSetup = true
+        val nextTier = activeSetupTier.nextFallback() ?: return
+        activeSetupTier = nextTier
         setupCompleted.set(false)
         val nextGen = generation.incrementAndGet()
         val oldSocket = activeSocket
         activeSocket = null
-        runCatching { oldSocket?.close(1000, "retry_minimal") }
-        logEvent("Retrying with MINIMAL setup after: ${reason.take(80)}")
+        runCatching { oldSocket?.close(1000, "retry_${nextTier.name.lowercase(Locale.US)}") }
+        logEvent("Retrying with ${nextTier.label.uppercase(Locale.US)} setup after: ${reason.take(80)}")
         _state.update {
             it.copy(
                 connectionState = JarvisConnectionState.CONNECTING,
-                statusDetail = "Retrying compatible setup...",
-                diagnostics = it.diagnostics.copy(setupMode = "Minimal", setupCompleted = false)
+                statusDetail = "Retrying (${nextTier.label})...",
+                diagnostics = it.diagnostics.copy(setupMode = nextTier.label, setupCompleted = false)
             )
         }
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(300L)
             if (sessionActive.get() && generation.get() == nextGen) {
-                openWebSocket(nextGen, handleToResume = null, minimal = true)
+                openWebSocket(nextGen, handleToResume = null, tier = nextTier)
             }
         }
     }
@@ -1148,8 +1206,8 @@ class JarvisLiveController(
                 is JarvisServerEvent.Error -> {
                     val safe = JarvisLiveProtocol.redactApiKey(event.message, activeApiKey)
                     logEvent("RX error: $safe")
-                    if (!setupCompleted.get() && !triedMinimalSetup) {
-                        retryWithMinimalSetup(gen, safe)
+                    if (!setupCompleted.get() && activeSetupTier.nextFallback() != null) {
+                        retryWithNextSetupTier(gen, safe)
                     } else {
                         failSession(safe)
                     }
@@ -1161,16 +1219,20 @@ class JarvisLiveController(
                     reconnectAttempts = 0
                     isResumingPending = false
                     touchActivity()
-                    logEvent("RX setupComplete (${if (useMinimalSetup) "Minimal" else "Full"})")
+                    logEvent("RX setupComplete (${activeSetupTier.label})")
                     ensureAudioEngineStarted(gen)
                     _state.update {
                         it.copy(
                             connectionState = JarvisConnectionState.LISTENING,
-                            statusDetail = "Listening · ${it.activeModel.displayName}",
+                            statusDetail = if (activeSetupTier == JarvisSetupTier.MINIMAL) {
+                                "Voice-only (tools unsupported on model)"
+                            } else {
+                                "Listening · ${it.activeModel.displayName}"
+                            },
                             errorMessage = "",
                             diagnostics = it.diagnostics.copy(
                                 setupCompleted = true,
-                                setupMode = if (useMinimalSetup) "Minimal" else "Full"
+                                setupMode = activeSetupTier.label
                             )
                         )
                     }
@@ -1221,6 +1283,17 @@ class JarvisLiveController(
                     val detected = JarvisLanguageMirror.detectFromUtterance(event.text)
                     lastDetectedLanguage = detected
                     _state.update { it.copy(diagnostics = it.diagnostics.copy(detectedLanguageLabel = detected.label)) }
+                    val nowTs = System.currentTimeMillis()
+                    if (_state.value.masterPromptSheetRequestNote == null &&
+                        (nowTs - lastMasterPromptDismissedAtMs) > MASTER_PROMPT_REOPEN_COOLDOWN_MS
+                    ) {
+                        val activeTurnText = _state.value.transcripts.lastOrNull { it.isUser && !it.isFinal }?.text.orEmpty()
+                        if (JarvisMasterPromptIntake.isMasterPromptRequest(event.text) ||
+                            JarvisMasterPromptIntake.isMasterPromptRequest(activeTurnText)
+                        ) {
+                            openMasterPromptSheet("Paste your complete prompt here and confirm to start agy.")
+                        }
+                    }
                     val pending = _state.value.pendingConfirmation
                     if (pending != null) {
                         val now = System.currentTimeMillis()
@@ -1570,7 +1643,13 @@ class JarvisLiveController(
                         if (removed.isEmpty()) {
                             mapOf("ok" to false, "error" to "No memory matched '$q'.")
                         } else {
-                            persistMemories(updated)
+                            val db = database
+                            if (db != null) {
+                                removed.forEach { db.deleteMemory(it.id) }
+                                _state.update { it.copy(memories = loadProjectScopedMemories()) }
+                            } else {
+                                persistMemories(updated)
+                            }
                             logEvent("Memory forgotten by Jarvis")
                             mapOf("ok" to true, "removed" to removed.first().content)
                         }
@@ -1586,20 +1665,8 @@ class JarvisLiveController(
             }
 
             if (gen == generation.get() && sessionActive.get()) {
-                val msg = JarvisLiveProtocol.buildToolResponseMessage(call.id, call.name, resultMap)
-                runCatching { webSocket.send(msg) }
-                logEvent("TX toolResponse: ${call.name}")
-                _state.update {
-                    it.copy(
-                        activeToolLabel = "",
-                        connectionState = if (it.outputRms > 0.02f) {
-                            JarvisConnectionState.SPEAKING
-                        } else {
-                            JarvisConnectionState.LISTENING
-                        },
-                        statusDetail = "Listening"
-                    )
-                }
+                sendToolResponse(webSocket, call.id, call.name, resultMap)
+                resetIdleListeningState()
             }
         }
     }
@@ -1633,8 +1700,7 @@ class JarvisLiveController(
         reconnectJob = scope.launch {
             delay(computedDelay)
             if (sessionActive.get() && generation.get() == nextGen) {
-                audioStartedForGen = nextGen
-                openWebSocket(nextGen, handleToResume = handle, minimal = useMinimalSetup)
+                openWebSocket(nextGen, handleToResume = handle, tier = activeSetupTier)
             }
         }
     }
@@ -1688,6 +1754,11 @@ class JarvisLiveController(
                     null
                 }
                 val snap = _state.value
+                snap.pendingConfirmation?.let { pending ->
+                    if (JarvisSafetyGate.isExpired(pending, now)) {
+                        denyPendingConfirmation("Confirmation expired after 60 seconds. Please ask again.")
+                    }
+                }
                 val readyAlert = if (setupCompleted.get() && snap.brainConfig.proactiveAlerts) {
                     val isSpeaking = snap.connectionState == JarvisConnectionState.SPEAKING || snap.outputRms > 0.04f
                     val isMidTurn = snap.connectionState in setOf(
@@ -1827,5 +1898,6 @@ class JarvisLiveController(
         private const val MAX_RESUME_ATTEMPTS = 3
         private const val MAX_TRANSCRIPTS = 60
         private const val MAX_EVENT_LOG = 30
+        private const val MASTER_PROMPT_REOPEN_COOLDOWN_MS = 15_000L
     }
 }

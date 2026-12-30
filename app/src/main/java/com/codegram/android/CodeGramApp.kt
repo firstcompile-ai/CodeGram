@@ -236,6 +236,9 @@ class CodeGramApp : Application() {
                 }
 
                 override suspend fun getGitStatusAndDiff(path: String?): Map<String, Any?> {
+                    if (!prootLauncher.isRootfsReady()) {
+                        return mapOf("ok" to false, "error" to "Linux runtime is not ready yet.")
+                    }
                     val cwd = _activeWorkspacePath.value.ifBlank { "/root/workspace" }
                     val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(prootLauncher, cwd)
                     if (!snap.isRepo) {
@@ -296,6 +299,9 @@ class CodeGramApp : Application() {
                 }
 
                 override suspend fun narrateGitDiff(path: String?): Map<String, Any?> {
+                    if (!prootLauncher.isRootfsReady()) {
+                        return mapOf("ok" to false, "error" to "Linux runtime is not ready yet.")
+                    }
                     val cwd = _activeWorkspacePath.value.ifBlank { "/root/workspace" }
                     val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(prootLauncher, cwd)
                     if (!snap.isRepo) {
@@ -339,6 +345,9 @@ class CodeGramApp : Application() {
                 }
 
                 override suspend fun reviewPrDiff(): Map<String, Any?> {
+                    if (!prootLauncher.isRootfsReady()) {
+                        return mapOf("ok" to false, "error" to "Linux runtime is not ready yet.")
+                    }
                     val cwd = _activeWorkspacePath.value.ifBlank { "/root/workspace" }
                     val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(prootLauncher, cwd)
                     if (!snap.isRepo) {
@@ -378,6 +387,9 @@ class CodeGramApp : Application() {
                 }
 
                 override suspend fun mergePr(target: String): Map<String, Any?> {
+                    if (!prootLauncher.isRootfsReady()) {
+                        return mapOf("ok" to false, "error" to "Linux runtime is not ready yet.")
+                    }
                     val clean = target.trim()
                     if (clean.isEmpty() || !Regex("""^[A-Za-z0-9._/#-]+$""").matches(clean)) {
                         return mapOf("ok" to false, "error" to "Invalid branch or PR target.")

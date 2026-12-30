@@ -516,19 +516,19 @@ class SettingsStore(context: Context) {
 
     var jarvisEnabledTools: Set<String>
         get() {
-            val raw = prefs.getString(KEY_JARVIS_ENABLED_TOOLS, null)
-                ?: return com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES
-            if (raw.isBlank()) return emptySet()
-            return raw.split(",")
+            val all = com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES
+            val disabledRaw = prefs.getString(KEY_JARVIS_DISABLED_TOOLS, null) ?: return all
+            if (disabledRaw.isBlank()) return all
+            val disabled = disabledRaw.split(",")
                 .map { it.trim() }
-                .filter { it in com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES }
+                .filter { it in all }
                 .toSet()
+            return all - disabled
         }
         set(value) {
-            val clean = value
-                .filter { it in com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES }
-                .joinToString(",")
-            prefs.edit().putString(KEY_JARVIS_ENABLED_TOOLS, clean).apply()
+            val all = com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES
+            val disabled = (all - value).joinToString(",")
+            prefs.edit().putString(KEY_JARVIS_DISABLED_TOOLS, disabled).apply()
         }
 
     var jarvisLongTermMemoryJson: String
@@ -679,6 +679,7 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_AUTO_BARGE_IN = "jarvis_auto_barge_in"
         private const val KEY_JARVIS_PROACTIVE_ALERTS = "jarvis_proactive_alerts"
         private const val KEY_JARVIS_OVERLAY_PROMPTED = "jarvis_overlay_prompted_once"
+        private const val KEY_JARVIS_DISABLED_TOOLS = "jarvis_disabled_tools_csv"
         private const val KEY_JARVIS_ENABLED_TOOLS = "jarvis_enabled_tools_csv"
         private const val KEY_JARVIS_MEMORY_ENC = "jarvis_long_term_memory_enc"
         private const val KEY_JARVIS_JOURNAL_ENC = "jarvis_session_journal_enc"

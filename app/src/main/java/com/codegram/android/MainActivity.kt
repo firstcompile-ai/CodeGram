@@ -146,14 +146,36 @@ class MainActivity : FragmentActivity() {
         cgApp.jarvisUiBridge = object : CodeGramApp.JarvisUiBridge {
             override suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?> =
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    val s = viewModel.uiState.value
+                    if (!s.baseRuntimeReady && s.isBaseSetupRunning) {
+                        return@withContext mapOf(
+                            "ok" to false,
+                            "error" to "Linux runtime is still installing (${s.setupProgress.percent}%). Try again once ready."
+                        )
+                    }
+                    val hasAuth = s.agyAccount.isSignedIn ||
+                        s.agyVaultHasCredentials ||
+                        s.installedAgents.any { it.authStatus != com.codegram.android.data.AuthStatus.SIGNED_OUT }
+                    if (!hasAuth) {
+                        return@withContext mapOf(
+                            "ok" to false,
+                            "error" to "Sign in to Antigravity CLI first in Account & Authentication."
+                        )
+                    }
                     val sessionMode = if (mode == "task") {
                         com.codegram.android.data.SessionMode.TASK
                     } else {
                         com.codegram.android.data.SessionMode.CHAT
                     }
+                    val wasBusy = s.isGenerating || s.activeCiStatus.isNotBlank()
                     viewModel.setSessionMode(sessionMode)
                     viewModel.sendPrompt(prompt)
-                    mapOf("ok" to true, "status" to "dispatched", "mode" to mode, "prompt_preview" to prompt.take(120))
+                    mapOf(
+                        "ok" to true,
+                        "status" to if (wasBusy) "queued" else "dispatched",
+                        "mode" to mode,
+                        "prompt_preview" to prompt.take(120)
+                    )
                 }
 
             override suspend fun stopActiveTurn(): Map<String, Any?> =
@@ -2711,7 +2733,6 @@ class MainActivity : FragmentActivity() {
             onApproveOnScreen = { jarvisLiveController.approvePendingOnScreen() },
             onDenyPending = { jarvisLiveController.denyPendingConfirmation() },
             onDismissDirectorPlan = { jarvisLiveController.dismissDirectorPlan() },
-            onOpenMasterPrompt = { jarvisLiveController.openMasterPromptSheet() },
             onDismissBuildRecap = { jarvisLiveController.dismissBuildRecap() },
             settingsActions = actions,
             onBack = {

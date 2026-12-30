@@ -90,7 +90,6 @@ fun JarvisLiveScreen(
     onApproveOnScreen: () -> Unit = {},
     onDenyPending: () -> Unit = {},
     onDismissDirectorPlan: () -> Unit = {},
-    onOpenMasterPrompt: () -> Unit = {},
     onDismissBuildRecap: () -> Unit = {},
     settingsActions: JarvisSettingsActions,
     onBack: () -> Unit
@@ -165,7 +164,6 @@ fun JarvisLiveScreen(
                         onApproveOnScreen = onApproveOnScreen,
                         onDenyPending = onDenyPending,
                         onDismissDirectorPlan = onDismissDirectorPlan,
-                        onOpenMasterPrompt = onOpenMasterPrompt,
                         onDismissBuildRecap = onDismissBuildRecap,
                         onSendTestHello = settingsActions.onSendTestHello
                     )
@@ -193,7 +191,6 @@ private fun JarvisCleanStage(
     onApproveOnScreen: () -> Unit,
     onDenyPending: () -> Unit,
     onDismissDirectorPlan: () -> Unit,
-    onOpenMasterPrompt: () -> Unit,
     onDismissBuildRecap: () -> Unit,
     onSendTestHello: () -> Unit
 ) {
@@ -249,13 +246,6 @@ private fun JarvisCleanStage(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-            }
-
-            IconButton(
-                onClick = onOpenMasterPrompt,
-                modifier = Modifier.size(48.dp)
-            ) {
-                CodeGramSvgIcon(R.drawable.ic_paste, "Paste Master Prompt", size = 20.dp, tint = c.textPrimary)
             }
 
             IconButton(
