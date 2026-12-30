@@ -1143,7 +1143,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             isGenerating = resumeLiveHandle?.isGenerating?.value ?: app.isGenerating.value,
                             isStopping = resumeLiveHandle?.isStopping?.value ?: false,
                             pendingApproval = resumeLiveHandle?.pendingApproval?.value,
-                            activePlanItems = resumeLiveHandle?.activePlanItems?.value.orEmpty(),
+                            activePlanItems = resumeLiveHandle?.activePlanItems?.value?.takeIf { it.isNotEmpty() }
+                                ?: com.codegram.android.data.InputBarPlanCardLogic.restorePlanForChat(
+                                    rawSavedPlansJson = settings.savedPlanCardsByChatJson,
+                                    chatId = resumeChatId,
+                                    trees = resumeTrees,
+                                    finalizeDeadTurn = resumeLiveHandle == null
+                                ),
                             liveContextPercent = resumeLiveHandle?.liveContextPercent?.value ?: 0,
                             activeCiStatus = resumeLiveHandle?.ciStatusText?.value.orEmpty(),
                             terminalTabs = app.terminalTabs.value,
@@ -1184,6 +1190,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         runCatching { app.reattachToActiveChatIfPresent(resumeId) }
                     }
+                    runCatching { app.recoverActiveTurnOnColdStart(resumeId) }
                 }
                 if (state.currentScreen == AppScreen.TERMINAL) {
                     runCatching { app.ensureTerminalTabExists() }
@@ -5722,7 +5729,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         isGenerating = handle?.isGenerating?.value ?: false,
                         isStopping = handle?.isStopping?.value ?: false,
                         pendingApproval = handle?.pendingApproval?.value,
-                        activePlanItems = handle?.activePlanItems?.value.orEmpty(),
+                        activePlanItems = handle?.activePlanItems?.value?.takeIf { it.isNotEmpty() }
+                            ?: com.codegram.android.data.InputBarPlanCardLogic.restorePlanForChat(
+                                rawSavedPlansJson = settings.savedPlanCardsByChatJson,
+                                chatId = hydratedConv.id,
+                                trees = trees,
+                                finalizeDeadTurn = handle == null
+                            ),
                         activeCiStatus = handle?.ciStatusText?.value.orEmpty(),
                         liveContextPercent = handle?.liveContextPercent?.value ?: 0
                     )

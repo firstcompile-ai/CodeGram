@@ -871,10 +871,50 @@ class CodeGramApp : Application() {
                             title = title,
                             detail = "Keeping active chats, builds & CI watch running",
                             progressPercent = -1,
-                            holdWakeLock = true
+                            holdWakeLock = true,
+                            hasActiveTurn = true
                         )
                     } else {
                         CodeGramWorkspaceService.stopIfIdle(this@CodeGramApp)
+                    }
+                }
+
+                override fun onTurnJournalEvent(
+                    chatId: String,
+                    title: String,
+                    startedAtMs: Long,
+                    statusLabel: String,
+                    isRunning: Boolean,
+                    isError: Boolean,
+                    wasStopped: Boolean
+                ) {
+                    val status = when {
+                        isRunning -> com.codegram.android.data.ActiveTurnStatus.RUNNING
+                        wasStopped -> com.codegram.android.data.ActiveTurnStatus.STOPPED
+                        isError -> com.codegram.android.data.ActiveTurnStatus.FAILED
+                        else -> com.codegram.android.data.ActiveTurnStatus.COMPLETED
+                    }
+                    val cleanLabel = com.codegram.android.data.ActiveTurnJournalLogic.normalizeStatusLabel(statusLabel)
+                    val record = com.codegram.android.data.ActiveTurnRecord(
+                        chatId = chatId,
+                        threadTitle = title.ifBlank { "CodeGram Build" },
+                        turnStartedAtMs = startedAtMs,
+                        pid = android.os.Process.myPid().toLong(),
+                        status = status,
+                        latestStatusLabel = cleanLabel,
+                        logFilePath = File(filesDir, "active_turn_journal.json").absolutePath,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    persistActiveTurnRecord(record)
+                    if (isRunning && cleanLabel.isNotEmpty()) {
+                        CodeGramWorkspaceService.startOrUpdate(
+                            context = this@CodeGramApp,
+                            title = record.threadTitle,
+                            detail = cleanLabel,
+                            progressPercent = -1,
+                            holdWakeLock = true,
+                            hasActiveTurn = true
+                        )
                     }
                 }
 
@@ -885,6 +925,15 @@ class CodeGramApp : Application() {
                     isError: Boolean,
                     wasStopped: Boolean
                 ) {
+                    onTurnJournalEvent(
+                        chatId = chatId,
+                        title = title,
+                        startedAtMs = _activeTurnStartedAtMs.value,
+                        statusLabel = summary,
+                        isRunning = false,
+                        isError = isError,
+                        wasStopped = wasStopped
+                    )
                     val notifTitle = when {
                         wasStopped -> "Build stopped"
                         isError -> "Build failed"
@@ -2492,13 +2541,60 @@ class CodeGramApp : Application() {
         }
     }
 
+    private fun activeTurnJournalFile(): File = File(filesDir, "active_turn_journal.json")
+
+    fun persistActiveTurnRecord(record: com.codegram.android.data.ActiveTurnRecord) {
+        runCatching {
+            com.codegram.android.data.ActiveTurnJournalLogic.writeAtomically(activeTurnJournalFile(), record)
+            settings.activeTurnJournalJson = com.codegram.android.data.ActiveTurnJournalLogic.encode(record)
+        }
+    }
+
+    /**
+     * Reconciles persisted active turn state on cold start:
+     * - alive -> REATTACH_LIVE
+     * - completed -> SYNC_FINAL
+     * - killed by OS -> honest "Paused by system (tap to resume)" (never a dead spinner!)
+     */
+    fun recoverActiveTurnOnColdStart(chatId: String?): com.codegram.android.data.TurnRecoveryOutcome {
+        val targetId = chatId?.trim().orEmpty()
+        val record = com.codegram.android.data.ActiveTurnJournalLogic.readFromFile(activeTurnJournalFile())
+            ?: com.codegram.android.data.ActiveTurnJournalLogic.decode(settings.activeTurnJournalJson)
+            ?: return com.codegram.android.data.TurnRecoveryOutcome.NONE
+        if (targetId.isNotEmpty() && record.chatId != targetId) {
+            return com.codegram.android.data.TurnRecoveryOutcome.NONE
+        }
+        val liveHandle = sessionManager.getHandle(record.chatId)
+        val pidAlive = com.codegram.android.data.ActiveTurnJournalLogic.isPidAlive(record.pid) &&
+            record.pid != android.os.Process.myPid().toLong()
+        val outcome = com.codegram.android.data.ActiveTurnJournalLogic.evaluateRecovery(
+            record = record,
+            isPidAlive = pidAlive,
+            hasLiveHandle = liveHandle != null,
+            hasCompletedAssistantInDb = false
+        )
+        if (outcome == com.codegram.android.data.TurnRecoveryOutcome.MARK_PAUSED_BY_SYSTEM) {
+            val pausedRecord = record.copy(
+                status = com.codegram.android.data.ActiveTurnStatus.PAUSED_BY_SYSTEM,
+                latestStatusLabel = com.codegram.android.data.ActiveTurnJournalLogic.PAUSED_BY_SYSTEM_LABEL,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            persistActiveTurnRecord(pausedRecord)
+            if (_activeConversationId.value == record.chatId) {
+                _isGenerating.value = false
+                _activeLiveStatusText.value = com.codegram.android.data.ActiveTurnJournalLogic.PAUSED_BY_SYSTEM_LABEL
+            }
+        }
+        return outcome
+    }
+
     fun persistPlanForChat(chatId: String, items: List<TaskChecklistItem>) {
         if (chatId.isBlank() || items.isEmpty()) return
         synchronized(planStoreLock) {
             val map = com.codegram.android.data.InputBarPlanCardLogic.decodePlansByChat(settings.savedPlanCardsByChatJson)
             map.remove(chatId)
             map[chatId] = items
-            settings.savedPlanCardsByChatJson = com.codegram.android.data.InputBarPlanCardLogic.encodePlansByChat(map)
+            settings.savePlanCardsByChatCommit(com.codegram.android.data.InputBarPlanCardLogic.encodePlansByChat(map))
         }
     }
 
@@ -2725,7 +2821,16 @@ class CodeGramApp : Application() {
             _activeTurnStartedAtMs.value = 0L
             _activeCiStatus.value = ""
             if (preloadedMessages != null) {
+                val restoredPlan = synchronized(planStoreLock) {
+                    com.codegram.android.data.InputBarPlanCardLogic.restorePlanForChat(
+                        rawSavedPlansJson = settings.savedPlanCardsByChatJson,
+                        chatId = chatId,
+                        trees = preloadedTrees.orEmpty(),
+                        finalizeDeadTurn = true
+                    )
+                }
                 _activeMessages.value = preloadedMessages
+                _activePlanItems.value = restoredPlan
                 _activeTaskExecutionTrees.value = preloadedTrees.orEmpty()
                 activeViewObserverJob = null
                 return
@@ -3593,7 +3698,8 @@ $promptText"""
         settings.lastActiveMode = effectiveMode
         settings.lastActiveRoute = com.codegram.android.data.AppScreen.MAIN_CHAT.name
         settings.explicitExitToHome = false
-        _activePlanItems.value = emptyList()
+        // Preserve existing persisted Plan Card across follow-up turns until replaced by a new PlanUpdate
+        // or explicitly dismissed/archived by the user.
         _activeSubagents.value = emptyList()
         _isGenerating.value = true
         // Append-only state update: skip inserting a second user bubble when the compact Locked/Skipped

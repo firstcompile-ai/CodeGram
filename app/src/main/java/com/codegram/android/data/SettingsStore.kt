@@ -152,10 +152,24 @@ class SettingsStore(context: Context) {
     var savedPlanCardsByChatJson: String
         get() = prefs.getString(KEY_SAVED_PLAN_CARDS_JSON, "") ?: ""
         set(value) {
+            savePlanCardsByChatCommit(value)
+        }
+
+    fun savePlanCardsByChatCommit(value: String): Boolean =
+        if (value.isBlank()) {
+            prefs.edit().remove(KEY_SAVED_PLAN_CARDS_JSON).commit()
+        } else {
+            prefs.edit().putString(KEY_SAVED_PLAN_CARDS_JSON, value).commit()
+        }
+
+    /** Latest active/last turn metadata for instant cold-start recovery. */
+    var activeTurnJournalJson: String
+        get() = prefs.getString(KEY_ACTIVE_TURN_JOURNAL_JSON, "") ?: ""
+        set(value) {
             if (value.isBlank()) {
-                prefs.edit().remove(KEY_SAVED_PLAN_CARDS_JSON).apply()
+                prefs.edit().remove(KEY_ACTIVE_TURN_JOURNAL_JSON).commit()
             } else {
-                prefs.edit().putString(KEY_SAVED_PLAN_CARDS_JSON, value).apply()
+                prefs.edit().putString(KEY_ACTIVE_TURN_JOURNAL_JSON, value).commit()
             }
         }
 
@@ -841,6 +855,7 @@ class SettingsStore(context: Context) {
         private const val KEY_GITHUB_PROFILE_ENC = "github_profile_enc"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
         private const val KEY_SAVED_PLAN_CARDS_JSON = "saved_plan_cards_by_chat_json"
+        private const val KEY_ACTIVE_TURN_JOURNAL_JSON = "active_turn_journal_json"
         private const val KEY_SAVED_SUBAGENTS_JSON = "saved_subagents_by_chat_json"
         private const val KEY_PENDING_CLI_AUTH_ENC = "pending_cli_auth_enc"
         private const val KEY_KEEP_CPU_WAKELOCK = "keep_cpu_wakelock_enabled"

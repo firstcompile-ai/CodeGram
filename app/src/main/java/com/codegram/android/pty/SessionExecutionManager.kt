@@ -95,6 +95,15 @@ interface SessionLifecycleCallbacks {
     fun onBuildFinished(chatId: String, title: String, summary: String, isError: Boolean, wasStopped: Boolean)
     fun onApprovalNeeded(chatId: String, request: ApprovalRequest)
     fun onToast(message: String)
+    fun onTurnJournalEvent(
+        chatId: String,
+        title: String,
+        startedAtMs: Long,
+        statusLabel: String,
+        isRunning: Boolean,
+        isError: Boolean = false,
+        wasStopped: Boolean = false
+    ) {}
 }
 
 interface SessionTurnRunner {
@@ -422,6 +431,15 @@ class SessionExecutionManager(
 
         activeSessions[request.chatId] = handle
         refreshRunningIds(request.title)
+        runCatching {
+            callbacks.onTurnJournalEvent(
+                chatId = request.chatId,
+                title = request.title,
+                startedAtMs = handle.turnStartedAtMs,
+                statusLabel = "Starting build...",
+                isRunning = true
+            )
+        }
 
         handle.job = scope.launch {
             var finishError: String? = null
@@ -774,6 +792,18 @@ class SessionExecutionManager(
                             handle.activePlanItems.value = event.items
                             if (event.items.isNotEmpty()) {
                                 runCatching { persistence.savePlanCard(handle.chatId, event.items) }
+                                val summary = InputBarPlanCardLogic.summarize(event.items)
+                                if (summary != null) {
+                                    runCatching {
+                                        callbacks.onTurnJournalEvent(
+                                            chatId = handle.chatId,
+                                            title = handle.title,
+                                            startedAtMs = handle.turnStartedAtMs,
+                                            statusLabel = "${summary.countLabel} · ${summary.currentStepLabel}",
+                                            isRunning = true
+                                        )
+                                    }
+                                }
                             }
                             updateTaskTree(handle, flushNow = true) { tree ->
                                 TaskExecutionTreeReducer.applyPlan(tree, event.items)
@@ -1206,6 +1236,15 @@ class SessionExecutionManager(
     private fun syncLiveStatus(handle: ActiveSessionHandle, nextLabel: String?) {
         if (nextLabel != null && handle.liveStatusText.value != nextLabel) {
             handle.liveStatusText.value = nextLabel
+            runCatching {
+                callbacks.onTurnJournalEvent(
+                    chatId = handle.chatId,
+                    title = handle.title,
+                    startedAtMs = handle.turnStartedAtMs,
+                    statusLabel = nextLabel,
+                    isRunning = handle.isGenerating.value
+                )
+            }
         }
     }
 

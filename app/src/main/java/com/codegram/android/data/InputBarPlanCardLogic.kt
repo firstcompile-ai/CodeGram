@@ -133,6 +133,30 @@ object InputBarPlanCardLogic {
         return fromPlanStepRecords(latest.planSteps, finalizeDeadTurn = finalizeDeadTurn)
     }
 
+    /**
+     * Single source of truth for rehydrating the Input-Bar Plan Card (`X/Y steps`)
+     * on cold start, swipe-away reopen, or thread switch.
+     */
+    fun restorePlanForChat(
+        rawSavedPlansJson: String,
+        chatId: String?,
+        trees: Map<String, TaskExecutionTreeState>,
+        finalizeDeadTurn: Boolean
+    ): List<TaskChecklistItem> {
+        val cleanId = chatId?.trim().orEmpty()
+        if (cleanId.isNotEmpty()) {
+            val saved = decodePlansByChat(rawSavedPlansJson)[cleanId]
+            if (!saved.isNullOrEmpty()) {
+                return if (finalizeDeadTurn) finalizeDeadTurnAfterRestart(saved) else saved
+            }
+        }
+        return if (trees.isNotEmpty()) {
+            extractLatestPlanForChat(trees, finalizeDeadTurn = finalizeDeadTurn)
+        } else {
+            emptyList()
+        }
+    }
+
     fun encodePlansByChat(map: Map<String, List<TaskChecklistItem>>): String {
         val root = JSONObject()
         val entries = map.entries
