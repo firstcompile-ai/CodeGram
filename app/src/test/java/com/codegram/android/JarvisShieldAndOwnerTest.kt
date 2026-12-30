@@ -133,7 +133,7 @@ class JarvisShieldAndOwnerTest {
 
         val prompt = JarvisBrainEngine.buildFullSystemInstruction(
             brainConfig = JarvisBrainConfig(
-                persona = JarvisPersonaPreset.ENGINEER,
+                persona = JarvisPersonaPreset.ARCHITECT,
                 reactionLevel = JarvisReactionLevel.EXPRESSIVE,
                 humanStyleEnabled = true
             ),
