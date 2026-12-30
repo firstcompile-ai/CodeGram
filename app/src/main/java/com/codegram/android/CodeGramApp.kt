@@ -269,6 +269,40 @@ class CodeGramApp : Application() {
                 override suspend fun triggerCi(reason: String): Map<String, Any?> =
                     jarvisUiBridge?.triggerCi(reason)
                         ?: mapOf("ok" to false, "error" to "Open CodeGram UI to trigger CI safely.")
+
+                override suspend fun steerActiveTurn(
+                    instruction: String,
+                    plan: com.codegram.android.runtime.JarvisProjectPlan?
+                ): Map<String, Any?> {
+                    val prompt = com.codegram.android.runtime.JarvisDirectorEngine.buildSteeringPrompt(plan, instruction)
+                    // agy 1.6.5 does not support mid-turn stdin steering -> safe cancel + resume preserving work.
+                    stopActiveTurn()
+                    kotlinx.coroutines.delay(450L)
+                    return jarvisUiBridge?.sendToAgy(prompt, "task") ?: run {
+                        sendCodingPrompt(prompt, emptyList(), AgentId.AGY)
+                        mapOf("ok" to true, "strategy" to "cancel_and_resume")
+                    }
+                }
+
+                override suspend fun dispatchParallelSubagents(
+                    assignments: List<com.codegram.android.runtime.JarvisSubagentAssignment>,
+                    plan: com.codegram.android.runtime.JarvisProjectPlan?
+                ): Map<String, Any?> {
+                    val prompt = com.codegram.android.runtime.JarvisDirectorEngine.buildParallelSubagentsPrompt(assignments, plan)
+                    return jarvisUiBridge?.sendToAgy(prompt, "task") ?: run {
+                        sendCodingPrompt(prompt, emptyList(), AgentId.AGY)
+                        mapOf("ok" to true, "status" to "subagents_dispatched")
+                    }
+                }
+
+                override fun getDeviceTotalRamMb(): Long {
+                    return runCatching {
+                        val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                        val info = android.app.ActivityManager.MemoryInfo()
+                        am.getMemoryInfo(info)
+                        (info.totalMem / (1024L * 1024L)).coerceAtLeast(1024L)
+                    }.getOrDefault(4_096L)
+                }
             },
             lifecycleCallbacks = object : com.codegram.android.runtime.JarvisLifecycleCallbacks {
                 override fun onSessionActiveChanged(isActive: Boolean, isMuted: Boolean, statusText: String) {

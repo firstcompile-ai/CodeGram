@@ -166,6 +166,7 @@ object JarvisSafetyGate {
     fun classifySensitiveAction(toolName: String, args: Map<String, String>): String? {
         if (toolName == JarvisLiveProtocol.TOOL_TRIGGER_CI) return "trigger_ci"
         if (toolName == JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT) return "account_switch"
+        if (toolName == JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN) return "execute_plan"
 
         val combinedText = listOfNotNull(args["prompt"], args["command"], args["action"], args["reason"])
             .joinToString("\n")

@@ -104,7 +104,7 @@ class JarvisLiveTest {
         assertTrue(sysText.contains("Keep answers crisp."))
 
         val declarations = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
-        assertEquals(14, declarations.length())
+        assertEquals(19, declarations.length())
         for (i in 0 until declarations.length()) {
             assertEquals("NON_BLOCKING", declarations.getJSONObject(i).getString("behavior"))
         }

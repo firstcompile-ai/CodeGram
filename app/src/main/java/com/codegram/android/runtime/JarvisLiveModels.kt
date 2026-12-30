@@ -180,6 +180,7 @@ data class JarvisLiveUiState(
     val brainConfig: JarvisBrainConfig = JarvisBrainConfig(),
     val memories: List<JarvisMemoryItem> = emptyList(),
     val sessionJournal: List<JarvisSessionJournalEntry> = emptyList(),
+    val directorPlan: JarvisProjectPlan? = null,
     val pendingConfirmation: JarvisPendingConfirmation? = null,
     val pendingAlertsCount: Int = 0,
     val isMuted: Boolean = false,
@@ -235,6 +236,11 @@ object JarvisLiveProtocol {
     const val TOOL_READ_ACTIVE_FILE = "read_active_file"
     const val TOOL_RUN_BUILD_CHECK = "run_build_check"
     const val TOOL_TRIGGER_CI = "trigger_ci"
+    const val TOOL_START_PROJECT_DISCOVERY = "start_project_discovery"
+    const val TOOL_EXECUTE_APPROVED_PLAN = "execute_approved_plan"
+    const val TOOL_GET_DIRECTOR_STATUS = "get_director_status"
+    const val TOOL_STEER_ACTIVE_TURN = "steer_active_agy_turn"
+    const val TOOL_DISPATCH_PARALLEL_SUBAGENTS = "dispatch_parallel_subagents"
 
     val ALL_TOOL_NAMES: Set<String> = linkedSetOf(
         TOOL_SEND_TO_AGY,
@@ -250,7 +256,12 @@ object JarvisLiveProtocol {
         TOOL_GET_GIT_STATUS_AND_DIFF,
         TOOL_READ_ACTIVE_FILE,
         TOOL_RUN_BUILD_CHECK,
-        TOOL_TRIGGER_CI
+        TOOL_TRIGGER_CI,
+        TOOL_START_PROJECT_DISCOVERY,
+        TOOL_EXECUTE_APPROVED_PLAN,
+        TOOL_GET_DIRECTOR_STATUS,
+        TOOL_STEER_ACTIVE_TURN,
+        TOOL_DISPATCH_PARALLEL_SUBAGENTS
     )
 
     fun buildSystemInstruction(
@@ -395,6 +406,42 @@ object JarvisLiveProtocol {
                 props = JSONObject()
                     .put("reason", stringProp("Short reason or workflow label for triggering CI.")),
                 required = listOf("reason")
+            ),
+            fn(
+                name = TOOL_START_PROJECT_DISCOVERY,
+                desc = "Record answers for the 4 discovery questions (name, type: android/web/backend, style, key features) and build a step-by-step project plan.",
+                props = JSONObject()
+                    .put("name", stringProp("Project name."))
+                    .put("type", stringProp("Project type: android, web, or backend."))
+                    .put("style", stringProp("Visual or architecture style."))
+                    .put("features", stringProp("2 to 3 key features."))
+            ),
+            fn(
+                name = TOOL_EXECUTE_APPROVED_PLAN,
+                desc = "Start autonomous execution of the active project plan via agy. Requires single plan-start approval (spoken + on-screen).",
+                props = JSONObject()
+                    .put("plan_id", stringProp("Exact plan ID to execute.")),
+                required = listOf("plan_id")
+            ),
+            fn(
+                name = TOOL_GET_DIRECTOR_STATUS,
+                desc = "Read the active Autonomous Project Director phase, pipeline, steps, and task ID.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_STEER_ACTIVE_TURN,
+                desc = "Redirect a running agy task safely via cancel-and-resume while preserving completed work.",
+                props = JSONObject()
+                    .put("instruction", stringProp("Updated voice steering direction.")),
+                required = listOf("instruction")
+            ),
+            fn(
+                name = TOOL_DISPATCH_PARALLEL_SUBAGENTS,
+                desc = "Dispatch parallel agy subagents (max 2 on 4GB RAM devices, 3 on larger) with isolated worktrees or non-overlapping files.",
+                props = JSONObject()
+                    .put("tasks_csv", stringProp("Comma-separated independent tasks."))
+                ,
+                required = listOf("tasks_csv")
             )
         )
 

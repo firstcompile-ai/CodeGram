@@ -946,7 +946,12 @@ private fun JarvisToolsSection(
         Triple(JarvisLiveProtocol.TOOL_GET_GIT_STATUS_AND_DIFF, "Git Status & Diff", "Read branch, changes & truncated diff"),
         Triple(JarvisLiveProtocol.TOOL_READ_ACTIVE_FILE, "Read Active File", "Inspect open file in Files editor"),
         Triple(JarvisLiveProtocol.TOOL_RUN_BUILD_CHECK, "Run Build Check", "Read live build/CI status snapshot"),
-        Triple(JarvisLiveProtocol.TOOL_TRIGGER_CI, "Trigger CI (Dual Confirm)", "Always requires spoken + on-screen approval")
+        Triple(JarvisLiveProtocol.TOOL_TRIGGER_CI, "Trigger CI (Dual Confirm)", "Always requires spoken + on-screen approval"),
+        Triple(JarvisLiveProtocol.TOOL_START_PROJECT_DISCOVERY, "Project Discovery", "4-question brief and pipeline plan builder"),
+        Triple(JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN, "Execute Project Plan", "Run approved Android/Web/Backend pipeline via agy"),
+        Triple(JarvisLiveProtocol.TOOL_GET_DIRECTOR_STATUS, "Director Status", "Read active plan steps and task progress"),
+        Triple(JarvisLiveProtocol.TOOL_STEER_ACTIVE_TURN, "Steer Active Turn", "Safe cancel-and-resume keeping completed work"),
+        Triple(JarvisLiveProtocol.TOOL_DISPATCH_PARALLEL_SUBAGENTS, "Parallel Subagents", "2 workers (4GB) / 3 workers (larger RAM)")
     )
 
     Column(

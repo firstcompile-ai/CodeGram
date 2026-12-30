@@ -89,6 +89,7 @@ fun JarvisLiveScreen(
     onInterrupt: () -> Unit,
     onApproveOnScreen: () -> Unit = {},
     onDenyPending: () -> Unit = {},
+    onDismissDirectorPlan: () -> Unit = {},
     settingsActions: JarvisSettingsActions,
     onBack: () -> Unit
 ) {
@@ -161,6 +162,7 @@ fun JarvisLiveScreen(
                         onInterrupt = onInterrupt,
                         onApproveOnScreen = onApproveOnScreen,
                         onDenyPending = onDenyPending,
+                        onDismissDirectorPlan = onDismissDirectorPlan,
                         onSendTestHello = settingsActions.onSendTestHello
                     )
                 }
@@ -186,6 +188,7 @@ private fun JarvisCleanStage(
     onInterrupt: () -> Unit,
     onApproveOnScreen: () -> Unit,
     onDenyPending: () -> Unit,
+    onDismissDirectorPlan: () -> Unit,
     onSendTestHello: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -325,11 +328,19 @@ private fun JarvisCleanStage(
 
         // Quiet Inline Alert only when action is needed
         val pendingConfirm = uiState.pendingConfirmation
+        val directorPlan = uiState.directorPlan
         if (pendingConfirm != null) {
             JarvisSafetyConfirmCard(
                 pending = pendingConfirm,
                 onApprove = onApproveOnScreen,
                 onDeny = onDenyPending,
+                modifier = Modifier.padding(horizontal = 18.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        } else if (directorPlan != null) {
+            JarvisDirectorPlanCard(
+                plan = directorPlan,
+                onDismiss = onDismissDirectorPlan,
                 modifier = Modifier.padding(horizontal = 18.dp)
             )
             Spacer(modifier = Modifier.height(8.dp))
@@ -763,4 +774,57 @@ private fun OrbDockButton(
 private fun formatJarvisTime(seconds: Int): String {
     val s = seconds.coerceAtLeast(0)
     return String.format(java.util.Locale.US, "%d:%02d", s / 60, s % 60)
+}
+
+@Composable
+private fun JarvisDirectorPlanCard(
+    plan: com.codegram.android.runtime.JarvisProjectPlan,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = CodeGramThemeTokens.colors
+    val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = if (c.isDark) Color(0xFF0B142C) else Color(0xFFF4F7FF),
+        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.38f))
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${plan.brief.projectName.ifBlank { "New Project" }} · ${plan.pipeline.label}",
+                    color = c.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                    CodeGramSvgIcon(R.drawable.ic_close, "Dismiss plan card", size = 15.dp, tint = c.textMuted)
+                }
+            }
+            Text(
+                text = "${plan.phase.label} · ${plan.steps.size} steps" +
+                    if (plan.assignedWorkers > 0) " · ${plan.assignedWorkers} workers" else "",
+                color = if (plan.isApproved) emerald else c.accent,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            if (plan.statusMessage.isNotBlank()) {
+                Text(
+                    text = plan.statusMessage,
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
 }

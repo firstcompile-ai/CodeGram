@@ -47,6 +47,11 @@ interface JarvisToolHost {
     suspend fun readActiveFile(): Map<String, Any?> = mapOf("ok" to false, "error" to "No active file")
     suspend fun runBuildCheck(): Map<String, Any?> = mapOf("ok" to false, "error" to "Build status unavailable")
     suspend fun triggerCi(reason: String): Map<String, Any?> = mapOf("ok" to false, "error" to "CI trigger unavailable")
+    suspend fun steerActiveTurn(instruction: String, plan: JarvisProjectPlan?): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "No active turn to steer")
+    suspend fun dispatchParallelSubagents(assignments: List<JarvisSubagentAssignment>, plan: JarvisProjectPlan?): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "Subagent dispatch unavailable")
+    fun getDeviceTotalRamMb(): Long = 4_096L
 }
 
 interface JarvisLifecycleCallbacks {
@@ -106,7 +111,8 @@ class JarvisLiveController(
             idleTimeout = settings.jarvisIdleTimeout,
             brainConfig = loadBrainConfigFromSettings(),
             memories = loadProjectScopedMemories(),
-            sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson)
+            sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson),
+            directorPlan = JarvisDirectorEngine.deserializePlan(settings.jarvisDirectorPlanJson)
         )
     )
     val state: StateFlow<JarvisLiveUiState> = _state.asStateFlow()
@@ -189,6 +195,7 @@ class JarvisLiveController(
                 brainConfig = loadBrainConfigFromSettings(),
                 memories = loadProjectScopedMemories(),
                 sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson),
+                directorPlan = JarvisDirectorEngine.deserializePlan(settings.jarvisDirectorPlanJson),
                 diagnostics = it.diagnostics.copy(activeProjectRepoKey = repoKey)
             )
         }
@@ -386,6 +393,16 @@ class JarvisLiveController(
         }
     }
 
+    fun dismissDirectorPlan() {
+        persistDirectorPlan(null)
+        logEvent("Director plan dismissed")
+    }
+
+    private fun persistDirectorPlan(plan: JarvisProjectPlan?) {
+        settings.jarvisDirectorPlanJson = JarvisDirectorEngine.serializePlan(plan)
+        _state.update { it.copy(directorPlan = plan) }
+    }
+
     private fun executeApprovedPending(pending: JarvisPendingConfirmation) {
         val now = System.currentTimeMillis()
         if (!JarvisSafetyGate.canExecute(pending, pending.actionType, pending.target, now)) {
@@ -405,6 +422,30 @@ class JarvisLiveController(
                         toolHost.triggerCi(consumed.args["reason"].orEmpty())
                     JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT ->
                         toolHost.switchAccount(consumed.args["account_query"].orEmpty())
+                    JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN -> {
+                        val activePlan = _state.value.directorPlan
+                        if (activePlan == null || activePlan.planId != consumed.args["plan_id"].orEmpty()) {
+                            mapOf("ok" to false, "error" to "Plan ID mismatch or no active plan.")
+                        } else {
+                            val approvedPlan = activePlan.copy(
+                                phase = JarvisDirectorPhase.EXECUTING,
+                                spokenApproved = true,
+                                onScreenApproved = true,
+                                approvedAtMs = now,
+                                activeTaskId = "task_${UUID.randomUUID().toString().take(8)}",
+                                statusMessage = "Running ${activePlan.pipeline.label} via agy",
+                                updatedAtMs = now
+                            )
+                            persistDirectorPlan(approvedPlan)
+                            val prompt = JarvisDirectorEngine.buildAgyExecutionPrompt(approvedPlan)
+                            val dispatchRes = toolHost.sendToAgy(prompt, "task")
+                            enqueueProactiveAlert(
+                                JarvisAlertPriority.BUILD,
+                                "Started ${approvedPlan.brief.projectName} (${approvedPlan.pipeline.label})."
+                            )
+                            dispatchRes + mapOf("plan_id" to approvedPlan.planId, "task_id" to approvedPlan.activeTaskId)
+                        }
+                    }
                     JarvisLiveProtocol.TOOL_SEND_TO_AGY -> {
                         val prompt = consumed.args["prompt"].orEmpty().trim()
                         val mode = JarvisToolPolicy.parseSessionMode(consumed.args["mode"])
@@ -1108,6 +1149,7 @@ class JarvisLiveController(
                 "uninstall" -> "Uninstall App (On-Screen Tap Required)"
                 "install" -> "Install APK?"
                 "account_switch" -> "Switch Saved Account?"
+                "execute_plan" -> "Approve Project Plan?"
                 "force_push" -> "Destructive Git Action"
                 else -> "Write / Mutating Command"
             }
@@ -1188,6 +1230,88 @@ class JarvisLiveController(
                     JarvisLiveProtocol.TOOL_RUN_BUILD_CHECK -> toolHost.runBuildCheck()
                     JarvisLiveProtocol.TOOL_TRIGGER_CI ->
                         mapOf("ok" to false, "error" to "Blocked: dual confirmation required")
+                    JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN ->
+                        mapOf("ok" to false, "error" to "Blocked: plan approval required")
+                    JarvisLiveProtocol.TOOL_START_PROJECT_DISCOVERY -> {
+                        val prevBrief = _state.value.directorPlan?.brief ?: JarvisDiscoveryBrief()
+                        val mergedBrief = JarvisDiscoveryBrief(
+                            projectName = call.args["name"]?.trim()?.takeIf { it.isNotEmpty() } ?: prevBrief.projectName,
+                            projectTypeRaw = call.args["type"]?.trim()?.takeIf { it.isNotEmpty() } ?: prevBrief.projectTypeRaw,
+                            style = call.args["style"]?.trim()?.takeIf { it.isNotEmpty() } ?: prevBrief.style,
+                            keyFeatures = call.args["features"]?.trim()?.takeIf { it.isNotEmpty() } ?: prevBrief.keyFeatures
+                        )
+                        val plan = JarvisDirectorEngine.createPlan(mergedBrief)
+                        persistDirectorPlan(plan)
+                        val missing = mergedBrief.missingQuestions()
+                        mapOf(
+                            "ok" to true,
+                            "plan_id" to plan.planId,
+                            "phase" to plan.phase.id,
+                            "pipeline" to plan.pipeline.label,
+                            "missing_questions" to missing.joinToString(" | "),
+                            "steps" to plan.steps.joinToString("; ") { "${it.title} (${it.acceptanceCriteria})" }
+                        )
+                    }
+                    JarvisLiveProtocol.TOOL_GET_DIRECTOR_STATUS -> {
+                        val plan = _state.value.directorPlan
+                            ?: return@runCatching mapOf("ok" to true, "phase" to "idle", "message" to "No active director plan.")
+                        mapOf(
+                            "ok" to true,
+                            "plan_id" to plan.planId,
+                            "project" to plan.brief.projectName,
+                            "pipeline" to plan.pipeline.label,
+                            "phase" to plan.phase.id,
+                            "approved" to plan.isApproved,
+                            "active_task_id" to plan.activeTaskId,
+                            "workers" to plan.assignedWorkers,
+                            "steps" to "${plan.currentStepIndex}/${plan.steps.size}"
+                        )
+                    }
+                    JarvisLiveProtocol.TOOL_STEER_ACTIVE_TURN -> {
+                        val instruction = call.args["instruction"].orEmpty().trim()
+                        if (instruction.isEmpty()) {
+                            mapOf("ok" to false, "error" to "Empty steering instruction")
+                        } else {
+                            val plan = _state.value.directorPlan
+                            val updatedPlan = plan?.copy(
+                                steerHistory = (plan.steerHistory + instruction.take(140)).takeLast(12),
+                                statusMessage = "Steered: ${instruction.take(80)}",
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            if (updatedPlan != null) persistDirectorPlan(updatedPlan)
+                            toolHost.steerActiveTurn(instruction, updatedPlan)
+                        }
+                    }
+                    JarvisLiveProtocol.TOOL_DISPATCH_PARALLEL_SUBAGENTS -> {
+                        val rawTasks = call.args["tasks_csv"].orEmpty().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                        val plan = _state.value.directorPlan
+                        val totalRamMb = toolHost.getDeviceTotalRamMb()
+                        val assignments = JarvisDirectorEngine.assignParallelSubagents(
+                            rawTasks = rawTasks,
+                            totalRamMb = totalRamMb,
+                            projectSlug = plan?.brief?.projectName ?: currentRepoKey()
+                        )
+                        if (assignments.isEmpty()) {
+                            mapOf("ok" to false, "error" to "Provide at least one non-empty task.")
+                        } else {
+                            val updatedPlan = plan?.copy(
+                                assignedWorkers = assignments.size,
+                                statusMessage = "Dispatched ${assignments.size} parallel workers",
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            if (updatedPlan != null) persistDirectorPlan(updatedPlan)
+                            val res = toolHost.dispatchParallelSubagents(assignments, updatedPlan)
+                            enqueueProactiveAlert(
+                                JarvisAlertPriority.STEP,
+                                "Dispatched ${assignments.size} isolated workers."
+                            )
+                            res + mapOf(
+                                "worker_count" to assignments.size,
+                                "max_allowed_for_ram" to JarvisDirectorEngine.maxWorkersForRamMb(totalRamMb),
+                                "worktrees" to assignments.joinToString(", ") { it.worktreeBranch }
+                            )
+                        }
+                    }
 
                     JarvisLiveProtocol.TOOL_REMEMBER_MEMORY -> {
                         val content = call.args["content"].orEmpty().trim()

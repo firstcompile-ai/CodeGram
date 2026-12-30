@@ -2696,6 +2696,7 @@ class MainActivity : FragmentActivity() {
             onInterrupt = { jarvisLiveController.interruptSpeaking() },
             onApproveOnScreen = { jarvisLiveController.approvePendingOnScreen() },
             onDenyPending = { jarvisLiveController.denyPendingConfirmation() },
+            onDismissDirectorPlan = { jarvisLiveController.dismissDirectorPlan() },
             settingsActions = actions,
             onBack = {
                 jarvisLiveController.setSurfaceMode(

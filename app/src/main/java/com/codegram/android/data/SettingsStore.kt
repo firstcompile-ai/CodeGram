@@ -553,6 +553,18 @@ class SettingsStore(context: Context) {
             else prefs.edit().putString(KEY_JARVIS_JOURNAL_ENC, TokenCipher.encrypt(clean)).apply()
         }
 
+    /** Persisted Phase 2 Director plan/task state (survives app restart via synchronous commit). */
+    var jarvisDirectorPlanJson: String
+        get() {
+            val enc = prefs.getString(KEY_JARVIS_DIRECTOR_PLAN_ENC, "") ?: ""
+            return if (enc.isBlank()) "" else runCatching { TokenCipher.decrypt(enc) }.getOrDefault("")
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) prefs.edit().remove(KEY_JARVIS_DIRECTOR_PLAN_ENC).commit()
+            else prefs.edit().putString(KEY_JARVIS_DIRECTOR_PLAN_ENC, TokenCipher.encrypt(clean)).commit()
+        }
+
     fun setApiKey(agentId: AgentId, key: String) {
         val clean = key.trim()
         if (clean.isEmpty()) {
@@ -670,5 +682,6 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_ENABLED_TOOLS = "jarvis_enabled_tools_csv"
         private const val KEY_JARVIS_MEMORY_ENC = "jarvis_long_term_memory_enc"
         private const val KEY_JARVIS_JOURNAL_ENC = "jarvis_session_journal_enc"
+        private const val KEY_JARVIS_DIRECTOR_PLAN_ENC = "jarvis_director_plan_enc"
     }
 }
