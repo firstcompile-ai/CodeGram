@@ -8,6 +8,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToLong
 
 /**
  * Adaptive spoken style mode for Jarvis Phase 1 Voice Core.
@@ -68,7 +69,7 @@ object JarvisReconnectBackoff {
         val clampedJitter = jitterUnit.coerceIn(0.0, 1.0)
         // Jitter multiplier in [0.70, 1.30]
         val factor = 0.70 + (clampedJitter * 0.60)
-        return (capped.toDouble() * factor).toLong().coerceIn(baseMs / 2L, maxMs)
+        return (capped.toDouble() * factor).roundToLong().coerceIn(baseMs / 2L, maxMs)
     }
 
     /**
