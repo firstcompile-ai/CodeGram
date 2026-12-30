@@ -23,6 +23,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full-duplex PCM audio engine for Gemini Live API (zero Android `TextToSpeech`).
@@ -53,6 +55,11 @@ class JarvisAudioEngine(context: Context) {
     private var lastPlaybackActiveMs: Long = 0L
     @Volatile
     private var lastDirectUserSpeechMs: Long = 0L
+    private val pendingPlaybackChunks = AtomicInteger(0)
+    private val pendingPlaybackBytes = AtomicLong(0L)
+
+    fun hasPendingPlayback(): Boolean =
+        pendingPlaybackChunks.get() > 0 || pendingPlaybackBytes.get() > 0L
 
     fun hadRecentDirectUserSpeech(windowMs: Long = 900L): Boolean {
         val last = lastDirectUserSpeechMs
@@ -154,9 +161,9 @@ class JarvisAudioEngine(context: Context) {
             bargeInController.setRequiredChunks(1)
         } else {
             // Loudspeaker Echo-Safe Duplex: protects against self-interruption while keeping natural interrupt!
-            noiseGate.echoCooldownMs = maxOf(configuredEchoCooldownMs, 260L)
-            bargeInController.setSpeechThreshold(maxOf(configuredBargeInThreshold, ECHO_BARGE_IN_THRESHOLD_RMS))
-            bargeInController.setRequiredChunks(maxOf(configuredBargeInChunks, 3))
+            noiseGate.echoCooldownMs = maxOf(configuredEchoCooldownMs, 360L)
+            bargeInController.setSpeechThreshold(maxOf(configuredBargeInThreshold, 0.42f))
+            bargeInController.setRequiredChunks(maxOf(configuredBargeInChunks, 4))
         }
     }
 
@@ -250,6 +257,7 @@ class JarvisAudioEngine(context: Context) {
         onRouteChanged: (String) -> Unit,
         onNoiseTelemetry: (Boolean, Float) -> Unit = { _, _ -> },
         onOwnerTelemetry: (Float, Boolean) -> Unit = { _, _ -> },
+        onPlaybackDrained: () -> Unit = {},
         onError: (String) -> Unit
     ): Boolean {
         if (running.getAndSet(true)) return true
@@ -280,7 +288,8 @@ class JarvisAudioEngine(context: Context) {
                 for ((chunkEpoch, pcm) in channel) {
                     if (!isActive || !running.get()) break
                     if (!bargeInController.isChunkCurrent(chunkEpoch)) {
-                        // Drop stale audio chunk from prior epoch immediately.
+                        pendingPlaybackChunks.decrementAndGet().coerceAtLeast(0)
+                        pendingPlaybackBytes.addAndGet(-pcm.size.toLong()).coerceAtLeast(0L)
                         continue
                     }
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(pcm, pcm.size)
@@ -296,11 +305,27 @@ class JarvisAudioEngine(context: Context) {
                                 activeTrack.write(pcm, written, pcm.size - written, AudioTrack.WRITE_BLOCKING)
                             }.getOrDefault(-1)
                         }
-                        if (n <= 0) break
+                        if (n < 0) break
+                        if (n == 0) {
+                            delay(4L)
+                            continue
+                        }
                         written += n
+                        lastPlaybackActiveMs = System.currentTimeMillis()
+                    }
+                    val leftChunks = pendingPlaybackChunks.decrementAndGet()
+                    if (leftChunks <= 0) pendingPlaybackChunks.set(0)
+                    val leftBytes = pendingPlaybackBytes.addAndGet(-pcm.size.toLong())
+                    if (leftBytes <= 0L) pendingPlaybackBytes.set(0L)
+                    if (leftChunks <= 0) {
+                        lastOutputRms = 0f
+                        onOutputRms(0f)
+                        onPlaybackDrained()
                     }
                 }
             } finally {
+                pendingPlaybackChunks.set(0)
+                pendingPlaybackBytes.set(0L)
                 lastOutputRms = 0f
                 onOutputRms(0f)
             }
@@ -376,7 +401,8 @@ class JarvisAudioEngine(context: Context) {
                     val nowMs = System.currentTimeMillis()
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(chunk, read)
                     onMicRms(rms)
-                    val isSpeakingNow = isSpeakingProvider() || (lastPlaybackActiveMs > 0L && (nowMs - lastPlaybackActiveMs) < POST_SPEECH_ECHO_TAIL_MS)
+                    val isSpeakingNow = isSpeakingProvider() || hasPendingPlayback() ||
+                        (lastPlaybackActiveMs > 0L && (nowMs - lastPlaybackActiveMs) < maxOf(POST_SPEECH_ECHO_TAIL_MS, PLAYBACK_DRAIN_TAIL_MS))
                     val profile = ownerVoiceprint
                     val ownerLockActive = ownerVoiceLockEnabled && profile != null
                     val pureFullDuplex = isPureFullDuplexActive()
@@ -427,7 +453,7 @@ class JarvisAudioEngine(context: Context) {
                         }
                         continue
                     }
-                    if (gate.isSpeechFrame) {
+                    if (gate.isSpeechFrame && (pureFullDuplex || !isSpeakingNow || rms >= 0.40f)) {
                         lastDirectUserSpeechMs = nowMs
                     }
                     if (ownerLockActive && profile != null) {
@@ -491,9 +517,19 @@ class JarvisAudioEngine(context: Context) {
         if (bytes.isEmpty()) return 0
         val ch = playbackChannel ?: return 0
         val item = bargeInController.currentEpoch() to bytes
-        if (ch.trySend(item).isFailure) {
-            ch.tryReceive()
-            ch.trySend(item)
+        if (ch.trySend(item).isSuccess) {
+            pendingPlaybackChunks.incrementAndGet()
+            pendingPlaybackBytes.addAndGet(bytes.size.toLong())
+        } else {
+            // Queue full: drop oldest only as absolute last resort and keep counters exact
+            ch.tryReceive().getOrNull()?.let { dropped ->
+                pendingPlaybackChunks.decrementAndGet()
+                pendingPlaybackBytes.addAndGet(-dropped.second.size.toLong())
+            }
+            if (ch.trySend(item).isSuccess) {
+                pendingPlaybackChunks.incrementAndGet()
+                pendingPlaybackBytes.addAndGet(bytes.size.toLong())
+            }
         }
         return bytes.size
     }
@@ -509,6 +545,8 @@ class JarvisAudioEngine(context: Context) {
                 // drain queued PCM from previous epoch
             }
         }
+        pendingPlaybackChunks.set(0)
+        pendingPlaybackBytes.set(0L)
         synchronized(playerLock) {
             val track = player ?: return bargeInController.onPlaybackSilenced(System.currentTimeMillis())
             runCatching {
@@ -654,7 +692,7 @@ class JarvisAudioEngine(context: Context) {
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes((minOutBuf * 2).coerceAtLeast(9_600))
+                .setBufferSizeInBytes((minOutBuf * 4).coerceAtLeast(OUTPUT_BUFFER_MIN_BYTES))
                 .build()
                 .takeIf { it.state == AudioTrack.STATE_INITIALIZED }
         }.getOrNull()
@@ -687,9 +725,11 @@ class JarvisAudioEngine(context: Context) {
 
     companion object {
         const val POST_SPEECH_ECHO_TAIL_MS = 350L
+        const val PLAYBACK_DRAIN_TAIL_MS = 650L
+        const val OUTPUT_BUFFER_MIN_BYTES = 28_800 // ~600ms smooth jitter buffer @ 24 kHz 16-bit mono
         const val ECHO_BARGE_IN_THRESHOLD_RMS = 0.34f
         private const val MIC_CHUNK_BYTES_50MS = 1_600 // 16 kHz * 2 bytes * 0.05s
-        private const val MAX_QUEUED_CHUNKS = 160
+        private const val MAX_QUEUED_CHUNKS = 480
         private val ZERO_SILENCE_50MS_B64: String by lazy {
             Base64.encodeToString(ByteArray(MIC_CHUNK_BYTES_50MS), Base64.NO_WRAP)
         }

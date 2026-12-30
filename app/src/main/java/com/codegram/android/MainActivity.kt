@@ -2821,6 +2821,15 @@ class MainActivity : FragmentActivity() {
                 },
                 onLoadOwnerConsistency = {
                     jarvisLiveController.getOwnerVoiceConsistencyPct()
+                },
+                onClearTranscripts = {
+                    jarvisLiveController.clearTranscriptsOnly()
+                    viewModel.showToast("Live transcript cleared")
+                },
+                onCopyText = { label, text ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+                    viewModel.showToast("$label copied")
                 }
             )
         }

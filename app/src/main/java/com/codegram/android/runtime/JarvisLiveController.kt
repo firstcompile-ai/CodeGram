@@ -287,6 +287,8 @@ class JarvisLiveController(
     @Volatile
     private var activeJarvisTurnId: String? = null
     @Volatile
+    private var turnCompletePendingDrain: Boolean = false
+    @Volatile
     private var audioStartedForGen: Long = -1L
 
     private var timerJob: Job? = null
@@ -343,6 +345,13 @@ class JarvisLiveController(
 
     fun getOwnerVoiceConsistencyPct(): Int? =
         loadOwnerVoiceprint()?.let { (it.consistencyScore * 100f).toInt().coerceIn(0, 100) }
+
+    fun clearTranscriptsOnly() {
+        activeUserTurnId = null
+        activeJarvisTurnId = null
+        _state.update { it.copy(transcripts = emptyList(), toolEvents = emptyList()) }
+        logEvent("Transcript cleared")
+    }
 
     // --- Long-Term Memory CRUD (consolidated into SQLite `brain_memories`, strictly per-repo!) ---
 
@@ -1058,6 +1067,7 @@ class JarvisLiveController(
 
         audioEngine.stop()
         audioStartedForGen = -1L
+        turnCompletePendingDrain = false
         activeUserTurnId = null
         activeJarvisTurnId = null
         resumptionHandle = null
@@ -1513,6 +1523,7 @@ class JarvisLiveController(
 
                 is JarvisServerEvent.AudioChunk -> {
                     touchActivity()
+                    turnCompletePendingDrain = false
                     val queued = audioEngine.enqueuePlaybackBase64(event.base64Pcm24k)
                     if (queued > 0) {
                         val total = rxAudio.addAndGet(queued.toLong())
@@ -1574,6 +1585,7 @@ class JarvisLiveController(
                     val allowInterrupt = _state.value.brainConfig.autoBargeIn &&
                         (audioEngine.isPureFullDuplexActive() || audioEngine.hadRecentDirectUserSpeech(900L))
                     if (allowInterrupt) {
+                        turnCompletePendingDrain = false
                         audioEngine.flushPlayback()
                         finalizeActiveTurnTranscript(isUser = false)
                         touchActivity()
@@ -1594,13 +1606,18 @@ class JarvisLiveController(
                     finalizeActiveTurnTranscript(isUser = true)
                     finalizeActiveTurnTranscript(isUser = false)
                     touchActivity()
-                    logEvent("RX turnComplete")
-                    if (_state.value.activeToolLabel.isBlank()) {
-                        _state.update {
-                            it.copy(
-                                connectionState = JarvisConnectionState.LISTENING,
-                                statusDetail = "Listening"
-                            )
+                    logEvent("RX turnComplete (pendingDrain=${audioEngine.hasPendingPlayback()})")
+                    if (audioEngine.hasPendingPlayback()) {
+                        turnCompletePendingDrain = true
+                    } else {
+                        turnCompletePendingDrain = false
+                        if (_state.value.activeToolLabel.isBlank()) {
+                            _state.update {
+                                it.copy(
+                                    connectionState = JarvisConnectionState.LISTENING,
+                                    statusDetail = "Listening"
+                                )
+                            }
                         }
                     }
                 }
@@ -1623,12 +1640,29 @@ class JarvisLiveController(
         val ok = audioEngine.start(
             preferSpeaker = _state.value.brainConfig.preferSpeaker,
             isSpeakingProvider = {
-                _state.value.connectionState == JarvisConnectionState.SPEAKING || _state.value.outputRms > 0.03f
+                _state.value.connectionState == JarvisConnectionState.SPEAKING ||
+                    _state.value.outputRms > 0.03f ||
+                    audioEngine.hasPendingPlayback()
             },
             autoBargeInProvider = { _state.value.brainConfig.autoBargeIn },
             onLocalSpeechBargeIn = {
-                if (sessionActive.get()) {
+                if (sessionActive.get() && audioEngine.isPureFullDuplexActive()) {
+                    turnCompletePendingDrain = false
                     interruptSpeaking()
+                }
+            },
+            onPlaybackDrained = {
+                if (sessionActive.get() && turnCompletePendingDrain) {
+                    turnCompletePendingDrain = false
+                    if (_state.value.activeToolLabel.isBlank() && _state.value.connectionState == JarvisConnectionState.SPEAKING) {
+                        _state.update {
+                            it.copy(
+                                connectionState = JarvisConnectionState.LISTENING,
+                                outputRms = 0f,
+                                statusDetail = "Listening"
+                            )
+                        }
+                    }
                 }
             },
             onMicChunkBase64 = { b64 ->

@@ -138,7 +138,9 @@ data class JarvisSettingsActions(
     val onRefreshAccessibilityState: () -> Unit = {},
     val onSelectJarvisGender: (JarvisGender) -> Unit = {},
     val onLoadToolContracts: () -> JarvisToolContractCatalog? = { null },
-    val onLoadOwnerConsistency: () -> Int? = { null }
+    val onLoadOwnerConsistency: () -> Int? = { null },
+    val onClearTranscripts: () -> Unit = {},
+    val onCopyText: (String, String) -> Unit = { _, _ -> }
 )
 
 @Composable
@@ -148,6 +150,7 @@ internal fun JarvisSettingsRouter(
     geminiSavedKey: String,
     isSessionActive: Boolean,
     actions: JarvisSettingsActions,
+    showHubBackButton: Boolean = true,
     onCloseHub: () -> Unit
 ) {
     var section by remember(initialSection) { mutableStateOf(initialSection) }
@@ -164,16 +167,18 @@ internal fun JarvisSettingsRouter(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = if (section == JarvisSettingsSection.HUB && !showHubBackButton) 18.dp else 8.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(
-                onClick = {
-                    if (section == JarvisSettingsSection.HUB) onCloseHub() else section = JarvisSettingsSection.HUB
-                },
-                modifier = Modifier.size(48.dp)
-            ) {
-                CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
+            if (section != JarvisSettingsSection.HUB || showHubBackButton) {
+                IconButton(
+                    onClick = {
+                        if (section == JarvisSettingsSection.HUB) onCloseHub() else section = JarvisSettingsSection.HUB
+                    },
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
+                }
             }
             Text(
                 text = section.title,
@@ -252,8 +257,7 @@ internal fun JarvisSettingsRouter(
 
                 JarvisSettingsSection.BRAIN -> JarvisBrainSection(
                     uiState = uiState,
-                    onSelectPersona = actions.onSelectPersona,
-                    onUpdateDirective = actions.onUpdateCustomDirective,
+                    onSelectStyle = actions.onSelectResponseStyle,
                     onToggleAutoLearn = actions.onToggleAutoLearn,
                     onToggleInjectMemories = actions.onToggleInjectMemories,
                     onToggleInjectCustomInstructions = actions.onToggleInjectCustomInstructions,
@@ -379,84 +383,156 @@ private fun JarvisHubIndex(
             onValueChange = { search = it }
         )
 
-        if (matches("personal", "name", "user", "gender", "male", "female", "girlfriend", "persona", "orb", "clay", "customization")) {
-            JarvisCardGroup(title = "IDENTITY, COMPANION & LOOK") {
-                if (matches("personal", "name", "user", "gender", "male", "female")) {
-                    JarvisNavRow(
-                        R.drawable.ic_person_add,
-                        "Personal Info & Gender",
-                        "${uiState.brainConfig.userName.ifBlank { "Set your name" }} · ${uiState.brainConfig.userGender.label} · Jarvis ${uiState.brainConfig.jarvisGender.label}",
-                        { onOpen(JarvisSettingsSection.PERSONAL_INFO) }
-                    )
-                    JarvisDivider()
-                }
-                if (matches("persona", "girlfriend", "gf", "companion", "human", "nakhre")) {
-                    JarvisNavRow(R.drawable.ic_sparkle, "Persona & Girlfriend Mode", "${uiState.brainConfig.persona.label} · ${uiState.brainConfig.humanVibe.label} · ${uiState.brainConfig.reactionLevel.label}", { onOpen(JarvisSettingsSection.PERSONA) })
-                    JarvisDivider()
-                }
-                if (matches("orb", "bubble", "clay", "3d")) {
-                    JarvisNavRow(R.drawable.ic_jarvis_wave, "Orb & Bubble", "${uiState.brainConfig.orbStyle.label} · ${if (uiState.brainConfig.clayThemeEnabled) "3D Clay" else "Standard"} · ${uiState.brainConfig.sphereSize.label}", { onOpen(JarvisSettingsSection.ORB_BUBBLE) })
-                    JarvisDivider()
-                }
-                if (matches("customization", "text", "caption", "haptic", "anim")) {
-                    JarvisNavRow(R.drawable.ic_edit, "Customization", "${uiState.brainConfig.captionSize.label} text · ${uiState.brainConfig.animIntensity.label} motion", { onOpen(JarvisSettingsSection.CUSTOMIZATION) })
-                }
-            }
-        }
+        data class HubRowSpec(
+            val icon: Int,
+            val title: String,
+            val subtitle: String,
+            val keywords: List<String>,
+            val badge: String? = null,
+            val accent: Color? = null,
+            val target: JarvisSettingsSection
+        )
 
-        if (matches("voice", "duplex", "male", "female", "noise", "hearing", "owner", "mfcc", "language", "hinglish")) {
-            JarvisCardGroup(title = "FULL-DUPLEX VOICE, HEARING & LANGUAGE") {
-                if (matches("voice", "duplex", "male", "female", "earbuds", "speaker")) {
-                    JarvisNavRow(R.drawable.ic_mic, "Voices (Male / Female) & Duplex", "${uiState.activeVoice.voiceName} (${JarvisVoiceCatalog.genderOf(uiState.activeVoice).label}) · ${uiState.brainConfig.duplexMode.label}", { onOpen(JarvisSettingsSection.VOICE) })
-                    JarvisDivider()
-                }
-                if (matches("noise", "hearing", "mic", "echo")) {
-                    JarvisNavRow(R.drawable.ic_shield_lock, "Noise & Hearing", "${uiState.brainConfig.noiseShieldMode.label} shield · ${uiState.brainConfig.turnPauseMs}ms pause", { onOpen(JarvisSettingsSection.NOISE) })
-                    JarvisDivider()
-                }
-                if (matches("owner", "voiceprint", "mfcc", "lock")) {
-                    JarvisNavRow(R.drawable.ic_person_add, "Owner Voice ID (MFCC DSP)", if (uiState.brainConfig.ownerVoiceLockEnabled && uiState.diagnostics.ownerVoiceEnrolled) "Lock ON (24-dim MFCC)" else if (uiState.diagnostics.ownerVoiceEnrolled) "Enrolled · Lock OFF" else "Not enrolled (OFF)", { onOpen(JarvisSettingsSection.OWNER_VOICE) })
-                    JarvisDivider()
-                }
-                if (matches("language", "hinglish", "hindi")) {
-                    JarvisNavRow(R.drawable.ic_globe, "Language", "Strict Hinglish LOCKED · ${uiState.brainConfig.hinglishRegister.label}", { onOpen(JarvisSettingsSection.LANGUAGE) })
-                }
-            }
-        }
+        val groups = listOf(
+            "IDENTITY & STYLE" to listOf(
+                HubRowSpec(
+                    R.drawable.ic_person_add,
+                    "Personal Info & Gender",
+                    "${uiState.brainConfig.userName.ifBlank { "Set your name" }} · ${uiState.brainConfig.userGender.label} · ${uiState.brainConfig.jarvisGender.label}",
+                    listOf("personal", "name", "user", "gender", "male", "female"),
+                    badge = uiState.brainConfig.jarvisGender.label,
+                    accent = emerald,
+                    target = JarvisSettingsSection.PERSONAL_INFO
+                ),
+                HubRowSpec(
+                    R.drawable.ic_sparkle,
+                    "Persona & Girlfriend Mode",
+                    "${uiState.brainConfig.persona.label} · ${uiState.brainConfig.reactionLevel.label}",
+                    listOf("persona", "girlfriend", "gf", "companion", "human", "nakhre"),
+                    badge = if (isGf) "GF" else null,
+                    accent = Color(0xFFF472B6),
+                    target = JarvisSettingsSection.PERSONA
+                ),
+                HubRowSpec(
+                    R.drawable.ic_jarvis_wave,
+                    "Orb & 3D Clay Stage",
+                    "${uiState.brainConfig.orbStyle.label} · ${if (uiState.brainConfig.clayThemeEnabled) "Clay Pastel" else "OLED/Light"}",
+                    listOf("orb", "bubble", "clay", "3d", "stage"),
+                    badge = if (uiState.brainConfig.clayThemeEnabled) "Clay" else null,
+                    target = JarvisSettingsSection.ORB_BUBBLE
+                ),
+                HubRowSpec(
+                    R.drawable.ic_edit,
+                    "Customization",
+                    "${uiState.brainConfig.captionSize.label} text · ${uiState.brainConfig.animIntensity.label} motion",
+                    listOf("customization", "text", "caption", "haptic", "anim"),
+                    target = JarvisSettingsSection.CUSTOMIZATION
+                )
+            ),
+            "VOICE & HEARING" to listOf(
+                HubRowSpec(
+                    R.drawable.ic_mic,
+                    "Voices & Full-Duplex",
+                    "${uiState.activeVoice.voiceName} (${JarvisVoiceCatalog.genderOf(uiState.activeVoice).label}) · ${uiState.brainConfig.duplexMode.label}",
+                    listOf("voice", "duplex", "male", "female", "earbuds", "speaker", "audio"),
+                    badge = uiState.activeVoice.voiceName,
+                    target = JarvisSettingsSection.VOICE
+                ),
+                HubRowSpec(
+                    R.drawable.ic_shield_lock,
+                    "Noise & Hearing",
+                    "${uiState.brainConfig.noiseShieldMode.label} shield · ${uiState.brainConfig.turnPauseMs}ms pause",
+                    listOf("noise", "hearing", "mic", "echo", "vad"),
+                    target = JarvisSettingsSection.NOISE
+                ),
+                HubRowSpec(
+                    R.drawable.ic_permission_shield,
+                    "Owner Voice ID (MFCC)",
+                    if (uiState.brainConfig.ownerVoiceLockEnabled && uiState.diagnostics.ownerVoiceEnrolled) "Lock ON · 24-dim MFCC"
+                    else if (uiState.diagnostics.ownerVoiceEnrolled) "Enrolled · Lock OFF"
+                    else "Not enrolled (OFF)",
+                    listOf("owner", "voiceprint", "mfcc", "lock", "biometric"),
+                    badge = if (uiState.brainConfig.ownerVoiceLockEnabled && uiState.diagnostics.ownerVoiceEnrolled) "ON" else "OFF",
+                    accent = if (uiState.brainConfig.ownerVoiceLockEnabled && uiState.diagnostics.ownerVoiceEnrolled) emerald else amber,
+                    target = JarvisSettingsSection.OWNER_VOICE
+                ),
+                HubRowSpec(
+                    R.drawable.ic_globe,
+                    "Language",
+                    "Strict Hinglish LOCKED · ${uiState.brainConfig.hinglishRegister.label}",
+                    listOf("language", "hinglish", "hindi"),
+                    badge = "Locked",
+                    target = JarvisSettingsSection.LANGUAGE
+                )
+            ),
+            "INTELLIGENCE & MODELS" to listOf(
+                HubRowSpec(
+                    R.drawable.ic_brain,
+                    "AI Smart Brain",
+                    "${uiState.brainConfig.responseStyle.label} · ${uiState.sessionJournal.size} journal notes",
+                    listOf("brain", "journal", "style", "smart", "context"),
+                    target = JarvisSettingsSection.BRAIN
+                ),
+                HubRowSpec(
+                    R.drawable.ic_lock,
+                    "Models & API Key",
+                    "${JarvisLiveModel.entries.size} live models · ${uiState.activeModel.modelId}",
+                    listOf("model", "key", "api", "gemini"),
+                    badge = if (hasGeminiKey) "OK" else "Missing",
+                    accent = if (hasGeminiKey) emerald else c.danger,
+                    target = JarvisSettingsSection.MODELS
+                )
+            ),
+            "TOOLS & HEALTH" to listOf(
+                HubRowSpec(
+                    R.drawable.ic_shield_alert,
+                    "Tools, Contracts & A11y",
+                    if (contracts != null && contracts.tools.isNotEmpty()) {
+                        "${contracts.tools.size}/${contracts.maxTargetTools} contracts · ${contracts.lockedCount()} locked"
+                    } else {
+                        "${uiState.brainConfig.enabledTools.size}/${JarvisLiveProtocol.ALL_TOOL_NAMES.size} tools"
+                    },
+                    listOf("tools", "contract", "lock", "accessibility", "whatsapp", "youtube", "security"),
+                    badge = if (uiState.diagnostics.isAccessibilityEnabled) "A11y ON" else "A11y OFF",
+                    accent = if (uiState.diagnostics.isAccessibilityEnabled) emerald else amber,
+                    target = JarvisSettingsSection.TOOLS
+                ),
+                HubRowSpec(
+                    R.drawable.ic_refresh,
+                    "Briefings & Automation",
+                    "Low-quota ${uiState.brainConfig.lowQuotaThresholdPct}% · Auto-pause ${uiState.idleTimeout.label}",
+                    listOf("briefing", "quota", "auto", "pause"),
+                    target = JarvisSettingsSection.BRIEFINGS
+                ),
+                HubRowSpec(
+                    R.drawable.ic_info,
+                    "Live Diagnostics",
+                    "VAD gate, owner %, frames & redacted log",
+                    listOf("diag", "log", "frame", "debug", "telemetry"),
+                    target = JarvisSettingsSection.DIAGNOSTICS
+                )
+            )
+        )
 
-        if (matches("memory", "brain", "model", "key", "api")) {
-            JarvisCardGroup(title = "BRAIN, MEMORY & MODELS") {
-                if (matches("memory", "sqlite")) {
-                    JarvisNavRow(R.drawable.ic_brain, "Long-Term Memory", "${uiState.memories.size} saved · $pinnedCount pinned · per-repo SQLite", { onOpen(JarvisSettingsSection.MEMORY) })
-                    JarvisDivider()
-                }
-                if (matches("brain", "journal", "style")) {
-                    JarvisNavRow(R.drawable.ic_sparkle, "AI Smart Brain", "${uiState.brainConfig.responseStyle.label} · ${uiState.sessionJournal.size} sessions", { onOpen(JarvisSettingsSection.BRAIN) })
-                    JarvisDivider()
-                }
-                if (matches("model", "key", "api", "gemini")) {
-                    JarvisNavRow(R.drawable.ic_lock, "Models & API Key", "${JarvisLiveModel.entries.size} models · ${uiState.activeModel.modelId}", { onOpen(JarvisSettingsSection.MODELS) })
-                }
+        groups.forEach { (groupTitle, rows) ->
+            val visible = if (q.isEmpty()) rows else rows.filter { row ->
+                row.title.lowercase(Locale.US).contains(q) ||
+                    row.subtitle.lowercase(Locale.US).contains(q) ||
+                    row.keywords.any { it.contains(q) }
             }
-        }
-
-        if (matches("tools", "contract", "lock", "accessibility", "whatsapp", "youtube", "briefing", "quota", "diag", "log")) {
-            val contractLabel = if (contracts != null && contracts.tools.isNotEmpty()) {
-                "${contracts.tools.size}/${contracts.maxTargetTools} contracts · ${contracts.lockedCount()} locked"
-            } else {
-                "${uiState.brainConfig.enabledTools.size}/${JarvisLiveProtocol.ALL_TOOL_NAMES.size} tools"
-            }
-            JarvisCardGroup(title = "TOOLS, CONTRACTS & HEALTH") {
-                if (matches("tools", "contract", "lock", "accessibility", "whatsapp", "youtube")) {
-                    JarvisNavRow(R.drawable.ic_shield_alert, "Tools, Contracts & Security", "$contractLabel · A11y ${if (uiState.diagnostics.isAccessibilityEnabled) "ON" else "OFF"}", { onOpen(JarvisSettingsSection.TOOLS) })
-                    JarvisDivider()
-                }
-                if (matches("briefing", "quota", "auto")) {
-                    JarvisNavRow(R.drawable.ic_refresh, "Briefings & Automation", "Low-quota ${uiState.brainConfig.lowQuotaThresholdPct}% · Auto-pause ${uiState.idleTimeout.label}", { onOpen(JarvisSettingsSection.BRIEFINGS) })
-                    JarvisDivider()
-                }
-                if (matches("diag", "log", "frame", "debug")) {
-                    JarvisNavRow(R.drawable.ic_info, "Live Diagnostics", "VAD gate, owner match %, frames & redacted log", { onOpen(JarvisSettingsSection.DIAGNOSTICS) })
+            if (visible.isNotEmpty()) {
+                JarvisCardGroup(title = groupTitle) {
+                    visible.forEachIndexed { idx, row ->
+                        if (idx > 0) JarvisDivider()
+                        JarvisNavRow(
+                            iconRes = row.icon,
+                            title = row.title,
+                            subtitle = row.subtitle,
+                            badge = row.badge,
+                            badgeColor = row.accent ?: c.accent,
+                            onClick = { onOpen(row.target) }
+                        )
+                    }
                 }
             }
         }
@@ -711,7 +787,7 @@ private fun JarvisVoiceAudioSection(
 }
 
 @Composable
-private fun JarvisMemorySection(
+internal fun JarvisMemorySection(
     memories: List<JarvisMemoryItem>,
     emerald: Color,
     onAdd: (String, JarvisMemoryCategory, Int, Boolean) -> Boolean,
@@ -928,8 +1004,7 @@ private fun MemoryEditorDialog(
 @Composable
 private fun JarvisBrainSection(
     uiState: JarvisLiveUiState,
-    onSelectPersona: (JarvisPersonaPreset) -> Unit,
-    onUpdateDirective: (String) -> Unit,
+    onSelectStyle: (JarvisResponseStyle) -> Unit,
     onToggleAutoLearn: (Boolean) -> Unit,
     onToggleInjectMemories: (Boolean) -> Unit,
     onToggleInjectCustomInstructions: (Boolean) -> Unit,
@@ -939,7 +1014,6 @@ private fun JarvisBrainSection(
 ) {
     val c = CodeGramThemeTokens.colors
     val brain = uiState.brainConfig
-    var directiveDraft by remember(brain.customDirective) { mutableStateOf(brain.customDirective) }
 
     Column(
         modifier = Modifier
@@ -948,36 +1022,11 @@ private fun JarvisBrainSection(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        JarvisCardGroup(title = "PERSONALITY PRESET") {
-            JarvisPersonaPreset.entries.forEachIndexed { idx, preset ->
-                if (idx > 0) JarvisDivider()
-                val active = preset == brain.persona
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onSelectPersona(preset) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(preset.label, color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Text(preset.subtitle, color = c.textMuted, fontSize = 12.sp)
-                    }
-                    if (active) CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = c.accent)
-                }
-            }
-        }
-
-        JarvisCardGroup(title = "CUSTOM BRAIN DIRECTIVE") {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                JarvisTextInput(
-                    value = directiveDraft,
-                    placeholder = "Extra persistent behavior rules for Jarvis...",
-                    singleLine = false,
-                    onValueChange = { directiveDraft = it }
-                )
-                JarvisActionButton("Save Directive", c.accent, Color.White) {
-                    onUpdateDirective(directiveDraft)
+        SectionCaption("RESPONSE STYLE")
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            JarvisResponseStyle.entries.forEach { st ->
+                JarvisChoiceChip(Modifier.weight(1f), st.label, st == brain.responseStyle) {
+                    onSelectStyle(st)
                 }
             }
         }
@@ -1289,20 +1338,38 @@ internal fun JarvisDivider() {
 }
 
 @Composable
-private fun JarvisNavRow(iconRes: Int, title: String, subtitle: String, onClick: () -> Unit) {
+private fun JarvisNavRow(
+    iconRes: Int,
+    title: String,
+    subtitle: String,
+    badge: String? = null,
+    badgeColor: Color = CodeGramThemeTokens.colors.accent,
+    onClick: () -> Unit
+) {
     val c = CodeGramThemeTokens.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 14.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        CodeGramSvgIcon(iconRes, null, size = 20.dp, tint = c.accent)
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(badgeColor.copy(alpha = if (c.isDark) 0.16f else 0.11f)),
+            contentAlignment = Alignment.Center
+        ) {
+            CodeGramSvgIcon(iconRes, null, size = 18.dp, tint = badgeColor)
+        }
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = c.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = c.textMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = c.textMuted, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (!badge.isNullOrBlank()) {
+            JarvisPill(text = badge, fg = badgeColor, bg = badgeColor.copy(alpha = if (c.isDark) 0.15f else 0.11f))
         }
         CodeGramSvgIcon(R.drawable.ic_chevron_right, null, size = 18.dp, tint = c.textMuted)
     }

@@ -108,17 +108,17 @@ fun JarvisLiveScreen(
     val cyan = if (c.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
     val reduceMotion = LocalCodeGramReduceMotion.current
 
-    var settingsOpen by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf(JarvisBottomTab.HOME) }
     var settingsEntrySection by remember { mutableStateOf(JarvisSettingsSection.HUB) }
 
-    val isClayStage = uiState.brainConfig.clayThemeEnabled ||
-        uiState.brainConfig.orbStyle == JarvisOrbStyle.CLAY_3D
+    val isClayStage = activeTab == JarvisBottomTab.HOME &&
+        (uiState.brainConfig.clayThemeEnabled || uiState.brainConfig.orbStyle == JarvisOrbStyle.CLAY_3D)
     val view = LocalView.current
-    DisposableEffect(view, settingsOpen, isClayStage, c.isDark) {
+    DisposableEffect(view, activeTab, isClayStage, c.isDark) {
         val window = (view.context as? android.app.Activity)?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
         val prevLightStatus = controller?.isAppearanceLightStatusBars
-        if (!settingsOpen && isClayStage && controller != null) {
+        if (isClayStage && controller != null) {
             controller.isAppearanceLightStatusBars = true
         }
         onDispose {
@@ -147,66 +147,383 @@ fun JarvisLiveScreen(
         JarvisConnectionState.IDLE -> c.textMuted
     }
 
-    AmbientGlowBackground {
-        Box(
+    val rootWrapper: @Composable (@Composable () -> Unit) -> Unit = { body ->
+        if (isClayStage) {
+            JarvisClayPastelBackground { body() }
+        } else {
+            AmbientGlowBackground { body() }
+        }
+    }
+
+    rootWrapper {
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
             AnimatedContent(
-                targetState = settingsOpen,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
-                label = "jarvisStageOrSettings",
-                modifier = Modifier.fillMaxSize()
-            ) { showSettings ->
-                if (showSettings) {
-                    JarvisSettingsRouter(
+                targetState = activeTab,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                label = "jarvisBottomTabs",
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) { tab ->
+                when (tab) {
+                    JarvisBottomTab.HOME -> JarvisCleanStage(
+                        uiState = uiState,
+                        hasGeminiKey = hasGeminiKey,
+                        isSessionActive = isSessionActive,
+                        isClayStage = isClayStage,
+                        statusColor = statusColor,
+                        emerald = emerald,
+                        amber = amber,
+                        cyan = cyan,
+                        reduceMotion = reduceMotion,
+                        onBack = onBack,
+                        onOpenSettings = { section ->
+                            settingsEntrySection = section
+                            activeTab = JarvisBottomTab.MORE
+                        },
+                        onStartOrReconnect = onStartOrReconnect,
+                        onStop = onStop,
+                        onToggleMute = onToggleMute,
+                        onInterrupt = onInterrupt,
+                        onApproveOnScreen = onApproveOnScreen,
+                        onDenyPending = onDenyPending,
+                        onDismissDirectorPlan = onDismissDirectorPlan,
+                        onDismissBuildRecap = onDismissBuildRecap,
+                        onSendTestHello = settingsActions.onSendTestHello
+                    )
+
+                    JarvisBottomTab.CHAT -> JarvisReadOnlyChatTab(
+                        uiState = uiState,
+                        isSessionActive = isSessionActive,
+                        statusColor = statusColor,
+                        onBack = onBack,
+                        onCopyAll = {
+                            val combined = uiState.transcripts.joinToString("\n") { entry ->
+                                val speaker = if (entry.isUser) uiState.brainConfig.userName.ifBlank { "You" } else uiState.brainConfig.displayName.ifBlank { "Jarvis" }
+                                "$speaker: ${entry.text}"
+                            }
+                            if (combined.isNotBlank()) settingsActions.onCopyText("Jarvis Transcript", combined)
+                        },
+                        onCopyOne = { label, text -> settingsActions.onCopyText(label, text) },
+                        onClearAll = settingsActions.onClearTranscripts
+                    )
+
+                    JarvisBottomTab.MEMORY -> JarvisMemoryTab(
+                        uiState = uiState,
+                        emerald = emerald,
+                        onBack = onBack,
+                        actions = settingsActions
+                    )
+
+                    JarvisBottomTab.MORE -> JarvisSettingsRouter(
                         initialSection = settingsEntrySection,
                         uiState = uiState,
                         geminiSavedKey = geminiSavedKey,
                         isSessionActive = isSessionActive,
                         actions = settingsActions,
-                        onCloseHub = { settingsOpen = false }
+                        showHubBackButton = false,
+                        onCloseHub = { activeTab = JarvisBottomTab.HOME }
                     )
-                } else {
-                    val stageWrapper: @Composable (@Composable () -> Unit) -> Unit = { content ->
-                        if (isClayStage) {
-                            JarvisClayPastelBackground(content = content)
-                        } else {
-                            content()
+                }
+            }
+
+            JarvisBottomNavBar(
+                activeTab = activeTab,
+                isClayStage = isClayStage,
+                hasLiveActivity = uiState.connectionState == JarvisConnectionState.SPEAKING || uiState.transcripts.isNotEmpty(),
+                memoryCount = uiState.memories.size,
+                onSelectTab = { next ->
+                    if (next == JarvisBottomTab.MORE && activeTab != JarvisBottomTab.MORE) {
+                        settingsEntrySection = JarvisSettingsSection.HUB
+                    }
+                    activeTab = next
+                }
+            )
+        }
+    }
+}
+
+enum class JarvisBottomTab(val label: String, val iconRes: Int) {
+    HOME("Home", R.drawable.ic_jarvis_wave),
+    CHAT("Chat", R.drawable.ic_new_chat),
+    MEMORY("Memory", R.drawable.ic_brain),
+    MORE("More", R.drawable.ic_more_horiz)
+}
+
+@Composable
+private fun JarvisBottomNavBar(
+    activeTab: JarvisBottomTab,
+    isClayStage: Boolean,
+    hasLiveActivity: Boolean,
+    memoryCount: Int,
+    onSelectTab: (JarvisBottomTab) -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val barBg = when {
+        isClayStage -> Color(0xF0F4F7FE)
+        c.isDark -> Color(0xF2060B18)
+        else -> Color(0xFAFFFFFF)
+    }
+    val barBorder = when {
+        isClayStage -> Color.White.copy(alpha = 0.92f)
+        c.isDark -> Color(0xFF38BDF8).copy(alpha = 0.16f)
+        else -> c.border
+    }
+    val activeAccent = if (isClayStage) Color(0xFF4F6DF5) else c.accent
+    val inactiveTint = if (isClayStage) Color(0xFF6B7798) else c.textMuted
+
+    Surface(
+        color = barBg,
+        border = BorderStroke(1.dp, barBorder),
+        shadowElevation = if (isClayStage) 10.dp else 4.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            JarvisBottomTab.entries.forEach { tab ->
+                val selected = tab == activeTab
+                val pillBg = if (selected) activeAccent.copy(alpha = if (isClayStage || !c.isDark) 0.13f else 0.20f) else Color.Transparent
+                val tint = if (selected) activeAccent else inactiveTint
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(pillBg)
+                        .clickable { onSelectTab(tab) }
+                        .padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Box {
+                        CodeGramSvgIcon(tab.iconRes, tab.label, size = 20.dp, tint = tint)
+                        if (tab == JarvisBottomTab.CHAT && hasLiveActivity && !selected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .align(Alignment.TopEnd)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF34D399))
+                            )
+                        } else if (tab == JarvisBottomTab.MEMORY && memoryCount > 0 && !selected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .align(Alignment.TopEnd)
+                                    .clip(CircleShape)
+                                    .background(activeAccent)
+                            )
                         }
                     }
-                    stageWrapper {
-                        JarvisCleanStage(
-                            uiState = uiState,
-                            hasGeminiKey = hasGeminiKey,
-                            isSessionActive = isSessionActive,
-                            isClayStage = isClayStage,
-                            statusColor = statusColor,
-                            emerald = emerald,
-                            amber = amber,
-                            cyan = cyan,
-                            reduceMotion = reduceMotion,
-                            onBack = onBack,
-                            onOpenSettings = { section ->
-                                settingsEntrySection = section
-                                settingsOpen = true
-                            },
-                            onStartOrReconnect = onStartOrReconnect,
-                            onStop = onStop,
-                            onToggleMute = onToggleMute,
-                            onInterrupt = onInterrupt,
-                            onApproveOnScreen = onApproveOnScreen,
-                            onDenyPending = onDenyPending,
-                            onDismissDirectorPlan = onDismissDirectorPlan,
-                            onDismissBuildRecap = onDismissBuildRecap,
-                            onSendTestHello = settingsActions.onSendTestHello
-                        )
-                    }
+                    Text(
+                        text = tab.label,
+                        color = tint,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun JarvisReadOnlyChatTab(
+    uiState: JarvisLiveUiState,
+    isSessionActive: Boolean,
+    statusColor: Color,
+    onBack: () -> Unit,
+    onCopyAll: () -> Unit,
+    onCopyOne: (String, String) -> Unit,
+    onClearAll: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val listState = rememberLazyListState()
+    LaunchedEffect(uiState.transcripts.size, uiState.transcripts.lastOrNull()?.text, uiState.toolEvents.size) {
+        val lastIdx = (uiState.transcripts.size + uiState.toolEvents.size) - 1
+        if (lastIdx >= 0) listState.animateScrollToItem(lastIdx)
+    }
+
+    val userLabel = uiState.brainConfig.userName.trim().ifBlank { "You" }
+    val botLabel = uiState.brainConfig.displayName.trim().ifBlank { "Jarvis" }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Read-Only Live Transcript Header (NO text composer / NO send button!)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text("Live Transcript", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = statusColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = if (isSessionActive) "LIVE" else "READ-ONLY",
+                            color = statusColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = "Voice-only live captions & tool status (no send box)",
+                    color = c.textMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (uiState.transcripts.isNotEmpty()) {
+                IconButton(onClick = onCopyAll, modifier = Modifier.size(44.dp)) {
+                    CodeGramSvgIcon(R.drawable.ic_copy, "Copy full transcript", size = 18.dp, tint = c.textPrimary)
+                }
+                IconButton(onClick = onClearAll, modifier = Modifier.size(44.dp)) {
+                    CodeGramSvgIcon(R.drawable.ic_trash, "Clear transcript", size = 18.dp, tint = c.danger)
+                }
+            }
+        }
+
+        if (uiState.transcripts.isEmpty() && uiState.toolEvents.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                CodeGramSvgIcon(R.drawable.ic_mic, null, size = 34.dp, tint = c.textMuted.copy(alpha = 0.55f))
+                Spacer(modifier = Modifier.height(10.dp))
+                Text("No voice transcript yet", color = c.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    "Start talking on the Home tab — every spoken line from you and $botLabel plus live tool chips appear here automatically.",
+                    color = c.textMuted,
+                    fontSize = 12.5.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 18.sp
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(uiState.transcripts, key = { it.id }) { entry ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = if (entry.isUser) Alignment.End else Alignment.Start
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (entry.isUser) userLabel else botLabel,
+                                color = if (entry.isUser) c.accent else c.textMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            CodeGramSvgIcon(
+                                R.drawable.ic_copy,
+                                "Copy message",
+                                size = 12.dp,
+                                tint = c.textMuted.copy(alpha = 0.65f),
+                                modifier = Modifier.clickable { onCopyOne("Message", entry.text) }
+                            )
+                        }
+                        JarvisCaptionBubble(entry, uiState.brainConfig.captionSize.spValue, isClayStage = false)
+                    }
+                }
+                items(uiState.toolEvents, key = { it.id }) { ev ->
+                    JarvisToolExecutionChip(ev, isClayStage = false)
+                }
+                item { Spacer(modifier = Modifier.height(10.dp)) }
+            }
+        }
+
+        // Crisp Read-Only Footer Banner (zero composer / zero send!)
+        Surface(
+            color = c.chip.copy(alpha = 0.65f),
+            border = BorderStroke(1.dp, c.border),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = "Read-only transcript · Speak on Home tab to talk",
+                color = c.textMuted,
+                fontSize = 11.5.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(vertical = 8.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun JarvisMemoryTab(
+    uiState: JarvisLiveUiState,
+    emerald: Color,
+    onBack: () -> Unit,
+    actions: JarvisSettingsActions
+) {
+    val c = CodeGramThemeTokens.colors
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Long-Term Memory", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "${uiState.memories.size} saved · ${uiState.memories.count { it.pinned }} pinned · per-repo SQLite",
+                    color = c.textMuted,
+                    fontSize = 11.5.sp
+                )
+            }
+        }
+        JarvisMemorySection(
+            memories = uiState.memories,
+            emerald = emerald,
+            onAdd = actions.onAddMemory,
+            onUpdate = actions.onUpdateMemory,
+            onTogglePin = actions.onToggleMemoryPin,
+            onDelete = actions.onDeleteMemory,
+            onClearAll = actions.onClearAllMemories,
+            onExport = actions.onExportMemories
+        )
     }
 }
 
@@ -520,50 +837,38 @@ private fun JarvisCleanStage(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Spacious Glass Live Caption Stream with dynamic live tool/step subtitle
+        // Clean Home Stage: center breathing space + live subtitle only (full transcript lives on Chat tab!)
         val liveSubtitle = com.codegram.android.runtime.JarvisLiquidSpherePhysics.resolveLiveSubtitle(
             state = uiState.connectionState,
             activeToolLabel = uiState.activeToolLabel,
             pendingTitle = uiState.pendingConfirmation?.title,
             isMuted = uiState.isMuted
         )
-        Box(
+        val latestSnippet = uiState.transcripts.lastOrNull()?.text?.trim().orEmpty()
+        Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp)
+                .padding(horizontal = 24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (!uiState.brainConfig.showTranscripts || (uiState.transcripts.isEmpty() && uiState.toolEvents.isEmpty())) {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = liveSubtitle,
-                        color = if (uiState.activeToolLabel.isNotBlank() || uiState.pendingConfirmation != null) {
-                            statusColor
-                        } else {
-                            stageMutedText
-                        },
-                        fontSize = 14.sp,
-                        fontWeight = if (uiState.activeToolLabel.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(uiState.transcripts, key = { it.id }) { entry ->
-                        JarvisCaptionBubble(entry, uiState.brainConfig.captionSize.spValue, isClayStage = isClayStage)
-                    }
-                    items(uiState.toolEvents, key = { it.id }) { ev ->
-                        JarvisToolExecutionChip(ev, isClayStage = isClayStage)
-                    }
-                }
+            Text(
+                text = if (latestSnippet.isNotEmpty() && uiState.activeToolLabel.isBlank()) latestSnippet else liveSubtitle,
+                color = if (uiState.activeToolLabel.isNotBlank() || uiState.pendingConfirmation != null) {
+                    statusColor
+                } else {
+                    stageMutedText
+                },
+                fontSize = 14.sp,
+                fontWeight = if (uiState.activeToolLabel.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (uiState.toolEvents.isNotEmpty() && isSessionActive) {
+                Spacer(modifier = Modifier.height(8.dp))
+                JarvisToolExecutionChip(uiState.toolEvents.last(), isClayStage = isClayStage)
             }
         }
 
