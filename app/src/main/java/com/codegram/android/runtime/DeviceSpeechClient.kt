@@ -508,12 +508,11 @@ class AndroidDeviceSpeechClient(context: Context) : DeviceSpeechClient, Continuo
             bundle.getStringArrayList(SpeechTranscriptExtractor.KEY_RESULTS_LEGACY)
         }.getOrNull().orEmpty()
         val unstable = runCatching {
-            when (val raw = bundle.get(SpeechTranscriptExtractor.KEY_UNSTABLE_TEXT)) {
-                is String -> raw
-                is ArrayList<*> -> raw.filterIsInstance<String>().firstOrNull { it.isNotBlank() } ?: ""
-                is Array<*> -> raw.filterIsInstance<String>().firstOrNull { it.isNotBlank() } ?: ""
-                else -> ""
-            }
+            val key = SpeechTranscriptExtractor.KEY_UNSTABLE_TEXT
+            bundle.getString(key)?.takeIf { it.isNotBlank() }
+                ?: bundle.getStringArrayList(key)?.firstOrNull { it.isNotBlank() }
+                ?: bundle.getStringArray(key)?.firstOrNull { it.isNotBlank() }
+                ?: ""
         }.getOrDefault("")
         return SpeechResultPayload(
             recognitionResults = recognition,

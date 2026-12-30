@@ -3532,7 +3532,7 @@ private fun AssistantTurnBlock(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Style 5: Split-Header Pro IDE HUD strictly in Task mode (single source of truth)
-        if (showTaskHud && taskExecutionTree != null) {
+        if (showTaskHud) {
             com.codegram.android.ui.components.TaskExecutionTreeHud(
                 state = taskExecutionTree,
                 onStop = onStopTask,
@@ -4059,7 +4059,7 @@ private fun AssistantTurnBlock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (showCiButton && ciRef != null) {
+                if (showCiButton) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = c.chip,

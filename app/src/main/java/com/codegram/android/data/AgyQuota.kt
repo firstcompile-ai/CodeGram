@@ -463,3 +463,71 @@ object AgyQuotaParser {
         )
     }
 }
+
+/**
+ * Pure JVM per-account cached quota map (non-secret remaining % & reset timestamps only).
+ * Bounded to [MAX_CACHED_ACCOUNTS] entries; never fabricates placeholder quotas.
+ */
+object AgyQuotaCacheByAccount {
+    const val MAX_CACHED_ACCOUNTS = 20
+
+    fun deserializeMap(rawJson: String): Map<String, AgyQuotaSnapshot> {
+        if (rawJson.isBlank()) return emptyMap()
+        return runCatching {
+            val root = JSONObject(rawJson)
+            val result = linkedMapOf<String, AgyQuotaSnapshot>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val accountId = keys.next()
+                if (accountId.isBlank()) continue
+                val entryStr = root.optString(accountId, "")
+                val snap = AgyQuotaParser.deserialize(entryStr) ?: continue
+                result[accountId] = snap.copy(source = AgyQuotaSource.CACHED)
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    fun serializeMap(map: Map<String, AgyQuotaSnapshot>): String {
+        val valid = map.entries
+            .filter { it.key.isNotBlank() && it.value.hasQuotaData }
+            .sortedByDescending { it.value.fetchedAtMs }
+            .take(MAX_CACHED_ACCOUNTS)
+        if (valid.isEmpty()) return ""
+        val root = JSONObject()
+        for ((accountId, snap) in valid) {
+            root.put(accountId, AgyQuotaParser.serialize(snap))
+        }
+        return root.toString()
+    }
+
+    fun upsert(rawJson: String, accountId: String, snapshot: AgyQuotaSnapshot): String {
+        val id = accountId.trim()
+        if (id.isEmpty() || !snapshot.hasQuotaData) return rawJson
+        val map = deserializeMap(rawJson).toMutableMap()
+        map[id] = snapshot
+        return serializeMap(map)
+    }
+
+    fun remove(rawJson: String, accountId: String): String {
+        val id = accountId.trim()
+        if (id.isEmpty() || rawJson.isBlank()) return rawJson
+        val map = deserializeMap(rawJson).toMutableMap()
+        if (map.remove(id) == null) return rawJson
+        return serializeMap(map)
+    }
+
+    fun prune(rawJson: String, validAccountIds: Set<String>): String {
+        if (rawJson.isBlank()) return ""
+        val map = deserializeMap(rawJson).filterKeys { it in validAccountIds }
+        return serializeMap(map)
+    }
+
+    fun formatCompactChipLabel(snapshot: AgyQuotaSnapshot): String {
+        val parts = buildList {
+            snapshot.weekly?.let { add("W ${it.remainingPercent}%") }
+            snapshot.fiveHour?.let { add("5h ${it.remainingPercent}%") }
+        }
+        return parts.joinToString(" \u00B7 ")
+    }
+}

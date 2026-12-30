@@ -255,10 +255,13 @@ data class MainUiState(
     val includePrereleaseUpdates: Boolean = false,
     val usageMetrics: RealUsageMetrics = RealUsageMetrics(),
     val agyQuota: AgyQuotaSnapshot? = null,
+    val agyQuotaByAccount: Map<String, AgyQuotaSnapshot> = emptyMap(),
     val agyAccount: AgyAccountInfo = AgyAccountInfo(),
     val agyVaultHasCredentials: Boolean = false,
     val savedAuthAccounts: List<com.codegram.android.data.SavedAuthAccount> = emptyList(),
     val activeAuthAccountId: String? = null,
+    val vaultStorageBytes: Long = 0L,
+    val safeTempCacheBytes: Long = 0L,
     val agyRuntimeCheck: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     val isLoadingUsage: Boolean = false,
     val customInstructionsEnabled: Boolean = false,
@@ -1042,6 +1045,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val startupHasVaultCreds = runCatching {
                             launcher.authVault.hasExistingCredentials(AgentId.AGY)
                         }.getOrDefault(false)
+                        val startupQuotaByAccount = runCatching {
+                            com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(settings.agyQuotaCacheByAccountJson)
+                        }.getOrDefault(emptyMap())
+                        val startupActiveQuota = vaultState.activeAccountId?.let { startupQuotaByAccount[it] }
+                            ?: AgyQuotaParser.deserialize(settings.agyQuotaCacheJson)
                         val resumeRoute = com.codegram.android.data.ResumeRoutingResolver.resolveRouteAfterStartup(
                             savedInstanceRoute = savedState?.routeName,
                             lastPersistedRoute = settings.lastActiveRoute,
@@ -1106,6 +1114,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             agentInstalls = app.agentInstalls.value,
                             agyAccount = startupVaultAccount,
                             agyVaultHasCredentials = startupHasVaultCreds,
+                            agyQuota = startupActiveQuota,
+                            agyQuotaByAccount = startupQuotaByAccount,
                             savedAuthAccounts = vaultState.accounts,
                             activeAuthAccountId = vaultState.activeAccountId,
                             approvalPolicy = policy,
@@ -4257,10 +4267,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshUsageMetrics(fetchLiveQuota: Boolean = _uiState.value.currentScreen == AppScreen.SETTINGS_USAGE) {
         viewModelScope.launch(Dispatchers.IO) {
-            val cachedQuota = AgyQuotaParser.deserialize(settings.agyQuotaCacheJson)
             val vaultState = runCatching {
                 launcher.authVault.migrateSingleAccountToMultiVaultIfNeeded(launcher.rootfsDir)
             }.getOrDefault(com.codegram.android.data.MultiAccountVaultState())
+            val quotaByAccount = runCatching {
+                com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(settings.agyQuotaCacheByAccountJson)
+            }.getOrDefault(emptyMap())
+            val cachedQuota = vaultState.activeAccountId?.let { quotaByAccount[it] }
+                ?: AgyQuotaParser.deserialize(settings.agyQuotaCacheJson)
             val activeSlot = vaultState.activeAccount
             val vaultAccount = launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
             val hasApiKeyAgy = settings.getApiKey(AgentId.AGY).isNotBlank()
@@ -4281,6 +4295,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     state.copy(
                         isLoadingUsage = true,
                         agyQuota = state.agyQuota ?: cachedQuota,
+                        agyQuotaByAccount = quotaByAccount,
                         agyAccount = resolvedAccount,
                         savedAuthAccounts = vaultState.accounts,
                         activeAuthAccountId = vaultState.activeAccountId
@@ -4397,11 +4412,24 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 val parsed = AgyQuotaParser.parse(output, exitCode)
                 if (parsed != null) {
                     settings.agyQuotaCacheJson = AgyQuotaParser.serialize(parsed)
+                    val activeAcctId = _uiState.value.activeAuthAccountId
+                        ?: runCatching { launcher.authVault.loadVaultState(launcher.rootfsDir).activeAccountId }.getOrNull()
+                    val updatedQuotaMapJson = if (!activeAcctId.isNullOrBlank()) {
+                        com.codegram.android.data.AgyQuotaCacheByAccount.upsert(
+                            settings.agyQuotaCacheByAccountJson,
+                            activeAcctId,
+                            parsed
+                        ).also { settings.agyQuotaCacheByAccountJson = it }
+                    } else {
+                        settings.agyQuotaCacheByAccountJson
+                    }
+                    val updatedQuotaMap = com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(updatedQuotaMapJson)
                     runCatching { db.updateAgentAuthStatus(AgentId.AGY, AuthStatus.SIGNED_IN) }
                     _uiState.update {
                         it.copy(
                             isLoadingUsage = false,
-                            agyQuota = parsed
+                            agyQuota = parsed,
+                            agyQuotaByAccount = updatedQuotaMap
                         )
                     }
                 } else {
@@ -4501,6 +4529,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     githubRepos = emptyList(),
                     profileDisplayName = null,
                     agyQuota = null,
+                    agyQuotaByAccount = emptyMap(),
                     agyAccount = AgyAccountInfo(isSignedIn = false),
                     agyVaultHasCredentials = false,
                     savedAuthAccounts = emptyList(),
@@ -4695,13 +4724,26 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
+            val prunedQuotaJson = com.codegram.android.data.AgyQuotaCacheByAccount.prune(
+                settings.agyQuotaCacheByAccountJson,
+                vaultState.accounts.map { it.accountId }.toSet()
+            )
+            if (prunedQuotaJson != settings.agyQuotaCacheByAccountJson) {
+                settings.agyQuotaCacheByAccountJson = prunedQuotaJson
+            }
+            val quotaByAccount = com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(prunedQuotaJson)
+            val vaultSummary = runCatching { launcher.authVault.computeVaultStorageSummary() }.getOrNull()
+            val tempCacheBytes = runCatching { launcher.computeSafeTempCacheBytes() }.getOrDefault(0L)
             _uiState.update {
                 it.copy(
                     installedAgents = db.listInstalledAgents(),
                     agyAccount = vaultAccount,
                     agyVaultHasCredentials = hasVaultCreds,
                     savedAuthAccounts = vaultState.accounts,
-                    activeAuthAccountId = vaultState.activeAccountId
+                    activeAuthAccountId = vaultState.activeAccountId,
+                    agyQuotaByAccount = quotaByAccount,
+                    vaultStorageBytes = vaultSummary?.encryptedBytes ?: 0L,
+                    safeTempCacheBytes = tempCacheBytes
                 )
             }
         }
@@ -4712,7 +4754,24 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
      * (so Cancel/crash restores it with zero re-login), clears live credential files,
      * and launches official `PtyAuthManager` Google OAuth.
      */
-    fun startAddAgyAccountFlow() {
+    /** Safely clears disposable temp downloads & apt `.deb` caches without touching RootFS, workspace, or Auth Vault. */
+    fun clearSafeRuntimeCaches() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val freed = runCatching { launcher.clearSafeTempCaches() }.getOrDefault(0L)
+            val remaining = runCatching { launcher.computeSafeTempCacheBytes() }.getOrDefault(0L)
+            val runtimeBytes = runCatching { launcher.computeRuntimeSizeBytes() }.getOrDefault(_uiState.value.baseRuntimeSizeBytes)
+            val freedLabel = com.codegram.android.data.AgyQuotaParser.formatStorageSize(freed)
+            _uiState.update {
+                it.copy(
+                    safeTempCacheBytes = remaining,
+                    baseRuntimeSizeBytes = runtimeBytes,
+                    statusToast = if (freed > 0L) "Cleared $freedLabel temporary cache" else "Temporary cache already clean"
+                )
+            }
+        }
+    }
+
+    fun startAddAgyAccountFlow(returnScreen: AppScreen = AppScreen.AGENT_ACCOUNT_AUTH) {
         viewModelScope.launch(Dispatchers.IO) {
             app.ptyAuthManager.closeSession()
             val prep = launcher.authVault.prepareForAddAccount(rootfsDir = launcher.rootfsDir)
@@ -4724,9 +4783,17 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }
             launch(Dispatchers.Main) {
                 selectActiveAgent(AgentId.AGY)
-                openAgentSignIn(AppScreen.AGENT_ACCOUNT_AUTH)
+                openAgentSignIn(returnScreen)
             }
         }
+    }
+
+    /**
+     * Launches Google OAuth to re-authenticate an expired account in place (matching
+     * normalized email updates its existing slot without overwriting other accounts).
+     */
+    fun startReauthAgyAccount(accountId: String, returnScreen: AppScreen = AppScreen.AGENT_ACCOUNT_AUTH) {
+        startAddAgyAccountFlow(returnScreen = returnScreen)
     }
 
     /**
@@ -4738,13 +4805,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             app.ptyAuthManager.closeSession()
             when (val res = launcher.authVault.switchToAccount(accountId)) {
                 is com.codegram.android.data.AccountSwitchResult.Switched -> {
-                    settings.agyQuotaCacheJson = ""
+                    val quotaByAccount = com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(
+                        settings.agyQuotaCacheByAccountJson
+                    )
+                    val targetCachedQuota = quotaByAccount[res.account.accountId]
+                    settings.agyQuotaCacheJson = targetCachedQuota?.let { AgyQuotaParser.serialize(it) }.orEmpty()
                     app.restartAgentBridgeWithFreshEnv()
                     val acct = res.account
                     val nextAuth = if (acct.needsReauth) AuthStatus.SIGNED_OUT else AuthStatus.SIGNED_IN
                     db.updateAgentAuthStatus(AgentId.AGY, nextAuth)
                     val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
                     val hasCreds = launcher.authVault.hasExistingCredentials(AgentId.AGY)
+                    val onUsageScreen = _uiState.value.currentScreen == AppScreen.SETTINGS_USAGE
                     _uiState.update {
                         it.copy(
                             installedAgents = db.listInstalledAgents(),
@@ -4752,9 +4824,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             agyVaultHasCredentials = hasCreds,
                             savedAuthAccounts = vaultState.accounts,
                             activeAuthAccountId = vaultState.activeAccountId,
-                            agyQuota = null,
+                            agyQuota = targetCachedQuota,
+                            agyQuotaByAccount = quotaByAccount,
                             statusToast = "Switched to ${acct.displayTitle}"
                         )
+                    }
+                    if (onUsageScreen) {
+                        refreshUsageMetrics(fetchLiveQuota = true)
                     }
                     refreshModelsFromCli()
                 }
@@ -4792,6 +4868,12 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val removedTitle = _uiState.value.savedAuthAccounts
                 .firstOrNull { it.accountId == accountId }?.displayTitle ?: "account"
             val nextVault = launcher.authVault.removeAccount(accountId)
+            val updatedQuotaJson = com.codegram.android.data.AgyQuotaCacheByAccount.remove(
+                settings.agyQuotaCacheByAccountJson,
+                accountId
+            )
+            settings.agyQuotaCacheByAccountJson = updatedQuotaJson
+            val updatedQuotaMap = com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(updatedQuotaJson)
             if (wasActive || nextVault.activeAccountId == null) {
                 if (wasActive) {
                     app.ptyAuthManager.closeSession()
@@ -4811,6 +4893,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     savedAuthAccounts = nextVault.accounts,
                     activeAuthAccountId = nextVault.activeAccountId,
                     agyQuota = if (wasActive) null else it.agyQuota,
+                    agyQuotaByAccount = updatedQuotaMap,
                     statusToast = "Removed $removedTitle"
                 )
             }
@@ -4820,8 +4903,18 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun signOutAgyAccountInPlace() {
         viewModelScope.launch(Dispatchers.IO) {
             app.ptyAuthManager.closeSession()
+            val prevActiveId = _uiState.value.activeAuthAccountId
             val nextVault = launcher.authVault.signOutActiveAccount()
             settings.agyQuotaCacheJson = ""
+            if (!prevActiveId.isNullOrBlank()) {
+                settings.agyQuotaCacheByAccountJson = com.codegram.android.data.AgyQuotaCacheByAccount.remove(
+                    settings.agyQuotaCacheByAccountJson,
+                    prevActiveId
+                )
+            }
+            val updatedQuotaMap = com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(
+                settings.agyQuotaCacheByAccountJson
+            )
             settings.clearApiKey(AgentId.AGY)
             app.restartAgentBridgeWithFreshEnv()
             db.updateAgentAuthStatus(AgentId.AGY, AuthStatus.SIGNED_OUT)
@@ -4838,6 +4931,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     savedAuthAccounts = nextVault.accounts,
                     activeAuthAccountId = nextVault.activeAccountId,
                     agyQuota = null,
+                    agyQuotaByAccount = updatedQuotaMap,
                     authLog = "",
                     authStatusMessage = toastMsg,
                     statusToast = toastMsg

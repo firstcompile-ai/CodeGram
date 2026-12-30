@@ -58,9 +58,13 @@ import com.codegram.android.data.AccountSwitchGuard
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
 import com.codegram.android.data.AgyAccountInfo
+import com.codegram.android.data.AgyQuotaCacheByAccount
+import com.codegram.android.data.AgyQuotaParser
+import com.codegram.android.data.AgyQuotaSnapshot
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ApprovalRule
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.QuotaHealth
 import com.codegram.android.data.SavedAuthAccount
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
@@ -545,12 +549,17 @@ fun AgentAccountAuthScreen(
     vaultHasCredentials: Boolean,
     savedAccounts: List<SavedAuthAccount> = emptyList(),
     activeAccountId: String? = null,
+    savedQuotasByAccount: Map<String, AgyQuotaSnapshot> = emptyMap(),
+    vaultStorageBytes: Long = 0L,
+    safeTempCacheBytes: Long = 0L,
     isPtySessionRunning: Boolean = false,
     isTurnRunning: Boolean = false,
     onRefreshStatus: () -> Unit,
     onStartOAuth: () -> Unit,
     onSwitchAccount: (String) -> Unit = {},
+    onReauthAccount: (String) -> Unit = {},
     onRemoveAccount: (String) -> Unit = {},
+    onClearSafeCache: () -> Unit = {},
     onSignOut: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -913,8 +922,10 @@ fun AgentAccountAuthScreen(
                                     SavedAccountVaultRow(
                                         account = account,
                                         isActive = isActive,
+                                        quotaSnapshot = savedQuotasByAccount[account.accountId],
                                         activeRowTint = activeRowTint,
                                         onTapSwitch = { requestSwitchAccount(account) },
+                                        onTapReauth = { onReauthAccount(account.accountId) },
                                         onTapDelete = { pendingRemoveAccount = account }
                                     )
                                     if (index < savedAccounts.lastIndex) {
@@ -926,6 +937,65 @@ fun AgentAccountAuthScreen(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // VAULT & STORAGE diagnostics (zero token/email exposure)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "VAULT & STORAGE",
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.7.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = cardSurface,
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "${savedAccounts.size} encrypted slot(s) \u00B7 ${AgyQuotaParser.formatStorageSize(vaultStorageBytes)}",
+                                    color = c.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Text(
+                                    text = if (safeTempCacheBytes > 0L) {
+                                        "Temp cache: ${AgyQuotaParser.formatStorageSize(safeTempCacheBytes)} reclaimable"
+                                    } else {
+                                        "Temp cache: clean"
+                                    },
+                                    color = c.textMuted,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            IconButton(
+                                onClick = onClearSafeCache,
+                                enabled = safeTempCacheBytes > 0L,
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                CodeGramSvgIcon(
+                                    resId = R.drawable.ic_clear_eraser,
+                                    contentDescription = "Clear temporary cache",
+                                    size = 20.dp,
+                                    tint = if (safeTempCacheBytes > 0L) c.accent else c.textMuted.copy(alpha = 0.40f)
+                                )
                             }
                         }
                     }
@@ -1093,8 +1163,10 @@ fun AgentAccountAuthScreen(
 private fun SavedAccountVaultRow(
     account: SavedAuthAccount,
     isActive: Boolean,
+    quotaSnapshot: AgyQuotaSnapshot? = null,
     activeRowTint: Color,
     onTapSwitch: () -> Unit,
+    onTapReauth: () -> Unit = {},
     onTapDelete: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -1114,6 +1186,18 @@ private fun SavedAccountVaultRow(
         account.needsReauth -> "Slot #${account.slotNumber} · Re-auth needed"
         isActive -> "Slot #${account.slotNumber} · Active · ${account.displaySubtitle}"
         else -> "Slot #${account.slotNumber} · ${account.displaySubtitle}"
+    }
+    val quotaChipText = remember(quotaSnapshot) {
+        quotaSnapshot?.takeIf { it.hasQuotaData }?.let { AgyQuotaCacheByAccount.formatCompactChipLabel(it) }.orEmpty()
+    }
+    val quotaHealthColor = remember(quotaSnapshot) {
+        val lowestPct = listOfNotNull(quotaSnapshot?.weekly?.remainingPercent, quotaSnapshot?.fiveHour?.remainingPercent).minOrNull()
+        when (lowestPct?.let { QuotaHealth.fromRemainingPercent(it) }) {
+            QuotaHealth.HEALTHY -> if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
+            QuotaHealth.MODERATE -> if (c.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
+            QuotaHealth.LOW -> c.danger
+            null -> c.textMuted
+        }
     }
 
     Row(
@@ -1168,8 +1252,37 @@ private fun SavedAccountVaultRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (quotaChipText.isNotBlank() && !account.needsReauth) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = quotaHealthColor.copy(alpha = if (c.isDark) 0.14f else 0.10f),
+                    border = BorderStroke(1.dp, quotaHealthColor.copy(alpha = 0.36f))
+                ) {
+                    Text(
+                        text = quotaChipText,
+                        color = quotaHealthColor,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
         }
-        if (isActive) {
+        if (account.needsReauth) {
+            IconButton(
+                onClick = onTapReauth,
+                modifier = Modifier.size(48.dp)
+            ) {
+                CodeGramSvgIcon(
+                    resId = R.drawable.ic_refresh,
+                    contentDescription = "Re-authenticate ${account.displayTitle}",
+                    size = 20.dp,
+                    tint = c.danger
+                )
+            }
+        } else if (isActive) {
             Box(
                 modifier = Modifier
                     .size(48.dp)

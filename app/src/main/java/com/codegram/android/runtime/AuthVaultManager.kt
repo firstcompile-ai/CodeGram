@@ -1049,6 +1049,25 @@ class AuthVaultManager(
         val note: String
     )
 
+    data class VaultStorageSummary(
+        val slotCount: Int,
+        val encryptedBytes: Long
+    )
+
+    /**
+     * Read-only diagnostic summary of encrypted Auth Vault storage.
+     * NEVER reads, decrypts, logs, or exposes any token, email, or Keystore material.
+     */
+    fun computeVaultStorageSummary(): VaultStorageSummary = synchronized(vaultLock) {
+        val slots = slotsDir.listFiles()?.filter { it.isFile && it.name.endsWith(".enc.json") }.orEmpty()
+        val indexBytes = if (indexFile.isFile) indexFile.length() else 0L
+        val slotBytes = slots.sumOf { it.length() }
+        VaultStorageSummary(
+            slotCount = slots.size,
+            encryptedBytes = indexBytes + slotBytes
+        )
+    }
+
     companion object {
         const val INDEX_KEY_ALIAS = "codegram_auth_vault_index_v1"
         const val AGY_UNIFIED_TOKEN_REL = "gemini/antigravity-cli/antigravity-oauth-token-unified"

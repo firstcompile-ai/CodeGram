@@ -384,7 +384,7 @@ fun BrowserInlineCard(
             }
 
             // Collapsible Live / Preview WebView (only mounted when controller owns the single recycled WebView!)
-            if (showWebPreview && controller != null) {
+            if (showWebPreview) {
                 val isPaused = isLive && trace.status == BrowserAgentStatus.PAUSED_TAKEOVER
                 // Clean 2-line inline toolbar so domain stays readable and all touch targets stay spacious.
                 Column(
