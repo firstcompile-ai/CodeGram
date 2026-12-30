@@ -189,7 +189,7 @@ class JarvisLiveController(
                 idleSecondsRemaining = it.idleTimeout.timeoutSeconds.takeIf { s -> s > 0 }
             )
         }
-        startTimerLoop(gen)
+        startTimerLoop()
         openWebSocket(gen, handleToResume = null)
     }
 
@@ -606,7 +606,7 @@ class JarvisLiveController(
         }
     }
 
-    private fun startTimerLoop(initialGen: Long) {
+    private fun startTimerLoop() {
         timerJob?.cancel()
         timerJob = scope.launch {
             while (isActive && sessionActive.get()) {

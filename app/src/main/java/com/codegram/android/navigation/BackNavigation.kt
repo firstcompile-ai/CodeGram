@@ -76,6 +76,7 @@ object BackNavigationResolver {
         AppScreen.GIT,
         AppScreen.PREVIEW,
         AppScreen.SETTINGS,
+        AppScreen.JARVIS_LIVE,
         AppScreen.GITHUB_BUILDER,
         AppScreen.MCP_PLUGINS -> AppScreen.MAIN_CHAT
 
