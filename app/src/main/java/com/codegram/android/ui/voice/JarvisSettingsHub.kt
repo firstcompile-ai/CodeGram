@@ -958,7 +958,15 @@ private fun JarvisToolsSection(
         Triple(JarvisLiveProtocol.TOOL_REVIEW_PR_DIFF, "Voice PR Review", "Short branch diff summary before merge"),
         Triple(JarvisLiveProtocol.TOOL_MERGE_PR, "Merge PR (Tap Required)", "ALWAYS requires explicit on-screen tap approval"),
         Triple(JarvisLiveProtocol.TOOL_BROWSER_CONTROL, "Browser Control", "Drive existing codegram-browser inline WebView"),
-        Triple(JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS, "List MCP Tools", "Read connected zero-port stdio MCP plugins")
+        Triple(JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS, "List MCP Tools", "Read connected zero-port stdio MCP plugins"),
+        Triple(JarvisLiveProtocol.TOOL_COMPARE_ACCOUNTS_QUOTA, "Compare Accounts Quota", "Compare cached quota across all saved accounts"),
+        Triple(JarvisLiveProtocol.TOOL_VERIFY_AND_INSTALL_APK, "Verify & Install APK", "SHA-256/cert verify + system install dialog (voice confirm)"),
+        Triple(JarvisLiveProtocol.TOOL_DELETE_APK_ARTIFACT, "Delete APK Artifact", "Delete built APK inside allowed folders (voice confirm)"),
+        Triple(JarvisLiveProtocol.TOOL_LIST_INSTALLED_APPS, "List Installed Apps", "List launcher-visible apps on device"),
+        Triple(JarvisLiveProtocol.TOOL_GET_APP_INFO, "Get App Info", "Read package name & version of an app"),
+        Triple(JarvisLiveProtocol.TOOL_LAUNCH_APP, "Launch App", "Open any launcher-visible app by voice"),
+        Triple(JarvisLiveProtocol.TOOL_UNINSTALL_APP, "Uninstall App", "Open Android system uninstall dialog (voice confirm)"),
+        Triple(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, "System Telemetry", "Battery, charging, thermal, storage, RAM & swap")
     )
 
     Column(

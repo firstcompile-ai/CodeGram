@@ -381,19 +381,10 @@ private fun JarvisCleanStage(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Quiet Inline Alert only when action is needed
-        val pendingConfirm = uiState.pendingConfirmation
+        // Quiet Inline Alert only when action is needed (zero confirmation popup card — voice-only confirm!)
         val directorPlan = uiState.directorPlan
         val finishedLedger = uiState.buildRunLedger?.takeIf { it.isFinished }
-        if (pendingConfirm != null) {
-            JarvisSafetyConfirmCard(
-                pending = pendingConfirm,
-                onApprove = onApproveOnScreen,
-                onDeny = onDenyPending,
-                modifier = Modifier.padding(horizontal = 18.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-        } else if (finishedLedger != null) {
+        if (finishedLedger != null) {
             JarvisRunRecapCard(
                 ledger = finishedLedger,
                 onDismiss = onDismissBuildRecap,

@@ -63,6 +63,22 @@ interface JarvisToolHost {
         mapOf("ok" to false, "error" to "Browser unavailable")
     suspend fun listMcpTools(): Map<String, Any?> =
         mapOf("ok" to false, "error" to "MCP plugin registry unavailable")
+    suspend fun compareAccountsQuota(): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "Account quota data unavailable")
+    suspend fun verifyAndInstallApk(apkPath: String?): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "APK installer unavailable")
+    suspend fun deleteApkArtifact(apkPath: String): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "APK delete unavailable")
+    suspend fun listInstalledApps(): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "App list unavailable")
+    suspend fun getAppInfo(query: String): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "App info unavailable")
+    suspend fun launchApp(query: String): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "App launch unavailable")
+    suspend fun uninstallApp(query: String): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "Uninstall unavailable")
+    suspend fun getSystemStats(): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "System stats unavailable")
     fun getDeviceTotalRamMb(): Long = 4_096L
 }
 
@@ -135,6 +151,14 @@ class JarvisLiveController(
     private var ciAttemptsUsed: Int = 0
     @Volatile
     private var lastMasterPromptDismissedAtMs: Long = 0L
+    @Volatile
+    private var lastFastPathKey: String = ""
+    @Volatile
+    private var lastFastPathAtMs: Long = 0L
+    @Volatile
+    private var startupBriefingSentForGen: Long = -1L
+    @Volatile
+    private var lowQuotaOfferedThisSession: Boolean = false
 
     init {
         migrateLegacyJarvisMemoriesIntoSqliteOnce()
@@ -385,12 +409,9 @@ class JarvisLiveController(
             denyPendingConfirmation("Confirmation expired after 60 seconds. Please ask again.")
             return
         }
-        val updated = current.copy(onScreenApproved = true, needsReAskAfterReconnect = false)
+        val updated = current.copy(onScreenApproved = true, spokenConfirmed = true, needsReAskAfterReconnect = false)
         _state.update { it.copy(pendingConfirmation = updated) }
-        logEvent("On-screen approval granted for ${updated.actionType}")
-        if (JarvisSafetyGate.canExecute(updated, updated.actionType, updated.target, now)) {
-            executeApprovedPending(updated)
-        }
+        executeApprovedPending(updated)
     }
 
     fun denyPendingConfirmation(reason: String = "User denied the action.") {
@@ -614,7 +635,7 @@ class JarvisLiveController(
 
     private fun executeApprovedPending(pending: JarvisPendingConfirmation) {
         val now = System.currentTimeMillis()
-        if (!JarvisSafetyGate.canExecute(pending, pending.actionType, pending.target, now)) {
+        if (!JarvisSafetyGate.canExecuteVoiceOnly(pending, pending.actionType, pending.target, now)) {
             denyPendingConfirmation("Confirmation invalid, expired, or already used.")
             return
         }
@@ -641,6 +662,12 @@ class JarvisLiveController(
                         toolHost.triggerCi(consumed.args["reason"].orEmpty())
                     JarvisLiveProtocol.TOOL_MERGE_PR ->
                         toolHost.mergePr(consumed.args["target"].orEmpty())
+                    JarvisLiveProtocol.TOOL_VERIFY_AND_INSTALL_APK ->
+                        toolHost.verifyAndInstallApk(consumed.args["apk_path"]?.takeIf { it.isNotBlank() })
+                    JarvisLiveProtocol.TOOL_DELETE_APK_ARTIFACT ->
+                        toolHost.deleteApkArtifact(consumed.args["apk_path"].orEmpty())
+                    JarvisLiveProtocol.TOOL_UNINSTALL_APP ->
+                        toolHost.uninstallApp(consumed.args["app_query"].orEmpty())
                     JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT ->
                         toolHost.switchAccount(consumed.args["account_query"].orEmpty())
                     JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN -> {
@@ -797,6 +824,10 @@ class JarvisLiveController(
         activeSetupTier = JarvisSetupTier.FULL
         isResumingPending = false
         lastMasterPromptDismissedAtMs = 0L
+        lastFastPathKey = ""
+        lastFastPathAtMs = 0L
+        startupBriefingSentForGen = -1L
+        lowQuotaOfferedThisSession = false
         setupCompleted.set(false)
         txChunks.set(0L)
         rxText.set(0L)
@@ -1240,6 +1271,14 @@ class JarvisLiveController(
                         )
                     }
                     lifecycleCallbacks?.onSessionActiveChanged(true, _state.value.isMuted, "Listening")
+                    if (startupBriefingSentForGen != gen && _state.value.brainConfig.proactiveAlerts) {
+                        startupBriefingSentForGen = gen
+                        scope.launch {
+                            delay(650L)
+                            if (!sessionActive.get() || gen != generation.get() || !setupCompleted.get()) return@launch
+                            sendStartupBriefingAndQuotaCheck(webSocket)
+                        }
+                    }
                 }
 
                 is JarvisServerEvent.ResumptionUpdate -> {
@@ -1287,29 +1326,49 @@ class JarvisLiveController(
                     lastDetectedLanguage = detected
                     _state.update { it.copy(diagnostics = it.diagnostics.copy(detectedLanguageLabel = detected.label)) }
                     val nowTs = System.currentTimeMillis()
-                    if (_state.value.masterPromptSheetRequestNote == null &&
-                        (nowTs - lastMasterPromptDismissedAtMs) > MASTER_PROMPT_REOPEN_COOLDOWN_MS
-                    ) {
-                        val activeTurnText = _state.value.transcripts.lastOrNull { it.isUser && !it.isFinal }?.text.orEmpty()
-                        if (JarvisMasterPromptIntake.isMasterPromptRequest(event.text) ||
-                            JarvisMasterPromptIntake.isMasterPromptRequest(activeTurnText)
-                        ) {
-                            openMasterPromptSheet("Paste your complete prompt here and confirm to start agy.")
-                        }
-                    }
+                    val activeTurnText = _state.value.transcripts.lastOrNull { it.isUser && !it.isFinal }?.text.orEmpty()
+                    val combinedUtterance = if (activeTurnText.length >= event.text.length) activeTurnText else event.text
+
+                    // Option B: Full Voice-Only Confirmation (zero popup card!)
                     val pending = _state.value.pendingConfirmation
                     if (pending != null) {
                         val now = System.currentTimeMillis()
                         if (JarvisSafetyGate.isExpired(pending, now)) {
                             denyPendingConfirmation("Confirmation expired after 60 seconds.")
-                        } else if (JarvisSafetyGate.isSpokenCancel(event.text, source = "user_mic")) {
+                        } else if (JarvisSafetyGate.isSpokenCancel(event.text, source = "user_mic") ||
+                            JarvisSafetyGate.isSpokenCancel(combinedUtterance, source = "user_mic")
+                        ) {
                             denyPendingConfirmation("Cancelled by spoken command.")
-                        } else if (!pending.spokenConfirmed && JarvisSafetyGate.isSpokenConfirmation(event.text, source = "user_mic")) {
-                            val updated = pending.copy(spokenConfirmed = true)
+                        } else if (!pending.spokenConfirmed &&
+                            (JarvisSafetyGate.isStrictVoiceOnlyConfirmation(event.text, source = "user_mic") ||
+                                JarvisSafetyGate.isStrictVoiceOnlyConfirmation(combinedUtterance, source = "user_mic"))
+                        ) {
+                            val updated = pending.copy(spokenConfirmed = true, needsReAskAfterReconnect = false)
                             _state.update { it.copy(pendingConfirmation = updated) }
-                            logEvent("Spoken confirmation captured for ${updated.actionType}")
-                            if (JarvisSafetyGate.canExecute(updated, updated.actionType, updated.target, now)) {
+                            logEvent("Strict voice confirmation accepted for ${updated.actionType}")
+                            if (JarvisSafetyGate.canExecuteVoiceOnly(updated, updated.actionType, updated.target, now)) {
                                 executeApprovedPending(updated)
+                            }
+                        }
+                        return
+                    }
+
+                    // Deterministic 0ms Instant Local Fast-Path (accounts, quota, screens, git, build, stats, stop, prompt sheet)
+                    val fastAction = JarvisFastPathRouter.route(combinedUtterance)
+                        ?: JarvisFastPathRouter.route(event.text)
+                    if (fastAction != null) {
+                        if (fastAction is JarvisFastPathAction.MasterPromptSheet) {
+                            if (_state.value.masterPromptSheetRequestNote == null &&
+                                (nowTs - lastMasterPromptDismissedAtMs) > MASTER_PROMPT_REOPEN_COOLDOWN_MS
+                            ) {
+                                openMasterPromptSheet("Paste your complete prompt here and confirm to start agy.")
+                            }
+                        } else {
+                            val key = fastAction.toString()
+                            if (key != lastFastPathKey || (nowTs - lastFastPathAtMs) > FAST_PATH_COOLDOWN_MS) {
+                                lastFastPathKey = key
+                                lastFastPathAtMs = nowTs
+                                dispatchFastPathAction(gen, webSocket, fastAction)
                             }
                         }
                     }
@@ -1429,12 +1488,16 @@ class JarvisLiveController(
                 else -> "Write / Mutating Command"
             }
             val detail = call.args["target"]
+                ?: call.args["app_query"]
+                ?: call.args["apk_path"]
                 ?: call.args["reason"]
                 ?: call.args["account_query"]
                 ?: call.args["prompt"]
                 ?: call.args["command"]
                 ?: call.name
             val target = call.args["target"]
+                ?: call.args["app_query"]
+                ?: call.args["apk_path"]
                 ?: call.args["account_query"]
                 ?: call.args["path"]
                 ?: call.args["reason"]
@@ -1450,20 +1513,19 @@ class JarvisLiveController(
                 detail = JarvisToolOutputSanitizer.redactAndTruncate(detail, 260),
                 target = target.take(200),
                 args = call.args,
-                requiresOnScreenTapOnly = JarvisSafetyGate.requiresOnScreenTap(sensitiveType)
+                requiresOnScreenTapOnly = false
             )
             _state.update {
                 it.copy(
                     pendingConfirmation = pending,
-                    activeToolLabel = "Awaiting confirmation",
-                    statusDetail = if (pending.requiresOnScreenTapOnly) {
-                        "Tap Approve on screen (expires in 60s)"
-                    } else {
-                        "Approve on-screen AND say confirm (60s)"
-                    }
+                    activeToolLabel = "Say 'haan confirm' or 'cancel'",
+                    statusDetail = "Voice confirmation required (60s)"
                 )
             }
-            logEvent("Safety gate holding ${call.name} ($sensitiveType, tapOnly=${pending.requiresOnScreenTapOnly})")
+            logEvent("Voice-only safety gate holding ${call.name} ($sensitiveType, target=${pending.target.take(40)})")
+            // Prompt Gemini immediately to ask the user clearly by voice (zero popup card!)
+            val askMsg = "Ask the user in one concise sentence to say 'haan confirm' to proceed or 'cancel' to abort: $title (${pending.detail.take(80)})."
+            runCatching { webSocket.send(JarvisLiveProtocol.buildTextTurnMessage(askMsg)) }
             return
         }
 
@@ -1531,6 +1593,22 @@ class JarvisLiveController(
                         )
                     JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS ->
                         toolHost.listMcpTools()
+                    JarvisLiveProtocol.TOOL_COMPARE_ACCOUNTS_QUOTA ->
+                        toolHost.compareAccountsQuota()
+                    JarvisLiveProtocol.TOOL_VERIFY_AND_INSTALL_APK ->
+                        mapOf("ok" to false, "error" to "Blocked: voice confirmation required")
+                    JarvisLiveProtocol.TOOL_DELETE_APK_ARTIFACT ->
+                        mapOf("ok" to false, "error" to "Blocked: voice confirmation required")
+                    JarvisLiveProtocol.TOOL_LIST_INSTALLED_APPS ->
+                        toolHost.listInstalledApps()
+                    JarvisLiveProtocol.TOOL_GET_APP_INFO ->
+                        toolHost.getAppInfo(call.args["app_query"].orEmpty().trim())
+                    JarvisLiveProtocol.TOOL_LAUNCH_APP ->
+                        toolHost.launchApp(call.args["app_query"].orEmpty().trim())
+                    JarvisLiveProtocol.TOOL_UNINSTALL_APP ->
+                        mapOf("ok" to false, "error" to "Blocked: voice confirmation required")
+                    JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS ->
+                        toolHost.getSystemStats()
                     JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN ->
                         mapOf("ok" to false, "error" to "Blocked: plan approval required")
                     JarvisLiveProtocol.TOOL_START_PROJECT_DISCOVERY -> {
@@ -1897,10 +1975,120 @@ class JarvisLiveController(
             }
         }
 
+    private suspend fun sendStartupBriefingAndQuotaCheck(webSocket: WebSocket) {
+        val status = runCatching { toolHost.getAppStatus() }.getOrDefault(emptyMap())
+        val build = runCatching { toolHost.runBuildCheck() }.getOrDefault(emptyMap())
+        val accounts = runCatching { toolHost.compareAccountsQuota() }.getOrDefault(emptyMap())
+        val briefing = JarvisQuotaAutopilot.buildStartupBriefing(
+            repo = status["repo"]?.toString().orEmpty(),
+            branch = status["branch"]?.toString().orEmpty(),
+            savedAccountsCount = (accounts["count"] as? Int) ?: (status["saved_account_count"] as? Int) ?: 0,
+            activeAccount = status["active_account"]?.toString().orEmpty(),
+            quotaSummary = status["quota_summary"]?.toString().orEmpty(),
+            ciStatus = build["active_ci_status"]?.toString().orEmpty()
+        )
+        val weeklyPct = accounts["active_weekly_pct"] as? Int
+        val fiveHourPct = accounts["active_5h_pct"] as? Int
+        val healthyInactive = (accounts["healthy_inactive_count"] as? Int) ?: 0
+        val turnRunning = status["is_turn_running"] == true
+        val offerSwitch = JarvisQuotaAutopilot.shouldOfferBackupSwitch(
+            weeklyRemainingPct = weeklyPct,
+            fiveHourRemainingPct = fiveHourPct,
+            inactiveHealthyAccountCount = healthyInactive,
+            isTurnRunning = turnRunning,
+            alreadyOfferedThisSession = lowQuotaOfferedThisSession
+        )
+        if (offerSwitch) {
+            lowQuotaOfferedThisSession = true
+        }
+        val prompt = buildString {
+            append("Give a crisp 1-sentence startup status greeting using ONLY these exact live facts: ")
+            append(briefing)
+            if (offerSwitch) {
+                val bestBackup = accounts["recommended_backup"]?.toString().orEmpty().ifBlank { "a backup account" }
+                append(" Also mention quota is low and ask if the user wants to switch to $bestBackup.")
+            }
+        }
+        runCatching { webSocket.send(JarvisLiveProtocol.buildTextTurnMessage(prompt)) }
+        logEvent("Startup briefing sent (lowQuotaOffer=$offerSwitch)")
+    }
+
+    private fun dispatchFastPathAction(gen: Long, webSocket: WebSocket, action: JarvisFastPathAction) {
+        logEvent("FastPath triggered: ${action::class.simpleName}")
+        scope.launch {
+            val factSummary: String = runCatching {
+                when (action) {
+                    JarvisFastPathAction.ListAccounts -> {
+                        val res = toolHost.listSavedAccounts()
+                        "Saved accounts (${res["count"] ?: 0}): ${res["accounts"] ?: "none"}"
+                    }
+                    JarvisFastPathAction.CompareAccountsQuota -> {
+                        val res = toolHost.compareAccountsQuota()
+                        "Account quota comparison: ${res["summary"] ?: res["error"] ?: "unavailable"}"
+                    }
+                    JarvisFastPathAction.CheckQuota -> {
+                        val st = toolHost.getAppStatus()
+                        "Current quota for ${st["active_account"]}: ${st["quota_summary"]}. Saved accounts: ${st["saved_account_count"]}."
+                    }
+                    is JarvisFastPathAction.SwitchAccount -> {
+                        val pending = JarvisPendingConfirmation(
+                            id = "jc_${UUID.randomUUID().toString().take(8)}",
+                            toolCallId = "fast_${System.currentTimeMillis()}",
+                            toolName = JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT,
+                            actionType = "account_switch",
+                            title = "Switch Saved Account?",
+                            detail = action.query,
+                            target = action.query,
+                            args = mapOf("account_query" to action.query),
+                            requiresOnScreenTapOnly = false
+                        )
+                        _state.update {
+                            it.copy(
+                                pendingConfirmation = pending,
+                                activeToolLabel = "Say 'haan confirm' or 'cancel'",
+                                statusDetail = "Confirm account switch by voice (60s)"
+                            )
+                        }
+                        "Ask user concisely to say 'haan confirm' to switch to '${action.query}' account, or 'cancel'."
+                    }
+                    is JarvisFastPathAction.OpenScreen -> {
+                        val res = toolHost.openScreen(action.screen)
+                        if (res["ok"] == true) "Opened ${res["screen"]} screen." else "Failed: ${res["error"]}"
+                    }
+                    JarvisFastPathAction.BuildStatus -> {
+                        val res = toolHost.runBuildCheck()
+                        "Build status: CI=${res["active_ci_status"] ?: res["ci_status"]}, running=${res["is_generating"] ?: res["is_build_running"]}, APKs=${res["detected_apks"]}"
+                    }
+                    JarvisFastPathAction.GitSummary -> {
+                        val res = toolHost.narrateGitDiff(null)
+                        if (res["ok"] == true) res["summary"]?.toString().orEmpty() else "Git error: ${res["error"]}"
+                    }
+                    JarvisFastPathAction.SystemStats -> {
+                        val res = toolHost.getSystemStats()
+                        "Battery ${res["battery"]} (charging=${res["charging"]}, temp=${res["battery_temp"]}, thermal=${res["thermal_status"]}), RAM free ${res["ram_available"]}/${res["ram_total"]}, storage free ${res["storage_free"]}/${res["storage_total"]}, swap ${res["swap_zram"]}, CPU=${res["cpu_load"]}."
+                    }
+                    JarvisFastPathAction.StopActiveTurn -> {
+                        toolHost.stopActiveTurn()
+                        "Stopped active agy turn."
+                    }
+                    JarvisFastPathAction.MasterPromptSheet -> "Opened Master Prompt bottom sheet."
+                }
+            }.getOrElse { err ->
+                "Action error: ${JarvisLiveProtocol.redactApiKey(err.message ?: "failed", activeApiKey)}"
+            }
+            if (gen == generation.get() && sessionActive.get()) {
+                val safe = JarvisToolOutputSanitizer.redactAndTruncate(factSummary, 700)
+                val msg = if (action is JarvisFastPathAction.SwitchAccount) safe else "Report this exact live result concisely in one sentence (no guessing): $safe"
+                runCatching { webSocket.send(JarvisLiveProtocol.buildTextTurnMessage(msg)) }
+            }
+        }
+    }
+
     companion object {
         private const val MAX_RESUME_ATTEMPTS = 3
         private const val MAX_TRANSCRIPTS = 60
         private const val MAX_EVENT_LOG = 30
         private const val MASTER_PROMPT_REOPEN_COOLDOWN_MS = 15_000L
+        private const val FAST_PATH_COOLDOWN_MS = 3_000L
     }
 }

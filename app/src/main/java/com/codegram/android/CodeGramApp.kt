@@ -151,6 +151,7 @@ class CodeGramApp : Application() {
         suspend fun readActiveFile(): Map<String, Any?>
         suspend fun runBuildCheck(): Map<String, Any?>
         suspend fun triggerCi(reason: String): Map<String, Any?>
+        suspend fun compareAccountsQuota(): Map<String, Any?> = mapOf("ok" to false, "error" to "Unavailable")
     }
 
     @Volatile
@@ -484,6 +485,93 @@ class CodeGramApp : Application() {
                         "$id (health=${meta.healthStatus}, tools=$toolNames)"
                     }
                     return mapOf("ok" to true, "count" to enabled.size, "plugins" to summary)
+                }
+
+                override suspend fun compareAccountsQuota(): Map<String, Any?> =
+                    jarvisUiBridge?.compareAccountsQuota() ?: run {
+                        val accts = prootLauncher.authVault.loadVaultState(prootLauncher.rootfsDir).accounts
+                        mapOf(
+                            "ok" to true,
+                            "count" to accts.size,
+                            "summary" to accts.joinToString("; ") { it.displayTitle }.ifBlank { "No saved accounts" }
+                        )
+                    }
+
+                override suspend fun verifyAndInstallApk(apkPath: String?): Map<String, Any?> {
+                    val targetFile = resolveTargetApkFile(apkPath)
+                        ?: return mapOf("ok" to false, "error" to "No built APK artifact found to verify.")
+                    val v = com.codegram.android.runtime.JarvisDeviceTools.verifyApkArtifact(this@CodeGramApp, targetFile)
+                    if (!v.ok) {
+                        return mapOf("ok" to false, "error" to v.error, "sha256" to v.sha256)
+                    }
+                    if (v.matchesExpectedCert == false) {
+                        return mapOf(
+                            "ok" to false,
+                            "error" to "Signing certificate mismatch for ${v.packageName}; refusing to launch installer.",
+                            "sha256" to v.sha256,
+                            "signer_sha256" to v.signerSha256
+                        )
+                    }
+                    val launched = com.codegram.android.runtime.JarvisDeviceTools.launchApkInstallDialog(this@CodeGramApp, targetFile)
+                    return mapOf(
+                        "ok" to launched.isSuccess,
+                        "file" to v.fileName,
+                        "package_name" to v.packageName,
+                        "version" to v.versionName,
+                        "sha256" to v.sha256,
+                        "cert_match" to (v.matchesExpectedCert ?: "external_pkg"),
+                        "status" to if (launched.isSuccess) "system_install_dialog_opened" else "launch_failed",
+                        "error" to (launched.exceptionOrNull()?.message.orEmpty())
+                    )
+                }
+
+                override suspend fun deleteApkArtifact(apkPath: String): Map<String, Any?> {
+                    val targetFile = resolveTargetApkFile(apkPath)
+                        ?: return mapOf("ok" to false, "error" to "APK not found: $apkPath")
+                    val res = com.codegram.android.runtime.JarvisDeviceTools.deleteApkArtifactSafely(this@CodeGramApp, targetFile)
+                    return res.fold(
+                        onSuccess = { deleted -> mapOf("ok" to deleted, "file" to targetFile.name, "deleted" to deleted) },
+                        onFailure = { err -> mapOf("ok" to false, "error" to (err.message ?: "Delete refused")) }
+                    )
+                }
+
+                override suspend fun listInstalledApps(): Map<String, Any?> {
+                    val apps = com.codegram.android.runtime.JarvisDeviceTools.listInstalledLauncherApps(this@CodeGramApp)
+                    return mapOf(
+                        "ok" to true,
+                        "count" to apps.size,
+                        "apps" to apps.joinToString(", ") { "${it.first} (${it.second})" }
+                    )
+                }
+
+                override suspend fun getAppInfo(query: String): Map<String, Any?> =
+                    com.codegram.android.runtime.JarvisDeviceTools.getAppInfoMap(this@CodeGramApp, query)
+
+                override suspend fun launchApp(query: String): Map<String, Any?> =
+                    com.codegram.android.runtime.JarvisDeviceTools.launchApp(this@CodeGramApp, query)
+
+                override suspend fun uninstallApp(query: String): Map<String, Any?> =
+                    com.codegram.android.runtime.JarvisDeviceTools.openUninstallDialog(this@CodeGramApp, query)
+
+                override suspend fun getSystemStats(): Map<String, Any?> =
+                    com.codegram.android.runtime.JarvisDeviceTools.getSystemStatsMap(this@CodeGramApp)
+
+                private fun resolveTargetApkFile(rawPath: String?): File? {
+                    val clean = rawPath?.trim().orEmpty()
+                    if (clean.isNotEmpty()) {
+                        val direct = File(clean)
+                        if (direct.exists()) return direct
+                        _detectedBuiltApks.value.firstOrNull {
+                            it.fileName.equals(clean, ignoreCase = true) || it.hostPath.contains(clean, ignoreCase = true)
+                        }?.let { return File(it.hostPath) }
+                        val debugDir = File(android.os.Environment.getExternalStorageDirectory(), "CodeGram Debug")
+                        File(debugDir, clean).takeIf { it.exists() }?.let { return it }
+                    }
+                    _detectedBuiltApks.value.firstOrNull()?.hostPath?.let { p ->
+                        File(p).takeIf { it.exists() }?.let { return it }
+                    }
+                    val debugApk = File(android.os.Environment.getExternalStorageDirectory(), "CodeGram Debug/CodeGram-debug.apk")
+                    return debugApk.takeIf { it.exists() }
                 }
 
                 override fun getDeviceTotalRamMb(): Long {

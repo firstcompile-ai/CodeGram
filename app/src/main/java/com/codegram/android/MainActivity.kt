@@ -228,8 +228,14 @@ class MainActivity : FragmentActivity() {
                         isActive = it.accountId == s.activeAuthAccountId
                     )
                 }
-                val match = com.codegram.android.runtime.JarvisToolPolicy.resolveAccountByQuery(refs, query)
-                    ?: return mapOf("ok" to false, "error" to "No saved account matched '$query'.")
+                val match = if (query.equals("next", ignoreCase = true) || query.equals("backup", ignoreCase = true)) {
+                    val inactive = refs.firstOrNull { !it.isActive }
+                        ?: return mapOf("ok" to false, "error" to "No backup account available in Auth Vault.")
+                    inactive
+                } else {
+                    com.codegram.android.runtime.JarvisToolPolicy.resolveAccountByQuery(refs, query)
+                        ?: return mapOf("ok" to false, "error" to "No saved account matched '$query'.")
+                }
                 if (match.isActive) {
                     return mapOf("ok" to true, "status" to "already_active", "account" to match.displayTitle)
                 }
@@ -237,6 +243,35 @@ class MainActivity : FragmentActivity() {
                     viewModel.switchAgyAccount(match.accountId)
                 }
                 return mapOf("ok" to true, "status" to "switched", "account" to match.displayTitle)
+            }
+
+            override suspend fun compareAccountsQuota(): Map<String, Any?> {
+                val s = viewModel.uiState.value
+                val activeId = s.activeAuthAccountId
+                val activeQuota = s.agyQuota
+                val rows = s.savedAuthAccounts.map { acct ->
+                    val q = s.agyQuotaByAccount[acct.accountId] ?: if (acct.accountId == activeId) activeQuota else null
+                    val qText = q?.let {
+                        listOfNotNull(
+                            it.weekly?.let { w -> "weekly ${w.remainingPercent}%" },
+                            it.fiveHour?.let { f -> "5h ${f.remainingPercent}%" }
+                        ).joinToString("/")
+                    }.orEmpty().ifBlank { "not cached" }
+                    val score = q?.weekly?.remainingPercent ?: q?.fiveHour?.remainingPercent ?: -1
+                    Triple(acct, "${acct.displayTitle}${if (acct.accountId == activeId) " [ACTIVE]" else ""}: $qText${if (acct.needsReauth) " (needs reauth)" else ""}", score)
+                }
+                val bestBackup = rows.filter { it.first.accountId != activeId && !it.first.needsReauth }
+                    .maxByOrNull { it.third }
+                val healthyInactiveCount = s.savedAuthAccounts.count { it.accountId != activeId && !it.needsReauth }
+                return mapOf(
+                    "ok" to true,
+                    "count" to rows.size,
+                    "active_weekly_pct" to activeQuota?.weekly?.remainingPercent,
+                    "active_5h_pct" to activeQuota?.fiveHour?.remainingPercent,
+                    "healthy_inactive_count" to healthyInactiveCount,
+                    "recommended_backup" to (bestBackup?.first?.displayTitle.orEmpty()),
+                    "summary" to rows.joinToString("; ") { it.second }.ifBlank { "No saved accounts" }
+                )
             }
 
             override suspend fun openScreen(screen: String): Map<String, Any?> {

@@ -131,7 +131,15 @@ object JarvisToolRegistry {
         JarvisToolSpec(JarvisLiveProtocol.TOOL_REVIEW_PR_DIFF, emptyList(), "Short PR diff narration", 20_000L, "PR diff unavailable", requiresConfirmation = false),
         JarvisToolSpec(JarvisLiveProtocol.TOOL_MERGE_PR, listOf("target"), "Merge request (on-screen tap required)", 20_000L, "Merge requires on-screen approval", requiresConfirmation = true, isLongRunning = true),
         JarvisToolSpec(JarvisLiveProtocol.TOOL_BROWSER_CONTROL, listOf("action", "url?"), "Browser state or action result", 15_000L, "Browser action failed", requiresConfirmation = false),
-        JarvisToolSpec(JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS, emptyList(), "Connected stdio MCP plugins summary", 5_000L, "Unable to list MCP tools", requiresConfirmation = false)
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS, emptyList(), "Connected stdio MCP plugins summary", 5_000L, "Unable to list MCP tools", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_COMPARE_ACCOUNTS_QUOTA, emptyList(), "Saved accounts and quota comparison", 5_000L, "No saved accounts found", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_VERIFY_AND_INSTALL_APK, listOf("apk_path?"), "APK SHA-256/cert verification and system install dialog", 15_000L, "APK verification or install failed", requiresConfirmation = true),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_DELETE_APK_ARTIFACT, listOf("apk_path"), "Deletion status inside allowed folders", 5_000L, "APK delete refused or failed", requiresConfirmation = true),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_LIST_INSTALLED_APPS, emptyList(), "Launcher-visible installed apps list", 5_000L, "Unable to list installed apps", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_GET_APP_INFO, listOf("app_query"), "Package name and version", 5_000L, "App not visible", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_LAUNCH_APP, listOf("app_query"), "Launch status", 5_000L, "Unable to launch app", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_UNINSTALL_APP, listOf("app_query"), "System uninstall dialog opened", 5_000L, "Unable to open uninstall dialog", requiresConfirmation = true),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, emptyList(), "Battery, thermal, storage, RAM, swap, CPU status", 5_000L, "Unable to read system stats", requiresConfirmation = false)
     )
 
     fun specFor(toolName: String): JarvisToolSpec? =

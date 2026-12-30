@@ -152,6 +152,15 @@ object JarvisSafetyGate {
         "haan confirm", "haan kar do", "ha kar do", "kar do confirm", "yes proceed"
     )
 
+    // Stricter explicit confirmation phrases used in Option B (Full Voice-Only) mode
+    // so bare "haan", "yes", or background noise cannot accidentally fire a gated action.
+    private val STRICT_VOICE_ONLY_PHRASES = listOf(
+        "haan confirm", "ha confirm", "yes confirm", "jarvis confirm", "haan jarvis confirm",
+        "kar do confirm", "confirm kar do", "confirm karo", "confirm it", "confirmed",
+        "approve it", "yes proceed", "haan kar do", "ha kar do", "go ahead confirm",
+        "हां कन्फर्म", "कन्फर्म कर दो", "कन्फर्म करो"
+    )
+
     private val CANCEL_PHRASES = listOf(
         "cancel", "deny", "abort", "reject", "stop it", "don't do", "do not",
         "mat karo", "nahi", "naa", "ruko", "cancel karo"
@@ -170,6 +179,9 @@ object JarvisSafetyGate {
         if (toolName == JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT) return "account_switch"
         if (toolName == JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN) return "execute_plan"
         if (toolName == JarvisLiveProtocol.TOOL_MERGE_PR) return "merge"
+        if (toolName == JarvisLiveProtocol.TOOL_UNINSTALL_APP) return "uninstall"
+        if (toolName == JarvisLiveProtocol.TOOL_VERIFY_AND_INSTALL_APK) return "install"
+        if (toolName == JarvisLiveProtocol.TOOL_DELETE_APK_ARTIFACT) return "delete"
 
         val combinedText = listOfNotNull(args["prompt"], args["command"], args["action"], args["reason"])
             .joinToString("\n")
@@ -189,13 +201,45 @@ object JarvisSafetyGate {
     /** Only accepts direct user voice/mic transcripts — never untrusted log/web/file/tool text. */
     fun isSpokenConfirmation(utterance: String, source: String = "user_mic"): Boolean {
         if (isUntrustedDataSource(source)) return false
-        val norm = utterance.lowercase(Locale.US).replace(Regex("""[^a-z0-9\s]"""), " ")
+        val norm = utterance.lowercase(Locale.US).replace(Regex("""[^\p{L}\p{N}\p{M}\s]"""), " ")
             .replace(Regex("""\s+"""), " ").trim()
         if (norm.isEmpty()) return false
         if (isSpokenCancel(norm, source)) return false
         return CONFIRM_PHRASES.any { phrase ->
             norm == phrase || norm.contains(" $phrase ") || norm.startsWith("$phrase ") || norm.endsWith(" $phrase")
         }
+    }
+
+    /**
+     * Option B (Full Voice-Only) strict confirmation matcher:
+     * rejects bare "haan", "yes", or untrusted data sources; requires explicit confirm phrase.
+     */
+    fun isStrictVoiceOnlyConfirmation(utterance: String, source: String = "user_mic"): Boolean {
+        if (isUntrustedDataSource(source)) return false
+        val norm = utterance.lowercase(Locale.US).replace(Regex("""[^\p{L}\p{N}\p{M}\s]"""), " ")
+            .replace(Regex("""\s+"""), " ").trim()
+        if (norm.isEmpty()) return false
+        if (isSpokenCancel(norm, source)) return false
+        return STRICT_VOICE_ONLY_PHRASES.any { phrase ->
+            norm == phrase || norm.contains(" $phrase ") || norm.startsWith("$phrase ") || norm.endsWith(" $phrase")
+        }
+    }
+
+    /**
+     * Executes a single-use, non-expired, exact-bound confirmation in Full Voice-Only mode
+     * (no on-screen tap required; Android's OS install/uninstall dialogs remain enforced by the OS).
+     */
+    fun canExecuteVoiceOnly(
+        pending: JarvisPendingConfirmation,
+        expectedActionType: String,
+        expectedTarget: String,
+        nowMs: Long
+    ): Boolean {
+        if (pending.consumed) return false
+        if (isExpired(pending, nowMs)) return false
+        if (pending.actionType != expectedActionType) return false
+        if (pending.target != expectedTarget) return false
+        return pending.spokenConfirmed
     }
 
     fun isSpokenCancel(utterance: String, source: String = "user_mic"): Boolean {

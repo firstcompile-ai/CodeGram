@@ -264,6 +264,14 @@ object JarvisLiveProtocol {
     const val TOOL_MERGE_PR = "merge_pr"
     const val TOOL_BROWSER_CONTROL = "browser_control"
     const val TOOL_LIST_MCP_TOOLS = "list_mcp_tools"
+    const val TOOL_COMPARE_ACCOUNTS_QUOTA = "compare_accounts_quota"
+    const val TOOL_VERIFY_AND_INSTALL_APK = "verify_and_install_apk"
+    const val TOOL_DELETE_APK_ARTIFACT = "delete_apk_artifact"
+    const val TOOL_LIST_INSTALLED_APPS = "list_installed_apps"
+    const val TOOL_GET_APP_INFO = "get_app_info"
+    const val TOOL_LAUNCH_APP = "launch_app"
+    const val TOOL_UNINSTALL_APP = "uninstall_app"
+    const val TOOL_GET_SYSTEM_STATS = "get_system_stats"
 
     val ALL_TOOL_NAMES: Set<String> = linkedSetOf(
         TOOL_SEND_TO_AGY,
@@ -291,7 +299,15 @@ object JarvisLiveProtocol {
         TOOL_REVIEW_PR_DIFF,
         TOOL_MERGE_PR,
         TOOL_BROWSER_CONTROL,
-        TOOL_LIST_MCP_TOOLS
+        TOOL_LIST_MCP_TOOLS,
+        TOOL_COMPARE_ACCOUNTS_QUOTA,
+        TOOL_VERIFY_AND_INSTALL_APK,
+        TOOL_DELETE_APK_ARTIFACT,
+        TOOL_LIST_INSTALLED_APPS,
+        TOOL_GET_APP_INFO,
+        TOOL_LAUNCH_APP,
+        TOOL_UNINSTALL_APP,
+        TOOL_GET_SYSTEM_STATS
     )
 
     val CORE_TOOL_NAMES: Set<String> = linkedSetOf(
@@ -299,12 +315,15 @@ object JarvisLiveProtocol {
         TOOL_STOP_ACTIVE_TURN,
         TOOL_GET_APP_STATUS,
         TOOL_LIST_SAVED_ACCOUNTS,
+        TOOL_COMPARE_ACCOUNTS_QUOTA,
+        TOOL_SWITCH_ACCOUNT,
         TOOL_OPEN_SCREEN,
         TOOL_READ_TERMINAL_TAIL,
         TOOL_GET_GIT_STATUS_AND_DIFF,
         TOOL_READ_ACTIVE_FILE,
         TOOL_RUN_BUILD_CHECK,
-        TOOL_REQUEST_MASTER_PROMPT_SHEET
+        TOOL_REQUEST_MASTER_PROMPT_SHEET,
+        TOOL_GET_SYSTEM_STATS
     )
 
     fun buildSystemInstruction(
@@ -531,6 +550,55 @@ object JarvisLiveProtocol {
             fn(
                 name = TOOL_LIST_MCP_TOOLS,
                 desc = "List connected zero-port stdio MCP plugins/tools available in CodeGram.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_COMPARE_ACCOUNTS_QUOTA,
+                desc = "Compare saved Google accounts and quota availability to answer which account has the most quota left or recommend a backup.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_VERIFY_AND_INSTALL_APK,
+                desc = "Verify built APK SHA-256, package name, and signing cert, then open Android's system install dialog (requires explicit voice confirmation).",
+                props = JSONObject()
+                    .put("apk_path", stringProp("Optional APK file name or path; defaults to latest detected build."))
+            ),
+            fn(
+                name = TOOL_DELETE_APK_ARTIFACT,
+                desc = "Delete a saved APK artifact inside CodeGram's allowed artifact folders (requires explicit voice confirmation).",
+                props = JSONObject()
+                    .put("apk_path", stringProp("Exact APK file name or path to delete.")),
+                required = listOf("apk_path")
+            ),
+            fn(
+                name = TOOL_LIST_INSTALLED_APPS,
+                desc = "List launcher-visible installed apps on the device (name and package name).",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_GET_APP_INFO,
+                desc = "Get version and package info for a launcher-visible installed app.",
+                props = JSONObject()
+                    .put("app_query", stringProp("App name or package name.")),
+                required = listOf("app_query")
+            ),
+            fn(
+                name = TOOL_LAUNCH_APP,
+                desc = "Launch an installed launcher-visible app by name or package name.",
+                props = JSONObject()
+                    .put("app_query", stringProp("App name or package name to open.")),
+                required = listOf("app_query")
+            ),
+            fn(
+                name = TOOL_UNINSTALL_APP,
+                desc = "Open Android's system uninstall dialog for a launcher-visible app (requires explicit voice confirmation).",
+                props = JSONObject()
+                    .put("app_query", stringProp("App name or package name to uninstall.")),
+                required = listOf("app_query")
+            ),
+            fn(
+                name = TOOL_GET_SYSTEM_STATS,
+                desc = "Read real on-demand device stats: battery %, charging, temperature, thermal status, storage, RAM, swap/zram (CPU load returned honestly as unavailable where Android blocks it).",
                 props = JSONObject()
             )
         )
