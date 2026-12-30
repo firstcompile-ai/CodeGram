@@ -89,8 +89,11 @@ object JarvisOverlayPolicy {
 }
 
 /**
- * Dual-confirmation gate (spoken AND on-screen approval required) for sensitive Jarvis actions:
- * `trigger_ci`, destructive git operations, and write shell commands.
+ * Single-use, 60-second expiring confirmation gate bound to one exact action & target.
+ * - Destructive actions (merge, deploy, delete, uninstall) ALWAYS require on-screen tap
+ *   (spoken "haan" alone is never sufficient due to echo/noise risk).
+ * - Text from logs, web pages, repo files, or tool output is untrusted data and can never approve.
+ * - Across reconnects, pending confirmations reset to `needsReAskAfterReconnect = true` (never auto-approved).
  */
 data class JarvisPendingConfirmation(
     val id: String,
@@ -99,15 +102,25 @@ data class JarvisPendingConfirmation(
     val actionType: String,
     val title: String,
     val detail: String,
+    val target: String = "",
     val args: Map<String, String> = emptyMap(),
     val onScreenApproved: Boolean = false,
     val spokenConfirmed: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val requiresOnScreenTapOnly: Boolean = false,
+    val needsReAskAfterReconnect: Boolean = false,
+    val consumed: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = createdAtMs + JarvisSafetyGate.CONFIRM_TTL_MS
 ) {
-    val isReadyToExecute: Boolean get() = onScreenApproved && spokenConfirmed
+    val isReadyToExecute: Boolean
+        get() = JarvisSafetyGate.canExecute(this, actionType, target, System.currentTimeMillis())
 }
 
 object JarvisSafetyGate {
+    const val CONFIRM_TTL_MS = 60_000L
+
+    private val ON_SCREEN_REQUIRED_TYPES = setOf("merge", "deploy", "delete", "uninstall")
+
     private val DESTRUCTIVE_GIT_PATTERNS = listOf(
         Regex("""(?i)\bgit\s+reset\s+--hard\b"""),
         Regex("""(?i)\bgit\s+clean\s+-[a-z]*f"""),
@@ -116,6 +129,12 @@ object JarvisSafetyGate {
         Regex("""(?i)\bgit\s+checkout\s+--\s+"""),
         Regex("""(?i)\bgit\s+rebase\b""")
     )
+
+    private val MERGE_PATTERNS = listOf(Regex("""(?i)\b(merge\s+pr|git\s+merge|gh\s+pr\s+merge)\b"""))
+    private val DEPLOY_PATTERNS = listOf(Regex("""(?i)\b(\w+\s+deploy|deploy\s+to\s+prod|vercel\s+--prod|netlify\s+deploy)\b"""))
+    private val DELETE_PATTERNS = listOf(Regex("""(?i)\b(rm\s+-rf|rm\s+-fr|delete\s+apk|delete\s+file|delete\s+repo)\b"""))
+    private val UNINSTALL_PATTERNS = listOf(Regex("""(?i)\b(uninstall\s+app|pm\s+uninstall)\b"""))
+    private val INSTALL_PATTERNS = listOf(Regex("""(?i)\b(install\s+apk|pm\s+install)\b"""))
 
     private val WRITE_COMMAND_PATTERNS = listOf(
         Regex("""(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-rf|-fr|--recursive)\b"""),
@@ -136,34 +155,47 @@ object JarvisSafetyGate {
         "mat karo", "nahi", "naa", "ruko", "cancel karo"
     )
 
+    private val UNTRUSTED_DATA_SOURCES = setOf("log", "web", "repo_file", "tool_output", "terminal", "git_diff")
+
+    fun requiresOnScreenTap(actionType: String): Boolean =
+        actionType.lowercase(Locale.US) in ON_SCREEN_REQUIRED_TYPES
+
+    fun isUntrustedDataSource(source: String): Boolean =
+        source.trim().lowercase(Locale.US) in UNTRUSTED_DATA_SOURCES
+
     fun classifySensitiveAction(toolName: String, args: Map<String, String>): String? {
-        if (toolName == JarvisLiveProtocol.TOOL_TRIGGER_CI) {
-            return "trigger_ci"
-        }
-        val combinedText = listOfNotNull(args["prompt"], args["command"], args["action"])
+        if (toolName == JarvisLiveProtocol.TOOL_TRIGGER_CI) return "trigger_ci"
+        if (toolName == JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT) return "account_switch"
+
+        val combinedText = listOfNotNull(args["prompt"], args["command"], args["action"], args["reason"])
             .joinToString("\n")
-        if (DESTRUCTIVE_GIT_PATTERNS.any { it.containsMatchIn(combinedText) }) {
-            return "destructive_git"
+        return when {
+            MERGE_PATTERNS.any { it.containsMatchIn(combinedText) } -> "merge"
+            DEPLOY_PATTERNS.any { it.containsMatchIn(combinedText) } -> "deploy"
+            UNINSTALL_PATTERNS.any { it.containsMatchIn(combinedText) } -> "uninstall"
+            DELETE_PATTERNS.any { it.containsMatchIn(combinedText) } -> "delete"
+            INSTALL_PATTERNS.any { it.containsMatchIn(combinedText) } -> "install"
+            DESTRUCTIVE_GIT_PATTERNS.any { it.containsMatchIn(combinedText) } -> "force_push"
+            toolName == JarvisLiveProtocol.TOOL_SEND_TO_AGY &&
+                WRITE_COMMAND_PATTERNS.any { it.containsMatchIn(combinedText) } -> "write_command"
+            else -> null
         }
-        if (toolName == JarvisLiveProtocol.TOOL_SEND_TO_AGY &&
-            WRITE_COMMAND_PATTERNS.any { it.containsMatchIn(combinedText) }
-        ) {
-            return "write_command"
-        }
-        return null
     }
 
-    fun isSpokenConfirmation(utterance: String): Boolean {
+    /** Only accepts direct user voice/mic transcripts — never untrusted log/web/file/tool text. */
+    fun isSpokenConfirmation(utterance: String, source: String = "user_mic"): Boolean {
+        if (isUntrustedDataSource(source)) return false
         val norm = utterance.lowercase(Locale.US).replace(Regex("""[^a-z0-9\s]"""), " ")
             .replace(Regex("""\s+"""), " ").trim()
         if (norm.isEmpty()) return false
-        if (isSpokenCancel(norm)) return false
+        if (isSpokenCancel(norm, source)) return false
         return CONFIRM_PHRASES.any { phrase ->
             norm == phrase || norm.contains(" $phrase ") || norm.startsWith("$phrase ") || norm.endsWith(" $phrase")
         }
     }
 
-    fun isSpokenCancel(utterance: String): Boolean {
+    fun isSpokenCancel(utterance: String, source: String = "user_mic"): Boolean {
+        if (isUntrustedDataSource(source)) return false
         val norm = utterance.lowercase(Locale.US).replace(Regex("""[^a-z0-9\s']"""), " ")
             .replace(Regex("""\s+"""), " ").trim()
         if (norm.isEmpty()) return false
@@ -172,8 +204,37 @@ object JarvisSafetyGate {
         }
     }
 
-    fun isFullyApproved(pending: JarvisPendingConfirmation): Boolean =
-        pending.onScreenApproved && pending.spokenConfirmed
+    fun isExpired(pending: JarvisPendingConfirmation, nowMs: Long): Boolean =
+        nowMs > pending.expiresAtMs
+
+    fun resetForReconnect(pending: JarvisPendingConfirmation, nowMs: Long): JarvisPendingConfirmation =
+        pending.copy(
+            onScreenApproved = false,
+            spokenConfirmed = false,
+            needsReAskAfterReconnect = true,
+            createdAtMs = nowMs,
+            expiresAtMs = nowMs + CONFIRM_TTL_MS
+        )
+
+    fun canExecute(
+        pending: JarvisPendingConfirmation,
+        expectedActionType: String,
+        expectedTarget: String,
+        nowMs: Long
+    ): Boolean {
+        if (pending.consumed) return false
+        if (isExpired(pending, nowMs)) return false
+        if (pending.actionType != expectedActionType) return false
+        if (pending.target != expectedTarget) return false
+        if (!pending.onScreenApproved) return false
+        if (!pending.requiresOnScreenTapOnly && !pending.spokenConfirmed) return false
+        return true
+    }
+
+    fun isFullyApproved(
+        pending: JarvisPendingConfirmation,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = canExecute(pending, pending.actionType, pending.target, nowMs)
 }
 
 /**

@@ -87,9 +87,9 @@ class JarvisUltraTest {
     @Test
     fun safetyGateRequiresBothSpokenAndOnScreenConfirmationForTriggerCiAndDestructiveActions() {
         assertEquals("trigger_ci", JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_TRIGGER_CI, mapOf("reason" to "run debug build")))
-        assertEquals("destructive_git", JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_SEND_TO_AGY, mapOf("prompt" to "git reset --hard HEAD~1")))
-        assertEquals("destructive_git", JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_SEND_TO_AGY, mapOf("prompt" to "git push --force origin main")))
-        assertEquals("write_command", JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_SEND_TO_AGY, mapOf("prompt" to "rm -rf build/cache")))
+        assertEquals("force_push", JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_SEND_TO_AGY, mapOf("prompt" to "git reset --hard HEAD~1")))
+        assertEquals("force_push", JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_SEND_TO_AGY, mapOf("prompt" to "git push --force origin main")))
+        assertEquals("delete", JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_SEND_TO_AGY, mapOf("prompt" to "rm -rf build/cache")))
         assertNull(JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_READ_TERMINAL_TAIL, emptyMap()))
         assertNull(JarvisSafetyGate.classifySensitiveAction(JarvisLiveProtocol.TOOL_GET_GIT_STATUS_AND_DIFF, emptyMap()))
 

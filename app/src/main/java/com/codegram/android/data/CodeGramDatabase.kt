@@ -745,6 +745,57 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    /**
+     * Strictly scoped per-repo query over `brain_memories` (NO cross-project reads).
+     */
+    fun listMemoriesForProject(
+        repoKey: String?,
+        includeGlobal: Boolean = true,
+        includeArchived: Boolean = false
+    ): List<BrainMemory> {
+        val db = readableDatabase
+        ensureBrainTables(db)
+        val normKey = repoKey?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+        val archClause = if (includeArchived) "" else "AND is_archived = 0"
+        val out = mutableListOf<BrainMemory>()
+        runCatching {
+            val (sql, args) = when {
+                normKey.isNotEmpty() && includeGlobal ->
+                    "SELECT $brainSelectColumns FROM brain_memories WHERE (LOWER(COALESCE(repo_key,'')) = ? OR scope = 'GLOBAL') $archClause ORDER BY is_pinned DESC, updated_at DESC" to arrayOf(normKey)
+                normKey.isNotEmpty() ->
+                    "SELECT $brainSelectColumns FROM brain_memories WHERE scope = 'REPO' AND LOWER(COALESCE(repo_key,'')) = ? $archClause ORDER BY is_pinned DESC, updated_at DESC" to arrayOf(normKey)
+                includeGlobal ->
+                    "SELECT $brainSelectColumns FROM brain_memories WHERE scope = 'GLOBAL' $archClause ORDER BY is_pinned DESC, updated_at DESC" to emptyArray()
+                else -> return emptyList()
+            }
+            db.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) out += readBrainMemoryRow(c)
+            }
+        }
+        return out
+    }
+
+    fun searchMemoriesForProject(
+        query: String,
+        repoKey: String?,
+        includeGlobal: Boolean = true,
+        limit: Int = 50
+    ): List<BrainMemory> {
+        val normKey = repoKey?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+        val base = if (query.trim().isEmpty()) {
+            listMemoriesForProject(normKey, includeGlobal)
+        } else {
+            searchMemories(query, includeArchived = false, limit = limit * 2)
+                .filter { row ->
+                    when (row.scope) {
+                        BrainScope.GLOBAL -> includeGlobal
+                        BrainScope.REPO -> normKey.isNotEmpty() && row.repoKey?.trim()?.lowercase(java.util.Locale.US) == normKey
+                    }
+                }
+        }
+        return base.take(limit)
+    }
+
     fun listMemoriesPaged(
         category: BrainCategory?,
         archivedOnly: Boolean,

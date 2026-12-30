@@ -374,6 +374,14 @@ fun JarvisSafetyConfirmCard(
                 CodeGramSvgIcon(R.drawable.ic_shield_alert, null, size = 18.dp, tint = amber)
                 Text(pending.title, color = amber, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
             }
+            if (pending.needsReAskAfterReconnect) {
+                Text(
+                    text = "Reconnected — please confirm again before executing.",
+                    color = amber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
             Text(
                 text = pending.detail,
                 color = c.textPrimary,
@@ -385,12 +393,17 @@ fun JarvisSafetyConfirmCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = (if (pending.spokenConfirmed) emerald else c.chip).copy(alpha = if (pending.spokenConfirmed) 0.16f else 1f),
-                    border = BorderStroke(1.dp, if (pending.spokenConfirmed) emerald else c.border)
+                    color = (if (!pending.requiresOnScreenTapOnly && pending.spokenConfirmed) emerald else c.chip)
+                        .copy(alpha = if (!pending.requiresOnScreenTapOnly && pending.spokenConfirmed) 0.16f else 1f),
+                    border = BorderStroke(1.dp, if (!pending.requiresOnScreenTapOnly && pending.spokenConfirmed) emerald else c.border)
                 ) {
                     Text(
-                        text = if (pending.spokenConfirmed) "Voice confirmed" else "Say \"confirm\"",
-                        color = if (pending.spokenConfirmed) emerald else c.textMuted,
+                        text = when {
+                            pending.requiresOnScreenTapOnly -> "Tap-only action"
+                            pending.spokenConfirmed -> "Voice confirmed"
+                            else -> "Say \"confirm\""
+                        },
+                        color = if (!pending.requiresOnScreenTapOnly && pending.spokenConfirmed) emerald else c.textMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)

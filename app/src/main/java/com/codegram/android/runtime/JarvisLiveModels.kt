@@ -162,6 +162,10 @@ data class JarvisDiagnosticsSnapshot(
     val audioRoute: String = "Default",
     val memoriesLoadedCount: Int = 0,
     val enabledToolsCount: Int = 0,
+    val bargeInLatencyMs: Long = 0L,
+    val effectiveStyleLabel: String = "Planning",
+    val activeProjectRepoKey: String = "local/default",
+    val detectedLanguageLabel: String = "English",
     val eventLog: List<String> = emptyList()
 )
 
@@ -501,22 +505,25 @@ object JarvisLiveProtocol {
     fun buildToolResponseMessage(
         id: String,
         name: String,
-        responseFields: Map<String, Any?>
+        responseFields: Map<String, Any?>,
+        scheduling: String? = "WHEN_IDLE"
     ): String {
         val respJson = JSONObject()
         responseFields.forEach { (k, v) ->
             respJson.put(k, v ?: JSONObject.NULL)
         }
+        val fr = JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("response", respJson)
+        if (!scheduling.isNullOrBlank()) {
+            fr.put("scheduling", scheduling)
+        }
         return JSONObject().put(
             "toolResponse",
             JSONObject().put(
                 "functionResponses",
-                JSONArray().put(
-                    JSONObject()
-                        .put("id", id)
-                        .put("name", name)
-                        .put("response", respJson)
-                )
+                JSONArray().put(fr)
             )
         ).toString()
     }

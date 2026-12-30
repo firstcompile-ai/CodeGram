@@ -69,6 +69,9 @@ class JarvisLiveController(
     private val settings: SettingsStore,
     private val toolHost: JarvisToolHost,
     private val lifecycleCallbacks: JarvisLifecycleCallbacks? = null,
+    private val database: com.codegram.android.data.CodeGramDatabase? = null,
+    private val projectRepoKeyProvider: () -> String = { "local/default" },
+    private val isBuildOrDebugActiveProvider: () -> Boolean = { false },
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -102,11 +105,40 @@ class JarvisLiveController(
             languageMode = settings.voiceLanguageMode,
             idleTimeout = settings.jarvisIdleTimeout,
             brainConfig = loadBrainConfigFromSettings(),
-            memories = JarvisBrainEngine.deserializeMemories(settings.jarvisLongTermMemoryJson),
+            memories = loadProjectScopedMemories(),
             sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson)
         )
     )
     val state: StateFlow<JarvisLiveUiState> = _state.asStateFlow()
+
+    @Volatile
+    private var lastDetectedLanguage: JarvisDetectedLanguage = JarvisDetectedLanguage.ENGLISH
+
+    init {
+        migrateLegacyJarvisMemoriesIntoSqliteOnce()
+    }
+
+    private fun currentRepoKey(): String = projectRepoKeyProvider().trim().ifBlank { "local/default" }
+
+    private fun loadProjectScopedMemories(): List<JarvisMemoryItem> {
+        val db = database ?: return JarvisBrainEngine.deserializeMemories(settings.jarvisLongTermMemoryJson)
+        val rows = db.listMemoriesForProject(currentRepoKey(), includeGlobal = true, includeArchived = false)
+        return rows.map { JarvisProjectMemoryIsolation.fromBrainMemory(it) }
+    }
+
+    private fun migrateLegacyJarvisMemoriesIntoSqliteOnce() {
+        val db = database ?: return
+        val raw = settings.jarvisLongTermMemoryJson
+        if (raw.isBlank()) return
+        runCatching {
+            val legacy = JarvisBrainEngine.deserializeMemories(raw)
+            val repoKey = currentRepoKey()
+            legacy.forEach { item ->
+                db.upsertMemory(JarvisProjectMemoryIsolation.toBrainMemory(item, repoKey))
+            }
+            settings.jarvisLongTermMemoryJson = ""
+        }
+    }
 
     private val sessionActive = AtomicBoolean(false)
     private val setupCompleted = AtomicBoolean(false)
@@ -145,6 +177,8 @@ class JarvisLiveController(
     private var reconnectJob: Job? = null
 
     fun syncPreferences() {
+        migrateLegacyJarvisMemoriesIntoSqliteOnce()
+        val repoKey = currentRepoKey()
         _state.update {
             it.copy(
                 activeModel = settings.jarvisLiveModel,
@@ -153,13 +187,14 @@ class JarvisLiveController(
                 languageMode = settings.voiceLanguageMode,
                 idleTimeout = settings.jarvisIdleTimeout,
                 brainConfig = loadBrainConfigFromSettings(),
-                memories = JarvisBrainEngine.deserializeMemories(settings.jarvisLongTermMemoryJson),
-                sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson)
+                memories = loadProjectScopedMemories(),
+                sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson),
+                diagnostics = it.diagnostics.copy(activeProjectRepoKey = repoKey)
             )
         }
     }
 
-    // --- Long-Term Memory CRUD (encrypted via Android Keystore TokenCipher) ---
+    // --- Long-Term Memory CRUD (consolidated into SQLite `brain_memories`, strictly per-repo!) ---
 
     fun addMemory(
         content: String,
@@ -168,8 +203,9 @@ class JarvisLiveController(
         pinned: Boolean = false,
         source: String = "user"
     ): JarvisMemoryItem? {
+        val current = loadProjectScopedMemories()
         val (updated, saved) = JarvisBrainEngine.addOrMergeMemory(
-            existing = _state.value.memories,
+            existing = current,
             rawContent = content,
             category = category,
             importance = importance,
@@ -180,8 +216,14 @@ class JarvisLiveController(
             logEvent("Memory rejected (empty or sensitive secret)")
             return null
         }
-        persistMemories(updated)
-        logEvent("Memory saved (${saved.category.label}, ${saved.source})")
+        val db = database
+        if (db != null) {
+            db.upsertMemory(JarvisProjectMemoryIsolation.toBrainMemory(saved, currentRepoKey()))
+            _state.update { it.copy(memories = loadProjectScopedMemories()) }
+        } else {
+            persistMemories(updated)
+        }
+        logEvent("Memory saved (${saved.category.label}, repo=${currentRepoKey()})")
         return saved
     }
 
@@ -200,23 +242,51 @@ class JarvisLiveController(
             newImportance = importance,
             newPinned = pinned
         ) ?: return false
-        persistMemories(updated)
+        val db = database
+        if (db != null) {
+            val target = updated.firstOrNull { it.id == id } ?: return false
+            db.upsertMemory(JarvisProjectMemoryIsolation.toBrainMemory(target, currentRepoKey()))
+            _state.update { it.copy(memories = loadProjectScopedMemories()) }
+        } else {
+            persistMemories(updated)
+        }
         logEvent("Memory updated")
         return true
     }
 
     fun toggleMemoryPin(id: String) {
-        persistMemories(JarvisBrainEngine.togglePin(_state.value.memories, id))
+        val toggled = JarvisBrainEngine.togglePin(_state.value.memories, id)
+        val db = database
+        if (db != null) {
+            toggled.firstOrNull { it.id == id }?.let { item ->
+                db.upsertMemory(JarvisProjectMemoryIsolation.toBrainMemory(item, currentRepoKey()))
+            }
+            _state.update { it.copy(memories = loadProjectScopedMemories()) }
+        } else {
+            persistMemories(toggled)
+        }
     }
 
     fun deleteMemory(id: String) {
-        persistMemories(JarvisBrainEngine.deleteById(_state.value.memories, id))
+        val db = database
+        if (db != null) {
+            db.deleteMemory(id)
+            _state.update { it.copy(memories = loadProjectScopedMemories()) }
+        } else {
+            persistMemories(JarvisBrainEngine.deleteById(_state.value.memories, id))
+        }
         logEvent("Memory deleted")
     }
 
     fun clearAllMemories() {
-        persistMemories(emptyList())
-        logEvent("All long-term memories cleared")
+        val db = database
+        if (db != null) {
+            loadProjectScopedMemories().forEach { db.deleteMemory(it.id) }
+            _state.update { it.copy(memories = emptyList()) }
+        } else {
+            persistMemories(emptyList())
+        }
+        logEvent("Scoped memories cleared for ${currentRepoKey()}")
     }
 
     fun exportMemoriesJson(): String = JarvisBrainEngine.serializeMemories(_state.value.memories)
@@ -289,10 +359,15 @@ class JarvisLiveController(
 
     fun approvePendingOnScreen() {
         val current = _state.value.pendingConfirmation ?: return
-        val updated = current.copy(onScreenApproved = true)
+        val now = System.currentTimeMillis()
+        if (JarvisSafetyGate.isExpired(current, now)) {
+            denyPendingConfirmation("Confirmation expired after 60 seconds. Please ask again.")
+            return
+        }
+        val updated = current.copy(onScreenApproved = true, needsReAskAfterReconnect = false)
         _state.update { it.copy(pendingConfirmation = updated) }
         logEvent("On-screen approval granted for ${updated.actionType}")
-        if (JarvisSafetyGate.isFullyApproved(updated)) {
+        if (JarvisSafetyGate.canExecute(updated, updated.actionType, updated.target, now)) {
             executeApprovedPending(updated)
         }
     }
@@ -312,18 +387,27 @@ class JarvisLiveController(
     }
 
     private fun executeApprovedPending(pending: JarvisPendingConfirmation) {
+        val now = System.currentTimeMillis()
+        if (!JarvisSafetyGate.canExecute(pending, pending.actionType, pending.target, now)) {
+            denyPendingConfirmation("Confirmation invalid, expired, or already used.")
+            return
+        }
+        // Single-use consumption before async execution so duplicate signals can never re-run.
         _state.update { it.copy(pendingConfirmation = null) }
-        logEvent("Dual confirmation complete -> executing ${pending.toolName}")
+        val consumed = pending.copy(consumed = true)
+        logEvent("Confirmation consumed -> executing ${consumed.toolName} (${consumed.target})")
         val ws = activeSocket ?: return
         val gen = generation.get()
         scope.launch {
             val resultMap: Map<String, Any?> = runCatching {
-                when (pending.toolName) {
+                when (consumed.toolName) {
                     JarvisLiveProtocol.TOOL_TRIGGER_CI ->
-                        toolHost.triggerCi(pending.args["reason"].orEmpty())
+                        toolHost.triggerCi(consumed.args["reason"].orEmpty())
+                    JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT ->
+                        toolHost.switchAccount(consumed.args["account_query"].orEmpty())
                     JarvisLiveProtocol.TOOL_SEND_TO_AGY -> {
-                        val prompt = pending.args["prompt"].orEmpty().trim()
-                        val mode = JarvisToolPolicy.parseSessionMode(pending.args["mode"])
+                        val prompt = consumed.args["prompt"].orEmpty().trim()
+                        val mode = JarvisToolPolicy.parseSessionMode(consumed.args["mode"])
                         toolHost.sendToAgy(prompt, mode)
                     }
                     else -> mapOf("ok" to false, "error" to "Unsupported gated action")
@@ -332,9 +416,9 @@ class JarvisLiveController(
                 mapOf("ok" to false, "error" to JarvisLiveProtocol.redactApiKey(err.message ?: "Execution failed", activeApiKey))
             }
             if (gen == generation.get() && sessionActive.get()) {
-                val msg = JarvisLiveProtocol.buildToolResponseMessage(pending.toolCallId, pending.toolName, resultMap)
+                val msg = JarvisLiveProtocol.buildToolResponseMessage(consumed.toolCallId, consumed.toolName, resultMap)
                 runCatching { ws.send(msg) }
-                logEvent("TX toolResponse (approved): ${pending.toolName}")
+                logEvent("TX toolResponse (approved): ${consumed.toolName}")
             }
         }
     }
@@ -527,15 +611,16 @@ class JarvisLiveController(
     }
 
     fun interruptSpeaking() {
-        audioEngine.flushPlayback()
+        val latencyMs = audioEngine.flushPlayback()
         touchActivity()
-        logEvent("Playback flushed (barge-in)")
+        logEvent("Playback flushed (barge-in ${latencyMs}ms)")
         if (sessionActive.get()) {
             _state.update {
                 it.copy(
                     connectionState = JarvisConnectionState.LISTENING,
                     outputRms = 0f,
-                    statusDetail = "Listening"
+                    statusDetail = "Listening",
+                    diagnostics = it.diagnostics.copy(bargeInLatencyMs = latencyMs)
                 )
             }
         }
@@ -607,6 +692,10 @@ class JarvisLiveController(
             appendLine("State: ${s.connectionState.name}")
             appendLine("Setup mode: ${d.setupMode} (completed=${d.setupCompleted})")
             appendLine("Audio route: ${d.audioRoute}")
+            appendLine("Barge-in latency: ${d.bargeInLatencyMs} ms")
+            appendLine("Adaptive style: ${d.effectiveStyleLabel}")
+            appendLine("Project bucket: ${d.activeProjectRepoKey}")
+            appendLine("Detected language: ${d.detectedLanguageLabel}")
             appendLine("Memories loaded: ${d.memoriesLoadedCount} / ${s.memories.size} total")
             appendLine("Enabled tools: ${d.enabledToolsCount}")
             appendLine("TX audio chunks: ${d.txAudioChunks}")
@@ -685,8 +774,13 @@ class JarvisLiveController(
                         } else {
                             ""
                         }
-                        val memoriesForSession = if (brain.injectMemories) _state.value.memories else emptyList()
+                        val memoriesForSession = if (brain.injectMemories) loadProjectScopedMemories() else emptyList()
                         val journalForSession = if (brain.saveSessionJournal) _state.value.sessionJournal else emptyList()
+                        val effectiveStyle = JarvisAdaptiveStyleResolver.resolveEffectiveStyle(
+                            configured = JarvisAdaptiveStyleMode.AUTO,
+                            isBuildOrDebugActive = isBuildOrDebugActiveProvider(),
+                            isPlanningActive = !isBuildOrDebugActiveProvider()
+                        )
                         val sysPrompt = JarvisBrainEngine.buildFullSystemInstruction(
                             brainConfig = brain,
                             languageMode = snap.languageMode,
@@ -694,22 +788,30 @@ class JarvisLiveController(
                             journal = journalForSession,
                             customInstructions = settings.activeCustomInstructions(),
                             liveAppContext = appCtxSummary
-                        )
+                        ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
+                            "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)."
                         val setup = JarvisLiveProtocol.buildSetupPayload(
                             model = snap.activeModel,
                             voice = snap.activeVoice,
                             languageMode = snap.languageMode,
                             thinkingLevel = snap.thinkingLevel,
-                            resumptionHandle = handleToResume,
+                            resumptionHandle = if (JarvisReconnectBackoff.supportsBidiResumptionHandle(snap.activeModel)) {
+                                handleToResume
+                            } else {
+                                null
+                            },
                             minimal = minimal,
                             systemInstructionOverride = sysPrompt,
                             enabledTools = brain.enabledTools
                         )
                         _state.update {
                             it.copy(
+                                memories = memoriesForSession,
                                 diagnostics = it.diagnostics.copy(
                                     memoriesLoadedCount = memoriesForSession.size,
-                                    enabledToolsCount = if (minimal) 0 else brain.enabledTools.size
+                                    enabledToolsCount = if (minimal) 0 else brain.enabledTools.size,
+                                    effectiveStyleLabel = effectiveStyle.label,
+                                    activeProjectRepoKey = currentRepoKey()
                                 )
                             )
                         }
@@ -741,7 +843,7 @@ class JarvisLiveController(
                         retryWithMinimalSetup(gen, "Server closed ($code: ${cleanReason.ifBlank { "rejected" }})")
                     } else if (isResumingPending && !resumptionHandle.isNullOrBlank()) {
                         scheduleResume(gen)
-                    } else if (code != 1000 && !resumptionHandle.isNullOrBlank() && reconnectAttempts < MAX_RESUME_ATTEMPTS) {
+                    } else if (code != 1000 && reconnectAttempts < JarvisReconnectBackoff.MAX_ATTEMPTS) {
                         scheduleResume(gen)
                     } else {
                         failSession("Live session closed ($code): ${cleanReason.ifBlank { "disconnected" }}")
@@ -758,7 +860,7 @@ class JarvisLiveController(
                     logEvent("WS failure: $msg")
                     if (!setupCompleted.get() && !triedMinimalSetup && response?.code in listOf(400, 404)) {
                         retryWithMinimalSetup(gen, msg)
-                    } else if (!resumptionHandle.isNullOrBlank() && reconnectAttempts < MAX_RESUME_ATTEMPTS) {
+                    } else if (reconnectAttempts < JarvisReconnectBackoff.MAX_ATTEMPTS) {
                         scheduleResume(gen)
                     } else {
                         failSession(msg)
@@ -876,15 +978,21 @@ class JarvisLiveController(
                 is JarvisServerEvent.InputTranscript -> {
                     touchActivity()
                     appendTranscriptChunk(isUser = true, text = event.text)
+                    val detected = JarvisLanguageMirror.detectFromUtterance(event.text)
+                    lastDetectedLanguage = detected
+                    _state.update { it.copy(diagnostics = it.diagnostics.copy(detectedLanguageLabel = detected.label)) }
                     val pending = _state.value.pendingConfirmation
                     if (pending != null) {
-                        if (JarvisSafetyGate.isSpokenCancel(event.text)) {
+                        val now = System.currentTimeMillis()
+                        if (JarvisSafetyGate.isExpired(pending, now)) {
+                            denyPendingConfirmation("Confirmation expired after 60 seconds.")
+                        } else if (JarvisSafetyGate.isSpokenCancel(event.text, source = "user_mic")) {
                             denyPendingConfirmation("Cancelled by spoken command.")
-                        } else if (!pending.spokenConfirmed && JarvisSafetyGate.isSpokenConfirmation(event.text)) {
+                        } else if (!pending.spokenConfirmed && JarvisSafetyGate.isSpokenConfirmation(event.text, source = "user_mic")) {
                             val updated = pending.copy(spokenConfirmed = true)
                             _state.update { it.copy(pendingConfirmation = updated) }
                             logEvent("Spoken confirmation captured for ${updated.actionType}")
-                            if (JarvisSafetyGate.isFullyApproved(updated)) {
+                            if (JarvisSafetyGate.canExecute(updated, updated.actionType, updated.target, now)) {
                                 executeApprovedPending(updated)
                             }
                         }
@@ -945,6 +1053,15 @@ class JarvisLiveController(
         audioStartedForGen = gen
         val ok = audioEngine.start(
             preferSpeaker = _state.value.brainConfig.preferSpeaker,
+            isSpeakingProvider = {
+                _state.value.connectionState == JarvisConnectionState.SPEAKING || _state.value.outputRms > 0.03f
+            },
+            autoBargeInProvider = { _state.value.brainConfig.autoBargeIn },
+            onLocalSpeechBargeIn = {
+                if (sessionActive.get()) {
+                    interruptSpeaking()
+                }
+            },
             onMicChunkBase64 = { b64 ->
                 if (!sessionActive.get() || !setupCompleted.get()) return@start
                 val ws = activeSocket ?: return@start
@@ -985,12 +1102,25 @@ class JarvisLiveController(
         if (sensitiveType != null) {
             val title = when (sensitiveType) {
                 "trigger_ci" -> "Trigger GitHub Actions CI?"
-                "destructive_git" -> "Destructive Git Action"
+                "merge" -> "Merge PR (On-Screen Tap Required)"
+                "deploy" -> "Deploy (On-Screen Tap Required)"
+                "delete" -> "Delete (On-Screen Tap Required)"
+                "uninstall" -> "Uninstall App (On-Screen Tap Required)"
+                "install" -> "Install APK?"
+                "account_switch" -> "Switch Saved Account?"
+                "force_push" -> "Destructive Git Action"
                 else -> "Write / Mutating Command"
             }
             val detail = call.args["reason"]
+                ?: call.args["account_query"]
                 ?: call.args["prompt"]
                 ?: call.args["command"]
+                ?: call.name
+            val target = call.args["account_query"]
+                ?: call.args["path"]
+                ?: call.args["reason"]
+                ?: call.args["command"]
+                ?: call.args["prompt"]
                 ?: call.name
             val pending = JarvisPendingConfirmation(
                 id = "jc_${UUID.randomUUID().toString().take(8)}",
@@ -999,16 +1129,22 @@ class JarvisLiveController(
                 actionType = sensitiveType,
                 title = title,
                 detail = JarvisToolOutputSanitizer.redactAndTruncate(detail, 260),
-                args = call.args
+                target = target.take(200),
+                args = call.args,
+                requiresOnScreenTapOnly = JarvisSafetyGate.requiresOnScreenTap(sensitiveType)
             )
             _state.update {
                 it.copy(
                     pendingConfirmation = pending,
                     activeToolLabel = "Awaiting confirmation",
-                    statusDetail = "Approve on-screen AND say confirm"
+                    statusDetail = if (pending.requiresOnScreenTapOnly) {
+                        "Tap Approve on screen (expires in 60s)"
+                    } else {
+                        "Approve on-screen AND say confirm (60s)"
+                    }
                 )
             }
-            logEvent("Safety gate holding ${call.name} ($sensitiveType)")
+            logEvent("Safety gate holding ${call.name} ($sensitiveType, tapOnly=${pending.requiresOnScreenTapOnly})")
             return
         }
 
@@ -1119,24 +1255,34 @@ class JarvisLiveController(
         }
     }
 
-    private fun scheduleResume(previousGen: Long, delayMs: Long = 800L) {
-        val handle = resumptionHandle?.takeIf { it.isNotBlank() } ?: return
+    private fun scheduleResume(previousGen: Long, delayMs: Long? = null) {
+        val supportsHandle = JarvisReconnectBackoff.supportsBidiResumptionHandle(_state.value.activeModel)
+        val handle = if (supportsHandle) resumptionHandle?.takeIf { it.isNotBlank() } else null
         reconnectAttempts++
+        val computedDelay = delayMs ?: JarvisReconnectBackoff.computeDelayMs(
+            attempt = reconnectAttempts,
+            jitterUnit = kotlin.random.Random.nextDouble()
+        )
         val nextGen = generation.incrementAndGet()
         reconnectJob?.cancel()
         val oldSocket = activeSocket
         activeSocket = null
         runCatching { oldSocket?.close(1000, "resuming") }
         setupCompleted.set(false)
+        val now = System.currentTimeMillis()
         _state.update {
             it.copy(
                 connectionState = JarvisConnectionState.RESUMING,
                 sessionResumedCount = it.sessionResumedCount + 1,
-                statusDetail = "Resuming session ($reconnectAttempts/$MAX_RESUME_ATTEMPTS)..."
+                pendingConfirmation = it.pendingConfirmation?.let { p ->
+                    JarvisSafetyGate.resetForReconnect(p, now)
+                },
+                statusDetail = "Resuming in ${computedDelay}ms ($reconnectAttempts/${JarvisReconnectBackoff.MAX_ATTEMPTS})..."
             )
         }
+        logEvent("Reconnect #$reconnectAttempts in ${computedDelay}ms (handle=${handle != null})")
         reconnectJob = scope.launch {
-            delay(delayMs)
+            delay(computedDelay)
             if (sessionActive.get() && generation.get() == nextGen) {
                 audioStartedForGen = nextGen
                 openWebSocket(nextGen, handleToResume = handle, minimal = useMinimalSetup)

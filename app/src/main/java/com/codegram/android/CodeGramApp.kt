@@ -172,6 +172,16 @@ class CodeGramApp : Application() {
         com.codegram.android.runtime.JarvisLiveController(
             context = this,
             settings = settings,
+            database = database,
+            projectRepoKeyProvider = {
+                com.codegram.android.runtime.JarvisProjectMemoryIsolation.resolveProjectRepoKey(
+                    githubRepoSlug = settings.githubRepoSlug,
+                    workspacePath = _activeWorkspacePath.value
+                )
+            },
+            isBuildOrDebugActiveProvider = {
+                isWorkspaceBuildRunning || _isGenerating.value || _activeCiStatus.value.isNotBlank()
+            },
             toolHost = object : com.codegram.android.runtime.JarvisToolHost {
                 override suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?> =
                     jarvisUiBridge?.sendToAgy(prompt, mode) ?: run {

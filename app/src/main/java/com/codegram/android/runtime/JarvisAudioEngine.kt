@@ -39,6 +39,7 @@ class JarvisAudioEngine(context: Context) {
 
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
+    val bargeInController = JarvisBargeInController()
 
     @Volatile
     private var recorder: AudioRecord? = null
@@ -57,7 +58,7 @@ class JarvisAudioEngine(context: Context) {
     @Volatile
     private var usedCommunicationDeviceApi: Boolean = false
     @Volatile
-    private var playbackChannel: Channel<ByteArray>? = null
+    private var playbackChannel: Channel<Pair<Long, ByteArray>>? = null
 
     private var recordJob: Job? = null
     private var playbackJob: Job? = null
@@ -66,6 +67,9 @@ class JarvisAudioEngine(context: Context) {
     @SuppressLint("MissingPermission")
     fun start(
         preferSpeaker: Boolean = true,
+        isSpeakingProvider: () -> Boolean = { false },
+        autoBargeInProvider: () -> Boolean = { true },
+        onLocalSpeechBargeIn: () -> Unit = {},
         onMicChunkBase64: (String) -> Unit,
         onMicRms: (Float) -> Unit,
         onOutputRms: (Float) -> Unit,
@@ -84,7 +88,7 @@ class JarvisAudioEngine(context: Context) {
             return false
         }
         player = track
-        val channel = Channel<ByteArray>(capacity = MAX_QUEUED_CHUNKS)
+        val channel = Channel<Pair<Long, ByteArray>>(capacity = MAX_QUEUED_CHUNKS)
         playbackChannel = channel
 
         runCatching { track.play() }.onFailure {
@@ -95,12 +99,17 @@ class JarvisAudioEngine(context: Context) {
 
         playbackJob = scope.launch {
             try {
-                for (pcm in channel) {
+                for ((chunkEpoch, pcm) in channel) {
                     if (!isActive || !running.get()) break
+                    if (!bargeInController.isChunkCurrent(chunkEpoch)) {
+                        // Drop stale audio chunk from prior epoch immediately.
+                        continue
+                    }
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(pcm, pcm.size)
                     onOutputRms(rms)
                     var written = 0
                     while (written < pcm.size && isActive && running.get()) {
+                        if (!bargeInController.isChunkCurrent(chunkEpoch)) break
                         val n = synchronized(playerLock) {
                             val activeTrack = player ?: return@synchronized -1
                             runCatching {
@@ -178,6 +187,9 @@ class JarvisAudioEngine(context: Context) {
                     }
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(chunk, read)
                     onMicRms(rms)
+                    if (bargeInController.onLocalMicRms(rms, isSpeakingProvider(), autoBargeInProvider())) {
+                        onLocalSpeechBargeIn()
+                    }
                     val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
                     val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
                     onMicChunkBase64(b64)
@@ -194,28 +206,34 @@ class JarvisAudioEngine(context: Context) {
     }
 
     /**
-     * Decodes base64 PCM 24 kHz mono chunk and returns decoded byte count queued (0 if dropped).
+     * Decodes base64 PCM 24 kHz mono chunk tagged with the active playback epoch.
      */
     fun enqueuePlaybackBase64(base64Pcm24k: String): Int {
         if (!running.get() || base64Pcm24k.isBlank()) return 0
         val bytes = runCatching { Base64.decode(base64Pcm24k, Base64.DEFAULT) }.getOrNull() ?: return 0
         if (bytes.isEmpty()) return 0
         val ch = playbackChannel ?: return 0
-        if (ch.trySend(bytes).isFailure) {
+        val item = bargeInController.currentEpoch() to bytes
+        if (ch.trySend(item).isFailure) {
             ch.tryReceive()
-            ch.trySend(bytes)
+            ch.trySend(item)
         }
         return bytes.size
     }
 
-    fun flushPlayback() {
+    /**
+     * Atomically bumps the playback epoch, drops queued stale chunks, pauses/flushes `AudioTrack`,
+     * and returns the measured silence latency in milliseconds.
+     */
+    fun flushPlayback(): Long {
+        bargeInController.onTriggerBargeIn(System.currentTimeMillis())
         playbackChannel?.let { ch ->
             while (ch.tryReceive().isSuccess) {
-                // drain queued PCM
+                // drain queued PCM from previous epoch
             }
         }
         synchronized(playerLock) {
-            val track = player ?: return
+            val track = player ?: return bargeInController.onPlaybackSilenced(System.currentTimeMillis())
             runCatching {
                 track.pause()
                 track.flush()
@@ -224,6 +242,7 @@ class JarvisAudioEngine(context: Context) {
                 }
             }
         }
+        return bargeInController.onPlaybackSilenced(System.currentTimeMillis())
     }
 
     fun stop() {
