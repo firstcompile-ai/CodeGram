@@ -70,6 +70,16 @@ class SettingsStore(context: Context) {
             }
         }
 
+    var agyQuotaCacheByAccountJson: String
+        get() = prefs.getString(KEY_AGY_QUOTA_CACHE_BY_ACCOUNT, "") ?: ""
+        set(value) {
+            if (value.isBlank()) {
+                prefs.edit().remove(KEY_AGY_QUOTA_CACHE_BY_ACCOUNT).apply()
+            } else {
+                prefs.edit().putString(KEY_AGY_QUOTA_CACHE_BY_ACCOUNT, value).apply()
+            }
+        }
+
     var githubOAuthClientId: String
         get() = prefs.getString(KEY_GITHUB_OAUTH_CLIENT_ID, "")?.takeIf { it.isNotBlank() }
             ?: GitHubDeviceAuthManager.DEFAULT_CLIENT_ID
@@ -476,6 +486,7 @@ class SettingsStore(context: Context) {
             .remove(KEY_GITHUB_PROFILE_ENC)
             .remove(KEY_PROFILE_NAME)
             .remove(KEY_AGY_QUOTA_CACHE)
+            .remove(KEY_AGY_QUOTA_CACHE_BY_ACCOUNT)
         AgentId.entries.forEach { agent ->
             editor.remove("api_key_enc_${agent.id}")
                 .remove("api_key_${agent.id}")
@@ -513,6 +524,7 @@ class SettingsStore(context: Context) {
         private const val KEY_PROFILE_NAME = "profile_display_name"
         private const val KEY_EFFORT_LEVEL = "effort_level"
         private const val KEY_AGY_QUOTA_CACHE = "agy_quota_cache_json"
+        private const val KEY_AGY_QUOTA_CACHE_BY_ACCOUNT = "agy_quota_cache_by_account_json"
         private const val KEY_INCLUDE_PRERELEASE_UPDATES = "include_prerelease_updates"
         private const val KEY_LAST_APP_UPDATE_CHECK_MS = "last_app_update_check_ms"
         private const val KEY_SKIPPED_AGY_CLI_VERSION = "skipped_agy_cli_version"

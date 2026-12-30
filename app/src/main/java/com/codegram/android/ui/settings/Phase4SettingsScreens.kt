@@ -32,11 +32,14 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,9 +64,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
+import com.codegram.android.data.AccountSwitchGuard
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgyAccountInfo
 import com.codegram.android.data.AgyQuotaBucket
+import com.codegram.android.data.AgyQuotaCacheByAccount
 import com.codegram.android.data.AgyQuotaParser
 import com.codegram.android.data.AgyQuotaSnapshot
 import com.codegram.android.data.AgyQuotaSource
@@ -71,6 +76,7 @@ import com.codegram.android.data.LogoStyle
 import com.codegram.android.data.PluginToolItem
 import com.codegram.android.data.QuotaHealth
 import com.codegram.android.data.RealUsageMetrics
+import com.codegram.android.data.SavedAuthAccount
 import com.codegram.android.data.SmartErrorKind
 import com.codegram.android.data.SmartErrorState
 import com.codegram.android.data.ThemeMode
@@ -102,16 +108,25 @@ fun UsageScreen(
     metrics: RealUsageMetrics,
     agyQuota: AgyQuotaSnapshot?,
     agyAccount: AgyAccountInfo = AgyAccountInfo(),
+    savedAccounts: List<SavedAuthAccount> = emptyList(),
+    activeAccountId: String? = null,
+    savedQuotasByAccount: Map<String, AgyQuotaSnapshot> = emptyMap(),
+    isTurnRunning: Boolean = false,
     activeModelLabel: String,
     isLoading: Boolean,
     onRefresh: () -> Unit,
     onLogout: () -> Unit = {},
     onSignIn: () -> Unit = {},
     onOpenAccounts: () -> Unit = {},
+    onSwitchAccount: (String) -> Unit = {},
+    onAddAccount: () -> Unit = {},
+    onReauthAccount: (String) -> Unit = {},
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     var showLogoutConfirm by remember { mutableStateOf(false) }
+    var showQuickSwitcher by remember { mutableStateOf(false) }
+    var pendingSwitchAccount by remember { mutableStateOf<SavedAuthAccount?>(null) }
     val agyStats = metrics.providers.firstOrNull { it.agentId == AgentId.AGY }
     val contextPercent = agyStats?.contextPercent ?: metrics.contextPercent
     val todayTurns = agyStats?.todayTurns ?: metrics.todayTurns
@@ -223,6 +238,13 @@ fun UsageScreen(
                 AgyAccountCard(
                     account = agyAccount,
                     onOpenAccountsClick = onOpenAccounts,
+                    onQuickSwitchClick = {
+                        if (savedAccounts.isNotEmpty()) {
+                            showQuickSwitcher = true
+                        } else {
+                            onOpenAccounts()
+                        }
+                    },
                     onLogoutClick = { showLogoutConfirm = true },
                     onSignInClick = onSignIn
                 )
@@ -262,12 +284,295 @@ fun UsageScreen(
             }
         )
     }
+
+    if (showQuickSwitcher) {
+        QuickAccountSwitcherSheet(
+            savedAccounts = savedAccounts,
+            activeAccountId = activeAccountId,
+            savedQuotasByAccount = savedQuotasByAccount,
+            onDismiss = { showQuickSwitcher = false },
+            onSelectSwitch = { account ->
+                showQuickSwitcher = false
+                if (account.accountId != activeAccountId) {
+                    if (AccountSwitchGuard.shouldWarnBeforeSwitch(isTurnRunning)) {
+                        pendingSwitchAccount = account
+                    } else {
+                        onSwitchAccount(account.accountId)
+                    }
+                }
+            },
+            onReauth = { id ->
+                showQuickSwitcher = false
+                onReauthAccount(id)
+            },
+            onAddAccount = {
+                showQuickSwitcher = false
+                onAddAccount()
+            },
+            onManageAll = {
+                showQuickSwitcher = false
+                onOpenAccounts()
+            }
+        )
+    }
+
+    pendingSwitchAccount?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingSwitchAccount = null },
+            containerColor = if (c.isDark) Color(0xFF141824) else c.card,
+            title = {
+                Text("Turn in progress", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "A Chat or Task turn is currently running. Switching to ${target.displayTitle} updates active credentials immediately; the current turn finishes while subsequent turns use the selected account.",
+                    color = c.textMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = target.accountId
+                        pendingSwitchAccount = null
+                        onSwitchAccount(id)
+                    }
+                ) {
+                    Text("Switch", color = c.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSwitchAccount = null }) {
+                    Text("Cancel", color = c.textMuted)
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuickAccountSwitcherSheet(
+    savedAccounts: List<SavedAuthAccount>,
+    activeAccountId: String?,
+    savedQuotasByAccount: Map<String, AgyQuotaSnapshot>,
+    onDismiss: () -> Unit,
+    onSelectSwitch: (SavedAuthAccount) -> Unit,
+    onReauth: (String) -> Unit,
+    onAddAccount: () -> Unit,
+    onManageAll: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetBg = if (c.isDark) Color(0xFF060C1E) else Color(0xFFFFFFFF)
+    val borderCol = if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.28f) else Color(0xFFD6E1F2)
+    val emerald = if (c.isDark) EmeraldRing else Color(0xFF059669)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = sheetBg,
+        contentColor = c.textPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Switch Account",
+                    color = c.textPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onAddAccount, modifier = Modifier.size(48.dp)) {
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_person_add,
+                        contentDescription = "Add Account",
+                        size = 20.dp,
+                        tint = c.accent
+                    )
+                }
+                IconButton(onClick = onManageAll, modifier = Modifier.size(48.dp)) {
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_settings,
+                        contentDescription = "Manage accounts",
+                        size = 20.dp,
+                        tint = c.textMuted
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (c.isDark) Color(0xFF0A1638).copy(alpha = 0.45f) else Color(0xFFF6F9FE),
+                border = BorderStroke(1.dp, borderCol),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    savedAccounts.forEachIndexed { idx, acct ->
+                        val isActive = acct.accountId == activeAccountId
+                        val quotaSnap = savedQuotasByAccount[acct.accountId]
+                        val quotaText = quotaSnap?.takeIf { it.hasQuotaData }
+                            ?.let { AgyQuotaCacheByAccount.formatCompactChipLabel(it) }
+                            .orEmpty()
+                        val lowestPct = listOfNotNull(
+                            quotaSnap?.weekly?.remainingPercent,
+                            quotaSnap?.fiveHour?.remainingPercent
+                        ).minOrNull()
+                        val quotaColor = when (lowestPct?.let { QuotaHealth.fromRemainingPercent(it) }) {
+                            QuotaHealth.HEALTHY -> emerald
+                            QuotaHealth.MODERATE -> AmberWarn
+                            QuotaHealth.LOW -> RedLow
+                            null -> c.textMuted
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (isActive) {
+                                        if (c.isDark) Color(0xFF0A1638) else Color(0xFFEAF2FF)
+                                    } else {
+                                        Color.Transparent
+                                    }
+                                )
+                                .clickable(enabled = !isActive) { onSelectSwitch(acct) }
+                                .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isActive && !acct.needsReauth) {
+                                            Brush.linearGradient(listOf(Color(0xFF1D4ED8), Color(0xFF0A1638)))
+                                        } else {
+                                            Brush.linearGradient(listOf(c.chip, c.chip))
+                                        }
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (acct.needsReauth) RedLow.copy(alpha = 0.45f)
+                                        else if (isActive) Color(0xFF60A5FA).copy(alpha = 0.50f)
+                                        else c.border,
+                                        CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = acct.avatarInitial,
+                                    color = if (isActive && !acct.needsReauth) Color.White else if (acct.needsReauth) RedLow else c.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = acct.displayTitle,
+                                    color = c.textPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                when {
+                                    acct.needsReauth -> {
+                                        Text(
+                                            text = "Re-auth required",
+                                            color = RedLow,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    quotaText.isNotBlank() -> {
+                                        Text(
+                                            text = quotaText,
+                                            color = quotaColor,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    else -> {
+                                        Text(
+                                            text = acct.displaySubtitle,
+                                            color = c.textMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            if (acct.needsReauth) {
+                                IconButton(
+                                    onClick = { onReauth(acct.accountId) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_refresh,
+                                        contentDescription = "Re-authenticate ${acct.displayTitle}",
+                                        size = 20.dp,
+                                        tint = RedLow
+                                    )
+                                }
+                            } else if (isActive) {
+                                Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_check_circle,
+                                        contentDescription = "Active account",
+                                        size = 21.dp,
+                                        tint = Color.Unspecified
+                                    )
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = { onSelectSwitch(acct) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_swap_horiz,
+                                        contentDescription = "Switch to ${acct.displayTitle}",
+                                        size = 20.dp,
+                                        tint = c.accent
+                                    )
+                                }
+                            }
+                        }
+                        if (idx < savedAccounts.lastIndex) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(c.border.copy(alpha = 0.55f))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun AgyAccountCard(
     account: AgyAccountInfo,
     onOpenAccountsClick: () -> Unit,
+    onQuickSwitchClick: () -> Unit,
     onLogoutClick: () -> Unit,
     onSignInClick: () -> Unit
 ) {
@@ -387,12 +692,12 @@ private fun AgyAccountCard(
             }
 
             IconButton(
-                onClick = onOpenAccountsClick,
+                onClick = onQuickSwitchClick,
                 modifier = Modifier.size(48.dp)
             ) {
                 CodeGramSvgIcon(
                     resId = R.drawable.ic_swap_horiz,
-                    contentDescription = "Manage or switch accounts",
+                    contentDescription = "Quick switch account",
                     size = 20.dp,
                     tint = switchTint
                 )

@@ -1991,16 +1991,26 @@ class MainActivity : FragmentActivity() {
                             ?.takeIf { it.isNotBlank() }
                             ?: com.codegram.android.data.AgentModelDiscoveryParser
                                 .shortModelDisplayName(state.selectedModelId, state.availableModels)
+                        val cgApp = application as CodeGramApp
                         UsageScreen(
                             metrics = state.usageMetrics,
                             agyQuota = state.agyQuota,
                             agyAccount = state.agyAccount,
+                            savedAccounts = state.savedAuthAccounts,
+                            activeAccountId = state.activeAuthAccountId,
+                            savedQuotasByAccount = state.agyQuotaByAccount,
+                            isTurnRunning = state.isGenerating ||
+                                state.runningConversationIds.isNotEmpty() ||
+                                cgApp.hasActiveChatOrTaskTurn(),
                             activeModelLabel = agyModelLabel,
                             isLoading = state.isLoadingUsage,
                             onRefresh = { viewModel.refreshUsageMetrics(fetchLiveQuota = true) },
                             onLogout = { viewModel.cleanLogoutAndSwitchAccount() },
                             onSignIn = { viewModel.openAgentSignIn() },
                             onOpenAccounts = { viewModel.navigateTo(AppScreen.AGENT_ACCOUNT_AUTH) },
+                            onSwitchAccount = { viewModel.switchAgyAccount(it) },
+                            onAddAccount = { viewModel.startAddAgyAccountFlow(AppScreen.SETTINGS_USAGE) },
+                            onReauthAccount = { viewModel.startReauthAgyAccount(it, AppScreen.SETTINGS_USAGE) },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
                     }
@@ -2098,6 +2108,7 @@ class MainActivity : FragmentActivity() {
                             vaultHasCredentials = state.agyVaultHasCredentials,
                             savedAccounts = state.savedAuthAccounts,
                             activeAccountId = state.activeAuthAccountId,
+                            savedQuotasByAccount = state.agyQuotaByAccount,
                             isPtySessionRunning = cgApp.ptyAuthManager.isLiveSessionRunning(),
                             isTurnRunning = state.isGenerating ||
                                 state.runningConversationIds.isNotEmpty() ||
@@ -2105,6 +2116,7 @@ class MainActivity : FragmentActivity() {
                             onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
                             onStartOAuth = { viewModel.startAddAgyAccountFlow() },
                             onSwitchAccount = { viewModel.switchAgyAccount(it) },
+                            onReauthAccount = { viewModel.startReauthAgyAccount(it, AppScreen.AGENT_ACCOUNT_AUTH) },
                             onRemoveAccount = { viewModel.removeAgyAccount(it) },
                             onSignOut = { viewModel.signOutAgyAccountInPlace() },
                             onBack = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) }
