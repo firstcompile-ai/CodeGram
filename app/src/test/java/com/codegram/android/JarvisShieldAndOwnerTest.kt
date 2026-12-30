@@ -212,14 +212,41 @@ class JarvisShieldAndOwnerTest {
                 setup.has("realtimeInputConfig")
             )
             if (tier == JarvisSetupTier.FULL) {
-                val aad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+                val rt = setup.getJSONObject("realtimeInputConfig")
+                assertEquals("START_OF_ACTIVITY_INTERRUPTS", rt.getString("activityHandling"))
+                val aad = rt.getJSONObject("automaticActivityDetection")
                 assertFalse(aad.getBoolean("disabled"))
-                assertEquals("START_SENSITIVITY_HIGH", aad.getString("startOfSpeechSensitivity"))
+                assertEquals("START_SENSITIVITY_LOW", aad.getString("startOfSpeechSensitivity"))
                 assertEquals("END_SENSITIVITY_HIGH", aad.getString("endOfSpeechSensitivity"))
-                assertEquals(160, aad.getInt("prefixPaddingMs"))
+                assertEquals(260, aad.getInt("prefixPaddingMs"))
                 assertEquals(480, aad.getInt("silenceDurationMs"))
+                val comp = setup.getJSONObject("contextWindowCompression")
+                assertEquals("28000", comp.getString("triggerTokens"))
+                assertEquals("12000", comp.getJSONObject("slidingWindow").getString("targetTokens"))
             }
         }
+        // Duplex model omits unsupported contextWindowCompression & sessionResumption
+        val duplexSetup = JSONObject(
+            JarvisLiveProtocol.buildSetupPayload(
+                model = JarvisLiveModel.GEMINI_LIVE_DUPLEX_1,
+                voice = JarvisVoicePreset.FENRIR,
+                languageMode = VoiceLanguageMode.AUTO
+            )
+        ).getJSONObject("setup")
+        assertFalse(duplexSetup.has("contextWindowCompression"))
+        assertFalse(duplexSetup.has("sessionResumption"))
+
+        // Tool response omits nulls and truncates huge strings safely
+        val respJson = JSONObject(
+            JarvisLiveProtocol.buildToolResponseMessage(
+                id = "c42",
+                name = "get_system_stats",
+                responseFields = mapOf("ok" to true, "nullKey" to null, "big" to "a".repeat(3_000))
+            )
+        ).getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0).getJSONObject("response")
+        assertTrue(respJson.getBoolean("ok"))
+        assertFalse(respJson.has("nullKey"))
+        assertTrue(respJson.getString("big").length < 2_600)
         assertTrue(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION in JarvisLiveProtocol.ALL_TOOL_NAMES)
         assertEquals(36, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
         assertNotNull(JarvisToolRegistry.specFor(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION))

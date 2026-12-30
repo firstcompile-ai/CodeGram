@@ -766,30 +766,9 @@ class JarvisLiveController(
         _state.update { it.copy(directorPlan = plan) }
     }
 
-    private fun executeApprovedPending(pending: JarvisPendingConfirmation) {
-        val now = System.currentTimeMillis()
-        if (!JarvisSafetyGate.canExecuteVoiceOnly(pending, pending.actionType, pending.target, now)) {
-            denyPendingConfirmation("Confirmation invalid, expired, or already used.")
-            return
-        }
-        // Single-use consumption before async execution so duplicate signals can never re-run.
-        val consumed = pending.copy(consumed = true)
-        _state.update {
-            it.copy(
-                pendingConfirmation = null,
-                connectionState = JarvisConnectionState.TOOL_RUNNING,
-                activeToolLabel = consumed.toolName.replace('_', ' '),
-                statusDetail = "Running ${consumed.toolName}..."
-            )
-        }
-        logEvent("Confirmation consumed -> executing ${consumed.toolName} (${consumed.target})")
-        val ws = activeSocket ?: run {
-            resetIdleListeningState()
-            return
-        }
-        val gen = generation.get()
-        scope.launch {
-            val resultMap: Map<String, Any?> = runCatching {
+    private suspend fun executeApprovedPendingSuspend(consumed: JarvisPendingConfirmation, now: Long): Map<String, Any?> =
+        runCatching {
+            kotlinx.coroutines.withTimeoutOrNull(12_000L) {
                 when (consumed.toolName) {
                     JarvisLiveProtocol.TOOL_TRIGGER_CI ->
                         toolHost.triggerCi(consumed.args["reason"].orEmpty())
@@ -830,17 +809,41 @@ class JarvisLiveController(
                     JarvisLiveProtocol.TOOL_SEND_TO_AGY -> {
                         val prompt = consumed.args["prompt"].orEmpty().trim()
                         val mode = JarvisToolPolicy.parseSessionMode(consumed.args["mode"])
-                        toolHost.sendToAgy(prompt, mode)
+                        JarvisDirectToolRouter.executeSystemStatsOrDelegate(
+                            toolName = consumed.toolName,
+                            args = consumed.args,
+                            nativeStatsProvider = { toolHost.getSystemStats() },
+                            delegateToAgy = { p -> toolHost.sendToAgy(p, mode) }
+                        )
                     }
                     else -> mapOf("ok" to false, "error" to "Unsupported gated action")
                 }
-            }.getOrElse { err ->
-                mapOf("ok" to false, "error" to JarvisLiveProtocol.redactApiKey(err.message ?: "Execution failed", activeApiKey))
-            }
-            if (gen == generation.get() && sessionActive.get()) {
-                sendToolResponse(ws, consumed.toolCallId, consumed.toolName, resultMap, tag = "approved")
-                resetIdleListeningState()
-            }
+            } ?: mapOf("ok" to false, "error" to "Action timed out after 12s.")
+        }.getOrElse { err ->
+            mapOf("ok" to false, "error" to JarvisLiveProtocol.redactApiKey(err.message ?: "Execution failed", activeApiKey))
+        }
+
+    private fun executeApprovedPending(pending: JarvisPendingConfirmation) {
+        val now = System.currentTimeMillis()
+        if (!JarvisSafetyGate.canExecuteVoiceOnly(pending, pending.actionType, pending.target, now)) {
+            denyPendingConfirmation("Confirmation invalid, expired, or already used.")
+            return
+        }
+        // Single-use consumption before async execution so duplicate signals can never re-run.
+        val consumed = pending.copy(consumed = true)
+        _state.update {
+            it.copy(
+                pendingConfirmation = null,
+                connectionState = JarvisConnectionState.TOOL_RUNNING,
+                activeToolLabel = consumed.toolName.replace('_', ' '),
+                statusDetail = "Running ${consumed.toolName}..."
+            )
+        }
+        logEvent("Confirmation consumed -> executing ${consumed.toolName} (${consumed.target})")
+        scope.launch {
+            val res = executeApprovedPendingSuspend(consumed, now)
+            logEvent("Approved action done: ${consumed.toolName} ok=${res["ok"]}")
+            resetIdleListeningState()
         }
     }
 
@@ -872,10 +875,11 @@ class JarvisLiveController(
         val msg = JarvisLiveProtocol.buildToolResponseMessage(id, name, fields, scheduling = null)
         val ok = runCatching { ws.send(msg) }.getOrDefault(false)
         val suffix = if (tag.isNotBlank()) " ($tag)" else ""
+        val statusTag = "ok=${fields["ok"] ?: "n/a"}" + (fields["error"]?.toString()?.take(60)?.let { " err=$it" }.orEmpty())
         if (ok) {
-            logEvent("TX toolResponse$suffix: $name")
+            logEvent("TX toolResponse$suffix: $name [$statusTag]")
         } else {
-            logEvent("TX toolResponse DROPPED$suffix: $name")
+            logEvent("TX toolResponse DROPPED$suffix: $name [$statusTag]")
         }
     }
 
@@ -1223,69 +1227,83 @@ class JarvisLiveController(
                     }
                     scope.launch {
                         if (gen != generation.get() || !sessionActive.get()) return@launch
-                        val liveSnap = _state.value
-                        val brain = liveSnap.brainConfig
-                        val appCtxSummary = if (brain.injectAppContext) {
-                            runCatching {
-                                val st = toolHost.getAppStatus()
-                                "Mode=${st["mode"]}, ActiveAccount=${st["active_account"]}, Repo=${st["repo"]}, Branch=${st["branch"]}, Quota=${st["quota_summary"]}, TurnRunning=${st["is_turn_running"]}"
-                            }.getOrDefault("")
-                        } else {
-                            ""
-                        }
-                        val memoriesForSession = if (brain.injectMemories) loadProjectScopedMemories() else emptyList()
-                        val journalForSession = if (brain.saveSessionJournal) liveSnap.sessionJournal else emptyList()
-                        val effectiveStyle = JarvisAdaptiveStyleResolver.resolveEffectiveStyle(
-                            configured = JarvisAdaptiveStyleMode.AUTO,
-                            isBuildOrDebugActive = isBuildOrDebugActiveProvider(),
-                            isPlanningActive = !isBuildOrDebugActiveProvider()
-                        )
-                        val sysPrompt = JarvisBrainEngine.buildFullSystemInstruction(
-                            brainConfig = brain,
-                            languageMode = liveSnap.languageMode,
-                            memories = memoriesForSession,
-                            journal = journalForSession,
-                            customInstructions = settings.activeCustomInstructions(),
-                            liveAppContext = appCtxSummary
-                        ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
-                            "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)."
-                        val setup = JarvisLiveProtocol.buildSetupPayload(
-                            model = liveSnap.activeModel,
-                            voice = liveSnap.activeVoice,
-                            languageMode = liveSnap.languageMode,
-                            thinkingLevel = liveSnap.thinkingLevel,
-                            // Strict Voice Lock: never carry a resumption handle when voice could drift across tiers/reconnects
-                            resumptionHandle = if (tier == JarvisSetupTier.FULL &&
-                                JarvisReconnectBackoff.supportsBidiResumptionHandle(liveSnap.activeModel)
-                            ) {
-                                handleToResume
+                        runCatching {
+                            val liveSnap = _state.value
+                            val brain = liveSnap.brainConfig
+                            val appCtxSummary = if (brain.injectAppContext) {
+                                runCatching {
+                                    val st = toolHost.getAppStatus()
+                                    "Mode=${st["mode"]}, ActiveAccount=${st["active_account"]}, Repo=${st["repo"]}, Branch=${st["branch"]}, Quota=${st["quota_summary"]}, TurnRunning=${st["is_turn_running"]}"
+                                }.getOrDefault("")
                             } else {
-                                null
-                            },
-                            systemInstructionOverride = sysPrompt,
-                            enabledTools = brain.enabledTools,
-                            setupTier = tier,
-                            turnSilenceDurationMs = if (tier == JarvisSetupTier.FULL) brain.turnPauseMs else null
-                        )
-                        val declaredToolCount = when (tier) {
-                            JarvisSetupTier.MINIMAL -> 0
-                            JarvisSetupTier.TOOLS_CORE -> brain.enabledTools.intersect(JarvisLiveProtocol.CORE_TOOL_NAMES).ifEmpty { JarvisLiveProtocol.CORE_TOOL_NAMES }.size
-                            JarvisSetupTier.FULL, JarvisSetupTier.TOOLS_COMPAT -> brain.enabledTools.size
-                        }
-                        _state.update {
-                            it.copy(
-                                memories = memoriesForSession,
-                                diagnostics = it.diagnostics.copy(
-                                    setupMode = tier.label,
-                                    memoriesLoadedCount = memoriesForSession.size,
-                                    enabledToolsCount = declaredToolCount,
-                                    effectiveStyleLabel = effectiveStyle.label,
-                                    activeProjectRepoKey = currentRepoKey()
-                                )
+                                ""
+                            }
+                            val memoriesForSession = if (brain.injectMemories) loadProjectScopedMemories() else emptyList()
+                            val journalForSession = if (brain.saveSessionJournal) liveSnap.sessionJournal else emptyList()
+                            val effectiveStyle = JarvisAdaptiveStyleResolver.resolveEffectiveStyle(
+                                configured = JarvisAdaptiveStyleMode.AUTO,
+                                isBuildOrDebugActive = isBuildOrDebugActiveProvider(),
+                                isPlanningActive = !isBuildOrDebugActiveProvider()
                             )
+                            val sysPrompt = JarvisBrainEngine.buildFullSystemInstruction(
+                                brainConfig = brain,
+                                languageMode = liveSnap.languageMode,
+                                memories = memoriesForSession,
+                                journal = journalForSession,
+                                customInstructions = settings.activeCustomInstructions(),
+                                liveAppContext = appCtxSummary
+                            ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
+                                "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)."
+                            val setup = JarvisLiveProtocol.buildSetupPayload(
+                                model = liveSnap.activeModel,
+                                voice = liveSnap.activeVoice,
+                                languageMode = liveSnap.languageMode,
+                                thinkingLevel = liveSnap.thinkingLevel,
+                                // Strict Voice Lock: never carry a resumption handle when voice could drift across tiers/reconnects
+                                resumptionHandle = if (tier == JarvisSetupTier.FULL &&
+                                    JarvisReconnectBackoff.supportsBidiResumptionHandle(liveSnap.activeModel)
+                                ) {
+                                    handleToResume
+                                } else {
+                                    null
+                                },
+                                systemInstructionOverride = sysPrompt,
+                                enabledTools = brain.enabledTools,
+                                setupTier = tier,
+                                turnSilenceDurationMs = if (tier == JarvisSetupTier.FULL) brain.turnPauseMs else null,
+                                autoBargeIn = brain.autoBargeIn
+                            )
+                            val declaredToolCount = when (tier) {
+                                JarvisSetupTier.MINIMAL -> 0
+                                JarvisSetupTier.TOOLS_CORE -> brain.enabledTools.intersect(JarvisLiveProtocol.CORE_TOOL_NAMES).ifEmpty { JarvisLiveProtocol.CORE_TOOL_NAMES }.size
+                                JarvisSetupTier.FULL, JarvisSetupTier.TOOLS_COMPAT -> brain.enabledTools.size
+                            }
+                            _state.update {
+                                it.copy(
+                                    memories = memoriesForSession,
+                                    diagnostics = it.diagnostics.copy(
+                                        setupMode = tier.label,
+                                        memoriesLoadedCount = memoriesForSession.size,
+                                        enabledToolsCount = declaredToolCount,
+                                        effectiveStyleLabel = effectiveStyle.label,
+                                        activeProjectRepoKey = currentRepoKey()
+                                    )
+                                )
+                            }
+                            val sent = webSocket.send(setup)
+                            logEvent("WS open (HTTP ${response.code}), ${tier.label.uppercase(Locale.US)} setup sent=$sent (mem=${memoriesForSession.size}, tools=$declaredToolCount)")
+                            if (!sent) {
+                                retryWithNextSetupTier(gen, "Failed to send ${tier.label} setup payload")
+                            }
+                        }.onFailure { err ->
+                            val msg = JarvisLiveProtocol.redactApiKey(err.message ?: "setup_build_failed", activeApiKey)
+                            logEvent("Setup error on ${tier.label}: $msg")
+                            if (activeSetupTier.nextFallback() != null) {
+                                retryWithNextSetupTier(gen, msg)
+                            } else {
+                                failSession("Setup failed: $msg")
+                            }
                         }
-                        logEvent("WS open (HTTP ${response.code}), ${tier.label.uppercase(Locale.US)} setup (mem=${memoriesForSession.size}, tools=$declaredToolCount)")
-                        webSocket.send(setup)
                     }
                 }
 
@@ -1414,8 +1432,14 @@ class JarvisLiveController(
                     ) {
                         startupBriefingSentForGen = gen
                         scope.launch {
-                            delay(650L)
+                            delay(800L)
                             if (!sessionActive.get() || gen != generation.get() || !setupCompleted.get()) return@launch
+                            // Never interrupt live speech or toolCall framing with clientContent
+                            if (_state.value.connectionState != JarvisConnectionState.LISTENING ||
+                                _state.value.activeToolLabel.isNotBlank()
+                            ) {
+                                return@launch
+                            }
                             sendStartupBriefingAndQuotaCheck(webSocket)
                         }
                     }
@@ -1481,23 +1505,16 @@ class JarvisLiveController(
                         return
                     }
 
-                    // Deterministic 0ms Instant Local Fast-Path (accounts, quota, screens, git, build, stats, stop, prompt sheet)
+                    // Pure local UI trigger ONLY (no mid-turn clientContent injected into WebSocket!)
+                    // Never interleave clientContent while Gemini Live is listening/generating toolCall
+                    // so `toolCall -> toolResponse` framing stays 100% intact on all Live models.
                     val fastAction = JarvisFastPathRouter.route(combinedUtterance)
                         ?: JarvisFastPathRouter.route(event.text)
-                    if (fastAction != null) {
-                        if (fastAction is JarvisFastPathAction.MasterPromptSheet) {
-                            if (_state.value.masterPromptSheetRequestNote == null &&
-                                (nowTs - lastMasterPromptDismissedAtMs) > MASTER_PROMPT_REOPEN_COOLDOWN_MS
-                            ) {
-                                openMasterPromptSheet("Paste your complete prompt here and confirm to start agy.")
-                            }
-                        } else {
-                            val key = fastAction.toString()
-                            if (key != lastFastPathKey || (nowTs - lastFastPathAtMs) > FAST_PATH_COOLDOWN_MS) {
-                                lastFastPathKey = key
-                                lastFastPathAtMs = nowTs
-                                dispatchFastPathAction(gen, webSocket, fastAction)
-                            }
+                    if (fastAction is JarvisFastPathAction.MasterPromptSheet) {
+                        if (_state.value.masterPromptSheetRequestNote == null &&
+                            (nowTs - lastMasterPromptDismissedAtMs) > MASTER_PROMPT_REOPEN_COOLDOWN_MS
+                        ) {
+                            openMasterPromptSheet("Paste your complete prompt here and confirm to start agy.")
                         }
                     }
                 }
@@ -1664,9 +1681,21 @@ class JarvisLiveController(
                 )
             }
             logEvent("Voice-only safety gate holding ${call.name} ($sensitiveType, target=${pending.target.take(40)})")
-            // Prompt Gemini in unscripted natural Hinglish (zero fixed catchphrase!)
-            val askMsg = "Ask the user briefly in your own natural Hinglish words whether to proceed or cancel this action: $title (${pending.detail.take(80)}). Then wait and call resolve_pending_confirmation based on their answer."
-            runCatching { webSocket.send(JarvisLiveProtocol.buildTextTurnMessage(askMsg)) }
+            // ALWAYS reply immediately to the toolCall ID so Gemini Live framing NEVER hangs or errors!
+            // Zero mid-tool clientContent injection.
+            sendToolResponse(
+                webSocket,
+                call.id,
+                call.name,
+                mapOf(
+                    "ok" to false,
+                    "status" to "awaiting_user_confirmation",
+                    "action" to sensitiveType,
+                    "target" to pending.target.take(120),
+                    "message" to "Ask the user briefly in natural Hinglish whether to approve or cancel this exact action: $title (${pending.detail.take(80)}). Wait for their reply, then call resolve_pending_confirmation with decision 'approve' or 'cancel'."
+                ),
+                tag = "gated"
+            )
             return
         }
 
@@ -1679,6 +1708,7 @@ class JarvisLiveController(
         }
         scope.launch {
             val resultMap: Map<String, Any?> = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(12_000L) {
                 when (call.name) {
                     JarvisLiveProtocol.TOOL_SEND_TO_AGY -> {
                         val prompt = call.args["prompt"].orEmpty().trim()
@@ -1762,7 +1792,7 @@ class JarvisLiveController(
                             mapOf("ok" to false, "error" to "Blocked: speaker voice did not match enrolled owner.")
                         } else {
                             val pending = _state.value.pendingConfirmation
-                                ?: return@runCatching mapOf("ok" to false, "error" to "No pending action to resolve.")
+                                ?: return@withTimeoutOrNull mapOf("ok" to false, "error" to "No pending action to resolve.")
                             val now = System.currentTimeMillis()
                             if (JarvisSafetyGate.isExpired(pending, now)) {
                                 denyPendingConfirmation("Confirmation expired after 60 seconds.")
@@ -1771,10 +1801,10 @@ class JarvisLiveController(
                                 val decision = call.args["decision"].orEmpty().trim().lowercase(Locale.US)
                                 when (decision) {
                                     "approve", "yes", "confirm", "proceed" -> {
-                                        val approved = pending.copy(spokenConfirmed = true, needsReAskAfterReconnect = false)
-                                        _state.update { it.copy(pendingConfirmation = approved) }
-                                        executeApprovedPending(approved)
-                                        mapOf("ok" to true, "resolved" to "approved", "action" to pending.actionType)
+                                        val approved = pending.copy(spokenConfirmed = true, needsReAskAfterReconnect = false, consumed = true)
+                                        _state.update { it.copy(pendingConfirmation = null) }
+                                        val execRes = executeApprovedPendingSuspend(approved, now)
+                                        execRes + mapOf("resolved" to "approved", "action" to pending.actionType)
                                     }
                                     "cancel", "deny", "no", "abort", "reject" -> {
                                         denyPendingConfirmation("Cancelled by user intent.")
@@ -1809,7 +1839,7 @@ class JarvisLiveController(
                     }
                     JarvisLiveProtocol.TOOL_GET_DIRECTOR_STATUS -> {
                         val plan = _state.value.directorPlan
-                            ?: return@runCatching mapOf("ok" to true, "phase" to "idle", "message" to "No active director plan.")
+                            ?: return@withTimeoutOrNull mapOf("ok" to true, "phase" to "idle", "message" to "No active director plan.")
                         mapOf(
                             "ok" to true,
                             "plan_id" to plan.planId,
@@ -1921,6 +1951,7 @@ class JarvisLiveController(
                         }
                     }
                 }
+                } ?: mapOf("ok" to false, "error" to "Tool '${call.name}' timed out after 12s.")
             }.getOrElse { err ->
                 mapOf(
                     "ok" to false,

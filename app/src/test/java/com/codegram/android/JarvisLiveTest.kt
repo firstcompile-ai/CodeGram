@@ -105,8 +105,9 @@ class JarvisLiveTest {
 
         val declarations = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
         assertEquals(36, declarations.length())
+        // Per verified LiveModelCapabilities: gemini-live-1 omits behavior=NON_BLOCKING by default
         for (i in 0 until declarations.length()) {
-            assertEquals("NON_BLOCKING", declarations.getJSONObject(i).getString("behavior"))
+            assertFalse(declarations.getJSONObject(i).has("behavior"))
         }
     }
 

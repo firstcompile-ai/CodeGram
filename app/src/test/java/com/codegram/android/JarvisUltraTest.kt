@@ -173,9 +173,20 @@ class JarvisUltraTest {
         assertTrue(names.contains(JarvisLiveProtocol.TOOL_READ_ACTIVE_FILE))
         assertTrue(names.contains(JarvisLiveProtocol.TOOL_RUN_BUILD_CHECK))
         assertTrue(names.contains(JarvisLiveProtocol.TOOL_TRIGGER_CI))
+        // gemini-live-1 omits NON_BLOCKING; gemini-4-live with HIGH thinking includes it
         for (i in 0 until fns.length()) {
-            assertEquals("NON_BLOCKING", fns.getJSONObject(i).getString("behavior"))
+            assertFalse(fns.getJSONObject(i).has("behavior"))
         }
+        val g4Setup = JSONObject(
+            JarvisLiveProtocol.buildSetupPayload(
+                model = com.codegram.android.runtime.JarvisLiveModel.GEMINI_4_LIVE,
+                voice = JarvisVoicePreset.CHARON,
+                languageMode = VoiceLanguageMode.AUTO,
+                thinkingLevel = com.codegram.android.runtime.JarvisThinkingLevel.HIGH
+            )
+        ).getJSONObject("setup")
+        val g4Fns = g4Setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        assertEquals("NON_BLOCKING", g4Fns.getJSONObject(0).getString("behavior"))
     }
 
     @Test

@@ -646,6 +646,9 @@ object JarvisLiveProtocol {
      * - [JarvisSetupTier.TOOLS_COMPAT]: drops preview fields & `behavior: NON_BLOCKING`, **keeps ALL enabled tools**
      * - [JarvisSetupTier.MINIMAL]: last-resort audio-only setup (no optional fields, no tools)
      */
+    fun requiresNonBlockingTools(model: JarvisLiveModel, thinkingLevel: JarvisThinkingLevel): Boolean =
+        model == JarvisLiveModel.GEMINI_4_LIVE && thinkingLevel != JarvisThinkingLevel.LOW
+
     fun buildSetupPayload(
         model: JarvisLiveModel,
         voice: JarvisVoicePreset,
@@ -657,9 +660,12 @@ object JarvisLiveProtocol {
         systemInstructionOverride: String? = null,
         enabledTools: Set<String> = ALL_TOOL_NAMES,
         setupTier: JarvisSetupTier = if (minimal) JarvisSetupTier.MINIMAL else JarvisSetupTier.FULL,
-        turnSilenceDurationMs: Int? = null
+        turnSilenceDurationMs: Int? = null,
+        autoBargeIn: Boolean = true
     ): String {
         val effectiveTier = if (minimal) JarvisSetupTier.MINIMAL else setupTier
+        val useNonBlocking = effectiveTier == JarvisSetupTier.FULL &&
+            requiresNonBlockingTools(model, thinkingLevel)
         val genConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
             .put(
@@ -672,7 +678,8 @@ object JarvisLiveProtocol {
                     )
                 )
             )
-        if (effectiveTier == JarvisSetupTier.FULL && model.supportsThinkingLevel) {
+        // Per verified LiveModelCapabilities: omit thinkingConfig on fast default (LOW) & non-thinking models
+        if (effectiveTier == JarvisSetupTier.FULL && model.supportsThinkingLevel && thinkingLevel != JarvisThinkingLevel.LOW) {
             genConfig.put(
                 "thinkingConfig",
                 JSONObject().put("thinkingLevel", thinkingLevel.apiValue)
@@ -699,29 +706,39 @@ object JarvisLiveProtocol {
 
         when (effectiveTier) {
             JarvisSetupTier.FULL -> {
-                val resumption = JSONObject()
-                val cleanHandle = resumptionHandle?.trim().orEmpty()
-                if (cleanHandle.isNotEmpty()) {
-                    resumption.put("handle", cleanHandle)
-                }
-                setup
-                    .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
-                    .put("sessionResumption", resumption)
-                if (turnSilenceDurationMs != null) {
-                    setup.put(
-                        "realtimeInputConfig",
-                        JSONObject().put(
-                            "automaticActivityDetection",
+                val supportsResumption = model != JarvisLiveModel.GEMINI_LIVE_DUPLEX_1
+                if (supportsResumption) {
+                    val resumption = JSONObject()
+                    val cleanHandle = resumptionHandle?.trim().orEmpty()
+                    if (cleanHandle.isNotEmpty()) {
+                        resumption.put("handle", cleanHandle)
+                    }
+                    setup
+                        .put(
+                            "contextWindowCompression",
                             JSONObject()
-                                .put("disabled", false)
-                                .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                                .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                                .put("prefixPaddingMs", 160)
-                                .put("silenceDurationMs", turnSilenceDurationMs.coerceIn(320, 1000))
+                                .put("triggerTokens", "28000")
+                                .put("slidingWindow", JSONObject().put("targetTokens", "12000"))
                         )
+                        .put("sessionResumption", resumption)
+                }
+                val realtimeCfg = JSONObject().put(
+                    "activityHandling",
+                    if (autoBargeIn) "START_OF_ACTIVITY_INTERRUPTS" else "NO_INTERRUPTION"
+                )
+                if (turnSilenceDurationMs != null) {
+                    realtimeCfg.put(
+                        "automaticActivityDetection",
+                        JSONObject()
+                            .put("disabled", false)
+                            .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                            .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                            .put("prefixPaddingMs", 260)
+                            .put("silenceDurationMs", turnSilenceDurationMs.coerceIn(380, 900))
                     )
                 }
-                val toolsArr = buildToolDeclarations(enabledTools, includeNonBlockingBehavior = true)
+                setup.put("realtimeInputConfig", realtimeCfg)
+                val toolsArr = buildToolDeclarations(enabledTools, includeNonBlockingBehavior = useNonBlocking)
                 if (toolsArr.length() > 0) {
                     setup.put("tools", toolsArr)
                 }
@@ -776,7 +793,17 @@ object JarvisLiveProtocol {
     ): String {
         val respJson = JSONObject()
         responseFields.forEach { (k, v) ->
-            respJson.put(k, v ?: JSONObject.NULL)
+            if (v == null) return@forEach // Omit nulls for strict google.protobuf.Struct compatibility
+            val safeVal: Any = when (v) {
+                is String -> if (v.length > 2_500) v.take(2_500) + "...(truncated)" else v
+                is Boolean, is Int, is Long, is Double, is Float -> v
+                is Number -> v.toDouble()
+                else -> JSONObject.wrap(v) ?: v.toString().take(1_000)
+            }
+            respJson.put(k, safeVal)
+        }
+        if (respJson.length() == 0) {
+            respJson.put("ok", true)
         }
         if (!scheduling.isNullOrBlank()) {
             // Per Gemini Live API docs, scheduling lives inside `response` when explicitly specified.
