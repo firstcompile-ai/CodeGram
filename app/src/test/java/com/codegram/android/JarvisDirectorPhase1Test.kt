@@ -191,6 +191,6 @@ class JarvisDirectorPhase1Test {
             JarvisLiveProtocol.buildToolResponseMessage("c1", "get_app_status", mapOf("ok" to true), scheduling = "WHEN_IDLE")
         )
         val fr = respJson.getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
-        assertEquals("WHEN_IDLE", fr.getString("scheduling"))
+        assertEquals("WHEN_IDLE", fr.getJSONObject("response").getString("scheduling"))
     }
 }
