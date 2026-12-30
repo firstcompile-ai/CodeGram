@@ -2000,6 +2000,7 @@ class MainActivity : FragmentActivity() {
                             onRefresh = { viewModel.refreshUsageMetrics(fetchLiveQuota = true) },
                             onLogout = { viewModel.cleanLogoutAndSwitchAccount() },
                             onSignIn = { viewModel.openAgentSignIn() },
+                            onOpenAccounts = { viewModel.navigateTo(AppScreen.AGENT_ACCOUNT_AUTH) },
                             onBack = { viewModel.navigateTo(AppScreen.SETTINGS) }
                         )
                     }

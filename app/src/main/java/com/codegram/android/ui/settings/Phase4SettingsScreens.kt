@@ -46,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
@@ -106,6 +107,7 @@ fun UsageScreen(
     onRefresh: () -> Unit,
     onLogout: () -> Unit = {},
     onSignIn: () -> Unit = {},
+    onOpenAccounts: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -220,6 +222,7 @@ fun UsageScreen(
                 RuntimeStorageRow(runtimeSizeBytes = metrics.runtimeSizeBytes)
                 AgyAccountCard(
                     account = agyAccount,
+                    onOpenAccountsClick = onOpenAccounts,
                     onLogoutClick = { showLogoutConfirm = true },
                     onSignInClick = onSignIn
                 )
@@ -264,56 +267,103 @@ fun UsageScreen(
 @Composable
 private fun AgyAccountCard(
     account: AgyAccountInfo,
+    onOpenAccountsClick: () -> Unit,
     onLogoutClick: () -> Unit,
     onSignInClick: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    val cardBrush = if (c.isDark) {
+        Brush.horizontalGradient(listOf(Color(0xFF0A1638), Color(0xFF040917), Color(0xFF000000)))
+    } else {
+        Brush.horizontalGradient(listOf(Color(0xFFF3F7FF), Color(0xFFFFFFFF)))
+    }
+    val cardBorder = if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.28f) else Color(0xFFD6E1F2)
+    val avatarBrush = when {
+        account.isSignedIn && c.isDark -> Brush.linearGradient(listOf(Color(0xFF1D4ED8), Color(0xFF0A1638)))
+        account.isSignedIn -> Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF1E3A8A)))
+        c.isDark -> Brush.linearGradient(listOf(Color(0xFF1A2236), Color(0xFF0F1524)))
+        else -> Brush.linearGradient(listOf(Color(0xFFE2E8F0), Color(0xFFF1F5F9)))
+    }
+    val avatarBorder = when {
+        account.isSignedIn && c.isDark -> Color(0xFF60A5FA).copy(alpha = 0.50f)
+        account.isSignedIn -> Color(0xFF93C5FD).copy(alpha = 0.70f)
+        else -> c.border
+    }
+    val onlineDotColor = if (c.isDark) EmeraldRing else Color(0xFF059669)
+    val dotRingColor = if (c.isDark) Color(0xFF08122C) else Color(0xFFF5F8FF)
+    val subtitleText = if (account.isSignedIn) {
+        "Antigravity CLI \u00B7 Active"
+    } else {
+        "Antigravity CLI \u00B7 Not signed in"
+    }
+    val switchTint = if (c.isDark) Color(0xFF93B4E8) else Color(0xFF3B6FD4)
+    val mutedLogoutTint = if (c.isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
+
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = c.card,
-        border = BorderStroke(1.dp, c.borderStrong.copy(alpha = 0.6f)),
-        modifier = Modifier.fillMaxWidth()
+        color = Color.Transparent,
+        border = BorderStroke(1.dp, cardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .pressScaleAnimation(pressedScale = 0.99f)
+            .clip(RoundedCornerShape(16.dp))
+            .background(cardBrush)
+            .clickable(onClick = onOpenAccountsClick)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(if (account.isSignedIn) c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f) else c.chip)
-                    .border(
-                        1.dp,
-                        if (account.isSignedIn) c.accent.copy(alpha = 0.42f) else c.border,
-                        CircleShape
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                when {
-                    account.avatarInitial.isNotEmpty() -> {
-                        Text(
-                            text = account.avatarInitial,
-                            color = c.accent,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    account.isSignedIn -> {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_google_g),
-                            contentDescription = "Google account",
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    else -> {
-                        CodeGramSvgIcon(R.drawable.ic_lock, null, size = 18.dp, tint = c.textMuted)
+            Box(modifier = Modifier.size(42.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(avatarBrush)
+                        .border(1.dp, avatarBorder, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        account.avatarInitial.isNotEmpty() -> {
+                            Text(
+                                text = account.avatarInitial,
+                                color = if (account.isSignedIn) Color.White else c.textMuted,
+                                fontSize = 16.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        account.isSignedIn -> {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_google_g),
+                                contentDescription = "Google account",
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        else -> {
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_lock,
+                                contentDescription = "Signed out",
+                                size = 18.dp,
+                                tint = c.textMuted
+                            )
+                        }
                     }
                 }
+                if (account.isSignedIn) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(11.dp)
+                            .clip(CircleShape)
+                            .background(onlineDotColor)
+                            .border(1.8.dp, dotRingColor, CircleShape)
+                    )
+                }
             }
+
+            Spacer(modifier = Modifier.width(12.dp))
 
             Column(
                 modifier = Modifier.weight(1f),
@@ -328,7 +378,7 @@ private fun AgyAccountCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = account.displaySubtitle,
+                    text = subtitleText,
                     color = c.textMuted,
                     fontSize = 11.5.sp,
                     maxLines = 1,
@@ -336,42 +386,40 @@ private fun AgyAccountCard(
                 )
             }
 
+            IconButton(
+                onClick = onOpenAccountsClick,
+                modifier = Modifier.size(48.dp)
+            ) {
+                CodeGramSvgIcon(
+                    resId = R.drawable.ic_swap_horiz,
+                    contentDescription = "Manage or switch accounts",
+                    size = 20.dp,
+                    tint = switchTint
+                )
+            }
+
             if (account.isSignedIn) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = RedLow.copy(alpha = if (c.isDark) 0.14f else 0.10f),
-                    border = BorderStroke(1.dp, RedLow.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .pressScaleAnimation(pressedScale = 0.94f)
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onLogoutClick)
+                IconButton(
+                    onClick = onLogoutClick,
+                    modifier = Modifier.size(48.dp)
                 ) {
-                    Text(
-                        text = "Log out",
-                        color = RedLow,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        maxLines = 1
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_logout,
+                        contentDescription = "Log out",
+                        size = 19.dp,
+                        tint = mutedLogoutTint
                     )
                 }
             } else {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f),
-                    border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .pressScaleAnimation(pressedScale = 0.94f)
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onSignInClick)
+                IconButton(
+                    onClick = onSignInClick,
+                    modifier = Modifier.size(48.dp)
                 ) {
-                    Text(
-                        text = "Sign in",
-                        color = c.accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        maxLines = 1
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_login,
+                        contentDescription = "Sign in",
+                        size = 19.dp,
+                        tint = c.accent
                     )
                 }
             }
