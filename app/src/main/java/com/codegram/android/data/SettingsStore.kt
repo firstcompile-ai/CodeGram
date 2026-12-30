@@ -5,6 +5,20 @@ import android.content.Context
 class SettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        // One-time upgrade off legacy slow/choppy audio gate defaults so speech is crisp & fast immediately
+        if (!prefs.getBoolean(KEY_JARVIS_AUDIO_LATENCY_V2, false)) {
+            prefs.edit()
+                .putInt(KEY_JARVIS_TURN_PAUSE_MS, 480)
+                .putString(KEY_JARVIS_NOISE_SHIELD, com.codegram.android.runtime.JarvisNoiseShieldMode.BALANCED.id)
+                .putFloat(KEY_JARVIS_NOISE_SENSITIVITY, 0.72f)
+                .putFloat(KEY_JARVIS_NOISE_FLOOR_RMS, 0.012f)
+                .putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 220)
+                .putBoolean(KEY_JARVIS_AUDIO_LATENCY_V2, true)
+                .apply()
+        }
+    }
+
     var isDarkTheme: Boolean
         get() = themeMode != ThemeMode.LIGHT
         set(value) {
@@ -549,8 +563,8 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_PROACTIVE_FOLLOWUP, value).apply()
 
     var jarvisTurnPauseMs: Int
-        get() = prefs.getInt(KEY_JARVIS_TURN_PAUSE_MS, 750).coerceIn(450, 1200)
-        set(value) = prefs.edit().putInt(KEY_JARVIS_TURN_PAUSE_MS, value.coerceIn(450, 1200)).apply()
+        get() = prefs.getInt(KEY_JARVIS_TURN_PAUSE_MS, 480).coerceIn(320, 1000)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_TURN_PAUSE_MS, value.coerceIn(320, 1000)).apply()
 
     var jarvisReactionLevel: com.codegram.android.runtime.JarvisReactionLevel
         get() = com.codegram.android.runtime.JarvisReactionLevel.fromId(
@@ -634,21 +648,21 @@ class SettingsStore(context: Context) {
 
     var jarvisNoiseShieldMode: com.codegram.android.runtime.JarvisNoiseShieldMode
         get() = com.codegram.android.runtime.JarvisNoiseShieldMode.fromId(
-            prefs.getString(KEY_JARVIS_NOISE_SHIELD, com.codegram.android.runtime.JarvisNoiseShieldMode.AGGRESSIVE.id)
+            prefs.getString(KEY_JARVIS_NOISE_SHIELD, com.codegram.android.runtime.JarvisNoiseShieldMode.BALANCED.id)
         )
         set(value) = prefs.edit().putString(KEY_JARVIS_NOISE_SHIELD, value.id).apply()
 
     var jarvisNoiseSensitivity: Float
-        get() = prefs.getFloat(KEY_JARVIS_NOISE_SENSITIVITY, 0.65f).coerceIn(0f, 1f)
+        get() = prefs.getFloat(KEY_JARVIS_NOISE_SENSITIVITY, 0.72f).coerceIn(0f, 1f)
         set(value) = prefs.edit().putFloat(KEY_JARVIS_NOISE_SENSITIVITY, value.coerceIn(0f, 1f)).apply()
 
     var jarvisNoiseFloorRms: Float
-        get() = prefs.getFloat(KEY_JARVIS_NOISE_FLOOR_RMS, 0.018f).coerceIn(0.004f, 0.12f)
-        set(value) = prefs.edit().putFloat(KEY_JARVIS_NOISE_FLOOR_RMS, value.coerceIn(0.004f, 0.12f)).apply()
+        get() = prefs.getFloat(KEY_JARVIS_NOISE_FLOOR_RMS, 0.012f).coerceIn(0.003f, 0.10f)
+        set(value) = prefs.edit().putFloat(KEY_JARVIS_NOISE_FLOOR_RMS, value.coerceIn(0.003f, 0.10f)).apply()
 
     var jarvisEchoCooldownMs: Int
-        get() = prefs.getInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 350).coerceIn(150, 800)
-        set(value) = prefs.edit().putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, value.coerceIn(150, 800)).apply()
+        get() = prefs.getInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 220).coerceIn(120, 800)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, value.coerceIn(120, 800)).apply()
 
     var jarvisBargeInThreshold: Float
         get() = prefs.getFloat(KEY_JARVIS_BARGE_IN_THRESHOLD, com.codegram.android.runtime.JarvisBargeInController.DEFAULT_SPEECH_THRESHOLD_RMS).coerceIn(0.18f, 0.55f)
@@ -884,6 +898,7 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_COMPACT_STAGE = "jarvis_compact_stage"
         private const val KEY_JARVIS_NOISE_SHIELD = "jarvis_noise_shield_mode"
         private const val KEY_JARVIS_NOISE_SENSITIVITY = "jarvis_noise_sensitivity"
+        private const val KEY_JARVIS_AUDIO_LATENCY_V2 = "jarvis_audio_latency_v2_migrated"
         private const val KEY_JARVIS_NOISE_FLOOR_RMS = "jarvis_noise_floor_rms"
         private const val KEY_JARVIS_ECHO_COOLDOWN_MS = "jarvis_echo_cooldown_ms"
         private const val KEY_JARVIS_BARGE_IN_THRESHOLD = "jarvis_barge_in_threshold"

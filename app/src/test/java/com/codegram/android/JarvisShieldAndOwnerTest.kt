@@ -1,5 +1,6 @@
 package com.codegram.android
 
+import com.codegram.android.runtime.JarvisAudioPreRollBuffer
 import com.codegram.android.runtime.JarvisBrainConfig
 import com.codegram.android.runtime.JarvisBrainEngine
 import com.codegram.android.runtime.JarvisLiveModel
@@ -9,6 +10,7 @@ import com.codegram.android.runtime.JarvisOwnerVoiceprint
 import com.codegram.android.runtime.JarvisPersonaPreset
 import com.codegram.android.runtime.JarvisReactionLevel
 import com.codegram.android.runtime.JarvisSetupTier
+import com.codegram.android.runtime.JarvisSilenceKeepalivePolicy
 import com.codegram.android.runtime.JarvisToolRegistry
 import com.codegram.android.runtime.JarvisVoiceActivityGate
 import com.codegram.android.runtime.JarvisVoiceCatalog
@@ -59,41 +61,69 @@ class JarvisShieldAndOwnerTest {
     }
 
     @Test
-    fun voiceActivityGateBlocksFanNoisePassesSpeechWithHangoverAndEchoCooldown() {
+    fun voiceActivityGatePassesSoftSpeechConsonantsWithSnappyHangoverAndBlocksFanNoise() {
         val gate = JarvisVoiceActivityGate(
-            mode = JarvisNoiseShieldMode.AGGRESSIVE,
-            sensitivity = 0.65f,
-            baselineNoiseFloor = 0.018f,
-            echoCooldownMs = 350L,
-            hangoverMs = 750L
+            mode = JarvisNoiseShieldMode.BALANCED,
+            sensitivity = 0.72f,
+            baselineNoiseFloor = 0.012f,
+            echoCooldownMs = 220L,
+            hangoverMs = 320L
         )
-        val quietFan = synthPcm16(freqHz = 120.0, amplitude = 0.012)
-        val dQuiet = gate.evaluate(quietFan, quietFan.size, rms = 0.010f, isJarvisSpeaking = false, nowMs = 1_000L)
+        val quietFan = synthPcm16(freqHz = 120.0, amplitude = 0.008)
+        val dQuiet = gate.evaluate(quietFan, quietFan.size, rms = 0.008f, isJarvisSpeaking = false, nowMs = 1_000L)
         assertFalse(dQuiet.isSpeechFrame)
         assertFalse(dQuiet.allowTx)
 
-        // Loud clear voice at ~400Hz passes
-        val voice = synthPcm16(freqHz = 400.0, amplitude = 0.35)
-        val dSpeech = gate.evaluate(voice, voice.size, rms = 0.24f, isJarvisSpeaking = false, nowMs = 2_000L)
-        assertTrue(dSpeech.isSpeechFrame)
-        assertTrue(dSpeech.allowTx)
+        // Realistic soft speech at arm's length (rms ~ 0.028) passes immediately
+        val softVoice = synthPcm16(freqHz = 400.0, amplitude = 0.04)
+        val dSoft = gate.evaluate(softVoice, softVoice.size, rms = 0.028f, isJarvisSpeaking = false, nowMs = 2_000L)
+        assertTrue(dSoft.isSpeechFrame)
+        assertTrue(dSoft.allowTx)
 
-        // Hangover keeps tail open at +500ms, closes after >750ms
-        val dHang = gate.evaluate(quietFan, quietFan.size, rms = 0.010f, isJarvisSpeaking = false, nowMs = 2_500L)
+        // High-ZCR consonant ("s/sh/ch") passes without clipping
+        val sibilant = synthPcm16(freqHz = 5200.0, amplitude = 0.08)
+        val dConsonant = gate.evaluate(sibilant, sibilant.size, rms = 0.04f, isJarvisSpeaking = false, nowMs = 2_050L)
+        assertTrue(dConsonant.isSpeechFrame)
+
+        // Snappy hangover stays open at +200ms, closes at +450ms (zero double delay!)
+        val dHang = gate.evaluate(quietFan, quietFan.size, rms = 0.008f, isJarvisSpeaking = false, nowMs = 2_300L)
         assertFalse(dHang.isSpeechFrame)
         assertTrue(dHang.allowTx)
 
-        val dClosed = gate.evaluate(quietFan, quietFan.size, rms = 0.010f, isJarvisSpeaking = false, nowMs = 2_900L)
+        val dClosed = gate.evaluate(quietFan, quietFan.size, rms = 0.008f, isJarvisSpeaking = false, nowMs = 2_500L)
         assertFalse(dClosed.allowTx)
 
         // Echo cooldown blocks self-trigger right after Jarvis stops speaking
-        gate.evaluate(voice, voice.size, rms = 0.24f, isJarvisSpeaking = true, nowMs = 5_000L)
-        val dEcho = gate.evaluate(voice, voice.size, rms = 0.24f, isJarvisSpeaking = false, nowMs = 5_100L)
+        gate.evaluate(softVoice, softVoice.size, rms = 0.24f, isJarvisSpeaking = true, nowMs = 5_000L)
+        val dEcho = gate.evaluate(softVoice, softVoice.size, rms = 0.24f, isJarvisSpeaking = false, nowMs = 5_100L)
         assertFalse(dEcho.isSpeechFrame)
 
         // Calibration uses 70th percentile and clamps spikes
         val calibrated = JarvisVoiceActivityGate.calibrateNoiseFloor(listOf(0.01f, 0.012f, 0.015f, 0.02f, 0.022f, 0.50f))
         assertTrue(calibrated in 0.018f..0.025f)
+    }
+
+    @Test
+    fun preRollBufferAndSilenceKeepalivePreventClippedOnsetsAndVadStall() {
+        val pre = JarvisAudioPreRollBuffer(capacity = 3)
+        pre.push(byteArrayOf(1), 1)
+        pre.push(byteArrayOf(2), 1)
+        pre.push(byteArrayOf(3), 1)
+        pre.push(byteArrayOf(4), 1)
+        assertEquals(3, pre.size())
+        assertEquals(listOf<Byte>(2, 3, 4), pre.drainAll().map { it[0] })
+        assertEquals(0, pre.size())
+
+        val policy = JarvisSilenceKeepalivePolicy(activeSilenceWindowMs = 1_800L, idleKeepaliveIntervalMs = 250L)
+        policy.onSpeechSent(1_000L)
+        // Within 1.8s after speech, emit every zero-silence frame so server VAD never stalls
+        assertTrue(policy.shouldEmitZeroSilence(1_050L))
+        assertTrue(policy.shouldEmitZeroSilence(1_100L))
+        assertTrue(policy.shouldEmitZeroSilence(2_700L))
+        // After 1.8s idle window, throttle to 1 keepalive frame every 250ms
+        assertFalse(policy.shouldEmitZeroSilence(2_850L))
+        assertFalse(policy.shouldEmitZeroSilence(2_900L))
+        assertTrue(policy.shouldEmitZeroSilence(2_960L))
     }
 
     @Test
@@ -167,7 +197,7 @@ class JarvisShieldAndOwnerTest {
                 voice = JarvisVoicePreset.FENRIR,
                 languageMode = VoiceLanguageMode.AUTO,
                 setupTier = tier,
-                turnSilenceDurationMs = 750
+                turnSilenceDurationMs = 480
             )
             val setup = JSONObject(raw).getJSONObject("setup")
             val voiceName = setup.getJSONObject("generationConfig")
@@ -181,6 +211,14 @@ class JarvisShieldAndOwnerTest {
                 tier == JarvisSetupTier.FULL,
                 setup.has("realtimeInputConfig")
             )
+            if (tier == JarvisSetupTier.FULL) {
+                val aad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+                assertFalse(aad.getBoolean("disabled"))
+                assertEquals("START_SENSITIVITY_HIGH", aad.getString("startOfSpeechSensitivity"))
+                assertEquals("END_SENSITIVITY_HIGH", aad.getString("endOfSpeechSensitivity"))
+                assertEquals(160, aad.getInt("prefixPaddingMs"))
+                assertEquals(480, aad.getInt("silenceDurationMs"))
+            }
         }
         assertTrue(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION in JarvisLiveProtocol.ALL_TOOL_NAMES)
         assertEquals(35, JarvisLiveProtocol.ALL_TOOL_NAMES.size)

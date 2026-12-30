@@ -41,6 +41,12 @@ class JarvisAudioEngine(context: Context) {
     private val muted = AtomicBoolean(false)
     val bargeInController = JarvisBargeInController()
     val noiseGate = JarvisVoiceActivityGate()
+    private val preRollBuffer = JarvisAudioPreRollBuffer(capacity = 4) // ~200ms @ 50ms chunks
+    private val silencePolicy = JarvisSilenceKeepalivePolicy()
+    @Volatile
+    private var ownerMatchHoldUntilMs: Long = 0L
+    @Volatile
+    private var gateWasOpen: Boolean = false
 
     @Volatile
     var ownerVoiceprint: JarvisOwnerVoiceprint? = null
@@ -93,7 +99,8 @@ class JarvisAudioEngine(context: Context) {
         noiseGate.mode = mode
         noiseGate.sensitivity = sensitivity
         noiseGate.resetBaseline(baselineFloor)
-        noiseGate.hangoverMs = turnPauseMs
+        // Local gate hangover stays tight so it never stacks on top of Gemini's server silenceDurationMs
+        noiseGate.hangoverMs = minOf(turnPauseMs, 360L).coerceIn(220L, 420L)
         applyEffectiveDuplexTuning()
         ownerVoiceLockEnabled = ownerLock
         ownerVoiceThreshold = ownerThreshold
@@ -146,8 +153,8 @@ class JarvisAudioEngine(context: Context) {
         }
         val collectedVectors = mutableListOf<FloatArray>()
         val rmsValues = mutableListOf<Float>()
-        val buf = ByteArray(MIC_CHUNK_BYTES_100MS)
-        val totalChunks = (durationMs / 100L).toInt().coerceIn(5, 40)
+        val buf = ByteArray(MIC_CHUNK_BYTES_50MS)
+        val totalChunks = (durationMs / 50L).toInt().coerceIn(10, 80)
         return try {
             attachAudioEffects(rec.audioSessionId)
             rec.startRecording()
@@ -302,7 +309,11 @@ class JarvisAudioEngine(context: Context) {
         }
 
         recordJob = scope.launch {
-            val chunk = ByteArray(MIC_CHUNK_BYTES_100MS)
+            val chunk = ByteArray(MIC_CHUNK_BYTES_50MS)
+            preRollBuffer.clear()
+            silencePolicy.reset()
+            gateWasOpen = false
+            ownerMatchHoldUntilMs = 0L
             try {
                 while (isActive && running.get()) {
                     val read = runCatching { rec.read(chunk, 0, chunk.size) }.getOrDefault(-1)
@@ -313,49 +324,90 @@ class JarvisAudioEngine(context: Context) {
                         break
                     }
                     if (read == 0) {
-                        delay(10L)
+                        delay(8L)
                         continue
                     }
                     if (muted.get()) {
                         onMicRms(0f)
+                        preRollBuffer.clear()
+                        gateWasOpen = false
                         onNoiseTelemetry(false, noiseGate.currentNoiseFloor())
                         continue
                     }
+                    val nowMs = System.currentTimeMillis()
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(chunk, read)
                     onMicRms(rms)
                     val isSpeakingNow = isSpeakingProvider()
-                    val gate = noiseGate.evaluate(chunk, read, rms, isSpeakingNow)
-                    onNoiseTelemetry(gate.allowTx, gate.noiseFloor)
-                    if (!gate.allowTx) {
-                        // Drop fan/traffic/TV background noise before sending to Gemini Live!
+                    val profile = ownerVoiceprint
+                    val ownerLockActive = ownerVoiceLockEnabled && profile != null
+                    val bypassGateForPureHeadset = isPureFullDuplexActive() && !ownerLockActive
+
+                    if (bypassGateForPureHeadset) {
+                        onNoiseTelemetry(true, noiseGate.currentNoiseFloor())
+                        gateWasOpen = true
+                        if (bargeInController.onLocalMicRms(rms, isSpeakingNow, autoBargeInProvider())) {
+                            onLocalSpeechBargeIn()
+                        }
+                        val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
+                        silencePolicy.onSpeechSent(nowMs)
+                        onMicChunkBase64(Base64.encodeToString(slice, Base64.NO_WRAP))
                         continue
                     }
-                    val profile = ownerVoiceprint
-                    if (ownerVoiceLockEnabled && profile != null && gate.isSpeechFrame) {
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastOwnerCheckMs >= 180L) {
+
+                    val gate = noiseGate.evaluate(chunk, read, rms, isSpeakingNow, nowMs)
+                    onNoiseTelemetry(gate.allowTx, gate.noiseFloor)
+                    if (!gate.allowTx) {
+                        // Save soft opening syllables in pre-roll buffer, and emit CLEAN ZERO-SILENCE
+                        // so Gemini Live's server VAD never stalls waiting for silence frames!
+                        preRollBuffer.push(chunk, read)
+                        gateWasOpen = false
+                        if (silencePolicy.shouldEmitZeroSilence(nowMs)) {
+                            onMicChunkBase64(ZERO_SILENCE_50MS_B64)
+                        }
+                        continue
+                    }
+                    if (ownerLockActive && profile != null) {
+                        if (gate.isSpeechFrame && (nowMs - lastOwnerCheckMs >= 160L || nowMs > ownerMatchHoldUntilMs)) {
                             lastOwnerCheckMs = nowMs
                             val vec = JarvisVoiceprintFeatureExtractor.extractNormalized(chunk, read)
                             if (vec != null) {
                                 val score = JarvisVoiceprintFeatureExtractor.cosineSimilarity(vec.toList(), profile.features)
                                 lastOwnerScore = score
                                 lastOwnerMatched = score >= ownerVoiceThreshold
+                                if (lastOwnerMatched) {
+                                    // Hold match through the sentence burst so mid-word consonants aren't chopped
+                                    ownerMatchHoldUntilMs = nowMs + 650L
+                                }
                                 onOwnerTelemetry(score, lastOwnerMatched)
                             }
                         }
-                        if (!lastOwnerMatched) {
-                            // Reject unknown voice / TV chatter when Owner Voice Lock is ON!
+                        val allowOwner = lastOwnerMatched || nowMs <= ownerMatchHoldUntilMs
+                        if (!allowOwner) {
+                            preRollBuffer.clear()
+                            gateWasOpen = false
+                            if (silencePolicy.shouldEmitZeroSilence(nowMs)) {
+                                onMicChunkBase64(ZERO_SILENCE_50MS_B64)
+                            }
                             continue
                         }
                     }
                     if (bargeInController.onLocalMicRms(rms, isSpeakingNow, autoBargeInProvider())) {
                         onLocalSpeechBargeIn()
                     }
+                    if (!gateWasOpen) {
+                        // Flush pre-roll opening consonants in FIFO order before the loud syllable!
+                        val preFrames = preRollBuffer.drainAll()
+                        preFrames.forEach { pf ->
+                            onMicChunkBase64(Base64.encodeToString(pf, Base64.NO_WRAP))
+                        }
+                        gateWasOpen = true
+                    }
                     val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
-                    val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-                    onMicChunkBase64(b64)
+                    silencePolicy.onSpeechSent(nowMs)
+                    onMicChunkBase64(Base64.encodeToString(slice, Base64.NO_WRAP))
                 }
             } finally {
+                preRollBuffer.clear()
                 onMicRms(0f)
             }
         }
@@ -538,7 +590,7 @@ class JarvisAudioEngine(context: Context) {
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes((minOutBuf * 3).coerceAtLeast(sampleRate))
+                .setBufferSizeInBytes((minOutBuf * 2).coerceAtLeast(9_600))
                 .build()
                 .takeIf { it.state == AudioTrack.STATE_INITIALIZED }
         }.getOrNull()
@@ -570,7 +622,10 @@ class JarvisAudioEngine(context: Context) {
     }
 
     companion object {
-        private const val MIC_CHUNK_BYTES_100MS = 3_200 // 16 kHz * 2 bytes * 0.1s
+        private const val MIC_CHUNK_BYTES_50MS = 1_600 // 16 kHz * 2 bytes * 0.05s
         private const val MAX_QUEUED_CHUNKS = 160
+        private val ZERO_SILENCE_50MS_B64: String by lazy {
+            Base64.encodeToString(ByteArray(MIC_CHUNK_BYTES_50MS), Base64.NO_WRAP)
+        }
     }
 }

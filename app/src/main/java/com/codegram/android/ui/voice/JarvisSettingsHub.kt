@@ -540,8 +540,8 @@ private fun JarvisVoiceAudioSection(
                 }
             }
             JarvisDivider()
-            JarvisSliderRow("Turn-Taking Pause", "${brain.turnPauseMs} ms", brain.turnPauseMs.toFloat(), 450f..1200f) { v ->
-                onUpdateConfigValue { it.jarvisTurnPauseMs = v.toInt().coerceIn(450, 1200) }
+            JarvisSliderRow("Turn-Taking Pause", "${brain.turnPauseMs} ms", brain.turnPauseMs.toFloat(), 320f..1000f) { v ->
+                onUpdateConfigValue { it.jarvisTurnPauseMs = v.toInt().coerceIn(320, 1000) }
             }
             JarvisDivider()
             JarvisSliderRow("Barge-In Trigger Chunks", "${brain.bargeInChunks}", brain.bargeInChunks.toFloat(), 1f..3f, steps = 1) { v ->

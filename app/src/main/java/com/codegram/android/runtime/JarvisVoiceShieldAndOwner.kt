@@ -136,13 +136,13 @@ enum class JarvisHumanVoiceVibe(val id: String, val label: String, val subtitle:
 }
 
 enum class JarvisNoiseShieldMode(val id: String, val label: String, val subtitle: String, val baseFloorMultiplier: Float, val minRms: Float) {
-    AGGRESSIVE("aggressive", "Aggressive", "Strong filter for traffic, fan, TV & crowd noise", 2.8f, 0.055f),
-    BALANCED("balanced", "Balanced", "Clean daily filter preserving soft speech", 2.0f, 0.036f),
-    ADAPTIVE("adaptive", "Adaptive", "Auto-tightens in loud rooms, relaxes in quiet rooms", 2.3f, 0.042f);
+    AGGRESSIVE("aggressive", "Aggressive", "Strong filter for traffic, fan, TV & crowd noise", 2.10f, 0.022f),
+    BALANCED("balanced", "Balanced", "Clean daily filter preserving soft speech & consonants", 1.65f, 0.014f),
+    ADAPTIVE("adaptive", "Adaptive", "Auto-tightens in loud rooms, relaxes in quiet rooms", 1.85f, 0.016f);
 
     companion object {
         fun fromId(raw: String?): JarvisNoiseShieldMode =
-            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: AGGRESSIVE
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: BALANCED
     }
 }
 
@@ -174,10 +174,10 @@ enum class JarvisTechMixLevel(val id: String, val label: String, val rule: Strin
  * so word endings never clip and echo cooldown after Jarvis speaks.
  */
 class JarvisVoiceActivityGate(
-    @Volatile var mode: JarvisNoiseShieldMode = JarvisNoiseShieldMode.AGGRESSIVE,
-    @Volatile var sensitivity: Float = 0.65f, // 0 = strictest, 1 = most sensitive
-    @Volatile var baselineNoiseFloor: Float = 0.018f,
-    @Volatile var echoCooldownMs: Long = 350L,
+    @Volatile var mode: JarvisNoiseShieldMode = JarvisNoiseShieldMode.BALANCED,
+    @Volatile var sensitivity: Float = 0.72f, // 0 = strictest, 1 = most sensitive
+    @Volatile var baselineNoiseFloor: Float = 0.012f,
+    @Volatile var echoCooldownMs: Long = 220L,
     @Volatile var hangoverMs: Long = DEFAULT_HANGOVER_MS
 ) {
     data class Decision(
@@ -218,12 +218,13 @@ class JarvisVoiceActivityGate(
 
         val zcr = JarvisVoiceprintFeatureExtractor.computeZeroCrossingRate(pcm16Le, length)
         val clampedSens = sensitivity.coerceIn(0f, 1f)
-        // Higher sensitivity lowers threshold multiplier smoothly.
-        val multAdjustment = 1.45f - (clampedSens * 0.75f)
-        val effectiveMinRms = mode.minRms * (1.35f - clampedSens * 0.65f)
+        // Higher sensitivity lowers threshold multiplier smoothly without choking quiet speech
+        val multAdjustment = 1.25f - (clampedSens * 0.55f)
+        val effectiveMinRms = mode.minRms * (1.20f - clampedSens * 0.45f)
         val snrThreshold = maxOf(effectiveMinRms, adaptiveFloor * mode.baseFloorMultiplier * multAdjustment)
         val inEchoCooldown = !isJarvisSpeaking && lastSpeakingEndedMs > 0L && (nowMs - lastSpeakingEndedMs) < echoCooldownMs
-        val speechBandOk = zcr in 0.015f..0.46f
+        // Wide speech ZCR band preserves consonants (s/sh/ch/t/f) and deep male vowels
+        val speechBandOk = zcr in 0.004f..0.78f
 
         val isSpeech = !inEchoCooldown && rms >= snrThreshold && speechBandOk
         if (isSpeech) {
@@ -231,11 +232,11 @@ class JarvisVoiceActivityGate(
         } else if (!isJarvisSpeaking && rms > 0.001f) {
             // Track room noise slowly only during non-speech gaps
             val rate = if (mode == JarvisNoiseShieldMode.ADAPTIVE) 0.10f else 0.04f
-            adaptiveFloor = (adaptiveFloor * (1f - rate) + rms * rate).coerceIn(0.004f, 0.12f)
+            adaptiveFloor = (adaptiveFloor * (1f - rate) + rms * rate).coerceIn(0.003f, 0.10f)
         }
 
-        // Hangover keeps mid-sentence pauses and word endings intact (default 750ms natural turn-taking)
-        val inHangover = lastSpeechFrameMs > 0L && (nowMs - lastSpeechFrameMs) <= hangoverMs.coerceIn(300L, 1_400L)
+        // Keep local hangover tight (default 320ms) so it never doubles Gemini's server silenceDurationMs!
+        val inHangover = lastSpeechFrameMs > 0L && (nowMs - lastSpeechFrameMs) <= hangoverMs.coerceIn(180L, 450L)
         val allowTx = isSpeech || inHangover
         return Decision(
             allowTx = allowTx,
@@ -246,17 +247,86 @@ class JarvisVoiceActivityGate(
     }
 
     companion object {
-        const val DEFAULT_HANGOVER_MS = 750L
+        const val DEFAULT_HANGOVER_MS = 320L
         const val HANGOVER_MS = DEFAULT_HANGOVER_MS
 
         fun calibrateNoiseFloor(rmsSamples: List<Float>): Float {
-            if (rmsSamples.isEmpty()) return 0.018f
+            if (rmsSamples.isEmpty()) return 0.012f
             val sorted = rmsSamples.filter { it >= 0f }.sorted()
-            if (sorted.isEmpty()) return 0.018f
+            if (sorted.isEmpty()) return 0.012f
             // 70th percentile avoids accidental spikes while reflecting actual room noise
             val idx = ((sorted.size - 1) * 0.70f).toInt().coerceIn(0, sorted.lastIndex)
-            return sorted[idx].coerceIn(0.004f, 0.12f)
+            return sorted[idx].coerceIn(0.003f, 0.10f)
         }
+    }
+}
+
+/**
+ * Pure JVM FIFO pre-roll ring buffer (keeps last N PCM chunks while gated closed).
+ * Flushed immediately when speech opens the gate so soft word onsets are NEVER clipped.
+ */
+class JarvisAudioPreRollBuffer(private val capacity: Int = 4) {
+    private val safeCap = capacity.coerceIn(1, 8)
+    private val queue = ArrayDeque<ByteArray>(safeCap)
+
+    @Synchronized
+    fun push(chunk: ByteArray, length: Int) {
+        if (length <= 0) return
+        if (queue.size >= safeCap) queue.removeFirst()
+        queue.addLast(chunk.copyOf(length))
+    }
+
+    @Synchronized
+    fun drainAll(): List<ByteArray> {
+        if (queue.isEmpty()) return emptyList()
+        val out = ArrayList<ByteArray>(queue.size)
+        while (queue.isNotEmpty()) out += queue.removeFirst()
+        return out
+    }
+
+    @Synchronized
+    fun clear() {
+        queue.clear()
+    }
+
+    @Synchronized
+    fun size(): Int = queue.size
+}
+
+/**
+ * Keeps Gemini Live's server-side `automaticActivityDetection` stream continuous by sending
+ * clean digital zero-PCM silence instead of dropping packets!
+ * - For the first [activeSilenceWindowMs] after speech ends, emit EVERY frame (zero VAD stall!).
+ * - After the window completes, emit 1 keepalive silence frame every [idleKeepaliveIntervalMs].
+ */
+class JarvisSilenceKeepalivePolicy(
+    private val activeSilenceWindowMs: Long = 1_800L,
+    private val idleKeepaliveIntervalMs: Long = 250L
+) {
+    private var lastSpeechTxMs: Long = 0L
+    private var lastSilenceTxMs: Long = 0L
+
+    fun onSpeechSent(nowMs: Long) {
+        lastSpeechTxMs = nowMs
+        lastSilenceTxMs = nowMs
+    }
+
+    fun shouldEmitZeroSilence(nowMs: Long): Boolean {
+        val elapsedSinceSpeech = if (lastSpeechTxMs > 0L) nowMs - lastSpeechTxMs else Long.MAX_VALUE
+        if (elapsedSinceSpeech <= activeSilenceWindowMs) {
+            lastSilenceTxMs = nowMs
+            return true
+        }
+        if (lastSilenceTxMs == 0L || (nowMs - lastSilenceTxMs) >= idleKeepaliveIntervalMs) {
+            lastSilenceTxMs = nowMs
+            return true
+        }
+        return false
+    }
+
+    fun reset() {
+        lastSpeechTxMs = 0L
+        lastSilenceTxMs = 0L
     }
 }
 
