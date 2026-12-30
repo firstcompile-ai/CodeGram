@@ -706,7 +706,8 @@ data class Conversation(
     val repoLocked: Boolean = false,
     val lastStoppedByUser: Boolean = false,
     val cancelledAtMs: Long = 0L,
-    val titleUserRenamed: Boolean = false
+    val titleUserRenamed: Boolean = false,
+    val browserEnabled: Boolean = false
 )
 
 enum class ConversationFilter(val label: String) {
@@ -1172,7 +1173,8 @@ data class ChatMessage(
     val thinkingDurationMs: Long = 0L,
     val pastedBlocks: List<PastedPromptBlock> = emptyList(),
     val buildMilestones: List<BuildMilestone> = emptyList(),
-    val deliverables: List<CanvasArtifact> = emptyList()
+    val deliverables: List<CanvasArtifact> = emptyList(),
+    val browserTrace: BrowserTurnTrace? = null
 ) {
     val hasFileChanges: Boolean get() = diffs.isNotEmpty()
     val changedFileCount: Int get() = diffs.size

@@ -15,7 +15,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 ), BrainStore {
     companion object {
         const val DB_NAME = "codegram.db"
-        const val DB_VERSION = 6
+        const val DB_VERSION = 7
 
         private const val TABLE_CONVERSATIONS = "conversations"
         private const val TABLE_MESSAGES = "messages"
@@ -93,6 +93,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 last_stopped_by_user INTEGER NOT NULL DEFAULT 0,
                 cancelled_at_ms INTEGER NOT NULL DEFAULT 0,
                 title_user_renamed INTEGER NOT NULL DEFAULT 0,
+                browser_enabled INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -115,6 +116,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 thoughts_text TEXT NOT NULL DEFAULT '',
                 thought_heading TEXT NOT NULL DEFAULT '',
                 thinking_duration_ms INTEGER NOT NULL DEFAULT 0,
+                browser_trace_json TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY(conversation_id) REFERENCES $TABLE_CONVERSATIONS(id) ON DELETE CASCADE
             )
@@ -198,6 +200,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN last_stopped_by_user INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cancelled_at_ms INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN title_user_renamed INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN browser_enabled INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN browser_trace_json TEXT NOT NULL DEFAULT ''") }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
@@ -240,6 +244,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN last_stopped_by_user INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN cancelled_at_ms INTEGER NOT NULL DEFAULT 0") }
         runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN title_user_renamed INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_CONVERSATIONS ADD COLUMN browser_enabled INTEGER NOT NULL DEFAULT 0") }
+        runCatching { db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN browser_trace_json TEXT NOT NULL DEFAULT ''") }
         ensureUsageTable(db)
         ensureApkArtifactsTable(db)
         ensureCanvasArtifactsTable(db)
@@ -1226,7 +1232,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
 
     fun getConversation(id: String): Conversation? {
         readableDatabase.rawQuery(
-            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
+            "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed, browser_enabled " +
                 "FROM $TABLE_CONVERSATIONS WHERE id = ? LIMIT 1",
             arrayOf(id)
         ).use { c ->
@@ -1247,7 +1253,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                 lastStoppedByUser = c.getInt(12) == 1,
                 cancelledAtMs = c.getLong(13),
                 repoLocked = c.getInt(14) == 1,
-                titleUserRenamed = c.getInt(15) == 1
+                titleUserRenamed = c.getInt(15) == 1,
+                browserEnabled = c.getInt(16) == 1
             )
         }
     }
@@ -1272,6 +1279,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("repo_locked", if (conv.repoLocked) 1 else 0)
             put("last_stopped_by_user", if (conv.lastStoppedByUser) 1 else 0)
             put("cancelled_at_ms", conv.cancelledAtMs)
+            put("browser_enabled", if (conv.browserEnabled) 1 else 0)
             put("created_at", conv.createdAt)
             put("updated_at", conv.updatedAt)
         }
@@ -1279,6 +1287,18 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val updated = db.update(TABLE_CONVERSATIONS, values, "id = ?", arrayOf(conv.id))
         if (updated == 0) {
             db.insertWithOnConflict(TABLE_CONVERSATIONS, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    fun updateConversationBrowserEnabled(id: String, enabled: Boolean) {
+        if (id.isBlank()) return
+        runCatching {
+            writableDatabase.update(
+                TABLE_CONVERSATIONS,
+                ContentValues().apply { put("browser_enabled", if (enabled) 1 else 0) },
+                "id = ?",
+                arrayOf(id)
+            )
         }
     }
 
@@ -1386,14 +1406,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val trimmed = searchQuery.trim()
         val cursor = if (trimmed.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed, browser_enabled " +
                     "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 null
             )
         } else {
             val like = "%$trimmed%"
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed, browser_enabled " +
                     "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
                     "ORDER BY pinned DESC, updated_at DESC LIMIT 100",
                 arrayOf(like, like)
@@ -1417,7 +1437,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     lastStoppedByUser = c.getInt(12) == 1,
                     cancelledAtMs = c.getLong(13),
                     repoLocked = c.getInt(14) == 1,
-                    titleUserRenamed = c.getInt(15) == 1
+                    titleUserRenamed = c.getInt(15) == 1,
+                    browserEnabled = c.getInt(16) == 1
                 )
             }
         }
@@ -1445,14 +1466,14 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         val trimmed = searchQuery.trim()
         val cursor = if (trimmed.isEmpty()) {
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed, browser_enabled " +
                     "FROM $TABLE_CONVERSATIONS ORDER BY pinned DESC, updated_at DESC LIMIT ? OFFSET ?",
                 arrayOf(limit.toString(), offset.toString())
             )
         } else {
             val like = "%$trimmed%"
             readableDatabase.rawQuery(
-                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed " +
+                "SELECT id, title, agent_id, workspace_path, pinned, archived, created_at, updated_at, cli_session_id, session_mode, repo_full_name, repo_branch, last_stopped_by_user, cancelled_at_ms, repo_locked, title_user_renamed, browser_enabled " +
                     "FROM $TABLE_CONVERSATIONS WHERE title LIKE ? OR agent_id LIKE ? " +
                     "ORDER BY pinned DESC, updated_at DESC LIMIT ? OFFSET ?",
                 arrayOf(like, like, limit.toString(), offset.toString())
@@ -1476,7 +1497,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     lastStoppedByUser = c.getInt(12) == 1,
                     cancelledAtMs = c.getLong(13),
                     repoLocked = c.getInt(14) == 1,
-                    titleUserRenamed = c.getInt(15) == 1
+                    titleUserRenamed = c.getInt(15) == 1,
+                    browserEnabled = c.getInt(16) == 1
                 )
             }
         }
@@ -1486,7 +1508,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
     fun listMessagesPage(conversationId: String, limit: Int = 60, offset: Int = 0): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, thoughts_text, thought_heading, thinking_duration_ms, pasted_blocks_json, build_milestones_json, deliverables_json " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, thoughts_text, thought_heading, thinking_duration_ms, pasted_blocks_json, build_milestones_json, deliverables_json, browser_trace_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             arrayOf(conversationId, limit.toString(), offset.toString())
         ).use { c ->
@@ -1506,7 +1528,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     thinkingDurationMs = c.getLong(11),
                     pastedBlocks = PastedBlocksJson.decode(c.getString(12)),
                     buildMilestones = BuildMilestoneJson.decode(c.getString(13)),
-                    deliverables = decodeDeliverables(c.getString(14))
+                    deliverables = decodeDeliverables(c.getString(14)),
+                    browserTrace = BrowserTurnTrace.fromJsonString(c.getString(15))
                 )
             }
         }
@@ -1628,6 +1651,7 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
             put("thoughts_text", msg.thoughtsText)
             put("thought_heading", msg.currentThoughtHeading)
             put("thinking_duration_ms", msg.thinkingDurationMs)
+            put("browser_trace_json", msg.browserTrace?.toJsonString().orEmpty())
             put("created_at", msg.createdAt)
         }
         val db = writableDatabase
@@ -1637,10 +1661,22 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun updateMessageBrowserTrace(messageId: String, trace: BrowserTurnTrace) {
+        if (messageId.isBlank()) return
+        runCatching {
+            writableDatabase.update(
+                TABLE_MESSAGES,
+                ContentValues().apply { put("browser_trace_json", trace.toJsonString()) },
+                "id = ?",
+                arrayOf(messageId)
+            )
+        }
+    }
+
     fun listMessages(conversationId: String): List<ChatMessage> {
         val result = mutableListOf<ChatMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, pasted_blocks_json, build_milestones_json, deliverables_json " +
+            "SELECT id, conversation_id, role, content, tool_steps_json, diffs_json, shadow_git_ref, created_at, attachments_json, pasted_blocks_json, build_milestones_json, deliverables_json, browser_trace_json " +
                 "FROM $TABLE_MESSAGES WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
             arrayOf(conversationId)
         ).use { c ->
@@ -1657,7 +1693,8 @@ class CodeGramDatabase(context: Context) : SQLiteOpenHelper(
                     attachments = decodeAttachments(c.getString(8)),
                     pastedBlocks = PastedBlocksJson.decode(c.getString(9)),
                     buildMilestones = BuildMilestoneJson.decode(c.getString(10)),
-                    deliverables = decodeDeliverables(c.getString(11))
+                    deliverables = decodeDeliverables(c.getString(11)),
+                    browserTrace = BrowserTurnTrace.fromJsonString(c.getString(12))
                 )
             }
         }

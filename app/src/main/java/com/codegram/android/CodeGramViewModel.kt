@@ -22,6 +22,7 @@ import com.codegram.android.data.ApprovalRequest
 import com.codegram.android.data.ApprovalRule
 import com.codegram.android.data.AuthStatus
 import com.codegram.android.data.BackupManager
+import com.codegram.android.data.BootstrapReadiness
 import com.codegram.android.data.ChatAttachment
 import com.codegram.android.data.ChatMessage
 import com.codegram.android.data.Conversation
@@ -46,6 +47,7 @@ import com.codegram.android.data.PluginToolItem
 import com.codegram.android.data.RealPluginsCatalog
 import com.codegram.android.data.RealUsageMetrics
 import com.codegram.android.data.SetupProgress
+import com.codegram.android.data.StartupBootstrapResolver
 import com.codegram.android.data.SubagentTaskInfo
 import com.codegram.android.data.ThemeMode
 import com.codegram.android.data.ToolStep
@@ -96,8 +98,9 @@ data class AgyRuntimeCheckState(
 
 data class MainUiState(
     val isBootstrapping: Boolean = true,
+    val bootstrapState: BootstrapReadiness = BootstrapReadiness.CHECKING,
     val needsSetupRecovery: Boolean = false,
-    val currentScreen: AppScreen = AppScreen.ONBOARDING_WELCOME,
+    val currentScreen: AppScreen = AppScreen.MAIN_CHAT,
     val signInReturnScreen: AppScreen = AppScreen.MAIN_CHAT,
     val isDarkTheme: Boolean = true,
     val keepScreenAwake: Boolean = false,
@@ -120,6 +123,7 @@ data class MainUiState(
     val workspacePath: String = "/root/workspace",
     val conversations: List<Conversation> = emptyList(),
     val searchQuery: String = "",
+    val browserEnabled: Boolean = false,
     val activeConversationId: String? = null,
     val messages: List<ChatMessage> = emptyList(),
     val isLoadingMessages: Boolean = false,
@@ -253,6 +257,8 @@ data class MainUiState(
     val agyQuota: AgyQuotaSnapshot? = null,
     val agyAccount: AgyAccountInfo = AgyAccountInfo(),
     val agyVaultHasCredentials: Boolean = false,
+    val savedAuthAccounts: List<com.codegram.android.data.SavedAuthAccount> = emptyList(),
+    val activeAuthAccountId: String? = null,
     val agyRuntimeCheck: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     val isLoadingUsage: Boolean = false,
     val customInstructionsEnabled: Boolean = false,
@@ -864,20 +870,47 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     private fun runSafeStartup() {
         viewModelScope.launch {
-            val loaded = withTimeoutOrNull(3_000L) {
-                withContext(Dispatchers.IO) {
+            // Fast pure-disk readiness check on Dispatchers.IO BEFORE any DB reads or script copying.
+            // Initial UI remains strictly CHECKING (splash overlay) until this completes.
+            val diskSnapshot = withContext(Dispatchers.IO) {
+                val status = runCatching { launcher.detectExistingRuntime() }
+                    .getOrElse {
+                        com.codegram.android.runtime.ExistingRuntimeStatus(false, false, false, false, false)
+                    }
+                val marked = runCatching { launcher.isBaseMarkedReady() }.getOrDefault(false)
+                val interrupted = if (status.isFullyReady) false else runCatching {
+                    launcher.isSetupInterrupted()
+                }.getOrDefault(false)
+                val hasDpkg = if (status.isFullyReady) true else runCatching {
+                    launcher.hasExtractedRootfsWithDpkg()
+                }.getOrDefault(false)
+                listOf(status, marked, interrupted, hasDpkg)
+            }
+            val existingStatus = diskSnapshot[0] as com.codegram.android.runtime.ExistingRuntimeStatus
+            val markedReady = diskSnapshot[1] as Boolean
+            val interrupted = diskSnapshot[2] as Boolean
+            val hasDpkgRootfs = diskSnapshot[3] as Boolean
+            val diskFullyReady = existingStatus.isFullyReady
+            val cachedBaseReady = settings.baseRuntimeReady
+            val cachedOnboardingDone = settings.onboardingComplete
+            val runningNow = app.isBaseSetupRunning.value
+
+            // Refresh tiny bundled helper scripts (codegram-browser, CLI wrappers, Python bridges)
+            // silently in the background without blocking startup, wiping, or re-downloading Linux.
+            if (diskFullyReady || existingStatus.hasStage2Rootfs) {
+                viewModelScope.launch(Dispatchers.IO) {
                     runCatching {
-                        // Always detect real persistent RootFS + toolchain on disk FIRST (survives APK updates).
-                        val existingStatus = launcher.detectExistingRuntime()
-                        val diskFullyReady = existingStatus.isFullyReady
+                        launcher.syncOfflineRuntimeScripts()
                         if (diskFullyReady) {
-                            // <100ms, 0 MB network: refresh ONLY tiny bundled helper scripts & live libtalloc symlink.
-                            launcher.syncOfflineRuntimeScripts()
                             settings.baseRuntimeReady = true
                         }
-                        val interrupted = if (diskFullyReady) false else launcher.isSetupInterrupted()
-                        val markedReady = if (diskFullyReady) true else launcher.isBaseMarkedReady()
-                        val runningNow = app.isBaseSetupRunning.value
+                    }
+                }
+            }
+
+            val loaded = withTimeoutOrNull(10_000L) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
                         val agents = db.listInstalledAgents()
                         val convs = db.listConversations()
                         val rules = db.listApprovalRules()
@@ -1000,6 +1033,15 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             savedState?.scrollOffset ?: settings.lastScrollOffset
                         } else 0
                         val hasPendingOAuth = app.gitHubOAuthManager.hasPendingTransaction()
+                        val vaultState = runCatching {
+                            launcher.authVault.migrateSingleAccountToMultiVaultIfNeeded(launcher.rootfsDir)
+                        }.getOrDefault(com.codegram.android.data.MultiAccountVaultState())
+                        val startupVaultAccount = vaultState.activeAccount?.toAgyAccountInfo()
+                            ?: runCatching { launcher.authVault.readAgyAccountInfo(launcher.rootfsDir) }.getOrNull()
+                            ?: AgyAccountInfo()
+                        val startupHasVaultCreds = runCatching {
+                            launcher.authVault.hasExistingCredentials(AgentId.AGY)
+                        }.getOrDefault(false)
                         val resumeRoute = com.codegram.android.data.ResumeRoutingResolver.resolveRouteAfterStartup(
                             savedInstanceRoute = savedState?.routeName,
                             lastPersistedRoute = settings.lastActiveRoute,
@@ -1020,25 +1062,27 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         val batteryIgnored = checkBatteryOptIgnored()
                         val hasCrash = app.readLastCrashLog() != null
 
-                        val baseReady = diskFullyReady || (markedReady && !interrupted)
                         val hasInstalled = agents.isNotEmpty()
-                        // Direct launch into exact active screen (or clean New Chat when idle & explicitly exited)
-                        val firstScreen = when {
-                            runningNow -> AppScreen.ONBOARDING_BASE_SETUP
-                            diskFullyReady && hasInstalled && onboardingDone -> resumeRoute
-                            diskFullyReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
-                            diskFullyReady -> AppScreen.ONBOARDING_AGENT_PICKER
-                            interrupted -> AppScreen.ONBOARDING_BASE_SETUP
-                            onboardingDone && baseReady && hasInstalled -> resumeRoute
-                            baseReady && hasInstalled -> AppScreen.ONBOARDING_SIGN_IN
-                            baseReady -> AppScreen.ONBOARDING_AGENT_PICKER
-                            !markedReady && launcher.hasExtractedRootfsWithDpkg() -> AppScreen.ONBOARDING_BASE_SETUP
-                            else -> AppScreen.ONBOARDING_WELCOME
-                        }
+                        // Direct launch into exact active screen (never flashes Onboarding when rootfs exists).
+                        val decision = StartupBootstrapResolver.resolve(
+                            diskStatus = existingStatus,
+                            markedReady = markedReady,
+                            cachedBaseReady = cachedBaseReady,
+                            interrupted = interrupted,
+                            hasExtractedRootfsWithDpkg = hasDpkgRootfs,
+                            runningNow = runningNow,
+                            hasInstalledAgent = hasInstalled,
+                            onboardingDone = onboardingDone,
+                            resumeRoute = resumeRoute,
+                            dbLoadTimedOut = false
+                        )
+                        val baseReady = decision.baseRuntimeReady
+                        val firstScreen = decision.targetScreen
 
                         val startupState = MainUiState(
                             isBootstrapping = false,
-                            needsSetupRecovery = interrupted && !runningNow,
+                            bootstrapState = decision.readiness,
+                            needsSetupRecovery = decision.needsSetupRecovery,
                             currentScreen = firstScreen,
                             isDarkTheme = isDark,
                             themeMode = themeMode,
@@ -1060,6 +1104,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             installedAgents = agents,
                             activeAgentId = activeAgent,
                             agentInstalls = app.agentInstalls.value,
+                            agyAccount = startupVaultAccount,
+                            agyVaultHasCredentials = startupHasVaultCreds,
+                            savedAuthAccounts = vaultState.accounts,
+                            activeAuthAccountId = vaultState.activeAccountId,
                             approvalPolicy = policy,
                             draftText = newChatDraft,
                             pastedBlocks = restoredPasted,
@@ -1137,10 +1185,29 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     startLiveBuildPolling()
                 }
             } else {
+                // Re-use the verified disk snapshot so a slow DB load on APK update never flashes Onboarding.
+                val fallbackDecision = StartupBootstrapResolver.resolve(
+                    diskStatus = existingStatus,
+                    markedReady = markedReady,
+                    cachedBaseReady = cachedBaseReady,
+                    interrupted = interrupted,
+                    hasExtractedRootfsWithDpkg = hasDpkgRootfs,
+                    runningNow = runningNow,
+                    hasInstalledAgent = false,
+                    onboardingDone = cachedOnboardingDone,
+                    resumeRoute = AppScreen.MAIN_CHAT,
+                    dbLoadTimedOut = true
+                )
                 _uiState.value = MainUiState(
                     isBootstrapping = false,
-                    needsSetupRecovery = true,
-                    currentScreen = AppScreen.ONBOARDING_BASE_SETUP
+                    bootstrapState = fallbackDecision.readiness,
+                    needsSetupRecovery = fallbackDecision.needsSetupRecovery,
+                    baseRuntimeReady = fallbackDecision.baseRuntimeReady,
+                    currentScreen = fallbackDecision.targetScreen,
+                    isDarkTheme = settings.isDarkTheme,
+                    themeMode = settings.themeMode,
+                    isBaseSetupRunning = runningNow,
+                    setupProgress = app.baseSetupProgress.value
                 )
             }
             app.ensureAgentBridgeObserver()
@@ -1154,7 +1221,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun handleNotificationDownloadIntent(target: String?) {
-        if (_uiState.value.isBootstrapping) {
+        if (_uiState.value.isBootstrapping || _uiState.value.bootstrapState == BootstrapReadiness.CHECKING) {
             hasPendingDeepLink = true
             pendingDeepLinkTarget = target
             return
@@ -4191,9 +4258,20 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun refreshUsageMetrics(fetchLiveQuota: Boolean = _uiState.value.currentScreen == AppScreen.SETTINGS_USAGE) {
         viewModelScope.launch(Dispatchers.IO) {
             val cachedQuota = AgyQuotaParser.deserialize(settings.agyQuotaCacheJson)
+            val vaultState = runCatching {
+                launcher.authVault.migrateSingleAccountToMultiVaultIfNeeded(launcher.rootfsDir)
+            }.getOrDefault(com.codegram.android.data.MultiAccountVaultState())
+            val activeSlot = vaultState.activeAccount
             val vaultAccount = launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
             val hasApiKeyAgy = settings.getApiKey(AgentId.AGY).isNotBlank()
             val resolvedAccount = when {
+                activeSlot != null -> activeSlot.toAgyAccountInfo().let { slotInfo ->
+                    if (slotInfo.email.isBlank() && vaultAccount != null) {
+                        vaultAccount.copy(isSignedIn = !activeSlot.needsReauth)
+                    } else {
+                        slotInfo
+                    }
+                }
                 vaultAccount != null -> vaultAccount
                 hasApiKeyAgy -> AgyAccountInfo(email = "", authMethod = "api_key", isSignedIn = true)
                 else -> AgyAccountInfo(isSignedIn = false)
@@ -4203,7 +4281,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     state.copy(
                         isLoadingUsage = true,
                         agyQuota = state.agyQuota ?: cachedQuota,
-                        agyAccount = resolvedAccount
+                        agyAccount = resolvedAccount,
+                        savedAuthAccounts = vaultState.accounts,
+                        activeAuthAccountId = vaultState.activeAccountId
                     )
                 }
             }
@@ -4223,7 +4303,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             val installed = installedRaw.map { entry ->
                 val hasVault = launcher.authVault.hasExistingCredentials(entry.agentId)
                 val hasApiKey = settings.getApiKey(entry.agentId).isNotBlank()
+                val slotNeedsReauth = entry.agentId == AgentId.AGY && activeSlot?.needsReauth == true
                 val syncedStatus = when {
+                    slotNeedsReauth -> AuthStatus.SIGNED_OUT
                     entry.authStatus == AuthStatus.SIGNED_IN || hasVault -> AuthStatus.SIGNED_IN
                     entry.authStatus == AuthStatus.API_KEY || hasApiKey -> AuthStatus.API_KEY
                     else -> AuthStatus.SIGNED_OUT
@@ -4327,10 +4409,14 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     val friendlyError = AgyQuotaParser.friendlyErrorMessage(failureSource, output)
                     if (failureSource == AgyQuotaSource.SIGNED_OUT) {
                         settings.agyQuotaCacheJson = ""
-                        _uiState.update {
-                            it.copy(
+                        val updatedVault = runCatching { launcher.authVault.markActiveAccountNeedsReauth() }.getOrNull()
+                        _uiState.update { state ->
+                            state.copy(
                                 isLoadingUsage = false,
-                                agyAccount = AgyAccountInfo(isSignedIn = false),
+                                agyAccount = updatedVault?.activeAccount?.toAgyAccountInfo()
+                                    ?: AgyAccountInfo(isSignedIn = false),
+                                savedAuthAccounts = updatedVault?.accounts ?: state.savedAuthAccounts,
+                                activeAuthAccountId = updatedVault?.activeAccountId ?: state.activeAuthAccountId,
                                 agyQuota = AgyQuotaSnapshot(
                                     source = AgyQuotaSource.SIGNED_OUT,
                                     errorMessage = friendlyError
@@ -4398,6 +4484,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         deviceCountdownJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             app.ptyAuthManager.closeSession()
+            launcher.authVault.clearAllAccountsAndKeys()
             AgentId.entries.forEach { id ->
                 launcher.authVault.clearAgentCredentials(id)
                 db.updateAgentAuthStatus(id, AuthStatus.SIGNED_OUT)
@@ -4416,6 +4503,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     agyQuota = null,
                     agyAccount = AgyAccountInfo(isSignedIn = false),
                     agyVaultHasCredentials = false,
+                    savedAuthAccounts = emptyList(),
+                    activeAuthAccountId = null,
                     installedAgents = db.listInstalledAgents(),
                     currentScreen = safePostSignOutScreen(state.currentScreen),
                     authInProgress = false,
@@ -4560,9 +4649,24 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshAgyManagerStatus() {
         viewModelScope.launch(Dispatchers.IO) {
-            val vaultAccount = runCatching {
+            val vaultState = runCatching {
+                launcher.authVault.migrateSingleAccountToMultiVaultIfNeeded(launcher.rootfsDir)
+            }.getOrDefault(com.codegram.android.data.MultiAccountVaultState())
+            val liveInfo = runCatching {
                 launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
-            }.getOrNull() ?: AgyAccountInfo()
+            }.getOrNull()
+            val activeSlot = vaultState.activeAccount
+            val vaultAccount = when {
+                activeSlot != null -> activeSlot.toAgyAccountInfo().let { slotInfo ->
+                    if (slotInfo.email.isBlank() && liveInfo != null) {
+                        liveInfo.copy(isSignedIn = !activeSlot.needsReauth)
+                    } else {
+                        slotInfo
+                    }
+                }
+                liveInfo != null -> liveInfo
+                else -> AgyAccountInfo()
+            }
             val hasVaultCreds = runCatching {
                 launcher.authVault.hasExistingCredentials(AgentId.AGY)
             }.getOrDefault(false)
@@ -4574,14 +4678,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             }?.takeIf { it.isNotBlank() && !it.contains("claude", ignoreCase = true) }
             if (!cleanVersion.isNullOrBlank()) {
                 val existing = db.listInstalledAgents().firstOrNull { it.agentId == AgentId.AGY }
-                if (existing == null || existing.version != cleanVersion || (vaultAccount.isSignedIn && existing.authStatus != AuthStatus.SIGNED_IN)) {
+                val desiredAuth = when {
+                    activeSlot?.needsReauth == true -> AuthStatus.SIGNED_OUT
+                    vaultAccount.isSignedIn -> AuthStatus.SIGNED_IN
+                    else -> existing?.authStatus ?: AuthStatus.SIGNED_OUT
+                }
+                if (existing == null || existing.version != cleanVersion || existing.authStatus != desiredAuth) {
                     db.upsertInstalledAgent(
                         InstalledAgent(
                             agentId = AgentId.AGY,
                             version = cleanVersion,
                             installedAt = existing?.installedAt ?: System.currentTimeMillis(),
                             isActive = true,
-                            authStatus = if (vaultAccount.isSignedIn) AuthStatus.SIGNED_IN else (existing?.authStatus ?: AuthStatus.SIGNED_OUT)
+                            authStatus = desiredAuth
                         )
                     )
                 }
@@ -4590,7 +4699,119 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     installedAgents = db.listInstalledAgents(),
                     agyAccount = vaultAccount,
-                    agyVaultHasCredentials = hasVaultCreds
+                    agyVaultHasCredentials = hasVaultCreds,
+                    savedAuthAccounts = vaultState.accounts,
+                    activeAuthAccountId = vaultState.activeAccountId
+                )
+            }
+        }
+    }
+
+    /**
+     * Backs up the active account into its encrypted slot, marks add-account pending
+     * (so Cancel/crash restores it with zero re-login), clears live credential files,
+     * and launches official `PtyAuthManager` Google OAuth.
+     */
+    fun startAddAgyAccountFlow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.ptyAuthManager.closeSession()
+            val prep = launcher.authVault.prepareForAddAccount(rootfsDir = launcher.rootfsDir)
+            if (!prep.ready) {
+                _uiState.update {
+                    it.copy(statusToast = prep.error ?: "Could not prepare Auth Vault for adding an account.")
+                }
+                return@launch
+            }
+            launch(Dispatchers.Main) {
+                selectActiveAgent(AgentId.AGY)
+                openAgentSignIn(AppScreen.AGENT_ACCOUNT_AUTH)
+            }
+        }
+    }
+
+    /**
+     * Atomically swaps the selected saved account's encrypted credential snapshot into `agy`'s
+     * live auth locations and persists `activeAccountId` with zero re-login.
+     */
+    fun switchAgyAccount(accountId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.ptyAuthManager.closeSession()
+            when (val res = launcher.authVault.switchToAccount(accountId)) {
+                is com.codegram.android.data.AccountSwitchResult.Switched -> {
+                    settings.agyQuotaCacheJson = ""
+                    app.restartAgentBridgeWithFreshEnv()
+                    val acct = res.account
+                    val nextAuth = if (acct.needsReauth) AuthStatus.SIGNED_OUT else AuthStatus.SIGNED_IN
+                    db.updateAgentAuthStatus(AgentId.AGY, nextAuth)
+                    val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
+                    val hasCreds = launcher.authVault.hasExistingCredentials(AgentId.AGY)
+                    _uiState.update {
+                        it.copy(
+                            installedAgents = db.listInstalledAgents(),
+                            agyAccount = acct.toAgyAccountInfo(),
+                            agyVaultHasCredentials = hasCreds,
+                            savedAuthAccounts = vaultState.accounts,
+                            activeAuthAccountId = vaultState.activeAccountId,
+                            agyQuota = null,
+                            statusToast = "Switched to ${acct.displayTitle}"
+                        )
+                    }
+                    refreshModelsFromCli()
+                }
+                is com.codegram.android.data.AccountSwitchResult.MissingAccount -> {
+                    val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
+                    _uiState.update {
+                        it.copy(
+                            savedAuthAccounts = vaultState.accounts,
+                            activeAuthAccountId = vaultState.activeAccountId,
+                            statusToast = "Account not found in Auth Vault"
+                        )
+                    }
+                }
+                is com.codegram.android.data.AccountSwitchResult.Failed -> {
+                    val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
+                    _uiState.update {
+                        it.copy(
+                            savedAuthAccounts = vaultState.accounts,
+                            activeAuthAccountId = vaultState.activeAccountId,
+                            statusToast = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes ONLY the specified account's encrypted slot and Keystore key.
+     * Never deletes other saved accounts.
+     */
+    fun removeAgyAccount(accountId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val wasActive = _uiState.value.activeAuthAccountId == accountId
+            val removedTitle = _uiState.value.savedAuthAccounts
+                .firstOrNull { it.accountId == accountId }?.displayTitle ?: "account"
+            val nextVault = launcher.authVault.removeAccount(accountId)
+            if (wasActive || nextVault.activeAccountId == null) {
+                if (wasActive) {
+                    app.ptyAuthManager.closeSession()
+                    settings.agyQuotaCacheJson = ""
+                    settings.clearApiKey(AgentId.AGY)
+                    app.restartAgentBridgeWithFreshEnv()
+                    db.updateAgentAuthStatus(AgentId.AGY, AuthStatus.SIGNED_OUT)
+                }
+            }
+            val hasCreds = launcher.authVault.hasExistingCredentials(AgentId.AGY)
+            val activeInfo = nextVault.activeAccount?.toAgyAccountInfo() ?: AgyAccountInfo()
+            _uiState.update {
+                it.copy(
+                    installedAgents = db.listInstalledAgents(),
+                    agyAccount = activeInfo,
+                    agyVaultHasCredentials = hasCreds,
+                    savedAuthAccounts = nextVault.accounts,
+                    activeAuthAccountId = nextVault.activeAccountId,
+                    agyQuota = if (wasActive) null else it.agyQuota,
+                    statusToast = "Removed $removedTitle"
                 )
             }
         }
@@ -4599,18 +4820,27 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     fun signOutAgyAccountInPlace() {
         viewModelScope.launch(Dispatchers.IO) {
             app.ptyAuthManager.closeSession()
-            launcher.authVault.clearAgentCredentials(AgentId.AGY)
+            val nextVault = launcher.authVault.signOutActiveAccount()
+            settings.agyQuotaCacheJson = ""
             settings.clearApiKey(AgentId.AGY)
             app.restartAgentBridgeWithFreshEnv()
             db.updateAgentAuthStatus(AgentId.AGY, AuthStatus.SIGNED_OUT)
+            val toastMsg = if (nextVault.accounts.isNotEmpty()) {
+                "Signed out active account (${nextVault.accounts.size} saved)"
+            } else {
+                "Signed out of Antigravity CLI"
+            }
             _uiState.update {
                 it.copy(
                     installedAgents = db.listInstalledAgents(),
                     agyAccount = AgyAccountInfo(),
                     agyVaultHasCredentials = false,
+                    savedAuthAccounts = nextVault.accounts,
+                    activeAuthAccountId = nextVault.activeAccountId,
+                    agyQuota = null,
                     authLog = "",
-                    authStatusMessage = "Signed out of Antigravity CLI.",
-                    statusToast = "Signed out of Antigravity CLI"
+                    authStatusMessage = toastMsg,
+                    statusToast = toastMsg
                 )
             }
         }
@@ -4842,10 +5072,26 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /** Cancels the live sign-in PTY session and returns to the originating screen. */
+    /** Cancels the live sign-in PTY session and restores any pending previous account. */
     fun cancelAgentSignIn(returnTo: AppScreen? = null) {
         app.ptyAuthManager.closeSession()
         verifyMachine.resetToIdle()
+        viewModelScope.launch(Dispatchers.IO) {
+            val restored = launcher.authVault.restorePendingAddAccountIfCancelled()
+            if (restored != null) {
+                app.restartAgentBridgeWithFreshEnv()
+                val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
+                val hasCreds = launcher.authVault.hasExistingCredentials(AgentId.AGY)
+                _uiState.update {
+                    it.copy(
+                        agyAccount = restored.toAgyAccountInfo(),
+                        agyVaultHasCredentials = hasCreds,
+                        savedAuthAccounts = vaultState.accounts,
+                        activeAuthAccountId = vaultState.activeAccountId
+                    )
+                }
+            }
+        }
         _uiState.update { state ->
             val isAuthScreen = state.currentScreen == AppScreen.AGY_SIGN_IN ||
                 state.currentScreen == AppScreen.ONBOARDING_SIGN_IN
@@ -5003,12 +5249,28 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
 
     private fun completeAgentSignIn(status: AuthStatus) {
         val agentId = _uiState.value.activeAgentId
+        val detectedEmail = app.ptyAuthManager.snapshot.value.detectedEmail
         viewModelScope.launch(Dispatchers.IO) {
+            val capturedSlot = if (agentId == AgentId.AGY) {
+                launcher.authVault.captureActiveCredentialsAsSlot(
+                    rootfsDir = launcher.rootfsDir,
+                    fallbackEmail = detectedEmail
+                )
+            } else null
+            val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
+            if (agentId == AgentId.AGY) {
+                settings.agyQuotaCacheJson = ""
+            }
             db.updateAgentAuthStatus(agentId, status)
             settings.onboardingComplete = true
             app.ptyAuthManager.closeSession()
             app.restartAgentBridgeWithFreshEnv()
             verifyMachine.resetToIdle()
+            val hasCreds = launcher.authVault.hasExistingCredentials(AgentId.AGY)
+            val resolvedAgyAccount = capturedSlot?.toAgyAccountInfo()
+                ?: vaultState.activeAccount?.toAgyAccountInfo()
+                ?: launcher.authVault.readAgyAccountInfo(launcher.rootfsDir)
+                ?: AgyAccountInfo(email = detectedEmail, authMethod = "google_oauth", isSignedIn = true)
             _uiState.update { state ->
                 val targetReturn = when {
                     state.currentScreen == AppScreen.ONBOARDING_SIGN_IN -> AppScreen.MAIN_CHAT
@@ -5023,8 +5285,16 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     verifyButtonState = AsyncButtonState.IDLE,
                     verifyError = null,
                     authStatusMessage = null,
+                    agyAccount = if (agentId == AgentId.AGY) resolvedAgyAccount else state.agyAccount,
+                    agyVaultHasCredentials = if (agentId == AgentId.AGY) hasCreds else state.agyVaultHasCredentials,
+                    savedAuthAccounts = if (agentId == AgentId.AGY) vaultState.accounts else state.savedAuthAccounts,
+                    activeAuthAccountId = if (agentId == AgentId.AGY) vaultState.activeAccountId else state.activeAuthAccountId,
+                    agyQuota = if (agentId == AgentId.AGY) null else state.agyQuota,
                     installedAgents = db.listInstalledAgents(),
-                    currentScreen = targetReturn
+                    currentScreen = targetReturn,
+                    statusToast = if (agentId == AgentId.AGY && capturedSlot != null) {
+                        "Signed in as ${capturedSlot.displayTitle}"
+                    } else state.statusToast
                 )
             }
             // Auto-discover real supported models immediately after successful auth.
@@ -5037,7 +5307,13 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         val agentId = _uiState.value.activeAgentId
         viewModelScope.launch(Dispatchers.IO) {
             app.ptyAuthManager.closeSession()
-            launcher.authVault.clearAgentCredentials(agentId)
+            val nextVault = if (agentId == AgentId.AGY) {
+                settings.agyQuotaCacheJson = ""
+                launcher.authVault.signOutActiveAccount()
+            } else {
+                launcher.authVault.clearAgentCredentials(agentId)
+                null
+            }
             settings.clearApiKey(agentId)
             app.restartAgentBridgeWithFreshEnv()
             db.updateAgentAuthStatus(agentId, AuthStatus.SIGNED_OUT)
@@ -5047,6 +5323,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     installedAgents = db.listInstalledAgents(),
                     agyAccount = if (agentId == AgentId.AGY) AgyAccountInfo() else state.agyAccount,
                     agyVaultHasCredentials = if (agentId == AgentId.AGY) false else state.agyVaultHasCredentials,
+                    savedAuthAccounts = nextVault?.accounts ?: state.savedAuthAccounts,
+                    activeAuthAccountId = if (agentId == AgentId.AGY) nextVault?.activeAccountId else state.activeAuthAccountId,
+                    agyQuota = if (agentId == AgentId.AGY) null else state.agyQuota,
                     currentScreen = safePostSignOutScreen(state.currentScreen),
                     authInProgress = false,
                     oauthLaunching = false,
@@ -5176,6 +5455,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 repoLocked = false,
                 detectedBuiltApks = emptyList(),
                 actionMenuMessage = null,
+                browserEnabled = false,
                 liveBuildSnapshot = com.codegram.android.data.LiveBuildSnapshot(),
                 currentScreen = AppScreen.MAIN_CHAT
             )
@@ -5399,6 +5679,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 selectedModelId = h.modelId,
                 availableModels = h.models,
                 sessionMode = conv.sessionMode,
+                browserEnabled = conv.browserEnabled,
                 currentScreen = AppScreen.MAIN_CHAT,
                 conversations = mergedConvs
             )
@@ -5412,9 +5693,117 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun attachUri(uri: Uri, displayName: String, isImage: Boolean) {
+    private val attachedImageSourceKeys = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val attachedImageHashes = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun attachImageUris(items: List<Pair<Uri, String>>) {
+        if (items.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val saved = app.copyAttachmentToWorkspace(uri, displayName, isImage)
+            val currentList = _uiState.value.attachments
+            val activeIds = currentList.map { it.id }.toSet()
+            attachedImageSourceKeys.keys.retainAll(activeIds)
+            attachedImageHashes.keys.retainAll(activeIds)
+
+            val existingImageAtts = currentList.filter { it.isImage }
+            val existingKeys = attachedImageSourceKeys.values.toSet()
+            val existingHashes = mutableSetOf<String>()
+            for (att in existingImageAtts) {
+                val cached = attachedImageHashes[att.id]
+                val hash = cached ?: if (att.hostPath.isNotBlank()) {
+                    app.computeFileSha256(att.hostPath)?.also { attachedImageHashes[att.id] = it }
+                } else {
+                    null
+                }
+                if (!hash.isNullOrBlank()) existingHashes.add(hash)
+            }
+
+            val plan = com.codegram.android.data.MultiPhotoSelectionLogic.planImageBatch(
+                existingCount = existingImageAtts.size,
+                existingKeys = existingKeys,
+                candidateUris = items.map { it.first.toString() }
+            )
+            if (plan.acceptedUris.isEmpty()) {
+                plan.toastMessage?.let { msg -> _uiState.update { it.copy(statusToast = msg) } }
+                return@launch
+            }
+
+            val byUri = items.associateBy { it.first.toString() }
+            val staged = mutableListOf<ChatAttachment>()
+            val stagedHashes = mutableMapOf<String, String>()
+            val stagedSourceKeys = mutableMapOf<String, String>()
+            val batchSeenHashes = existingHashes.toMutableSet()
+            var contentDuplicates = 0
+            var failedCount = 0
+
+            // Compress sequentially on IO to keep peak bitmap RAM minimal on 4 GB devices.
+            for (uriKey in plan.acceptedUris) {
+                val (uri, displayName) = byUri[uriKey] ?: continue
+                val saved = app.copyAttachmentToWorkspace(uri, displayName, isImage = true)
+                if (saved == null) {
+                    failedCount++
+                    continue
+                }
+                val hash = app.computeFileSha256(saved.hostPath).orEmpty()
+                if (hash.isNotEmpty() && !batchSeenHashes.add(hash)) {
+                    runCatching { File(saved.hostPath).delete() }
+                    contentDuplicates++
+                    continue
+                }
+                staged.add(saved)
+                if (hash.isNotEmpty()) stagedHashes[saved.id] = hash
+                stagedSourceKeys[saved.id] = uriKey
+            }
+
+            if (staged.isEmpty()) {
+                val fallbackToast = when {
+                    contentDuplicates > 0 -> "Photo already attached"
+                    failedCount > 0 -> "Could not attach photo(s)."
+                    else -> plan.toastMessage
+                }
+                fallbackToast?.let { msg -> _uiState.update { it.copy(statusToast = msg) } }
+                return@launch
+            }
+
+            var appendResult: com.codegram.android.data.MultiPhotoSelectionLogic.AppendResult? = null
+            _uiState.update { state ->
+                val result = com.codegram.android.data.MultiPhotoSelectionLogic.appendImagesWithCap(
+                    existing = state.attachments,
+                    incoming = staged,
+                    existingHashes = existingHashes,
+                    incomingHashes = stagedHashes
+                )
+                appendResult = result
+                val toast = result.toastMessage ?: com.codegram.android.data.MultiPhotoSelectionLogic.formatSelectionLimitToast(
+                    addedCount = result.added.count { it.isImage },
+                    totalCount = com.codegram.android.data.MultiPhotoSelectionLogic.imageCount(result.merged),
+                    skippedDuplicates = plan.skippedDuplicates + contentDuplicates + result.rejectedDuplicates.size,
+                    droppedOverLimit = plan.droppedOverLimit + result.rejectedOverLimit.size
+                ) ?: if (failedCount > 0) "Attached ${result.added.size} photo(s); $failedCount failed." else null
+                state.copy(
+                    attachments = result.merged,
+                    statusToast = toast ?: state.statusToast
+                )
+            }
+            appendResult?.let { res ->
+                res.added.forEach { att ->
+                    stagedSourceKeys[att.id]?.let { attachedImageSourceKeys[att.id] = it }
+                    stagedHashes[att.id]?.let { attachedImageHashes[att.id] = it }
+                }
+                (res.rejectedDuplicates + res.rejectedOverLimit).forEach { rejected ->
+                    runCatching { File(rejected.hostPath).delete() }
+                }
+            }
+            scheduleDraftAutoSave()
+        }
+    }
+
+    fun attachUri(uri: Uri, displayName: String, isImage: Boolean) {
+        if (isImage) {
+            attachImageUris(listOf(uri to displayName))
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = app.copyAttachmentToWorkspace(uri, displayName, isImage = false)
             if (saved != null) {
                 _uiState.update { it.copy(attachments = it.attachments + saved) }
                 scheduleDraftAutoSave()
@@ -5425,7 +5814,11 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun removeAttachment(id: String) {
-        _uiState.update { it.copy(attachments = it.attachments.filterNot { a -> a.id == id }) }
+        attachedImageSourceKeys.remove(id)
+        attachedImageHashes.remove(id)
+        _uiState.update {
+            it.copy(attachments = com.codegram.android.data.MultiPhotoSelectionLogic.removeAttachmentById(it.attachments, id))
+        }
         scheduleDraftAutoSave()
     }
 
@@ -5499,6 +5892,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     repoFullName = _uiState.value.githubRepoSlug,
                     localWorkspacePath = _uiState.value.workspacePath
                 )
+                attachedImageSourceKeys.clear()
+                attachedImageHashes.clear()
                 _uiState.update {
                     it.copy(
                         attachments = emptyList(),
@@ -5606,6 +6001,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             repoFullName = _uiState.value.githubRepoSlug,
             localWorkspacePath = _uiState.value.workspacePath
         )
+        attachedImageSourceKeys.clear()
+        attachedImageHashes.clear()
         _uiState.update {
             it.copy(
                 attachments = emptyList(),
@@ -5622,6 +6019,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
             attachments = attached,
             agentId = _uiState.value.activeAgentId,
             pastedBlocks = pasted,
+            browserEnabled = _uiState.value.browserEnabled,
             onUserMessagePersisted = {
                 runCatching { db.deleteComposerDraft(outgoingKey) }
                 val ids = runCatching { db.listDraftChatIds() }.getOrDefault(emptySet())
@@ -7516,41 +7914,31 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun attachBrowserUrl(url: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val client = OkHttpClient.Builder()
-                .connectTimeout(12, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .build()
-            val saved = runCatching {
-                val req = Request.Builder().url(url).build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val raw = resp.body?.string().orEmpty()
-                    val textOnly = raw
-                        .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
-                        .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
-                        .replace(Regex("<[^>]+>"), " ")
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
-                        .take(12_000)
-                    val attachDir = File(launcher.workspaceDir, ".codegram_attachments").apply { mkdirs() }
-                    val name = "web_${System.currentTimeMillis()}.txt"
-                    File(attachDir, name).writeText("URL: $url\n\n$textOnly")
-                    ChatAttachment(
-                        id = UUID.randomUUID().toString(),
-                        displayName = url.removePrefix("https://").removePrefix("http://").take(24),
-                        guestPath = "/root/workspace/.codegram_attachments/$name",
-                        isImage = false
-                    )
-                }
-            }.getOrNull()
-
-            if (saved != null) {
-                _uiState.update { it.copy(attachments = it.attachments + saved, statusToast = "Web page attached") }
-            } else {
-                _uiState.update { it.copy(statusToast = "Could not fetch URL") }
+    fun toggleBrowserEnabled() {
+        val next = !_uiState.value.browserEnabled
+        val convId = _uiState.value.activeConversationId
+        _uiState.update { st ->
+            st.copy(
+                browserEnabled = next,
+                conversations = if (convId != null) {
+                    st.conversations.map { if (it.id == convId) it.copy(browserEnabled = next) else it }
+                } else st.conversations,
+                statusToast = if (next) "Browser Agent ON" else "Browser Agent OFF"
+            )
+        }
+        if (convId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                db.updateConversationBrowserEnabled(convId, next)
             }
+        }
+        if (!next && (convId == null || app.liveBrowserController.uiState.value.activeConversationId == convId)) {
+            app.liveBrowserController.stopActiveSession()
+        }
+    }
+
+    fun clearBrowserData() {
+        app.liveBrowserController.clearAllBrowserData {
+            showToast("Browser data cleared")
         }
     }
 

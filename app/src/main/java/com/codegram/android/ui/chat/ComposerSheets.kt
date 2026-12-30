@@ -1,21 +1,42 @@
 package com.codegram.android.ui.chat
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,15 +64,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.codegram.android.R
 import com.codegram.android.data.AgentModelDiscoveryParser
+import com.codegram.android.data.ComposerPlusPopoverLogic
+import com.codegram.android.data.ComposerPopoverAction
+import com.codegram.android.data.ComposerPopoverTab
 import com.codegram.android.data.ContextEstimator
 import com.codegram.android.data.Conversation
 import com.codegram.android.data.EffortLevel
@@ -59,16 +92,22 @@ import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.pressScaleAnimation
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.ui.theme.LocalCodeGramReduceMotion
 import com.codegram.android.ui.theme.SapphireSkeletonRow
 import com.codegram.android.ui.theme.sapphireCardShimmer
 
 /**
- * Full-width Material 3 OLED ModalBottomSheet opened by the composer "+" button.
- * Contains strictly 6 100% real working actions in a crisp 3x2 CardView grid.
+ * Style 5 — Dual-Tab Compact Popover anchored directly above the composer `+` button.
+ * Lightweight non-focusable floating Popup with zero full-screen modal dimming,
+ * inline Attach | Tools pill switcher, and 3 equal vector tiles per tab.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ComposerPlusPopup(
+    isOpen: Boolean,
+    activeTab: ComposerPopoverTab,
+    onSelectTab: (ComposerPopoverTab) -> Unit,
+    offsetAbovePx: Int,
+    browserEnabled: Boolean = false,
     onPhotos: () -> Unit,
     onCamera: () -> Unit,
     onFiles: () -> Unit,
@@ -77,187 +116,284 @@ fun ComposerPlusPopup(
     onActions: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val visibleState = remember { MutableTransitionState(false) }
+    LaunchedEffect(isOpen) {
+        visibleState.targetState = isOpen
+    }
+    if (!visibleState.currentState && !visibleState.targetState) return
+
     val c = CodeGramThemeTokens.colors
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val sheetBg = if (c.isDark) Color(0xFF11131A) else c.card
-    val sheetBorder = if (c.isDark) Color(0xFF1F2636) else c.border
-    val tileBg = if (c.isDark) Color(0xFF161820) else c.chip
-    val tileBorder = if (c.isDark) Color(0xFF232B3E) else c.border
+    val reduceMotion = LocalCodeGramReduceMotion.current
+    val density = LocalDensity.current
+    val easing = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+    val liftPx = with(density) { ComposerPlusPopoverLogic.VERTICAL_LIFT_DP.dp.roundToPx() }
+    // Give the popup shadow breathing room without shifting the visible card edge.
+    val shadowPadStartPx = with(density) { 6.dp.roundToPx() }
+    val shadowPadBottomPx = with(density) { 6.dp.roundToPx() }
+    val leftAnchorPx = with(density) { 12.dp.roundToPx() } - shadowPadStartPx
+    val verticalAnchorPx = (offsetAbovePx - shadowPadBottomPx).coerceAtLeast(0)
 
-    val items = listOf(
-        Triple(R.drawable.ic_photo, "Photos", onPhotos),
-        Triple(R.drawable.ic_camera, "Camera", onCamera),
-        Triple(R.drawable.ic_file_code, "Files", onFiles),
-        Triple(R.drawable.ic_globe, "Browser", onBrowser),
-        Triple(R.drawable.ic_at_mention, "Mentions", onMentions),
-        Triple(R.drawable.ic_terminal, "Actions", onActions)
-    )
+    val cardBg = if (c.isDark) Color(0xFF0A1638) else Color(0xFFFFFFFF)
+    val surfaceTint = if (c.isDark) Color(0xFF10204D) else Color(0xFFF1F5F9)
+    val accentInk = if (c.isDark) Color(0xFF60A5FA) else c.accent
+    val cardBorder = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.24f) else Color(0xFFE2E8F0)
+    val tileBorder = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.14f) else Color(0xFFE2E8F0)
+    val activePillBg = if (c.isDark) Color(0xFF1C3575) else Color(0xFFFFFFFF)
+    val activePillBorder = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.36f) else Color(0xFFCBD5E1)
+    val primaryInk = if (c.isDark) Color(0xFFE2E8F0) else c.textPrimary
+    val mutedInk = if (c.isDark) Color(0xFF94A3B8) else c.textMuted
 
-    ModalBottomSheet(
+    val enterTransition = if (reduceMotion) {
+        EnterTransition.None
+    } else {
+        fadeIn(tween(durationMillis = 180, easing = easing)) +
+            scaleIn(
+                initialScale = ComposerPlusPopoverLogic.INITIAL_SCALE,
+                transformOrigin = TransformOrigin(0.10f, 1f),
+                animationSpec = tween(
+                    durationMillis = ComposerPlusPopoverLogic.OPEN_DURATION_MS,
+                    easing = easing
+                )
+            ) +
+            slideInVertically(
+                animationSpec = tween(
+                    durationMillis = ComposerPlusPopoverLogic.OPEN_DURATION_MS,
+                    easing = easing
+                ),
+                initialOffsetY = { liftPx }
+            )
+    }
+
+    val exitTransition = if (reduceMotion) {
+        ExitTransition.None
+    } else {
+        fadeOut(tween(durationMillis = 140, easing = easing)) +
+            scaleOut(
+                targetScale = ComposerPlusPopoverLogic.INITIAL_SCALE,
+                transformOrigin = TransformOrigin(0.10f, 1f),
+                animationSpec = tween(
+                    durationMillis = ComposerPlusPopoverLogic.CLOSE_DURATION_MS,
+                    easing = easing
+                )
+            ) +
+            slideOutVertically(
+                animationSpec = tween(
+                    durationMillis = ComposerPlusPopoverLogic.CLOSE_DURATION_MS,
+                    easing = easing
+                ),
+                targetOffsetY = { liftPx }
+            )
+    }
+
+    Popup(
+        alignment = Alignment.BottomStart,
+        offset = IntOffset(leftAnchorPx, -verticalAnchorPx),
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = sheetBg,
-        contentColor = c.textPrimary,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        dragHandle = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(sheetBorder)
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier
-                        .width(38.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(if (c.isDark) Color(0xFF2E364A) else c.borderStrong)
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-            }
-        }
+        properties = PopupProperties(
+            focusable = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true,
+            clippingEnabled = true
+        )
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(horizontal = 18.dp)
-                .padding(top = 4.dp, bottom = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+        Box(
+            modifier = Modifier.padding(
+                start = 6.dp,
+                end = 10.dp,
+                top = 10.dp,
+                bottom = 6.dp
+            )
         ) {
-            // Compact header with circular X close button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            AnimatedVisibility(
+                visibleState = visibleState,
+                enter = enterTransition,
+                exit = exitTransition
             ) {
-                Text(
-                    text = "Attach & Actions",
-                    color = c.textPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .pressScaleAnimation(pressedScale = 0.9f)
-                        .clip(CircleShape)
-                        .background(c.chip)
-                        .border(1.dp, tileBorder, CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center
+                Surface(
+                    shape = RoundedCornerShape(ComposerPlusPopoverLogic.POPOVER_CORNER_DP.dp),
+                    color = cardBg,
+                    border = BorderStroke(1.dp, cardBorder),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier.width(ComposerPlusPopoverLogic.POPOVER_WIDTH_DP.dp)
                 ) {
-                    CodeGramSvgIcon(R.drawable.ic_close, "Close", size = 15.dp, tint = c.textPrimary)
-                }
-            }
-
-            // Clean 3x2 uniform tactile OLED CardView grid
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items.chunked(3).forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        rowItems.forEach { (iconRes, label, action) ->
+                        // Inline Dual-Tab Pill Switcher (Attach | Tools)
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(surfaceTint)
+                                .border(1.dp, tileBorder, RoundedCornerShape(13.dp))
+                                .padding(3.dp)
+                        ) {
+                            val halfWidth = maxWidth / 2
+                            val pillOffset by animateDpAsState(
+                                targetValue = if (activeTab == ComposerPopoverTab.ATTACH) 0.dp else halfWidth,
+                                animationSpec = tween(
+                                    durationMillis = if (reduceMotion) 0 else ComposerPlusPopoverLogic.TAB_SLIDE_DURATION_MS,
+                                    easing = easing
+                                ),
+                                label = "composer_popover_tab_pill"
+                            )
                             Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = tileBg,
-                                border = BorderStroke(1.dp, tileBorder),
+                                shape = RoundedCornerShape(10.dp),
+                                color = activePillBg,
+                                border = BorderStroke(1.dp, activePillBorder),
+                                shadowElevation = if (c.isDark) 0.dp else 1.dp,
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .pressScaleAnimation(pressedScale = 0.95f)
-                                    .clickable {
-                                        onDismiss()
-                                        action()
-                                    }
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(vertical = 16.dp, horizontal = 8.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(9.dp)
-                                ) {
+                                    .offset(x = pillOffset)
+                                    .width(halfWidth)
+                                    .fillMaxHeight()
+                            ) {}
+                            Row(modifier = Modifier.fillMaxWidth().fillMaxHeight()) {
+                                ComposerPopoverTab.entries.forEach { tab ->
+                                    val isSelected = activeTab == tab
+                                    val labelColor by animateColorAsState(
+                                        targetValue = if (isSelected) {
+                                            if (c.isDark) primaryInk else accentInk
+                                        } else {
+                                            mutedInk
+                                        },
+                                        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150),
+                                        label = "composer_popover_tab_color"
+                                    )
                                     Box(
                                         modifier = Modifier
-                                            .size(40.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f)),
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .semantics {
+                                                selected = isSelected
+                                                contentDescription = "${tab.label} tab"
+                                            }
+                                            .clickable { onSelectTab(tab) },
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        CodeGramSvgIcon(iconRes, label, size = 20.dp, tint = c.accent)
+                                        Text(
+                                            text = tab.label,
+                                            color = labelColor,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1
+                                        )
                                     }
-                                    Text(
-                                        text = label,
-                                        color = c.textPrimary,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1
-                                    )
+                                }
+                            }
+                        }
+
+                        // 3 equal rounded vector tiles per tab with smooth crossfade
+                        AnimatedContent(
+                            targetState = activeTab,
+                            transitionSpec = {
+                                if (reduceMotion) {
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                } else {
+                                    val dir = if (targetState.ordinal > initialState.ordinal) 1 else -1
+                                    (fadeIn(tween(160, easing = easing)) +
+                                        slideInHorizontally(tween(180, easing = easing)) { it / 8 * dir }) togetherWith
+                                        (fadeOut(tween(120, easing = easing)) +
+                                            slideOutHorizontally(tween(140, easing = easing)) { -it / 8 * dir })
+                                }
+                            },
+                            label = "composer_popover_tab_content"
+                        ) { tab ->
+                            val actions = ComposerPlusPopoverLogic.actionsForTab(tab)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                actions.forEach { entry ->
+                                    val iconRes: Int
+                                    val handler: () -> Unit
+                                    when (entry) {
+                                        ComposerPopoverAction.PHOTOS -> {
+                                            iconRes = R.drawable.ic_photo
+                                            handler = onPhotos
+                                        }
+                                        ComposerPopoverAction.CAMERA -> {
+                                            iconRes = R.drawable.ic_camera
+                                            handler = onCamera
+                                        }
+                                        ComposerPopoverAction.FILES -> {
+                                            iconRes = R.drawable.ic_file_code
+                                            handler = onFiles
+                                        }
+                                        ComposerPopoverAction.BROWSER -> {
+                                            iconRes = R.drawable.ic_globe
+                                            handler = onBrowser
+                                        }
+                                        ComposerPopoverAction.MENTIONS -> {
+                                            iconRes = R.drawable.ic_at_mention
+                                            handler = onMentions
+                                        }
+                                        ComposerPopoverAction.ACTIONS -> {
+                                            iconRes = R.drawable.ic_terminal
+                                            handler = onActions
+                                        }
+                                    }
+                                    val isTileActive = entry == ComposerPopoverAction.BROWSER && browserEnabled
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = if (isTileActive) accentInk.copy(alpha = if (c.isDark) 0.24f else 0.14f) else surfaceTint,
+                                        border = BorderStroke(1.dp, if (isTileActive) accentInk else tileBorder),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 74.dp)
+                                            .pressScaleAnimation(pressedScale = 0.94f)
+                                            .semantics {
+                                                contentDescription = if (entry == ComposerPopoverAction.BROWSER) {
+                                                    if (browserEnabled) "Browser on" else "Browser off"
+                                                } else {
+                                                    entry.label
+                                                }
+                                            }
+                                            .clickable {
+                                                onDismiss()
+                                                handler()
+                                            }
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 12.dp, horizontal = 4.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(7.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .background(accentInk.copy(alpha = if (isTileActive) 0.28f else if (c.isDark) 0.18f else 0.12f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CodeGramSvgIcon(
+                                                    iconRes,
+                                                    entry.label,
+                                                    size = 18.dp,
+                                                    tint = accentInk
+                                                )
+                                            }
+                                            Text(
+                                                text = entry.label,
+                                                color = if (isTileActive) accentInk else primaryInk,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = if (isTileActive) FontWeight.SemiBold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-fun BrowserUrlDialog(
-    onAttachUrl: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val c = CodeGramThemeTokens.colors
-    var urlInput by remember { mutableStateOf("https://") }
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = c.card,
-            border = BorderStroke(1.dp, c.borderStrong),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("Attach web page", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Fetches page text locally via OkHttp and attaches it to your message.",
-                    color = c.textMuted,
-                    fontSize = 12.5.sp
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
-                        .background(c.diffBg, RoundedCornerShape(10.dp))
-                        .border(1.dp, c.border, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    BasicTextField(
-                        value = urlInput,
-                        onValueChange = { urlInput = it },
-                        singleLine = true,
-                        textStyle = TextStyle(color = c.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 13.sp),
-                        cursorBrush = SolidColor(c.accent),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                SapphirePillButton(
-                    text = "Fetch & Attach",
-                    enabled = urlInput.startsWith("http://") || urlInput.startsWith("https://"),
-                    onClick = {
-                        onAttachUrl(urlInput.trim())
-                        onDismiss()
-                    },
-                    height = 46.dp
-                )
             }
         }
     }

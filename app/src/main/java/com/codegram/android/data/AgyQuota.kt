@@ -104,6 +104,7 @@ object AgyQuotaParser {
         return runCatching {
             val obj = JSONObject(rawJson)
             val email = obj.optString("id_token_email", "").trim()
+                .ifBlank { obj.optString("email", "").trim() }
             val method = obj.optString("auth_method", "").trim()
             if (email.isBlank() && method.isBlank() && !obj.has("token")) return@runCatching null
             AgyAccountInfo(

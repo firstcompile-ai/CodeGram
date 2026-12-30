@@ -43,6 +43,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -52,12 +54,14 @@ import androidx.compose.ui.unit.sp
 import com.codegram.android.AgyRuntimeCheckState
 import com.codegram.android.R
 import com.codegram.android.agents.AgentRegistry
+import com.codegram.android.data.AccountSwitchGuard
 import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
 import com.codegram.android.data.AgyAccountInfo
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ApprovalRule
 import com.codegram.android.data.InstalledAgent
+import com.codegram.android.data.SavedAuthAccount
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.SapphirePillButton
 import com.codegram.android.ui.components.pressScaleAnimation
@@ -67,7 +71,11 @@ import com.codegram.android.update.AgyCliUpdateState
 import com.codegram.android.update.AgyCliVersionParser
 
 @Composable
-internal fun SubScreenHeader(title: String, onBack: () -> Unit) {
+internal fun SubScreenHeader(
+    title: String,
+    onBack: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null
+) {
     val c = CodeGramThemeTokens.colors
     Row(
         modifier = Modifier
@@ -80,7 +88,18 @@ internal fun SubScreenHeader(title: String, onBack: () -> Unit) {
             CodeGramSvgIcon(resId = R.drawable.ic_back, contentDescription = "Back", size = 22.dp, tint = c.textPrimary)
         }
         Spacer(modifier = Modifier.width(6.dp))
-        Text(text = title, color = c.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text(
+            text = title,
+            color = c.textPrimary,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (trailing != null) {
+            trailing()
+        }
     }
     Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
 }
@@ -91,6 +110,7 @@ fun AgentsManagerScreen(
     activeAgentId: AgentId,
     installProgress: Map<AgentId, AgentInstallProgress>,
     agyAccount: AgyAccountInfo = AgyAccountInfo(),
+    savedAccountCount: Int = 0,
     agyUpdateState: AgyCliUpdateState = AgyCliUpdateState.Idle,
     runtimeCheckState: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     onRefreshStatus: () -> Unit = {},
@@ -166,8 +186,11 @@ fun AgentsManagerScreen(
     }
 
     val authSubtitle = when {
+        agyAccount.isSignedIn && agyAccount.email.isNotBlank() && savedAccountCount > 1 ->
+            "${agyAccount.email} · $savedAccountCount accounts"
         agyAccount.isSignedIn && agyAccount.email.isNotBlank() -> "${agyAccount.email} · Tap to manage"
         agyAccount.isSignedIn -> "Signed in · Tap to manage"
+        savedAccountCount > 0 -> "$savedAccountCount saved · Tap to switch"
         else -> "Not signed in · Tap to authenticate"
     }
 
@@ -520,14 +543,21 @@ fun AgentsManagerScreen(
 fun AgentAccountAuthScreen(
     agyAccount: AgyAccountInfo,
     vaultHasCredentials: Boolean,
+    savedAccounts: List<SavedAuthAccount> = emptyList(),
+    activeAccountId: String? = null,
     isPtySessionRunning: Boolean = false,
+    isTurnRunning: Boolean = false,
     onRefreshStatus: () -> Unit,
     onStartOAuth: () -> Unit,
+    onSwitchAccount: (String) -> Unit = {},
+    onRemoveAccount: (String) -> Unit = {},
     onSignOut: () -> Unit,
     onBack: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
-    var showSwitchConfirm by remember { mutableStateOf(false) }
+    var pendingSwitchAccount by remember { mutableStateOf<SavedAuthAccount?>(null) }
+    var showAddTurnConfirm by remember { mutableStateOf(false) }
+    var pendingRemoveAccount by remember { mutableStateOf<SavedAuthAccount?>(null) }
     var showSignOutConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -535,28 +565,97 @@ fun AgentAccountAuthScreen(
     }
 
     val heroBrush = if (c.isDark) {
-        Brush.verticalGradient(listOf(Color(0xFF0D1938), Color(0xFF091024), Color(0xFF070B16)))
+        Brush.verticalGradient(listOf(Color(0xFF0A1638), Color(0xFF060B1D), Color(0xFF000000)))
     } else {
         Brush.verticalGradient(listOf(Color(0xFFEFF5FF), Color(0xFFFFFFFF)))
     }
-    val heroBorder = if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.28f) else Color(0xFF2563EB).copy(alpha = 0.22f)
-    val topSheenColor = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.28f) else Color(0xFF2563EB).copy(alpha = 0.14f)
+    val heroBorder = if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.32f) else Color(0xFF2563EB).copy(alpha = 0.24f)
+    val topSheenColor = if (c.isDark) Color(0xFF60A5FA).copy(alpha = 0.30f) else Color(0xFF2563EB).copy(alpha = 0.16f)
+    val cardSurface = if (c.isDark) Color(0xFF070C1C) else Color(0xFFFFFFFF)
+    val activeRowTint = if (c.isDark) Color(0xFF0A1638) else Color(0xFFEFF5FF)
     val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
     val amber = if (c.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
 
-    val isSignedIn = agyAccount.isSignedIn
-    val statusColor = if (isSignedIn) emerald else amber
-    val statusText = if (isSignedIn) "Signed In" else "Signed Out"
+    val activeAccount = remember(savedAccounts, activeAccountId) {
+        activeAccountId?.let { id -> savedAccounts.firstOrNull { it.accountId == id } }
+    }
+    val isNeedsReauth = activeAccount?.needsReauth == true
+    val isSignedIn = (activeAccount != null && !isNeedsReauth) || (activeAccount == null && agyAccount.isSignedIn)
+    val statusColor = when {
+        isNeedsReauth -> c.danger
+        isSignedIn -> emerald
+        else -> amber
+    }
+    val statusText = when {
+        isNeedsReauth -> "Expired"
+        isSignedIn -> "Signed In"
+        else -> "Signed Out"
+    }
+    val heroTitle = activeAccount?.displayTitle ?: agyAccount.displayTitle
+    val heroSubtitle = when {
+        isNeedsReauth -> "Token expired or revoked · Re-auth via Add Account"
+        activeAccount != null -> "Antigravity CLI · ${activeAccount.displaySubtitle}"
+        agyAccount.authMethod.isNotBlank() -> "Antigravity CLI · ${agyAccount.authMethod}"
+        savedAccounts.isNotEmpty() -> "Select a saved account below or add a new one"
+        else -> "Antigravity CLI (agy)"
+    }
     val credentialStateText = when {
         isPtySessionRunning -> "OAuth session active"
-        vaultHasCredentials && isSignedIn -> "Stored in Auth Vault"
+        isNeedsReauth -> "Google revoked or expired token"
+        vaultHasCredentials && isSignedIn -> "Encrypted in Auth Vault"
         vaultHasCredentials -> "Credentials detected in Auth Vault"
+        savedAccounts.isNotEmpty() -> "${savedAccounts.size} encrypted in Auth Vault"
         else -> "No stored credentials"
+    }
+
+    val requestAddAccount = {
+        if (AccountSwitchGuard.shouldWarnBeforeSwitch(isTurnRunning)) {
+            showAddTurnConfirm = true
+        } else {
+            onStartOAuth()
+        }
+    }
+
+    val requestSwitchAccount: (SavedAuthAccount) -> Unit = { account ->
+        if (account.accountId != activeAccountId) {
+            if (AccountSwitchGuard.shouldWarnBeforeSwitch(isTurnRunning)) {
+                pendingSwitchAccount = account
+            } else {
+                onSwitchAccount(account.accountId)
+            }
+        }
     }
 
     AmbientGlowBackground {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            SubScreenHeader(title = "Account & Authentication", onBack = onBack)
+            SubScreenHeader(
+                title = "Account & Authentication",
+                onBack = onBack,
+                trailing = {
+                    IconButton(
+                        onClick = requestAddAccount,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (c.isDark) Color(0xFF0A1638) else Color(0xFFEFF5FF)
+                                )
+                                .border(1.dp, heroBorder, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_person_add,
+                                contentDescription = "Add Account",
+                                size = 20.dp,
+                                tint = if (c.isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
+                            )
+                        }
+                    }
+                }
+            )
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -564,7 +663,7 @@ fun AgentAccountAuthScreen(
                     .padding(horizontal = 16.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
-                // Real Account Status Card
+                // Active Account Hero Card
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = Color.Transparent,
@@ -600,19 +699,28 @@ fun AgentAccountAuthScreen(
                                         .clip(RoundedCornerShape(14.dp))
                                         .background(
                                             Brush.linearGradient(
-                                                if (c.isDark) listOf(Color(0xFF1D4ED8).copy(alpha = 0.35f), Color(0xFF0D1D52))
+                                                if (c.isDark) listOf(Color(0xFF1D4ED8).copy(alpha = 0.35f), Color(0xFF0A1638))
                                                 else listOf(Color(0xFFDBEAFE), Color(0xFFEFF6FF))
                                             )
                                         )
                                         .border(1.dp, heroBorder, RoundedCornerShape(14.dp)),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    CodeGramSvgIcon(
-                                        resId = R.drawable.ic_shield_lock,
-                                        contentDescription = "Account",
-                                        size = 24.dp,
-                                        tint = if (c.isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
-                                    )
+                                    if (activeAccount != null && activeAccount.email.isNotBlank()) {
+                                        Text(
+                                            text = activeAccount.avatarInitial,
+                                            color = if (c.isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8),
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    } else {
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_shield_lock,
+                                            contentDescription = "Account",
+                                            size = 24.dp,
+                                            tint = if (c.isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
+                                        )
+                                    }
                                 }
 
                                 Column(
@@ -620,7 +728,7 @@ fun AgentAccountAuthScreen(
                                     verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     Text(
-                                        text = agyAccount.displayTitle,
+                                        text = heroTitle,
                                         color = c.textPrimary,
                                         fontSize = 15.5.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -628,13 +736,9 @@ fun AgentAccountAuthScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = if (agyAccount.authMethod.isNotBlank()) {
-                                            "Antigravity CLI · ${agyAccount.authMethod}"
-                                        } else {
-                                            "Antigravity CLI (agy)"
-                                        },
+                                        text = heroSubtitle,
                                         color = c.textMuted,
-                                        fontSize = 12.5.sp,
+                                        fontSize = 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -675,85 +779,175 @@ fun AgentAccountAuthScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                CodeGramSvgIcon(
-                                    resId = if (vaultHasCredentials && isSignedIn) R.drawable.ic_check_circle else R.drawable.ic_warning,
-                                    contentDescription = null,
-                                    size = 15.dp,
-                                    tint = if (vaultHasCredentials && isSignedIn) emerald else c.textMuted
-                                )
+                                if (vaultHasCredentials && isSignedIn) {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_check_circle,
+                                        contentDescription = null,
+                                        size = 16.dp,
+                                        tint = Color.Unspecified
+                                    )
+                                } else {
+                                    CodeGramSvgIcon(
+                                        resId = R.drawable.ic_warning,
+                                        contentDescription = null,
+                                        size = 15.dp,
+                                        tint = if (isNeedsReauth) c.danger else c.textMuted
+                                    )
+                                }
                                 Text(
                                     text = credentialStateText,
                                     color = c.textMuted,
-                                    fontSize = 12.5.sp
+                                    fontSize = 12.5.sp,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                if (isSignedIn || activeAccount != null) {
+                                    IconButton(
+                                        onClick = { showSignOutConfirm = true },
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(c.danger.copy(alpha = if (c.isDark) 0.14f else 0.10f))
+                                                .border(1.dp, c.danger.copy(alpha = 0.34f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CodeGramSvgIcon(
+                                                resId = R.drawable.ic_logout,
+                                                contentDescription = "Sign Out",
+                                                size = 18.dp,
+                                                tint = c.danger
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // Actions Card
+                // SAVED ACCOUNTS Card List
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "ACTIONS",
-                        color = c.textMuted,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.7.sp,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                    if (isSignedIn) {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = c.card,
-                            border = BorderStroke(1.dp, c.border),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "SAVED ACCOUNTS",
+                            color = c.textMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.7.sp
+                        )
+                        Text(
+                            text = "${savedAccounts.size}",
+                            color = c.textMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = cardSurface,
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (savedAccounts.isEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 18.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "No saved accounts",
+                                        color = c.textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "Add a Google account to store it in its own encrypted slot.",
+                                        color = c.textMuted,
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp
+                                    )
+                                }
+                                IconButton(
+                                    onClick = requestAddAccount,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(CircleShape)
+                                            .background(c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f))
+                                            .border(1.dp, c.accent.copy(alpha = 0.42f), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CodeGramSvgIcon(
+                                            resId = R.drawable.ic_person_add,
+                                            contentDescription = "Add Account",
+                                            size = 20.dp,
+                                            tint = c.accent
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
                             Column(modifier = Modifier.fillMaxWidth()) {
-                                AgentManagerActionRow(
-                                    iconRes = R.drawable.ic_refresh,
-                                    iconTint = c.accent,
-                                    title = "Switch Account",
-                                    subtitle = "Start a new Google OAuth login via PtyAuthManager",
-                                    onClick = { showSwitchConfirm = true }
-                                )
-                                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.7f)))
-                                AgentManagerActionRow(
-                                    iconRes = R.drawable.ic_logout,
-                                    iconTint = c.danger,
-                                    title = "Sign Out",
-                                    subtitle = "Clear stored Auth Vault credentials for agy",
-                                    titleColor = c.danger,
-                                    onClick = { showSignOutConfirm = true }
-                                )
+                                savedAccounts.forEachIndexed { index, account ->
+                                    val isActive = account.accountId == activeAccountId
+                                    SavedAccountVaultRow(
+                                        account = account,
+                                        isActive = isActive,
+                                        activeRowTint = activeRowTint,
+                                        onTapSwitch = { requestSwitchAccount(account) },
+                                        onTapDelete = { pendingRemoveAccount = account }
+                                    )
+                                    if (index < savedAccounts.lastIndex) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(1.dp)
+                                                .background(c.border.copy(alpha = 0.65f))
+                                        )
+                                    }
+                                }
                             }
                         }
-                    } else {
-                        SapphirePillButton(
-                            text = "Sign In",
-                            onClick = onStartOAuth,
-                            enabled = true,
-                            height = 46.dp
-                        )
                     }
                 }
             }
         }
     }
 
-    if (showSwitchConfirm) {
+    pendingSwitchAccount?.let { target ->
         AlertDialog(
-            onDismissRequest = { showSwitchConfirm = false },
+            onDismissRequest = { pendingSwitchAccount = null },
             containerColor = c.card,
             title = {
                 Text(
-                    text = "Switch Account?",
+                    text = "Turn in progress",
                     color = c.textPrimary,
                     fontWeight = FontWeight.SemiBold
                 )
             },
             text = {
                 Text(
-                    text = "This will launch a new Antigravity CLI OAuth sign-in flow so you can switch to a different Google account.",
+                    text = "A Chat or Task turn is currently running. Switching to ${target.displayTitle} updates active credentials immediately; the current turn finishes while subsequent turns use the selected account.",
                     color = c.textMuted,
                     fontSize = 13.5.sp,
                     lineHeight = 19.sp
@@ -762,15 +956,91 @@ fun AgentAccountAuthScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showSwitchConfirm = false
-                        onStartOAuth()
+                        val id = target.accountId
+                        pendingSwitchAccount = null
+                        onSwitchAccount(id)
                     }
                 ) {
-                    Text("Switch Account", color = c.accent, fontWeight = FontWeight.SemiBold)
+                    Text("Switch", color = c.accent, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showSwitchConfirm = false }) {
+                TextButton(onClick = { pendingSwitchAccount = null }) {
+                    Text("Cancel", color = c.textMuted)
+                }
+            }
+        )
+    }
+
+    if (showAddTurnConfirm) {
+        AlertDialog(
+            onDismissRequest = { showAddTurnConfirm = false },
+            containerColor = c.card,
+            title = {
+                Text(
+                    text = "Turn in progress",
+                    color = c.textPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "A Chat or Task turn is currently running. Starting Add Account launches a new Google OAuth flow while keeping your current account backed up in its encrypted slot.",
+                    color = c.textMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showAddTurnConfirm = false
+                        onStartOAuth()
+                    }
+                ) {
+                    Text("Continue", color = c.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddTurnConfirm = false }) {
+                    Text("Cancel", color = c.textMuted)
+                }
+            }
+        )
+    }
+
+    pendingRemoveAccount?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoveAccount = null },
+            containerColor = c.card,
+            title = {
+                Text(
+                    text = "Remove account?",
+                    color = c.textPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "Remove ${target.displayTitle} from the encrypted Auth Vault? Other saved accounts will remain intact.",
+                    color = c.textMuted,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = target.accountId
+                        pendingRemoveAccount = null
+                        onRemoveAccount(id)
+                    }
+                ) {
+                    Text("Remove", color = c.danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveAccount = null }) {
                     Text("Cancel", color = c.textMuted)
                 }
             }
@@ -790,7 +1060,11 @@ fun AgentAccountAuthScreen(
             },
             text = {
                 Text(
-                    text = "This will sign out of Antigravity CLI and remove your stored credentials from the Auth Vault. You can sign in again anytime.",
+                    text = if (savedAccounts.size > 1) {
+                        "This signs out only the active account from Antigravity CLI. Your other saved accounts will remain safely stored."
+                    } else {
+                        "This will sign out of Antigravity CLI and remove the active account from the Auth Vault. You can sign in again anytime."
+                    },
                     color = c.textMuted,
                     fontSize = 13.5.sp,
                     lineHeight = 19.sp
@@ -812,6 +1086,127 @@ fun AgentAccountAuthScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun SavedAccountVaultRow(
+    account: SavedAuthAccount,
+    isActive: Boolean,
+    activeRowTint: Color,
+    onTapSwitch: () -> Unit,
+    onTapDelete: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
+    val rowBg = if (isActive) activeRowTint.copy(alpha = if (c.isDark) 0.72f else 0.90f) else Color.Transparent
+    val avatarBg = when {
+        isActive && !account.needsReauth -> emerald.copy(alpha = if (c.isDark) 0.18f else 0.14f)
+        account.needsReauth -> c.danger.copy(alpha = if (c.isDark) 0.16f else 0.12f)
+        else -> c.chip
+    }
+    val avatarTint = when {
+        isActive && !account.needsReauth -> emerald
+        account.needsReauth -> c.danger
+        else -> c.textPrimary
+    }
+    val metaText = when {
+        account.needsReauth -> "Slot #${account.slotNumber} · Re-auth needed"
+        isActive -> "Slot #${account.slotNumber} · Active · ${account.displaySubtitle}"
+        else -> "Slot #${account.slotNumber} · ${account.displaySubtitle}"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(rowBg)
+            .pressScaleAnimation(enabled = !isActive, pressedScale = 0.99f)
+            .clickable(enabled = !isActive, onClick = onTapSwitch)
+            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(avatarBg)
+                .border(
+                    1.dp,
+                    when {
+                        isActive && !account.needsReauth -> emerald.copy(alpha = 0.45f)
+                        account.needsReauth -> c.danger.copy(alpha = 0.40f)
+                        else -> c.border
+                    },
+                    CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = account.avatarInitial,
+                color = avatarTint,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = account.displayTitle,
+                color = c.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = metaText,
+                color = if (account.needsReauth) c.danger else c.textMuted,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (isActive) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Active account" },
+                contentAlignment = Alignment.Center
+            ) {
+                CodeGramSvgIcon(
+                    resId = R.drawable.ic_check_circle,
+                    contentDescription = "Active account",
+                    size = 22.dp,
+                    tint = Color.Unspecified
+                )
+            }
+        } else {
+            IconButton(
+                onClick = onTapSwitch,
+                modifier = Modifier.size(48.dp)
+            ) {
+                CodeGramSvgIcon(
+                    resId = R.drawable.ic_swap_horiz,
+                    contentDescription = "Switch to ${account.displayTitle}",
+                    size = 21.dp,
+                    tint = c.accent
+                )
+            }
+        }
+        IconButton(
+            onClick = onTapDelete,
+            modifier = Modifier.size(48.dp)
+        ) {
+            CodeGramSvgIcon(
+                resId = R.drawable.ic_delete,
+                contentDescription = "Remove ${account.displayTitle}",
+                size = 20.dp,
+                tint = c.danger.copy(alpha = 0.88f)
+            )
+        }
     }
 }
 

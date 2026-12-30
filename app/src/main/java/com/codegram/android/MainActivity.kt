@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
@@ -53,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.codegram.android.data.AppScreen
+import com.codegram.android.data.MultiPhotoSelectionLogic
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.ThemeMode
@@ -223,16 +225,126 @@ class MainActivity : FragmentActivity() {
         pendingCameraUri = null
         if (saved && uri != null) {
             val name = uri.lastPathSegment?.substringAfterLast('/') ?: "camera_${System.currentTimeMillis()}.jpg"
-            viewModel.attachUri(uri, name, isImage = true)
+            viewModel.attachImageUris(listOf(uri to name))
         }
     }
 
-    private val imagePickerLauncher = registerForActivityResult(
+    private val multiImagePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = MultiPhotoSelectionLogic.MAX_IMAGES_PER_MESSAGE)
+    ) { uris ->
+        handlePickedImages(uris)
+    }
+
+    private val singleImagePickerLauncher = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            val name = queryDisplayName(uri) ?: "screenshot_${System.currentTimeMillis()}.png"
-            viewModel.attachUri(uri, name, isImage = true)
+            handlePickedImages(listOf(uri))
+        }
+    }
+
+    private val dynamicMaxPhotoPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            handlePickedImages(extractPickedImageUris(result.data))
+        }
+    }
+
+    private val legacyMultiImageLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            handlePickedImages(extractPickedImageUris(result.data))
+        }
+    }
+
+    private fun extractPickedImageUris(data: Intent?): List<Uri> {
+        if (data == null) return emptyList()
+        val collected = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { collected.add(it) }
+            }
+        }
+        data.data?.let { single ->
+            if (collected.none { it == single }) collected.add(single)
+        }
+        return collected
+    }
+
+    private fun handlePickedImages(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val named = uris.mapIndexed { idx, uri ->
+            val name = queryDisplayName(uri) ?: "photo_${idx + 1}_$now.jpg"
+            uri to name
+        }
+        viewModel.attachImageUris(named)
+    }
+
+    private fun launchLegacyMultiImagePicker() {
+        runCatching {
+            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "image/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                putExtra(Intent.EXTRA_LOCAL_ONLY, false)
+            }
+            legacyMultiImageLauncher.launch(Intent.createChooser(intent, "Select photos"))
+        }.onFailure {
+            viewModel.showToast("Could not open photo picker")
+        }
+    }
+
+    private fun launchMultiImagePicker() {
+        val remaining = MultiPhotoSelectionLogic.remainingSlots(viewModel.uiState.value.attachments)
+        if (remaining <= 0) {
+            viewModel.showToast("Maximum ${MultiPhotoSelectionLogic.MAX_IMAGES_PER_MESSAGE} images per message")
+            return
+        }
+        if (remaining == 1) {
+            runCatching {
+                singleImagePickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.onFailure {
+                launchLegacyMultiImagePicker()
+            }
+            return
+        }
+        if (remaining < MultiPhotoSelectionLogic.MAX_IMAGES_PER_MESSAGE &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this)
+        ) {
+            runCatching {
+                val intent = Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, remaining)
+                }
+                dynamicMaxPhotoPickerLauncher.launch(intent)
+            }.onFailure {
+                runCatching {
+                    multiImagePickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                }.onFailure {
+                    launchLegacyMultiImagePicker()
+                }
+            }
+            return
+        }
+        if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this)) {
+            runCatching {
+                multiImagePickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.onFailure {
+                launchLegacyMultiImagePicker()
+            }
+        } else {
+            launchLegacyMultiImagePicker()
         }
     }
 
@@ -844,14 +956,16 @@ class MainActivity : FragmentActivity() {
                     return@CodeGramTheme
                 }
 
-                var showSplashOverlay by remember { mutableStateOf(state.isBootstrapping) }
-                LaunchedEffect(state.isBootstrapping) {
-                    if (!state.isBootstrapping) {
+                val isCheckingBootstrap = state.isBootstrapping ||
+                    state.bootstrapState == com.codegram.android.data.BootstrapReadiness.CHECKING
+                var showSplashOverlay by remember { mutableStateOf(isCheckingBootstrap) }
+                LaunchedEffect(isCheckingBootstrap) {
+                    if (!isCheckingBootstrap) {
                         showSplashOverlay = false
                     }
                 }
 
-                if (state.showFirstOpenSetupPopup && !state.isBootstrapping) {
+                if (state.showFirstOpenSetupPopup && !isCheckingBootstrap) {
                     com.codegram.android.ui.settings.BackgroundSetupDialog(
                         notificationsGranted = state.notificationsGranted,
                         isIgnoringBatteryOpt = state.isIgnoringBatteryOpt,
@@ -863,7 +977,7 @@ class MainActivity : FragmentActivity() {
                 }
 
                 Box(modifier = Modifier.fillMaxSize()) {
-                if (!state.isBootstrapping) {
+                if (!isCheckingBootstrap) {
 
                 // Priority 4 (lowest): Root screen Double-Back-to-Exit (2000ms window).
                 // Calls finish() cleanly (NEVER moveTaskToBack) so foreground build services keep running.
@@ -1214,16 +1328,13 @@ class MainActivity : FragmentActivity() {
                                 onOpenFilesSheet = { viewModel.openConversationFilesSheet() },
                                 onOpenSubagentsSheet = { viewModel.openSubagentsSheet() },
                                 onReconnectStream = { viewModel.reconnectStream() },
-                                onAttachImage = {
-                                    runCatching {
-                                        imagePickerLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    }
-                                },
+                                onAttachImage = { launchMultiImagePicker() },
                                 onCaptureCamera = { handleCameraAction() },
                                 onAttachFile = { runCatching { filePickerLauncher.launch(arrayOf("*/*")) } },
-                                onAttachBrowserUrl = { viewModel.attachBrowserUrl(it) },
+                                browserEnabled = state.browserEnabled,
+                                onToggleBrowser = { viewModel.toggleBrowserEnabled() },
+                                liveBrowserState = (application as CodeGramApp).liveBrowserController.uiState.collectAsState().value,
+                                liveBrowserController = (application as CodeGramApp).liveBrowserController,
                                 onLoadWorkspaceFiles = { viewModel.loadWorkspaceFilesForMentions() },
                                 onRunGitStatus = { viewModel.runGitStatusInChat() },
                                 onSelectModel = { viewModel.selectModel(it) },
@@ -1962,6 +2073,7 @@ class MainActivity : FragmentActivity() {
                             activeAgentId = state.activeAgentId,
                             installProgress = state.agentInstalls,
                             agyAccount = state.agyAccount,
+                            savedAccountCount = state.savedAuthAccounts.size,
                             agyUpdateState = agyUpdateState,
                             runtimeCheckState = state.agyRuntimeCheck,
                             onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
@@ -1979,15 +2091,20 @@ class MainActivity : FragmentActivity() {
                     }
 
                     AppScreen.AGENT_ACCOUNT_AUTH -> {
+                        val cgApp = application as CodeGramApp
                         com.codegram.android.ui.settings.AgentAccountAuthScreen(
                             agyAccount = state.agyAccount,
                             vaultHasCredentials = state.agyVaultHasCredentials,
-                            isPtySessionRunning = (application as CodeGramApp).ptyAuthManager.isLiveSessionRunning(),
+                            savedAccounts = state.savedAuthAccounts,
+                            activeAccountId = state.activeAuthAccountId,
+                            isPtySessionRunning = cgApp.ptyAuthManager.isLiveSessionRunning(),
+                            isTurnRunning = state.isGenerating ||
+                                state.runningConversationIds.isNotEmpty() ||
+                                cgApp.hasActiveChatOrTaskTurn(),
                             onRefreshStatus = { viewModel.refreshAgyManagerStatus() },
-                            onStartOAuth = {
-                                viewModel.selectActiveAgent(com.codegram.android.data.AgentId.AGY)
-                                viewModel.openAgentSignIn(AppScreen.AGENT_ACCOUNT_AUTH)
-                            },
+                            onStartOAuth = { viewModel.startAddAgyAccountFlow() },
+                            onSwitchAccount = { viewModel.switchAgyAccount(it) },
+                            onRemoveAccount = { viewModel.removeAgyAccount(it) },
                             onSignOut = { viewModel.signOutAgyAccountInPlace() },
                             onBack = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) }
                         )
@@ -2024,6 +2141,15 @@ class MainActivity : FragmentActivity() {
                 }
                 }
 
+                val rootBrowserController = appInstance.liveBrowserController
+                val rootBrowserState by rootBrowserController.uiState.collectAsState()
+                if (rootBrowserState.isFullscreen && rootBrowserState.webViewAlive) {
+                    com.codegram.android.ui.chat.BrowserFullscreenOverlay(
+                        state = rootBrowserState,
+                        controller = rootBrowserController
+                    )
+                }
+
                 if (state.showFullAccessWarning) {
                     com.codegram.android.ui.settings.FullAccessWarningDialog(
                         onConfirm = { viewModel.confirmFullAccessWarning() },
@@ -2036,20 +2162,44 @@ class MainActivity : FragmentActivity() {
                     enter = androidx.compose.animation.EnterTransition.None,
                     exit = fadeOut(animationSpec = tween(260))
                 ) {
-                    val splashBgBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                        0.0f to androidx.compose.ui.graphics.Color(0xFF000000),
-                        0.48f to androidx.compose.ui.graphics.Color(0xFF000000),
-                        0.78f to androidx.compose.ui.graphics.Color(0xFF0A163D).copy(alpha = 0.92f),
-                        1.0f to androidx.compose.ui.graphics.Color(0xFF0D1D52)
-                    )
-                    val splashGlowBrush = androidx.compose.ui.graphics.Brush.radialGradient(
-                        colors = listOf(
-                            androidx.compose.ui.graphics.Color(0xFF0D1D52).copy(alpha = 0.68f),
-                            androidx.compose.ui.graphics.Color.Transparent
-                        ),
-                        center = androidx.compose.ui.geometry.Offset(x = 540f, y = 2100f),
-                        radius = 1200f
-                    )
+                    val splashBgBrush = if (effectiveDark) {
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0.0f to androidx.compose.ui.graphics.Color(0xFF000000),
+                            0.48f to androidx.compose.ui.graphics.Color(0xFF000000),
+                            0.78f to androidx.compose.ui.graphics.Color(0xFF0A163D).copy(alpha = 0.92f),
+                            1.0f to androidx.compose.ui.graphics.Color(0xFF0D1D52)
+                        )
+                    } else {
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            0.0f to androidx.compose.ui.graphics.Color(0xFFFFFFFF),
+                            0.58f to androidx.compose.ui.graphics.Color(0xFFF8FAFC),
+                            1.0f to androidx.compose.ui.graphics.Color(0xFFEFF6FF)
+                        )
+                    }
+                    val splashGlowBrush = if (effectiveDark) {
+                        androidx.compose.ui.graphics.Brush.radialGradient(
+                            colors = listOf(
+                                androidx.compose.ui.graphics.Color(0xFF0D1D52).copy(alpha = 0.68f),
+                                androidx.compose.ui.graphics.Color.Transparent
+                            ),
+                            center = androidx.compose.ui.geometry.Offset(x = 540f, y = 2100f),
+                            radius = 1200f
+                        )
+                    } else {
+                        androidx.compose.ui.graphics.Brush.radialGradient(
+                            colors = listOf(
+                                androidx.compose.ui.graphics.Color(0xFF2563EB).copy(alpha = 0.12f),
+                                androidx.compose.ui.graphics.Color.Transparent
+                            ),
+                            center = androidx.compose.ui.geometry.Offset(x = 540f, y = 2100f),
+                            radius = 1200f
+                        )
+                    }
+                    val splashTitleColor = if (effectiveDark) {
+                        androidx.compose.ui.graphics.Color(0xFFF1F3F4)
+                    } else {
+                        androidx.compose.ui.graphics.Color(0xFF0F172A)
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -2069,7 +2219,7 @@ class MainActivity : FragmentActivity() {
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
                                 text = "CodeGram",
-                                color = androidx.compose.ui.graphics.Color(0xFFF1F3F4),
+                                color = splashTitleColor,
                                 fontSize = 22.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -2132,6 +2282,7 @@ class MainActivity : FragmentActivity() {
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
             onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
             onOpenVoice = { viewModel.navigateTo(AppScreen.SETTINGS_VOICE) },
+            onClearBrowserData = { viewModel.clearBrowserData() },
             voiceSummaryLabel = run {
                 val s = (application as CodeGramApp).settings
                 val resolved = com.codegram.android.runtime.VoiceEngineSelector.resolveActiveEngine(

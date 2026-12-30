@@ -322,15 +322,20 @@ class CodeGramUnitTest {
 
         val composerSheetsSrc = resolveSource("com/codegram/android/ui/chat/ComposerSheets.kt").readText()
         assertFalse("ComposerSheets must never render permission/shield icon", composerSheetsSrc.contains("ic_shield"))
-        val plusBlock = composerSheetsSrc.substringAfter("fun ComposerPlusPopup").substringBefore("fun BrowserUrlDialog")
-        assertTrue("ComposerPlusPopup must use ModalBottomSheet", plusBlock.contains("ModalBottomSheet("))
-        assertTrue("ComposerPlusPopup must skip partially expanded state", plusBlock.contains("skipPartiallyExpanded = true"))
+        val plusBlock = composerSheetsSrc.substringAfter("fun ComposerPlusPopup").substringBefore("fun MentionsPickerSheet")
+        assertTrue("ComposerPlusPopup must use anchored Popup", plusBlock.contains("Popup("))
+        assertTrue("ComposerPlusPopup must stay non-focusable for keyboard safety", plusBlock.contains("focusable = false"))
+        assertFalse("ComposerPlusPopup must NOT use full-width ModalBottomSheet", plusBlock.contains("ModalBottomSheet("))
         assertFalse("ComposerPlusPopup must NOT use centered Dialog", plusBlock.contains("Dialog("))
+        assertTrue("ComposerPlusPopup must use dual-tab ComposerPopoverTab", plusBlock.contains("ComposerPopoverTab"))
         assertTrue("ComposerPlusPopup must use ic_photo for Photos", plusBlock.contains("R.drawable.ic_photo"))
-        assertTrue("ComposerPlusPopup must have Attach & Actions header", plusBlock.contains("Attach & Actions"))
-        listOf("Photos", "Camera", "Files", "Browser", "Mentions", "Actions").forEach { item ->
-            assertTrue("ComposerPlusPopup must contain '$item'", plusBlock.contains("\"$item\""))
-        }
+        assertTrue("ComposerPlusPopup must use ic_camera for Camera", plusBlock.contains("R.drawable.ic_camera"))
+        assertTrue("ComposerPlusPopup must use ic_file_code for Files", plusBlock.contains("R.drawable.ic_file_code"))
+        assertTrue("ComposerPlusPopup must use ic_globe for Browser", plusBlock.contains("R.drawable.ic_globe"))
+        assertTrue("ComposerPlusPopup must use ic_at_mention for Mentions", plusBlock.contains("R.drawable.ic_at_mention"))
+        assertTrue("ComposerPlusPopup must use ic_terminal for Actions", plusBlock.contains("R.drawable.ic_terminal"))
+        assertTrue("ComposerPlusPopup must wire all 6 handlers",
+            listOf("onPhotos", "onCamera", "onFiles", "onBrowser", "onMentions", "onActions").all { plusBlock.contains(it) })
         val photoDrawable = File("src/main/res/drawable/ic_photo.xml").takeIf { it.exists() }
             ?: File("app/src/main/res/drawable/ic_photo.xml")
         assertTrue("ic_photo.xml must exist", photoDrawable.exists())
@@ -2545,9 +2550,10 @@ class CodeGramUnitTest {
         )
         assertEquals("Thought for 12s · 3 tools", TurnActivityFormatter.unifiedCollapsedTitle(doneMsg))
 
-        // 4. SQLite DB_VERSION = 6 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
+        // 4. SQLite DB_VERSION >= 6 persists thoughts_text, thought_heading, thinking_duration_ms non-destructively
         val dbSrc = resolveSource("com/codegram/android/data/CodeGramDatabase.kt").readText()
-        assertTrue(dbSrc.contains("const val DB_VERSION = 6"))
+        val dbVer = Regex("const val DB_VERSION = (\\d+)").find(dbSrc)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        assertTrue("Expected DB_VERSION >= 6, found $dbVer", dbVer >= 6)
         assertTrue(dbSrc.contains("thoughts_text"))
         assertTrue(dbSrc.contains("thought_heading"))
         assertTrue(dbSrc.contains("thinking_duration_ms"))

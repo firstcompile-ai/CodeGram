@@ -25,7 +25,8 @@ data class PtyAuthSnapshot(
     val exitCode: Int? = null,
     val authLog: String = "",
     val lastErrorLine: String? = null,
-    val completionDetected: Boolean = false
+    val completionDetected: Boolean = false,
+    val detectedEmail: String = ""
 )
 
 sealed interface AuthVerifyOutcome {
@@ -119,6 +120,7 @@ class PtyAuthManager(
                         val maskedLog = SecretMasker.mask(combined).takeLast(4_000)
                         val maybeUrl = if (!urlDispatched) SecretMasker.extractAuthUrl(combined) else null
                         val completed = ev.data.lines().any { isCompletionLine(it) }
+                        val emailFromChunk = ev.data.lines().firstNotNullOfOrNull { extractCompletedEmail(it) }
                         val errLine = ev.data.lines().firstOrNull { isAuthErrorLine(it) }?.trim()
                             ?.let { SecretMasker.mask(it).take(180) }
 
@@ -127,7 +129,8 @@ class PtyAuthManager(
                                 detectedUrl = maybeUrl ?: it.detectedUrl,
                                 authLog = maskedLog,
                                 completionDetected = it.completionDetected || completed,
-                                lastErrorLine = errLine ?: it.lastErrorLine
+                                lastErrorLine = errLine ?: it.lastErrorLine,
+                                detectedEmail = emailFromChunk ?: it.detectedEmail
                             )
                         }
                         if (maybeUrl != null && !urlDispatched) {
@@ -245,8 +248,23 @@ class PtyAuthManager(
         return rels.map { File(root, it) }
     }
 
+    private fun vaultFilesToCheck(agentId: AgentId): List<File> {
+        val root = vaultRootProvider()
+        return when (agentId) {
+            AgentId.AGY -> listOf(
+                File(root, AuthVaultManager.AGY_UNIFIED_TOKEN_REL),
+                File(root, "gemini/antigravity-cli/state.json")
+            )
+        }
+    }
+
     private fun captureVaultCredentialStamp(agentId: AgentId): Long {
         var stamp = 0L
+        for (f in vaultFilesToCheck(agentId)) {
+            if (f.isFile) {
+                stamp = stamp xor (f.lastModified() * 31L + f.length())
+            }
+        }
         for (dir in vaultDirsFor(agentId)) {
             if (!dir.exists()) continue
             dir.walkTopDown().maxDepth(4).filter { it.isFile }.forEach { f ->
@@ -257,6 +275,10 @@ class PtyAuthManager(
     }
 
     private fun hasRealCredentialFile(agentId: AgentId): Boolean {
+        val directHit = vaultFilesToCheck(agentId).any { f ->
+            f.isFile && f.length() > 16L
+        }
+        if (directHit) return true
         return vaultDirsFor(agentId).any { dir ->
             dir.exists() && dir.walkTopDown().maxDepth(4).any { f ->
                 f.isFile && f.length() > 16L &&
@@ -303,6 +325,13 @@ class PtyAuthManager(
                 t.startsWith("gsk_") ||
                 (t.length >= 32 && !t.contains(" "))
         }
+
+        private val COMPLETION_EMAIL_RE = Regex(
+            "(?i)(?:signed in as|authenticated as|logged in as)\\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})"
+        )
+
+        fun extractCompletedEmail(line: String): String? =
+            COMPLETION_EMAIL_RE.find(line)?.groupValues?.getOrNull(1)?.trim()
 
         fun isCompletionLine(line: String): Boolean {
             val l = line.lowercase()

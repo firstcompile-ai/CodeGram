@@ -1,10 +1,13 @@
 package com.codegram.android.ui.chat
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -45,6 +48,8 @@ import com.codegram.android.data.CanvasArtifact
 import com.codegram.android.data.CanvasArtifactLogic
 import com.codegram.android.data.ChatCopyButtonPolicy
 import com.codegram.android.data.ChatModeClutterFilter
+import com.codegram.android.data.ComposerPlusPopoverLogic
+import com.codegram.android.data.ComposerPlusPopoverState
 import com.codegram.android.data.DeliverableCardState
 import com.codegram.android.data.DeliverableCardTransitionLogic
 import com.codegram.android.data.DeliverableFile
@@ -168,6 +173,7 @@ import com.codegram.android.data.EffortLevel
 import com.codegram.android.data.FileDiff
 import com.codegram.android.data.GreetingFormatter
 import com.codegram.android.data.ModelOption
+import com.codegram.android.data.MultiPhotoSelectionLogic
 import com.codegram.android.data.ProjectPillFormatter
 import com.codegram.android.data.SmartScrollLogic
 import com.codegram.android.data.ChecklistBarPolicy
@@ -305,7 +311,11 @@ fun ChatScreen(
     onAttachImage: () -> Unit,
     onCaptureCamera: () -> Unit,
     onAttachFile: () -> Unit,
-    onAttachBrowserUrl: (String) -> Unit,
+    browserEnabled: Boolean = false,
+    onToggleBrowser: () -> Unit = {},
+    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
+        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
+    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     onLoadWorkspaceFiles: () -> Unit,
     onRunGitStatus: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -524,8 +534,13 @@ fun ChatScreen(
     var isProgrammaticScroll by remember(scrollSessionKey) { mutableStateOf(false) }
     var lastUserMessageIdSeen by remember(scrollSessionKey) { mutableStateOf<String?>(null) }
 
-    var showPlusPopup by remember { mutableStateOf(false) }
-    var showBrowserDialog by remember { mutableStateOf(false) }
+    var plusPopoverState by remember { mutableStateOf(ComposerPlusPopoverState()) }
+    BackHandler(enabled = plusPopoverState.isOpen) {
+        plusPopoverState = ComposerPlusPopoverLogic.onBackPressed(
+            plusPopoverState,
+            System.currentTimeMillis()
+        )
+    }
     var showMentionsSheet by remember { mutableStateOf(false) }
     var showActionsSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
@@ -1259,6 +1274,8 @@ fun ChatScreen(
                                                     buildCompletedSteps = buildCompletedSteps,
                                                     buildTotalSteps = buildTotalSteps,
                                                     onOpenBuildStatus = onOpenBuildStatus,
+                                                    liveBrowserState = liveBrowserState,
+                                                    liveBrowserController = liveBrowserController,
                                                     taskExecutionTree = if (sessionMode == SessionMode.TASK) taskExecutionTrees[msg.id] else null,
                                                     liveStatusFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) liveStatusFlow else null,
                                                     turnStartedAtFlow = if (msg.id == messages.lastOrNull()?.id && isGenerating) activeTurnStartedAtFlow else null,
@@ -1461,106 +1478,132 @@ fun ChatScreen(
 
                 // Unified Horizontal Scrollable Attachment & Pasted-Prompt Card Strip (directly above input bar)
                 if (pastedBlocks.isNotEmpty() || attachments.isNotEmpty()) {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        items(pastedBlocks, key = { "paste_${it.id}" }) { block ->
-                            PastedPromptComposerCard(
-                                block = block,
-                                onPreview = { previewPastedBlock = block },
-                                onRemove = { onRemovePastedBlock(block.id) }
-                            )
+                    val attachedImageCount = MultiPhotoSelectionLogic.imageCount(attachments)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (attachedImageCount > 0) {
+                            val atLimit = attachedImageCount >= MultiPhotoSelectionLogic.MAX_IMAGES_PER_MESSAGE
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (atLimit) Color(0xFFF59E0B).copy(alpha = 0.16f) else c.chip,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (atLimit) Color(0xFFF59E0B).copy(alpha = 0.55f) else c.border
+                                ),
+                                modifier = Modifier.padding(start = 16.dp, top = 4.dp)
+                            ) {
+                                Text(
+                                    text = "$attachedImageCount/${MultiPhotoSelectionLogic.MAX_IMAGES_PER_MESSAGE} photos",
+                                    color = if (atLimit) Color(0xFFF59E0B) else c.textMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
                         }
-                        items(attachments, key = { "att_${it.id}" }) { att ->
-                            if (att.isImage) {
-                                val thumbBmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
-                                    value = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            if (att.hostPath.isBlank()) return@runCatching null
-                                            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
-                                            android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
-                                        }.getOrNull()
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            items(pastedBlocks, key = { "paste_${it.id}" }) { block ->
+                                PastedPromptComposerCard(
+                                    block = block,
+                                    onPreview = { previewPastedBlock = block },
+                                    onRemove = { onRemovePastedBlock(block.id) }
+                                )
+                            }
+                            items(attachments, key = { "att_${it.id}" }) { att ->
+                                if (att.isImage) {
+                                    val thumbBmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
+                                        value = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                if (att.hostPath.isBlank()) return@runCatching null
+                                                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                                android.graphics.BitmapFactory.decodeFile(att.hostPath, bounds)
+                                                val sample = MultiPhotoSelectionLogic.computeSampleSize(bounds.outWidth, bounds.outHeight, 256)
+                                                val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                                                android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
+                                            }.getOrNull()
+                                        }
                                     }
-                                }
-                                Box(modifier = Modifier.size(72.dp)) {
+                                    Box(modifier = Modifier.size(72.dp)) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = c.card,
+                                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .sapphireCardShimmer(cornerRadius = 14.dp)
+                                                .clickable { previewImageAttachment = att }
+                                        ) {
+                                            if (thumbBmp != null) {
+                                                Image(
+                                                    bitmap = thumbBmp!!,
+                                                    contentDescription = att.displayName,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    CodeGramSvgIcon(R.drawable.ic_photo, null, size = 22.dp, tint = c.accent)
+                                                }
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(3.dp)
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.Black.copy(alpha = 0.78f))
+                                                .clickable { onRemoveAttachment(att.id) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CodeGramSvgIcon(R.drawable.ic_close, "Remove photo", size = 12.dp, tint = Color.White)
+                                        }
+                                    }
+                                } else {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
                                         color = c.card,
-                                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                                        border = BorderStroke(1.dp, c.borderStrong),
                                         modifier = Modifier
-                                            .fillMaxSize()
                                             .sapphireCardShimmer(cornerRadius = 14.dp)
-                                            .clickable { previewImageAttachment = att }
+                                            .clickable { onOpenFilePreview(att.guestPath) }
                                     ) {
-                                        if (thumbBmp != null) {
-                                            Image(
-                                                bitmap = thumbBmp!!,
-                                                contentDescription = att.displayName,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        } else {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                CodeGramSvgIcon(R.drawable.ic_photo, null, size = 22.dp, tint = c.accent)
+                                        Row(
+                                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 18.dp, tint = c.accent)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Column {
+                                                Text(
+                                                    text = att.displayName,
+                                                    color = c.textPrimary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.widthIn(max = 130.dp)
+                                                )
+                                                val sizeTxt = att.formattedSize()
+                                                if (sizeTxt.isNotBlank()) {
+                                                    Text(text = sizeTxt, color = c.textMuted, fontSize = 10.sp)
+                                                }
                                             }
-                                        }
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(4.dp)
-                                            .size(20.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.Black.copy(alpha = 0.72f))
-                                            .clickable { onRemoveAttachment(att.id) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        CodeGramSvgIcon(R.drawable.ic_close, "Remove attachment", size = 12.dp, tint = Color.White)
-                                    }
-                                }
-                            } else {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = c.card,
-                                    border = BorderStroke(1.dp, c.borderStrong),
-                                    modifier = Modifier
-                                        .sapphireCardShimmer(cornerRadius = 14.dp)
-                                        .clickable { onOpenFilePreview(att.guestPath) }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        CodeGramSvgIcon(R.drawable.ic_file_code, null, size = 18.dp, tint = c.accent)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Column {
-                                            Text(
-                                                text = att.displayName,
-                                                color = c.textPrimary,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.widthIn(max = 130.dp)
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            CodeGramSvgIcon(
+                                                resId = R.drawable.ic_close,
+                                                contentDescription = "Remove attachment",
+                                                size = 15.dp,
+                                                tint = c.textMuted,
+                                                modifier = Modifier
+                                                    .clickable { onRemoveAttachment(att.id) }
+                                                    .padding(2.dp)
                                             )
-                                            val sizeTxt = att.formattedSize()
-                                            if (sizeTxt.isNotBlank()) {
-                                                Text(text = sizeTxt, color = c.textMuted, fontSize = 10.sp)
-                                            }
                                         }
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        CodeGramSvgIcon(
-                                            resId = R.drawable.ic_close,
-                                            contentDescription = "Remove attachment",
-                                            size = 15.dp,
-                                            tint = c.textMuted,
-                                            modifier = Modifier
-                                                .clickable { onRemoveAttachment(att.id) }
-                                                .padding(2.dp)
-                                        )
                                     }
                                 }
                             }
@@ -1701,9 +1744,16 @@ fun ChatScreen(
                     if (planSummary == null || liveVoiceState.isListening) {
                         planExpanded = false
                     }
+                    if (liveVoiceState.isListening && plusPopoverState.isOpen) {
+                        plusPopoverState = ComposerPlusPopoverLogic.dismiss(
+                            plusPopoverState,
+                            System.currentTimeMillis()
+                        )
+                    }
                 }
                 var composerSurfaceHeightPx by remember { mutableIntStateOf(0) }
                 val planOverlayGapPx = with(LocalDensity.current) { 18.dp.roundToPx() }
+                val plusPopoverGapPx = with(LocalDensity.current) { 20.dp.roundToPx() }
 
                 // 2-Row Rounded OLED Composer Card (swaps seamlessly into 2C Prism Halo Voice Composer when listening)
                 if (liveVoiceState.isListening) {
@@ -1724,6 +1774,31 @@ fun ChatScreen(
                             onDismiss = { planExpanded = false }
                         )
                     }
+                    // Style 5 Dual-Tab Compact Popover anchored above the composer `+` button
+                    ComposerPlusPopup(
+                        isOpen = plusPopoverState.isOpen,
+                        activeTab = plusPopoverState.activeTab,
+                        onSelectTab = { tab ->
+                            plusPopoverState = ComposerPlusPopoverLogic.selectTab(plusPopoverState, tab)
+                        },
+                        offsetAbovePx = composerSurfaceHeightPx + plusPopoverGapPx,
+                        browserEnabled = browserEnabled,
+                        onPhotos = onAttachImage,
+                        onCamera = onCaptureCamera,
+                        onFiles = onAttachFile,
+                        onBrowser = onToggleBrowser,
+                        onMentions = {
+                            onLoadWorkspaceFiles()
+                            showMentionsSheet = true
+                        },
+                        onActions = { showActionsSheet = true },
+                        onDismiss = {
+                            plusPopoverState = ComposerPlusPopoverLogic.dismiss(
+                                plusPopoverState,
+                                System.currentTimeMillis()
+                            )
+                        }
+                    )
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = if (c.isDark) Color(0xFF090E1C) else c.composer,
@@ -1740,7 +1815,16 @@ fun ChatScreen(
                                 summary = planSummary,
                                 expanded = planExpanded,
                                 isRunning = isGenerating,
-                                onToggleExpand = { planExpanded = !planExpanded }
+                                onToggleExpand = {
+                                    val next = !planExpanded
+                                    planExpanded = next
+                                    if (next && plusPopoverState.isOpen) {
+                                        plusPopoverState = ComposerPlusPopoverLogic.dismiss(
+                                            plusPopoverState,
+                                            System.currentTimeMillis()
+                                        )
+                                    }
+                                }
                             )
                             Box(
                                 modifier = Modifier
@@ -1811,16 +1895,48 @@ fun ChatScreen(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val plusEasing = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+                            val plusRotation by animateFloatAsState(
+                                targetValue = ComposerPlusPopoverLogic.plusButtonRotationDegrees(plusPopoverState.isOpen),
+                                animationSpec = tween(
+                                    durationMillis = if (reduceMotion) 0 else ComposerPlusPopoverLogic.OPEN_DURATION_MS,
+                                    easing = plusEasing
+                                ),
+                                label = "composer_plus_rotation"
+                            )
+                            val plusBg by animateColorAsState(
+                                targetValue = if (plusPopoverState.isOpen) c.accent else c.chip,
+                                animationSpec = tween(durationMillis = if (reduceMotion) 0 else 180),
+                                label = "composer_plus_bg"
+                            )
+                            val plusTint by animateColorAsState(
+                                targetValue = if (plusPopoverState.isOpen) Color.White else c.textPrimary,
+                                animationSpec = tween(durationMillis = if (reduceMotion) 0 else 180),
+                                label = "composer_plus_tint"
+                            )
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
                                     .pressScaleAnimation(pressedScale = 0.90f)
                                     .clip(CircleShape)
-                                    .background(c.chip)
-                                    .clickable { showPlusPopup = true },
+                                    .background(plusBg)
+                                    .clickable {
+                                        val next = ComposerPlusPopoverLogic.toggle(
+                                            plusPopoverState,
+                                            System.currentTimeMillis()
+                                        )
+                                        plusPopoverState = next
+                                        if (next.isOpen) planExpanded = false
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
-                                CodeGramSvgIcon(R.drawable.ic_plus, "Add attachment or action", size = 19.dp, tint = c.textPrimary)
+                                CodeGramSvgIcon(
+                                    R.drawable.ic_plus,
+                                    if (plusPopoverState.isOpen) "Close menu" else "Add attachment or action",
+                                    size = 19.dp,
+                                    tint = plusTint,
+                                    modifier = Modifier.graphicsLayer { rotationZ = plusRotation }
+                                )
                             }
 
                             Spacer(modifier = Modifier.width(8.dp))
@@ -2098,29 +2214,6 @@ fun ChatScreen(
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 14.dp)
-            )
-        }
-
-        // "+" Floating 6-item Popup Card
-        if (showPlusPopup) {
-            ComposerPlusPopup(
-                onPhotos = onAttachImage,
-                onCamera = onCaptureCamera,
-                onFiles = onAttachFile,
-                onBrowser = { showBrowserDialog = true },
-                onMentions = {
-                    onLoadWorkspaceFiles()
-                    showMentionsSheet = true
-                },
-                onActions = { showActionsSheet = true },
-                onDismiss = { showPlusPopup = false }
-            )
-        }
-
-        if (showBrowserDialog) {
-            BrowserUrlDialog(
-                onAttachUrl = onAttachBrowserUrl,
-                onDismiss = { showBrowserDialog = false }
             )
         }
 
@@ -2744,15 +2837,21 @@ private fun UserBubble(
                 }
             }
         } else if (imageAtts.size >= 2) {
+            val cols = MultiPhotoSelectionLogic.userBubbleGridColumns(imageAtts.size)
+            val tileSize = if (cols >= 3) 78.dp else 106.dp
+            val thumbTargetPx = if (cols >= 3) 260 else 360
             Column(verticalArrangement = Arrangement.spacedBy(6.dp), horizontalAlignment = Alignment.End) {
-                imageAtts.chunked(2).forEach { rowItems ->
+                imageAtts.chunked(cols).forEach { rowItems ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         rowItems.forEach { att ->
                             val bmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, att.hostPath) {
                                 value = withContext(Dispatchers.IO) {
                                     runCatching {
                                         if (att.hostPath.isBlank()) return@runCatching null
-                                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 }
+                                        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                        android.graphics.BitmapFactory.decodeFile(att.hostPath, bounds)
+                                        val sample = MultiPhotoSelectionLogic.computeSampleSize(bounds.outWidth, bounds.outHeight, thumbTargetPx)
+                                        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
                                         android.graphics.BitmapFactory.decodeFile(att.hostPath, opts)?.asImageBitmap()
                                     }.getOrNull()
                                 }
@@ -2762,8 +2861,8 @@ private fun UserBubble(
                                 color = c.card,
                                 border = BorderStroke(1.dp, c.borderStrong),
                                 modifier = Modifier
-                                    .size(106.dp)
-                                    .clickable { onOpenImage(att) }
+                                    .size(tileSize)
+                                    .combinedClickable(onClick = { onOpenImage(att) }, onLongClick = onLongPress)
                             ) {
                                 if (bmp != null) {
                                     Image(bitmap = bmp!!, contentDescription = att.displayName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
@@ -3299,6 +3398,9 @@ private fun AssistantTurnBlock(
     buildCompletedSteps: Int = 0,
     buildTotalSteps: Int = 0,
     onOpenBuildStatus: () -> Unit = {},
+    liveBrowserState: com.codegram.android.runtime.LiveBrowserController.LiveUiState =
+        com.codegram.android.runtime.LiveBrowserController.LiveUiState(),
+    liveBrowserController: com.codegram.android.runtime.LiveBrowserController? = null,
     taskExecutionTree: com.codegram.android.data.TaskExecutionTreeState? = null,
     liveStatusFlow: kotlinx.coroutines.flow.StateFlow<String>? = null,
     turnStartedAtFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
@@ -3456,6 +3558,43 @@ private fun AssistantTurnBlock(
                 isStreaming = false,
                 hasFailure = hasFailure,
                 onOpenTurnActivity = onOpenTurnActivity
+            )
+        }
+
+        // Inline Live Browser Agent Card (strictly inside assistant message card; old chats never create WebView)
+        val isActiveTraceForMsg = liveBrowserState.activeMessageId == message.id
+        val isLiveBrowserForMsg = isActiveTraceForMsg && (
+            liveBrowserState.trace.status == com.codegram.android.data.BrowserAgentStatus.RUNNING ||
+                liveBrowserState.trace.status == com.codegram.android.data.BrowserAgentStatus.WAITING_APPROVAL ||
+                liveBrowserState.trace.status == com.codegram.android.data.BrowserAgentStatus.PAUSED_TAKEOVER
+            )
+        val isPreviewBrowserForMsg = liveBrowserState.previewMessageId == message.id
+        val browserTraceForMsg = if (isActiveTraceForMsg) {
+            liveBrowserState.trace
+        } else {
+            message.browserTrace
+        }
+        if (browserTraceForMsg != null && (
+                browserTraceForMsg.steps.isNotEmpty() ||
+                    browserTraceForMsg.currentUrl.isNotBlank() ||
+                    (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.webViewAlive
+                )
+        ) {
+            BrowserInlineCard(
+                trace = browserTraceForMsg,
+                isLiveForThisMessage = isLiveBrowserForMsg,
+                webViewAlive = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.webViewAlive,
+                canGoBack = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.canGoBack,
+                canGoForward = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.canGoForward,
+                isFullscreen = (isLiveBrowserForMsg || isPreviewBrowserForMsg) && liveBrowserState.isFullscreen,
+                pendingApproval = if (isLiveBrowserForMsg) liveBrowserState.pendingApproval else null,
+                controller = liveBrowserController,
+                conversationId = message.conversationId,
+                messageId = message.id,
+                isPreviewForThisMessage = isPreviewBrowserForMsg,
+                previewUrl = if (isPreviewBrowserForMsg) liveBrowserState.previewUrl else "",
+                previewOauthNotice = if (isPreviewBrowserForMsg) liveBrowserState.previewOauthNotice else "",
+                previewError = if (isPreviewBrowserForMsg) liveBrowserState.previewError else ""
             )
         }
 

@@ -94,6 +94,7 @@ fun SettingsScreen(
     onOpenAppearance: () -> Unit = {},
     onOpenSecurity: () -> Unit = {},
     onOpenVoice: () -> Unit = {},
+    onClearBrowserData: () -> Unit = {},
     voiceSummaryLabel: String = "Android SpeechRecognizer · Auto Mix",
     includePrereleaseUpdates: Boolean = false,
     onToggleIncludePrereleaseUpdates: (Boolean) -> Unit = {},
@@ -255,6 +256,13 @@ fun SettingsScreen(
                         title = "Copy agent diagnostics",
                         subtitle = "Redacted agy version, ACP initialize & stderr",
                         onClick = onCopyAgentDiagnostics
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_trash,
+                        title = "Clear Browser Data",
+                        subtitle = "Wipes WebView cookies, cache, storage & temp captures",
+                        onClick = onClearBrowserData
                     )
                 }
 

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Short alias for CodeGram Live Browser Agent CLI wrapper.
+set -euo pipefail
+exec /usr/local/bin/codegram-browser "$@"

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# CodeGram Live Browser Agent zero-port CLI bridge (routes to Android WebView).
+set -euo pipefail
+exec python3 /opt/codegram/codegram_browser_mcp.py --cli "$@"
