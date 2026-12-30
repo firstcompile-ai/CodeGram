@@ -298,7 +298,15 @@ data class JarvisOwnerVoiceprint(
 
 object JarvisVoiceprintFeatureExtractor {
     const val FEATURE_DIM = 10
-    private val BAND_FREQS_HZ = floatArrayOf(180f, 360f, 700f, 1200f, 2000f, 3000f)
+    private val BAND_FREQS_HZ = arrayOf(
+        floatArrayOf(130f, 175f, 220f),
+        floatArrayOf(280f, 350f, 420f),
+        floatArrayOf(520f, 680f, 840f),
+        floatArrayOf(1000f, 1220f, 1450f),
+        floatArrayOf(1680f, 2000f, 2320f),
+        floatArrayOf(2600f, 3000f, 3450f)
+    )
+    private val BAND_CENTERS_HZ = floatArrayOf(175f, 350f, 680f, 1220f, 2000f, 3000f)
 
     fun extractNormalized(pcm16Le: ByteArray, length: Int, sampleRateHz: Int = JarvisLiveProtocol.INPUT_SAMPLE_RATE_HZ): FloatArray? {
         val sampleCount = minOf(length, pcm16Le.size) / 2
@@ -315,29 +323,44 @@ object JarvisVoiceprintFeatureExtractor {
         val rms = sqrt(sumSq / sampleCount).toFloat()
         if (rms < 0.015f) return null
 
+        // Gain-normalize + Hann window (800 samples = 50ms @ 16kHz) so soft vs loud speech stays consistent
+        val winLen = minOf(sampleCount, 800)
+        val windowed = FloatArray(winLen)
+        val invRms = 1f / rms
+        val denom = (winLen - 1).coerceAtLeast(1).toDouble()
+        for (i in 0 until winLen) {
+            val hann = (0.5 - 0.5 * cos(2.0 * PI * i / denom)).toFloat()
+            windowed[i] = samples[i] * invRms * hann
+        }
+
         val out = FloatArray(FEATURE_DIM)
         var bandSum = 0.0
         var weightedFreqSum = 0.0
         var highBandEnergy = 0.0
         for (b in BAND_FREQS_HZ.indices) {
-            val power = goertzelPower(samples, BAND_FREQS_HZ[b], sampleRateHz)
-            val logE = ln(1.0 + power * 4.0).toFloat()
+            val freqs = BAND_FREQS_HZ[b]
+            var avgPower = 0.0
+            for (hz in freqs) {
+                avgPower += goertzelPower(windowed, hz, sampleRateHz)
+            }
+            avgPower /= freqs.size.toDouble()
+            val logE = ln(1.0 + avgPower * 8.0).toFloat()
             out[b] = logE
             bandSum += logE
-            weightedFreqSum += logE * BAND_FREQS_HZ[b]
+            weightedFreqSum += logE * BAND_CENTERS_HZ[b]
             if (b >= 3) highBandEnergy += logE
         }
 
-        // Normalize spectral bands + add pitch proxy, centroid, high-band ratio, ZCR
+        // Balance spectral bands with pitch proxy, centroid, high-band ratio, and ZCR
         val pitchHz = estimatePitchHz(samples, sampleRateHz)
         val centroidNorm = if (bandSum > 1e-5) (weightedFreqSum / bandSum / 3200.0).toFloat().coerceIn(0f, 1f) else 0f
         val highRatio = if (bandSum > 1e-5) (highBandEnergy / bandSum).toFloat().coerceIn(0f, 1f) else 0f
         val zcr = computeZeroCrossingRate(pcm16Le, length)
 
-        out[6] = ((pitchHz - 70f) / 290f).coerceIn(0f, 1f)
-        out[7] = centroidNorm
-        out[8] = highRatio
-        out[9] = (zcr * 2.2f).coerceIn(0f, 1f)
+        out[6] = ((pitchHz - 70f) / 290f).coerceIn(0f, 1f) * 1.4f
+        out[7] = centroidNorm * 1.2f
+        out[8] = highRatio * 1.2f
+        out[9] = (zcr * 2.2f).coerceIn(0f, 1f) * 1.0f
         return l2Normalize(out)
     }
 
@@ -384,23 +407,19 @@ object JarvisVoiceprintFeatureExtractor {
     }
 
     private fun goertzelPower(samples: FloatArray, targetHz: Float, sampleRateHz: Int): Double {
-        val k = (0.5 + (samples.size * targetHz / sampleRateHz)).toInt()
-        val omega = (2.0 * PI * k) / samples.size
+        val n = samples.size
+        if (n == 0) return 0.0
+        val omega = (2.0 * PI * targetHz) / sampleRateHz.toDouble()
         val coeff = 2.0 * cos(omega)
         var sPrev = 0.0
         var sPrev2 = 0.0
-        val step = if (samples.size > 1600) 2 else 1
-        var n = 0
-        var i = 0
-        while (i < samples.size) {
+        for (i in 0 until n) {
             val s = samples[i] + coeff * sPrev - sPrev2
             sPrev2 = sPrev
             sPrev = s
-            n++
-            i += step
         }
         val power = sPrev2 * sPrev2 + sPrev * sPrev - coeff * sPrev * sPrev2
-        return (power / (n.coerceAtLeast(1) * n.coerceAtLeast(1))).coerceAtLeast(0.0)
+        return (power / (n.toDouble() * n.toDouble())).coerceAtLeast(0.0)
     }
 
     private fun estimatePitchHz(samples: FloatArray, sampleRateHz: Int): Float {

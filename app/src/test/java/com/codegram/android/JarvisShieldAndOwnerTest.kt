@@ -99,10 +99,11 @@ class JarvisShieldAndOwnerTest {
     @Test
     fun offlineVoiceprintExtractorProducesNormalized10DimVectorAndRoundTripsJson() {
         val voiceA = synthPcm16(freqHz = 190.0, amplitude = 0.35, samples = 3200)
+        val voiceAQuiet = synthPcm16(freqHz = 190.0, amplitude = 0.12, samples = 3200)
         val voiceB = synthPcm16(freqHz = 295.0, amplitude = 0.35, samples = 3200)
 
         val vecA1 = JarvisVoiceprintFeatureExtractor.extractNormalized(voiceA, voiceA.size)
-        val vecA2 = JarvisVoiceprintFeatureExtractor.extractNormalized(voiceA, voiceA.size)
+        val vecA2 = JarvisVoiceprintFeatureExtractor.extractNormalized(voiceAQuiet, voiceAQuiet.size)
         val vecB = JarvisVoiceprintFeatureExtractor.extractNormalized(voiceB, voiceB.size)
 
         assertNotNull(vecA1)
@@ -112,8 +113,9 @@ class JarvisShieldAndOwnerTest {
 
         val norm = sqrt(vecA1.sumOf { (it * it).toDouble() }).toFloat()
         assertEquals(1.0f, norm, 0.01f)
-        assertEquals(1.0f, JarvisVoiceprintFeatureExtractor.cosineSimilarity(vecA1.toList(), vecA2!!.toList()), 0.001f)
-        assertTrue(JarvisVoiceprintFeatureExtractor.cosineSimilarity(vecA1.toList(), vecB!!.toList()) < 0.99f)
+        // Volume-invariant: quiet vs loud same voice remains strongly matched
+        assertTrue(JarvisVoiceprintFeatureExtractor.cosineSimilarity(vecA1.toList(), vecA2!!.toList()) > 0.99f)
+        assertTrue(JarvisVoiceprintFeatureExtractor.cosineSimilarity(vecA1.toList(), vecB!!.toList()) < 0.98f)
 
         val avg = JarvisVoiceprintFeatureExtractor.averageVectors(listOf(vecA1, vecA2))
         assertNotNull(avg)
