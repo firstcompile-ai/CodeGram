@@ -366,6 +366,142 @@ object MarkdownParser {
     private val filePathRegex = Regex(
         """(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:kt|java|py|js|jsx|ts|tsx|json|xml|yml|yaml|md|sh|kts|gradle|toml|rs|go|c|cpp|h|css|html|sql|txt)|[A-Za-z0-9_-]+\.(?:kt|java|py|js|ts|json|xml|yml|yaml|md|sh|kts|gradle|toml|txt))(?![A-Za-z0-9_/-])"""
     )
+    private val headingLineRegex = Regex("""^#{1,6}\s+(.+)$""")
+    private val bulletLineRegex = Regex("""^(\s*)[-*]\s+(.+)$""")
+    private val numberedLineRegex = Regex("""^\s*(\d+)\.\s+(.+)$""")
+    private val tableSeparatorRegex = Regex("""^\|?[\s:|-]+\|[\s:|-]*$""")
+
+    private enum class LinkContinuationState { NONE, OPEN_LABEL, OPEN_URL }
+
+    private fun linkContinuationState(text: String): LinkContinuationState {
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            val ch = text[i]
+            if (ch == '`') {
+                val close = text.indexOf('`', i + 1)
+                if (close < 0) return LinkContinuationState.NONE
+                i = close + 1
+                continue
+            }
+            if (ch == '\\' && i + 1 < n) {
+                i += 2
+                continue
+            }
+            if (ch == '[') {
+                var bracketDepth = 1
+                var j = i + 1
+                while (j < n && bracketDepth > 0) {
+                    val c = text[j]
+                    if (c == '\\' && j + 1 < n) {
+                        j += 2
+                        continue
+                    }
+                    if (c == '`') {
+                        val closeTick = text.indexOf('`', j + 1)
+                        if (closeTick < 0) return LinkContinuationState.OPEN_LABEL
+                        j = closeTick + 1
+                        continue
+                    }
+                    if (c == '[') bracketDepth++
+                    else if (c == ']') bracketDepth--
+                    j++
+                }
+                if (bracketDepth > 0) return LinkContinuationState.OPEN_LABEL
+                if (j < n && text[j] == '(') {
+                    var parenDepth = 1
+                    var k = j + 1
+                    while (k < n && parenDepth > 0) {
+                        val c = text[k]
+                        if (c == '\\' && k + 1 < n) {
+                            k += 2
+                            continue
+                        }
+                        if (c == '(') parenDepth++
+                        else if (c == ')') parenDepth--
+                        k++
+                    }
+                    if (parenDepth > 0) return LinkContinuationState.OPEN_URL
+                    i = k
+                    continue
+                }
+                i = j
+                continue
+            }
+            i++
+        }
+        return LinkContinuationState.NONE
+    }
+
+    private fun hasUnclosedDoubleAsterisk(text: String): Boolean {
+        var i = 0
+        val n = text.length
+        var count = 0
+        while (i < n) {
+            val ch = text[i]
+            if (ch == '`') {
+                val close = text.indexOf('`', i + 1)
+                if (close < 0) break
+                i = close + 1
+                continue
+            }
+            if (ch == '\\' && i + 1 < n) {
+                i += 2
+                continue
+            }
+            if (ch == '[') {
+                val linkEnd = findMarkdownLinkEnd(text, i)
+                if (linkEnd > i) {
+                    i = linkEnd
+                    continue
+                }
+            }
+            if (ch == '*' && i + 1 < n && text[i + 1] == '*') {
+                count++
+                i += 2
+                continue
+            }
+            i++
+        }
+        return count % 2 == 1
+    }
+
+    private fun isBlockBoundaryLine(line: String, nextLine: String?): Boolean {
+        val t = line.trim()
+        if (t.isEmpty() || t.startsWith("```") || headingLineRegex.containsMatchIn(t) || t.startsWith(">")) {
+            return true
+        }
+        if (bulletLineRegex.containsMatchIn(line) || numberedLineRegex.containsMatchIn(line)) {
+            return true
+        }
+        if (t.startsWith("|") && nextLine != null && tableSeparatorRegex.matches(nextLine.trim())) {
+            return true
+        }
+        return false
+    }
+
+    private fun shouldContinueListItem(acc: String, nextLine: String, lineAfterNext: String?): Boolean {
+        if (isBlockBoundaryLine(nextLine, lineAfterNext)) return false
+        val linkState = linkContinuationState(acc)
+        if (linkState != LinkContinuationState.NONE) return true
+        if (hasUnclosedDoubleAsterisk(acc)) return true
+        val trimmed = nextLine.trim()
+        if (trimmed.startsWith("](") || trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+            return true
+        }
+        return nextLine.startsWith("  ") || nextLine.startsWith("\t")
+    }
+
+    private fun joinWrappedListLine(acc: String, nextLine: String): String {
+        val trimmedNext = nextLine.trim()
+        val linkState = linkContinuationState(acc)
+        return when {
+            linkState == LinkContinuationState.OPEN_URL -> acc + trimmedNext
+            acc.endsWith("[") || acc.endsWith("(") || trimmedNext.startsWith(")") || trimmedNext.startsWith("](") ->
+                acc + trimmedNext
+            else -> "$acc $trimmedNext"
+        }
+    }
 
     fun parseBlocks(raw: String): List<MarkdownBlock> {
         if (raw.isBlank()) return emptyList()
@@ -396,7 +532,7 @@ object MarkdownParser {
             }
 
             // Markdown table detection
-            if (trimmed.startsWith("|") && i + 1 < lines.size && lines[i + 1].trim().matches(Regex("""^\|?[\s:|-]+\|[\s:|-]*$"""))) {
+            if (trimmed.startsWith("|") && i + 1 < lines.size && tableSeparatorRegex.matches(lines[i + 1].trim())) {
                 val headers = splitTableRow(trimmed)
                 i += 2
                 val rows = mutableListOf<List<String>>()
@@ -409,12 +545,18 @@ object MarkdownParser {
             }
 
             // Headings H1-H6
-            val headingMatch = Regex("""^(#{1,6})\s+(.+)$""").find(trimmed)
+            val headingMatch = headingLineRegex.find(trimmed)
             if (headingMatch != null) {
                 val level = headingMatch.groupValues[1].length
-                val headingText = headingMatch.groupValues[2].trim()
-                blocks += MarkdownBlock.Heading(level, headingText)
+                var headingText = headingMatch.groupValues[2].trim()
                 i++
+                while (i < lines.size && linkContinuationState(headingText) != LinkContinuationState.NONE &&
+                    !isBlockBoundaryLine(lines[i], lines.getOrNull(i + 1))
+                ) {
+                    headingText = joinWrappedListLine(headingText, lines[i])
+                    i++
+                }
+                blocks += MarkdownBlock.Heading(level, headingText)
                 continue
             }
 
@@ -429,19 +571,32 @@ object MarkdownParser {
                 continue
             }
 
-            // Bullets (supports nesting)
-            val bulletMatch = Regex("""^(\s*)[-*]\s+(.+)$""").find(line)
+            // Bullets (supports nesting and wrapped links/continuations)
+            val bulletMatch = bulletLineRegex.find(line)
             if (bulletMatch != null) {
                 val indent = (bulletMatch.groupValues[1].length / 2).coerceAtMost(3)
-                blocks += MarkdownBlock.BulletItem(bulletMatch.groupValues[2].trim(), indent)
-                i++; continue
+                var itemText = bulletMatch.groupValues[2].trim()
+                i++
+                while (i < lines.size && shouldContinueListItem(itemText, lines[i], lines.getOrNull(i + 1))) {
+                    itemText = joinWrappedListLine(itemText, lines[i])
+                    i++
+                }
+                blocks += MarkdownBlock.BulletItem(itemText, indent)
+                continue
             }
 
-            // Numbered list
-            val numMatch = Regex("""^\s*(\d+)\.\s+(.+)$""").find(line)
+            // Numbered list (supports wrapped links/continuations)
+            val numMatch = numberedLineRegex.find(line)
             if (numMatch != null) {
-                blocks += MarkdownBlock.NumberedItem(numMatch.groupValues[1], numMatch.groupValues[2].trim())
-                i++; continue
+                val number = numMatch.groupValues[1]
+                var itemText = numMatch.groupValues[2].trim()
+                i++
+                while (i < lines.size && shouldContinueListItem(itemText, lines[i], lines.getOrNull(i + 1))) {
+                    itemText = joinWrappedListLine(itemText, lines[i])
+                    i++
+                }
+                blocks += MarkdownBlock.NumberedItem(number, itemText)
+                continue
             }
 
             // Paragraph
@@ -450,9 +605,10 @@ object MarkdownParser {
                 val ln = lines[i]
                 val t = ln.trim()
                 if (t.isEmpty() || t.startsWith("```") ||
-                    Regex("""^#{1,6}\s+""").containsMatchIn(t) || t.startsWith(">") ||
-                    Regex("""^(\s*)[-*]\s+""").containsMatchIn(ln) ||
-                    Regex("""^\s*\d+\.\s+""").containsMatchIn(ln)
+                    headingLineRegex.containsMatchIn(t) || t.startsWith(">") ||
+                    bulletLineRegex.containsMatchIn(ln) ||
+                    numberedLineRegex.containsMatchIn(ln) ||
+                    (t.startsWith("|") && i + 1 < lines.size && tableSeparatorRegex.matches(lines[i + 1].trim()))
                 ) break
                 para += t
                 i++
@@ -1240,12 +1396,15 @@ fun RichMarkdownView(
                     ) {
                         Row(modifier = Modifier.background(tableHeaderBg)) {
                             block.headers.forEach { header ->
-                                Text(
-                                    text = header,
-                                    color = primaryColor,
+                                InlineLinkedText(
+                                    raw = header,
+                                    isDark = c.isDark,
+                                    defaultColor = primaryColor,
+                                    accentColor = accentColor,
                                     fontSize = 13.sp,
                                     lineHeight = 19.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                    onOpenFile = onOpenFile,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(128.dp)
                                 )
                             }
@@ -1880,6 +2039,548 @@ private fun CodeHeaderActionChip(
     }
 }
 
+private data class ParsedMarkdownLink(
+    val label: String,
+    val target: String,
+    val endIndex: Int
+)
+
+private fun parseMarkdownLinkAt(text: String, start: Int): ParsedMarkdownLink? {
+    val n = text.length
+    if (start >= n || text[start] != '[') return null
+    var j = start + 1
+    var bracketDepth = 1
+    while (j < n && bracketDepth > 0) {
+        val ch = text[j]
+        if (ch == '\\' && j + 1 < n) {
+            j += 2
+            continue
+        }
+        if (ch == '`') {
+            val closeTick = text.indexOf('`', j + 1)
+            if (closeTick < 0) return null
+            j = closeTick + 1
+            continue
+        }
+        if (ch == '[') bracketDepth++
+        else if (ch == ']') bracketDepth--
+        j++
+    }
+    if (bracketDepth != 0 || j >= n || text[j] != '(') return null
+    val labelRaw = text.substring(start + 1, j - 1)
+    if (labelRaw.contains("\n\n")) return null
+
+    var k = j + 1
+    while (k < n && text[k].isWhitespace()) k++
+    if (k >= n) return null
+
+    val rawTarget: String
+    val endIndex: Int
+    if (text[k] == '<') {
+        val closeAngle = text.indexOf('>', k + 1)
+        if (closeAngle < 0) return null
+        val insideAngle = text.substring(k + 1, closeAngle)
+        var afterAngle = closeAngle + 1
+        while (afterAngle < n && text[afterAngle] != ')') {
+            if (text[afterAngle] == '\n' && afterAngle + 1 < n && text[afterAngle + 1] == '\n') return null
+            afterAngle++
+        }
+        if (afterAngle >= n) return null
+        rawTarget = insideAngle
+        endIndex = afterAngle + 1
+    } else {
+        var parenDepth = 1
+        var p = k
+        while (p < n && parenDepth > 0) {
+            val ch = text[p]
+            if (ch == '\\' && p + 1 < n) {
+                p += 2
+                continue
+            }
+            if (ch == '\n' && p + 1 < n && text[p + 1] == '\n') return null
+            if (ch == '(') parenDepth++
+            else if (ch == ')') parenDepth--
+            p++
+        }
+        if (parenDepth != 0) return null
+        rawTarget = text.substring(k, p - 1)
+        endIndex = p
+    }
+
+    val cleanedTarget = cleanLinkTarget(rawTarget) ?: return null
+    val label = labelRaw.replace(Regex("""\s*\n\s*"""), " ").trim()
+    return ParsedMarkdownLink(label = label, target = cleanedTarget, endIndex = endIndex)
+}
+
+private fun findMarkdownLinkEnd(text: String, start: Int): Int =
+    parseMarkdownLinkAt(text, start)?.endIndex ?: -1
+
+private fun cleanLinkTarget(raw: String): String? {
+    var s = raw.trim()
+    if (s.isEmpty()) return null
+    // Strip optional CommonMark title ("title" or 'title') after whitespace
+    val titleSplit = Regex("""\s+(?:"[^"]*"|'[^']*')\s*$""").find(s)
+    if (titleSplit != null) {
+        s = s.substring(0, titleSplit.range.first).trim()
+    }
+    // Collapse line-wrap whitespace inside wrapped URLs (never turn mid-URL prose into a link)
+    if (s.contains('\n')) {
+        s = s.replace(Regex("""\s*\n\s*"""), "")
+    }
+    if (s.any { it.isWhitespace() }) return null
+    return when {
+        s.startsWith("https://") || s.startsWith("http://") || s.startsWith("file://") -> s
+        else -> null
+    }
+}
+
+/**
+ * Pure JVM formatter for simple inline LaTeX tokens (`$GL_n$`, `$\lambda = 1/4$`, `\frac{1}{4}`, etc.).
+ * Strictly leaves prices (`$5`, `$5 and $10`, `$5-$10`) and shell variables (`$HOME`, `$HOME/$USER`) untouched.
+ */
+object InlineMathFormatter {
+    private val LATEX_COMMANDS: Map<String, String> = mapOf(
+        // Greek lowercase
+        "alpha" to "\u03B1",
+        "beta" to "\u03B2",
+        "gamma" to "\u03B3",
+        "delta" to "\u03B4",
+        "epsilon" to "\u03B5",
+        "varepsilon" to "\u03B5",
+        "zeta" to "\u03B6",
+        "eta" to "\u03B7",
+        "theta" to "\u03B8",
+        "vartheta" to "\u03D1",
+        "iota" to "\u03B9",
+        "kappa" to "\u03BA",
+        "lambda" to "\u03BB",
+        "mu" to "\u03BC",
+        "nu" to "\u03BD",
+        "xi" to "\u03BE",
+        "pi" to "\u03C0",
+        "rho" to "\u03C1",
+        "sigma" to "\u03C3",
+        "tau" to "\u03C4",
+        "upsilon" to "\u03C5",
+        "phi" to "\u03C6",
+        "varphi" to "\u03C6",
+        "chi" to "\u03C7",
+        "psi" to "\u03C8",
+        "omega" to "\u03C9",
+        // Greek uppercase
+        "Gamma" to "\u0393",
+        "Delta" to "\u0394",
+        "Theta" to "\u0398",
+        "Lambda" to "\u039B",
+        "Xi" to "\u039E",
+        "Pi" to "\u03A0",
+        "Sigma" to "\u03A3",
+        "Upsilon" to "\u03A5",
+        "Phi" to "\u03A6",
+        "Psi" to "\u03A8",
+        "Omega" to "\u03A9",
+        // Relations & operators
+        "leq" to "\u2264",
+        "le" to "\u2264",
+        "geq" to "\u2265",
+        "ge" to "\u2265",
+        "neq" to "\u2260",
+        "ne" to "\u2260",
+        "approx" to "\u2248",
+        "equiv" to "\u2261",
+        "sim" to "\u223C",
+        "propto" to "\u221D",
+        "times" to "\u00D7",
+        "cdot" to "\u00B7",
+        "div" to "\u00F7",
+        "pm" to "\u00B1",
+        "mp" to "\u2213",
+        "infty" to "\u221E",
+        "to" to "\u2192",
+        "rightarrow" to "\u2192",
+        "leftarrow" to "\u2190",
+        "leftrightarrow" to "\u2194",
+        "Rightarrow" to "\u21D2",
+        "implies" to "\u21D2",
+        "Leftarrow" to "\u21D0",
+        "Leftrightarrow" to "\u21D4",
+        "iff" to "\u21D4",
+        "mapsto" to "\u21A6",
+        "in" to "\u2208",
+        "notin" to "\u2209",
+        "subset" to "\u2282",
+        "subseteq" to "\u2286",
+        "supset" to "\u2283",
+        "supseteq" to "\u2287",
+        "cup" to "\u222A",
+        "cap" to "\u2229",
+        "setminus" to "\u2216",
+        "emptyset" to "\u2205",
+        "varnothing" to "\u2205",
+        "forall" to "\u2200",
+        "exists" to "\u2203",
+        "partial" to "\u2202",
+        "nabla" to "\u2207",
+        "sum" to "\u2211",
+        "prod" to "\u220F",
+        "int" to "\u222B",
+        "angle" to "\u2220",
+        "perp" to "\u22A5",
+        "parallel" to "\u2225",
+        "degree" to "\u00B0",
+        "circ" to "\u2218",
+        "ldots" to "\u2026",
+        "dots" to "\u2026",
+        "cdots" to "\u2026",
+        "quad" to " ",
+        "qquad" to " ",
+        "left" to "",
+        "right" to "",
+        "big" to "",
+        "Big" to "",
+        "bigg" to "",
+        "Bigg" to ""
+    )
+
+    private val BLACKBOARD_BOLD: Map<String, String> = mapOf(
+        "R" to "\u211D",
+        "Z" to "\u2124",
+        "N" to "\u2115",
+        "Q" to "\u211A",
+        "C" to "\u2102"
+    )
+
+    private val PLAIN_FUNC_COMMANDS = setOf(
+        "log", "ln", "exp", "sin", "cos", "tan", "cot", "sec", "csc",
+        "lim", "max", "min", "sup", "inf", "det", "dim", "ker", "deg",
+        "gcd", "lcm", "mod", "rank", "tr", "span", "sgn", "arg", "hom", "im"
+    )
+
+    private val UNWRAP_BRACE_COMMANDS = setOf(
+        "text", "mathrm", "mathbf", "mathit", "mathcal", "mathsf", "mathtt", "operatorname", "boldsymbol"
+    )
+
+    private val CURRENCY_PAIR_INNER_RE = Regex("""^\d+(?:[.,]\d+)?[\s,;/\-–—]*$""")
+    private val PROSE_WORD_RE = Regex("""\b(?:and|or|to|for|per|from|of|in|the|is|are|was)\b""", RegexOption.IGNORE_CASE)
+    private val LATEX_CMD_RE = Regex("""\\([A-Za-z]+)""")
+    private val BRACED_SUB_SUP_RE = Regex("""([_^])\{([A-Za-z0-9,+\-]+)\}""")
+    private val SINGLE_TOKEN_SQRT_RE = Regex("""^[A-Za-z0-9\u0391-\u03C9]{1,2}$""")
+
+    data class InlineMathMatch(val formatted: String, val endIndex: Int)
+
+    fun tryParseAt(text: String, start: Int): InlineMathMatch? {
+        val n = text.length
+        if (start >= n || text[start] != '$') return null
+        if (start > 0) {
+            val prev = text[start - 1]
+            if (prev == '$' || prev == '\\' || prev.isLetterOrDigit() || prev == '_') return null
+        }
+
+        val isDouble = start + 1 < n && text[start + 1] == '$'
+        val openLen = if (isDouble) 2 else 1
+        val contentStart = start + openLen
+        if (contentStart >= n) return null
+        if (!isDouble && text[contentStart].isWhitespace()) return null
+
+        val maxEnd = minOf(n, contentStart + 140)
+        var closePos = -1
+        var p = contentStart
+        while (p < maxEnd) {
+            val ch = text[p]
+            if (ch == '\\' && p + 1 < n) {
+                p += 2
+                continue
+            }
+            if (ch == '\n' && p + 1 < n && text[p + 1] == '\n') return null
+            if (!isDouble && ch == '\n') return null
+            if (isDouble) {
+                if (ch == '$' && p + 1 < n && text[p + 1] == '$') {
+                    closePos = p
+                    break
+                }
+            } else {
+                if (ch == '$') {
+                    closePos = p
+                    break
+                }
+            }
+            p++
+        }
+        if (closePos <= contentStart) return null
+        if (!isDouble && text[closePos - 1].isWhitespace()) return null
+
+        val endIndex = closePos + openLen
+        if (endIndex < n) {
+            val next = text[endIndex]
+            if (!isDouble && (next.isLetterOrDigit() || next == '_' || next == '$')) return null
+        }
+
+        val rawInner = text.substring(contentStart, closePos)
+        if (!looksLikeInlineMath(rawInner, isDouble)) return null
+        val formatted = format(rawInner)
+        if (formatted.isBlank()) return null
+        return InlineMathMatch(formatted = formatted, endIndex = endIndex)
+    }
+
+    private fun looksLikeInlineMath(rawInner: String, isDouble: Boolean): Boolean {
+        val inner = rawInner.trim()
+        if (inner.isEmpty() || inner.length > 120) return false
+        if (inner.contains("http://") || inner.contains("https://") || inner.contains("file://")) return false
+        if (!isDouble && CURRENCY_PAIR_INNER_RE.matches(inner)) return false
+        // Pure number / price like `$5$` or `$10.99$` stays untouched
+        if (!isDouble && inner.all { it.isDigit() || it == '.' || it == ',' }) return false
+
+        val hasLatexCmd = inner.contains('\\')
+        val hasMathOp = inner.any { it == '=' || it == '^' || it == '_' || it == '+' || it == '<' || it == '>' || it == '|' }
+        if (!isDouble && inner.contains(' ') && !hasLatexCmd && !hasMathOp) {
+            if (inner.first().isDigit() || PROSE_WORD_RE.containsMatchIn(inner)) return false
+        }
+        // Reject shell-style `$VAR:$OTHER` or `$VAR/$OTHER` remnants when no LaTeX/math cues exist
+        if (!isDouble && !hasLatexCmd && !hasMathOp && inner.endsWith(":")) return false
+        val hasAlphaOrCmd = hasLatexCmd || inner.any { it.isLetter() }
+        return hasAlphaOrCmd || hasMathOp
+    }
+
+    fun format(expr: String): String {
+        var s = expr.replace(Regex("""\s*\n\s*"""), " ").trim()
+        if (s.isEmpty()) return ""
+
+        // 1. \frac{a}{b} -> a/b (parenthesize compound parts)
+        s = replaceCommandTwoArgs(s, "frac") { num, den ->
+            val fNum = format(num)
+            val fDen = format(den)
+            val nPart = if (fNum.any { it == '+' || it == '-' || it == ' ' }) "($fNum)" else fNum
+            val dPart = if (fDen.any { it == '+' || it == '-' || it == ' ' || it == '/' }) "($fDen)" else fDen
+            "$nPart/$dPart"
+        }
+
+        // 2. \sqrt{x} -> √x or √(x)
+        s = replaceCommandOneArg(s, "sqrt") { body ->
+            val fb = format(body)
+            if (SINGLE_TOKEN_SQRT_RE.matches(fb)) "\u221A$fb" else "\u221A($fb)"
+        }
+
+        // 3. \mathbb{R} -> ℝ
+        s = replaceCommandOneArg(s, "mathbb") { body ->
+            val t = body.trim()
+            BLACKBOARD_BOLD[t] ?: t
+        }
+
+        // 4. \text{...}, \mathrm{...}, \mathbf{...}, etc.
+        for (cmd in UNWRAP_BRACE_COMMANDS) {
+            s = replaceCommandOneArg(s, cmd) { body -> body }
+        }
+
+        // 5. Common escaped punctuation / spacing commands
+        s = s
+            .replace("\\,", " ")
+            .replace("\\;", " ")
+            .replace("\\:", " ")
+            .replace("\\!", "")
+            .replace("\\ ", " ")
+            .replace("\\{", "{")
+            .replace("\\}", "}")
+            .replace("\\%", "%")
+            .replace("\\$", "$")
+
+        // 6. Replace LaTeX commands (Greek letters, operators, plain math functions)
+        s = LATEX_CMD_RE.replace(s) { m ->
+            val name = m.groupValues[1]
+            when {
+                name in LATEX_COMMANDS -> LATEX_COMMANDS[name]!!
+                name in PLAIN_FUNC_COMMANDS -> name
+                else -> name
+            }
+        }
+
+        // 7. Unwrap simple sub/superscript braces: GL_{n} -> GL_n, x^{2} -> x^2
+        s = BRACED_SUB_SUP_RE.replace(s) { m ->
+            "${m.groupValues[1]}${m.groupValues[2]}"
+        }
+
+        return s.replace(Regex("""\s{2,}"""), " ").trim()
+    }
+
+    private fun readBalancedBraces(text: String, openBraceIdx: Int): Pair<String, Int>? {
+        if (openBraceIdx >= text.length || text[openBraceIdx] != '{') return null
+        var depth = 1
+        var i = openBraceIdx + 1
+        while (i < text.length && depth > 0) {
+            val ch = text[i]
+            if (ch == '\\' && i + 1 < text.length) {
+                i += 2
+                continue
+            }
+            if (ch == '{') depth++
+            else if (ch == '}') depth--
+            i++
+        }
+        if (depth != 0) return null
+        return text.substring(openBraceIdx + 1, i - 1) to i
+    }
+
+    private fun replaceCommandOneArg(input: String, command: String, transform: (String) -> String): String {
+        val needle = "\\$command"
+        var out = input
+        var searchFrom = 0
+        while (true) {
+            val idx = out.indexOf(needle, searchFrom)
+            if (idx < 0) break
+            val afterCmd = idx + needle.length
+            if (afterCmd < out.length && out[afterCmd].isLetter()) {
+                searchFrom = afterCmd
+                continue
+            }
+            var braceStart = afterCmd
+            while (braceStart < out.length && out[braceStart].isWhitespace()) braceStart++
+            val arg = readBalancedBraces(out, braceStart)
+            if (arg == null) {
+                searchFrom = afterCmd
+                continue
+            }
+            val replacement = transform(arg.first)
+            out = out.substring(0, idx) + replacement + out.substring(arg.second)
+            searchFrom = idx + replacement.length
+        }
+        return out
+    }
+
+    private fun replaceCommandTwoArgs(input: String, command: String, transform: (String, String) -> String): String {
+        val needle = "\\$command"
+        var out = input
+        var searchFrom = 0
+        while (true) {
+            val idx = out.indexOf(needle, searchFrom)
+            if (idx < 0) break
+            val afterCmd = idx + needle.length
+            if (afterCmd < out.length && out[afterCmd].isLetter()) {
+                searchFrom = afterCmd
+                continue
+            }
+            var b1 = afterCmd
+            while (b1 < out.length && out[b1].isWhitespace()) b1++
+            val arg1 = readBalancedBraces(out, b1)
+            if (arg1 == null) {
+                searchFrom = afterCmd
+                continue
+            }
+            var b2 = arg1.second
+            while (b2 < out.length && out[b2].isWhitespace()) b2++
+            val arg2 = readBalancedBraces(out, b2)
+            if (arg2 == null) {
+                searchFrom = afterCmd
+                continue
+            }
+            val replacement = transform(arg1.first, arg2.first)
+            out = out.substring(0, idx) + replacement + out.substring(arg2.second)
+            searchFrom = idx + replacement.length
+        }
+        return out
+    }
+}
+
+private fun findClosingDoubleAsterisk(text: String, contentStart: Int): Int {
+    val n = text.length
+    var i = contentStart
+    while (i < n) {
+        val ch = text[i]
+        if (ch == '\n' && i + 1 < n && text[i + 1] == '\n') return -1
+        if (ch == '\\' && i + 1 < n) {
+            i += 2
+            continue
+        }
+        if (ch == '`') {
+            val closeTick = text.indexOf('`', i + 1)
+            if (closeTick < 0) return -1
+            i = closeTick + 1
+            continue
+        }
+        if (ch == '[') {
+            val linkEnd = findMarkdownLinkEnd(text, i)
+            if (linkEnd > i) {
+                i = linkEnd
+                continue
+            }
+        }
+        if (ch == '$') {
+            val math = InlineMathFormatter.tryParseAt(text, i)
+            if (math != null) {
+                i = math.endIndex
+                continue
+            }
+        }
+        if (ch == '*' && i + 1 < n && text[i + 1] == '*' && i > contentStart) {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+private fun findClosingSingleDelimiter(text: String, contentStart: Int, delim: Char): Int {
+    val n = text.length
+    var i = contentStart
+    while (i < n) {
+        val ch = text[i]
+        if (ch == '\n') return -1
+        if (ch == '\\' && i + 1 < n) {
+            i += 2
+            continue
+        }
+        if (ch == '`') {
+            val closeTick = text.indexOf('`', i + 1)
+            if (closeTick < 0) return -1
+            i = closeTick + 1
+            continue
+        }
+        if (ch == '[') {
+            val linkEnd = findMarkdownLinkEnd(text, i)
+            if (linkEnd > i) {
+                i = linkEnd
+                continue
+            }
+        }
+        if (ch == '$') {
+            val math = InlineMathFormatter.tryParseAt(text, i)
+            if (math != null) {
+                i = math.endIndex
+                continue
+            }
+        }
+        if (ch == delim && i > contentStart) {
+            val prev = text[i - 1]
+            val next = if (i + 1 < n) text[i + 1] else '\u0000'
+            val validPrev = !prev.isWhitespace() && prev != delim
+            val validNext = if (delim == '_') {
+                !(next.isLetterOrDigit() || next == '_')
+            } else {
+                next != '*'
+            }
+            if (validPrev && validNext) return i
+        }
+        i++
+    }
+    return -1
+}
+
+private fun scanBareUrlEnd(text: String, start: Int): Int {
+    val n = text.length
+    var p = start
+    var parenDepth = 0
+    while (p < n) {
+        val ch = text[p]
+        if (ch.isWhitespace() || ch == '<' || ch == '>' || ch == '[' || ch == ']' || ch == '"') break
+        if (ch == '(') {
+            parenDepth++
+        } else if (ch == ')') {
+            if (parenDepth == 0) break
+            parenDepth--
+        }
+        p++
+    }
+    return p
+}
+
 fun buildInlineStyled(
     text: String,
     isDark: Boolean,
@@ -1889,188 +2590,270 @@ fun buildInlineStyled(
 ): AnnotatedString {
     val inlineCodeBg = if (isDark) Color(0xFF171E2E) else Color(0xFFE9EFF8)
     val inlineCodeFg = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
-    // Matches Markdown web links [Title](https://...) (including single nested parens in URLs), file links, bare URLs, `code`, **bold**, *italic*, and _italic_
-    val regex = Regex("""(\[[^\]]+\]\(https?://(?:[^()\s]+|\([^()\s]*\))+\)|\[[^\]]+\]\(file://[^)\s]+\)|https?://[^\s<>()\[\]]+(?:\([^()\s]*\))*|file://[^\s<>()\[\]]+|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)|(?<![A-Za-z0-9_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![A-Za-z0-9_]))""")
+    val boldDefaultColor = if (isDark) Color.White else Color(0xFF0F172A)
+    val italicDefaultColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
+
+    fun AnnotatedString.Builder.appendPlain(
+        s: String,
+        segColor: Color,
+        segWeight: FontWeight,
+        segStyle: FontStyle?,
+        segDecoration: TextDecoration?
+    ) {
+        if (s.isEmpty()) return
+        val startIdx = length
+        append(s)
+        addStyle(
+            SpanStyle(
+                color = segColor,
+                fontWeight = segWeight,
+                fontStyle = segStyle,
+                textDecoration = segDecoration
+            ),
+            startIdx,
+            length
+        )
+    }
 
     fun AnnotatedString.Builder.appendStyledSegments(
         segment: String,
         segColor: Color,
         segWeight: FontWeight,
         segStyle: FontStyle?,
+        segDecoration: TextDecoration?,
+        insideLink: Boolean,
         depth: Int
     ) {
-        if (depth > 2 || segment.isEmpty()) {
-            val s = length
-            append(segment)
-            addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
+        if (depth > 4 || segment.isEmpty()) {
+            appendPlain(segment, segColor, segWeight, segStyle, segDecoration)
             return
         }
-        var cursor = 0
-        for (match in regex.findAll(segment)) {
-            if (match.range.first > cursor) {
-                val s = length
-                append(segment.substring(cursor, match.range.first))
-                addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
+        val n = segment.length
+        val plainBuf = StringBuilder()
+        fun flushPlain() {
+            if (plainBuf.isNotEmpty()) {
+                appendPlain(plainBuf.toString(), segColor, segWeight, segStyle, segDecoration)
+                plainBuf.clear()
             }
-            val token = match.value
-            when {
-                token.startsWith("[") && (token.contains("](https://") || token.contains("](http://")) -> {
-                    val labelRaw = token.substringAfter("[").substringBefore("](").trim()
-                    val cleanLabel = labelRaw
-                        .replace(Regex("""^\*\*(.+)\*\*$"""), "$1")
-                        .replace(Regex("""^\*(.+)\*$"""), "$1")
-                        .trim()
-                    val isBoldLabel = labelRaw.startsWith("**") && labelRaw.endsWith("**")
-                    val targetRaw = token.substringAfter("](").removeSuffix(")").trim()
-                    val safeUrl = ExternalUrlPolicy.sanitize(targetRaw)
-                    if (safeUrl != null) {
-                        val displayLabel = cleanLabel.ifBlank { ExternalUrlPolicy.host(safeUrl) ?: safeUrl }
-                        pushStringAnnotation(tag = "URL_LINK", annotation = safeUrl)
-                        val s = length
-                        append(displayLabel)
-                        addStyle(
-                            SpanStyle(
-                                color = accentColor,
-                                textDecoration = TextDecoration.Underline,
-                                fontWeight = if (isBoldLabel || segWeight == FontWeight.SemiBold) FontWeight.SemiBold else FontWeight.Medium,
-                                fontStyle = segStyle
-                            ),
-                            s,
-                            length
-                        )
-                        pop()
-                    } else {
-                        val s = length
-                        append(cleanLabel.ifBlank { targetRaw })
-                        addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
-                    }
-                }
-                token.startsWith("https://") || token.startsWith("http://") -> {
-                    val trimmedUrl = token.trimEnd('.', ',', ';', ':', '!', '?')
-                    val trailingPunct = token.removePrefix(trimmedUrl)
-                    val safeUrl = ExternalUrlPolicy.sanitize(trimmedUrl)
-                    if (safeUrl != null) {
-                        pushStringAnnotation(tag = "URL_LINK", annotation = safeUrl)
-                        val s = length
-                        append(trimmedUrl)
-                        addStyle(
-                            SpanStyle(
-                                color = accentColor,
-                                textDecoration = TextDecoration.Underline,
-                                fontWeight = if (segWeight == FontWeight.SemiBold) FontWeight.SemiBold else FontWeight.Medium,
-                                fontStyle = segStyle
-                            ),
-                            s,
-                            length
-                        )
-                        pop()
-                        if (trailingPunct.isNotEmpty()) {
-                            val ps = length
-                            append(trailingPunct)
-                            addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), ps, length)
-                        }
-                    } else {
-                        val s = length
-                        append(token)
-                        addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
-                    }
-                }
-                token.startsWith("[") && token.contains("](file://") -> {
-                    val labelRaw = token.substringAfter("[").substringBefore("](")
-                    val targetRaw = token.substringAfter("](").removeSuffix(")")
-                    val cleanPath = MarkdownParser.sanitizeDisplayPath(targetRaw)
-                    val displayName = MarkdownParser.extractFileNameOnly(labelRaw.ifBlank { cleanPath })
-                    pushStringAnnotation(tag = "FILE_LINK", annotation = cleanPath)
+        }
+
+        var i = 0
+        while (i < n) {
+            val ch = segment[i]
+
+            // 1. Inline code (`...`) — literal monospace, never parses links/math/italics inside
+            if (ch == '`') {
+                val closeTick = segment.indexOf('`', i + 1)
+                if (closeTick > i + 1 && !segment.substring(i + 1, closeTick).contains('\n')) {
+                    flushPlain()
+                    val inner = segment.substring(i + 1, closeTick)
                     val s = length
-                    append(displayName)
+                    append(" $inner ")
                     addStyle(
                         SpanStyle(
-                            color = accentColor,
-                            background = inlineCodeBg.copy(alpha = 0.65f),
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 13.5.sp
+                            color = if (insideLink) accentColor else inlineCodeFg,
+                            background = inlineCodeBg,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Normal,
+                            textDecoration = segDecoration
                         ),
                         s,
                         length
                     )
-                    pop()
+                    i = closeTick + 1
+                    continue
                 }
-                token.startsWith("file://") -> {
+            }
+
+            // 2. Markdown link [label](url) — balanced brackets/parens, nested formatting in label
+            if (!insideLink && ch == '[') {
+                val link = parseMarkdownLinkAt(segment, i)
+                if (link != null) {
+                    flushPlain()
+                    if (link.target.startsWith("https://") || link.target.startsWith("http://")) {
+                        val safeUrl = ExternalUrlPolicy.sanitize(link.target)
+                        if (safeUrl != null) {
+                            val displayLabel = link.label.ifBlank { ExternalUrlPolicy.host(safeUrl) ?: safeUrl }
+                            val linkWeight = if (segWeight == FontWeight.SemiBold || segWeight == FontWeight.Bold) {
+                                segWeight
+                            } else {
+                                FontWeight.Medium
+                            }
+                            pushStringAnnotation(tag = "URL_LINK", annotation = safeUrl)
+                            appendStyledSegments(
+                                segment = displayLabel,
+                                segColor = accentColor,
+                                segWeight = linkWeight,
+                                segStyle = segStyle,
+                                segDecoration = TextDecoration.Underline,
+                                insideLink = true,
+                                depth = depth + 1
+                            )
+                            pop()
+                        } else {
+                            appendPlain(link.label.ifBlank { link.target }, segColor, segWeight, segStyle, segDecoration)
+                        }
+                    } else {
+                        // file:// link
+                        val cleanPath = MarkdownParser.sanitizeDisplayPath(link.target)
+                        val displayName = MarkdownParser.extractFileNameOnly(link.label.ifBlank { cleanPath })
+                        pushStringAnnotation(tag = "FILE_LINK", annotation = cleanPath)
+                        val s = length
+                        append(displayName)
+                        addStyle(
+                            SpanStyle(
+                                color = accentColor,
+                                background = inlineCodeBg.copy(alpha = 0.65f),
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.5.sp
+                            ),
+                            s,
+                            length
+                        )
+                        pop()
+                    }
+                    i = link.endIndex
+                    continue
+                }
+            }
+
+            // 3. Bare http://, https://, file:// URLs
+            if (!insideLink && (ch == 'h' || ch == 'f')) {
+                val prevOk = i == 0 || !segment[i - 1].isLetterOrDigit()
+                if (prevOk && (segment.startsWith("https://", i) || segment.startsWith("http://", i))) {
+                    val urlEnd = scanBareUrlEnd(segment, i)
+                    val token = segment.substring(i, urlEnd)
+                    val trimmedUrl = token.trimEnd('.', ',', ';', ':', '!', '?')
+                    val safeUrl = ExternalUrlPolicy.sanitize(trimmedUrl)
+                    if (safeUrl != null) {
+                        flushPlain()
+                        val trailingPunct = token.removePrefix(trimmedUrl)
+                        pushStringAnnotation(tag = "URL_LINK", annotation = safeUrl)
+                        val linkWeight = if (segWeight == FontWeight.SemiBold || segWeight == FontWeight.Bold) {
+                            segWeight
+                        } else {
+                            FontWeight.Medium
+                        }
+                        appendPlain(trimmedUrl, accentColor, linkWeight, segStyle, TextDecoration.Underline)
+                        pop()
+                        if (trailingPunct.isNotEmpty()) {
+                            appendPlain(trailingPunct, segColor, segWeight, segStyle, segDecoration)
+                        }
+                        i = urlEnd
+                        continue
+                    }
+                } else if (prevOk && segment.startsWith("file://", i)) {
+                    val urlEnd = scanBareUrlEnd(segment, i)
+                    val token = segment.substring(i, urlEnd)
+                    flushPlain()
                     val cleanPath = MarkdownParser.sanitizeDisplayPath(token)
                     val displayName = MarkdownParser.extractFileNameOnly(cleanPath)
                     pushStringAnnotation(tag = "FILE_LINK", annotation = cleanPath)
                     val s = length
                     append(displayName)
-                    addStyle(
-                        SpanStyle(
-                            color = accentColor,
-                            fontWeight = FontWeight.Medium
-                        ),
-                        s,
-                        length
-                    )
+                    addStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.Medium), s, length)
                     pop()
+                    i = urlEnd
+                    continue
                 }
-                token.startsWith("`") -> {
-                    val inner = token.removeSurrounding("`")
-                    val s = length
-                    append(" $inner ")
-                    addStyle(
-                        SpanStyle(
-                            color = inlineCodeFg,
-                            background = inlineCodeBg,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Normal
-                        ),
-                        s,
-                        length
+            }
+
+            // 4. Inline LaTeX math ($GL_n$, $\lambda = 1/4$, $$...$$) — never touches prices or shell vars
+            if (ch == '$') {
+                val math = InlineMathFormatter.tryParseAt(segment, i)
+                if (math != null) {
+                    flushPlain()
+                    appendPlain(math.formatted, segColor, segWeight, segStyle, segDecoration)
+                    i = math.endIndex
+                    continue
+                }
+            }
+
+            // 5. Bold **...** (handles nested links containing * or _ inside URLs)
+            if (ch == '*' && i + 1 < n && segment[i + 1] == '*') {
+                val closeBold = findClosingDoubleAsterisk(segment, i + 2)
+                if (closeBold > i + 2) {
+                    flushPlain()
+                    val inner = segment.substring(i + 2, closeBold)
+                    val nextColor = if (insideLink) segColor else boldDefaultColor
+                    appendStyledSegments(
+                        segment = inner,
+                        segColor = nextColor,
+                        segWeight = FontWeight.SemiBold,
+                        segStyle = segStyle,
+                        segDecoration = segDecoration,
+                        insideLink = insideLink,
+                        depth = depth + 1
                     )
+                    i = closeBold + 2
+                    continue
                 }
-                token.startsWith("**") -> {
-                    val inner = token.removeSurrounding("**")
-                    val boldColor = if (isDark) Color.White else Color(0xFF0F172A)
-                    if (inner.contains("](http://") || inner.contains("](https://") || inner.contains("http://") || inner.contains("https://")) {
-                        appendStyledSegments(inner, boldColor, FontWeight.SemiBold, segStyle, depth + 1)
-                    } else {
-                        val s = length
-                        append(inner)
-                        addStyle(SpanStyle(color = boldColor, fontWeight = FontWeight.SemiBold, fontStyle = segStyle), s, length)
-                    }
-                }
-                token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
-                    val inner = token.removeSurrounding("*")
-                    val italicColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
-                    if (inner.contains("](http://") || inner.contains("](https://") || inner.contains("http://") || inner.contains("https://")) {
-                        appendStyledSegments(inner, italicColor, segWeight, FontStyle.Italic, depth + 1)
-                    } else {
-                        val s = length
-                        append(inner)
-                        addStyle(SpanStyle(color = italicColor, fontWeight = segWeight, fontStyle = FontStyle.Italic), s, length)
-                    }
-                }
-                token.startsWith("_") && token.endsWith("_") && token.length > 2 -> {
-                    val inner = token.removeSurrounding("_")
-                    val italicColor = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
-                    if (inner.contains("](http://") || inner.contains("](https://") || inner.contains("http://") || inner.contains("https://")) {
-                        appendStyledSegments(inner, italicColor, segWeight, FontStyle.Italic, depth + 1)
-                    } else {
-                        val s = length
-                        append(inner)
-                        addStyle(SpanStyle(color = italicColor, fontWeight = segWeight, fontStyle = FontStyle.Italic), s, length)
+            }
+
+            // 6. Italic *...*
+            if (ch == '*' && (i + 1 < n && !segment[i + 1].isWhitespace() && segment[i + 1] != '*')) {
+                val prevNotStar = i == 0 || segment[i - 1] != '*'
+                if (prevNotStar) {
+                    val closeItalic = findClosingSingleDelimiter(segment, i + 1, '*')
+                    if (closeItalic > i + 1) {
+                        flushPlain()
+                        val inner = segment.substring(i + 1, closeItalic)
+                        val nextColor = if (insideLink) segColor else italicDefaultColor
+                        appendStyledSegments(
+                            segment = inner,
+                            segColor = nextColor,
+                            segWeight = segWeight,
+                            segStyle = FontStyle.Italic,
+                            segDecoration = segDecoration,
+                            insideLink = insideLink,
+                            depth = depth + 1
+                        )
+                        i = closeItalic + 1
+                        continue
                     }
                 }
             }
-            cursor = match.range.last + 1
+
+            // 7. Italic _..._ (strict word-boundary guard keeps snake_case_var & GL_n literal)
+            if (ch == '_' && (i + 1 < n && !segment[i + 1].isWhitespace() && segment[i + 1] != '_')) {
+                val prevOk = i == 0 || !(segment[i - 1].isLetterOrDigit() || segment[i - 1] == '_')
+                if (prevOk) {
+                    val closeUnder = findClosingSingleDelimiter(segment, i + 1, '_')
+                    if (closeUnder > i + 1) {
+                        flushPlain()
+                        val inner = segment.substring(i + 1, closeUnder)
+                        val nextColor = if (insideLink) segColor else italicDefaultColor
+                        appendStyledSegments(
+                            segment = inner,
+                            segColor = nextColor,
+                            segWeight = segWeight,
+                            segStyle = FontStyle.Italic,
+                            segDecoration = segDecoration,
+                            insideLink = insideLink,
+                            depth = depth + 1
+                        )
+                        i = closeUnder + 1
+                        continue
+                    }
+                }
+            }
+
+            plainBuf.append(ch)
+            i++
         }
-        if (cursor < segment.length) {
-            val s = length
-            append(segment.substring(cursor))
-            addStyle(SpanStyle(color = segColor, fontWeight = segWeight, fontStyle = segStyle), s, length)
-        }
+        flushPlain()
     }
 
     return buildAnnotatedString {
-        appendStyledSegments(text, defaultColor, baseWeight, null, depth = 0)
+        appendStyledSegments(
+            segment = text,
+            segColor = defaultColor,
+            segWeight = baseWeight,
+            segStyle = null,
+            segDecoration = null,
+            insideLink = false,
+            depth = 0
+        )
     }
 }
