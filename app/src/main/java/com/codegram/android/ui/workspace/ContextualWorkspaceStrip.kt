@@ -189,8 +189,8 @@ fun ContextualWorkspaceStrip(
                 }
                 val dotColor = if (isFixing) Color(0xFFF59E0B) else Color(0xFF10B981)
                 val labelText = when (chipState) {
-                    is BuildStatusChipState.FailedAutoFixing -> "${chipState.label} \u00b7 ${chipState.elapsedText}"
-                    is BuildStatusChipState.Running -> "${chipState.stepLabel} \u00b7 ${chipState.elapsedText}"
+                    is BuildStatusChipState.FailedAutoFixing -> "Build Status \u00b7 Fixing"
+                    is BuildStatusChipState.Running -> "Build Status \u00b7 ${chipState.elapsedText}"
                     BuildStatusChipState.Hidden -> ""
                 }
                 Surface(
@@ -212,7 +212,14 @@ fun ContextualWorkspaceStrip(
                                 .clip(CircleShape)
                                 .background(dotColor)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        CodeGramSvgIcon(
+                            resId = R.drawable.ic_cloud_build,
+                            contentDescription = "Build Status",
+                            size = 13.dp,
+                            tint = if (isFixing && !c.isDark) Color(0xFF991B1B) else c.textPrimary
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
                             text = labelText,
                             color = if (isFixing && !c.isDark) Color(0xFF991B1B) else c.textPrimary,

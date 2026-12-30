@@ -363,7 +363,17 @@ object GitHubLiveBuildMonitor {
             val root = JSONObject(rawJson)
             val arr = root.optJSONArray("workflow_runs") ?: return@runCatching null
             if (arr.length() == 0) return@runCatching null
-            val o = arr.getJSONObject(0)
+            // Prioritize any actively queued or in_progress run so parallel/newer completed workflows never hide a live build
+            var chosen = arr.getJSONObject(0)
+            for (i in 0 until arr.length()) {
+                val cand = arr.optJSONObject(i) ?: continue
+                val st = cand.optString("status", "").lowercase(Locale.US)
+                if (st == "in_progress" || st == "queued" || st == "waiting" || st == "requested") {
+                    chosen = cand
+                    break
+                }
+            }
+            val o = chosen
             val id = o.optLong("id", 0L)
             if (id <= 0L) return@runCatching null
             LiveBuildSnapshot(
@@ -590,7 +600,7 @@ object GitHubLiveBuildMonitor {
     fun createRealClient(tokenProvider: () -> String): LiveBuildApiClient = object : LiveBuildApiClient {
         override suspend fun fetchLatestRun(repoSlug: String): LiveBuildSnapshot? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val req = Request.Builder()
-                .url("https://api.github.com/repos/$repoSlug/actions/runs?per_page=1")
+                .url("https://api.github.com/repos/$repoSlug/actions/runs?per_page=5")
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "CodeGram-Android")
                 .apply { tokenProvider().trim().takeIf { it.isNotEmpty() }?.let { header("Authorization", "Bearer $it") } }
