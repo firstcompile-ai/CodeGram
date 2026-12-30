@@ -364,8 +364,8 @@ class JarvisOverlayManager(
                         showDismissZone(true, overZone = false)
                     }
                     if (moved) {
-                        val rawX = (startParamX + dx).coerceIn(0f, (dm.widthPixels - orbPx).coerceAtLeast(0f))
-                        val rawY = (startParamY + dy).coerceIn(topMarginPx, (dm.heightPixels - orbPx).coerceAtLeast(topMarginPx))
+                        val rawX = (startParamX + dx).coerceIn(0f, (dm.widthPixels - orbPx).toFloat().coerceAtLeast(0f))
+                        val rawY = (startParamY + dy).coerceIn(topMarginPx, (dm.heightPixels - orbPx).toFloat().coerceAtLeast(topMarginPx))
                         val dismissEval = JarvisLiquidSpherePhysics.evaluateDismissZone(
                             bubbleX = rawX,
                             bubbleY = rawY,
