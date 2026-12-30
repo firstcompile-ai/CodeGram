@@ -124,7 +124,14 @@ object JarvisToolRegistry {
         JarvisToolSpec(JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN, listOf("plan_id"), "Started task ID and pipeline status", 15_000L, "Plan must be approved on-screen and by voice first", requiresConfirmation = true, isLongRunning = true),
         JarvisToolSpec(JarvisLiveProtocol.TOOL_GET_DIRECTOR_STATUS, emptyList(), "Phase, pipeline, steps, task ID", 5_000L, "No active director plan", requiresConfirmation = false),
         JarvisToolSpec(JarvisLiveProtocol.TOOL_STEER_ACTIVE_TURN, listOf("instruction"), "Cancel-and-resume confirmation keeping completed work", 15_000L, "No active turn to steer", requiresConfirmation = false, isLongRunning = true),
-        JarvisToolSpec(JarvisLiveProtocol.TOOL_DISPATCH_PARALLEL_SUBAGENTS, listOf("tasks_csv"), "Worker count and isolated worktree assignments", 15_000L, "Invalid or empty subagent task list", requiresConfirmation = false, isLongRunning = true)
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_DISPATCH_PARALLEL_SUBAGENTS, listOf("tasks_csv"), "Worker count and isolated worktree assignments", 15_000L, "Invalid or empty subagent task list", requiresConfirmation = false, isLongRunning = true),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_REQUEST_MASTER_PROMPT_SHEET, listOf("note?"), "Opens root Master Prompt bottom sheet", 3_000L, "Unable to open Master Prompt sheet", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_NARRATE_GIT_DIFF, listOf("path?"), "Changed files, +/- counts, and risky lines", 20_000L, "Git diff unavailable", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_READ_BUILD_OR_CRASH_LOG, emptyList(), "Exact error line and plain-language fix", 5_000L, "No build or crash log available", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_REVIEW_PR_DIFF, emptyList(), "Short PR diff narration", 20_000L, "PR diff unavailable", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_MERGE_PR, listOf("target"), "Merge request (on-screen tap required)", 20_000L, "Merge requires on-screen approval", requiresConfirmation = true, isLongRunning = true),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_BROWSER_CONTROL, listOf("action", "url?"), "Browser state or action result", 15_000L, "Browser action failed", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS, emptyList(), "Connected stdio MCP plugins summary", 5_000L, "Unable to list MCP tools", requiresConfirmation = false)
     )
 
     fun specFor(toolName: String): JarvisToolSpec? =

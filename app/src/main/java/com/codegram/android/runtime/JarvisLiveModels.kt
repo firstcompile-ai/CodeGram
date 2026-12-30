@@ -181,6 +181,8 @@ data class JarvisLiveUiState(
     val memories: List<JarvisMemoryItem> = emptyList(),
     val sessionJournal: List<JarvisSessionJournalEntry> = emptyList(),
     val directorPlan: JarvisProjectPlan? = null,
+    val buildRunLedger: JarvisBuildRunLedger? = null,
+    val masterPromptSheetRequestNote: String? = null,
     val pendingConfirmation: JarvisPendingConfirmation? = null,
     val pendingAlertsCount: Int = 0,
     val isMuted: Boolean = false,
@@ -241,6 +243,13 @@ object JarvisLiveProtocol {
     const val TOOL_GET_DIRECTOR_STATUS = "get_director_status"
     const val TOOL_STEER_ACTIVE_TURN = "steer_active_agy_turn"
     const val TOOL_DISPATCH_PARALLEL_SUBAGENTS = "dispatch_parallel_subagents"
+    const val TOOL_REQUEST_MASTER_PROMPT_SHEET = "request_master_prompt_sheet"
+    const val TOOL_NARRATE_GIT_DIFF = "narrate_git_diff"
+    const val TOOL_READ_BUILD_OR_CRASH_LOG = "read_build_or_crash_log"
+    const val TOOL_REVIEW_PR_DIFF = "review_pr_diff"
+    const val TOOL_MERGE_PR = "merge_pr"
+    const val TOOL_BROWSER_CONTROL = "browser_control"
+    const val TOOL_LIST_MCP_TOOLS = "list_mcp_tools"
 
     val ALL_TOOL_NAMES: Set<String> = linkedSetOf(
         TOOL_SEND_TO_AGY,
@@ -261,7 +270,14 @@ object JarvisLiveProtocol {
         TOOL_EXECUTE_APPROVED_PLAN,
         TOOL_GET_DIRECTOR_STATUS,
         TOOL_STEER_ACTIVE_TURN,
-        TOOL_DISPATCH_PARALLEL_SUBAGENTS
+        TOOL_DISPATCH_PARALLEL_SUBAGENTS,
+        TOOL_REQUEST_MASTER_PROMPT_SHEET,
+        TOOL_NARRATE_GIT_DIFF,
+        TOOL_READ_BUILD_OR_CRASH_LOG,
+        TOOL_REVIEW_PR_DIFF,
+        TOOL_MERGE_PR,
+        TOOL_BROWSER_CONTROL,
+        TOOL_LIST_MCP_TOOLS
     )
 
     fun buildSystemInstruction(
@@ -439,9 +455,50 @@ object JarvisLiveProtocol {
                 name = TOOL_DISPATCH_PARALLEL_SUBAGENTS,
                 desc = "Dispatch parallel agy subagents (max 2 on 4GB RAM devices, 3 on larger) with isolated worktrees or non-overlapping files.",
                 props = JSONObject()
-                    .put("tasks_csv", stringProp("Comma-separated independent tasks."))
-                ,
+                    .put("tasks_csv", stringProp("Comma-separated independent tasks.")),
                 required = listOf("tasks_csv")
+            ),
+            fn(
+                name = TOOL_REQUEST_MASTER_PROMPT_SHEET,
+                desc = "Open the bottom popup sheet over whichever CodeGram screen the user is currently on so they can paste a full detailed master prompt verbatim.",
+                props = JSONObject()
+                    .put("note", stringProp("Short prompt note to display on the sheet."))
+            ),
+            fn(
+                name = TOOL_NARRATE_GIT_DIFF,
+                desc = "Summarize what changed in Git (exact files, +/- counts, risky lines) to answer what the user just changed.",
+                props = JSONObject()
+                    .put("path", stringProp("Optional single file path."))
+            ),
+            fn(
+                name = TOOL_READ_BUILD_OR_CRASH_LOG,
+                desc = "Find the exact crash, compile error, or test failure line from build/terminal logs and suggest a plain-language fix.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_REVIEW_PR_DIFF,
+                desc = "Summarize the current branch diff for a short voice PR review.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_MERGE_PR,
+                desc = "Request merging a PR or branch. ALWAYS requires explicit on-screen user tap approval (never voice-only).",
+                props = JSONObject()
+                    .put("target", stringProp("PR number or branch name to merge.")),
+                required = listOf("target")
+            ),
+            fn(
+                name = TOOL_BROWSER_CONTROL,
+                desc = "Control the existing CodeGram codegram-browser inline WebView (open, read, back, forward, reload, take_over, resume, clear).",
+                props = JSONObject()
+                    .put("action", stringProp("Action: open, read, back, forward, reload, take_over, resume, or clear."))
+                    .put("url", stringProp("HTTPS URL when action is open.")),
+                required = listOf("action")
+            ),
+            fn(
+                name = TOOL_LIST_MCP_TOOLS,
+                desc = "List connected zero-port stdio MCP plugins/tools available in CodeGram.",
+                props = JSONObject()
             )
         )
 

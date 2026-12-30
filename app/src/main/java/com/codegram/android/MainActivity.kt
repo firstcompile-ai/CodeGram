@@ -2408,6 +2408,20 @@ class MainActivity : FragmentActivity() {
                     )
                 }
 
+                // Root-level Master Prompt Bottom Popup Sheet (opens over ANY active CodeGram screen)
+                val masterPromptNote = rootJarvisState.masterPromptSheetRequestNote
+                if (masterPromptNote != null) {
+                    com.codegram.android.ui.voice.JarvisMasterPromptSheet(
+                        noteFromJarvis = masterPromptNote,
+                        onConfirmSend = { rawPrompt ->
+                            if (jarvisLiveController.submitMasterPrompt(rawPrompt)) {
+                                viewModel.showToast("Master prompt sent to agy — Jarvis is monitoring live")
+                            }
+                        },
+                        onDismiss = { jarvisLiveController.dismissMasterPromptSheet() }
+                    )
+                }
+
                 if (showJarvisOverlayPromptDialog.value) {
                     androidx.compose.material3.AlertDialog(
                         onDismissRequest = { showJarvisOverlayPromptDialog.value = false },
@@ -2697,6 +2711,8 @@ class MainActivity : FragmentActivity() {
             onApproveOnScreen = { jarvisLiveController.approvePendingOnScreen() },
             onDenyPending = { jarvisLiveController.denyPendingConfirmation() },
             onDismissDirectorPlan = { jarvisLiveController.dismissDirectorPlan() },
+            onOpenMasterPrompt = { jarvisLiveController.openMasterPromptSheet() },
+            onDismissBuildRecap = { jarvisLiveController.dismissBuildRecap() },
             settingsActions = actions,
             onBack = {
                 jarvisLiveController.setSurfaceMode(

@@ -295,6 +295,185 @@ class CodeGramApp : Application() {
                     }
                 }
 
+                override suspend fun narrateGitDiff(path: String?): Map<String, Any?> {
+                    val cwd = _activeWorkspacePath.value.ifBlank { "/root/workspace" }
+                    val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(prootLauncher, cwd)
+                    if (!snap.isRepo) {
+                        return mapOf("ok" to false, "error" to "Current workspace ($cwd) is not a Git repository.")
+                    }
+                    val diffRaw = com.codegram.android.workspace.GitWorkspaceManager.getDiff(prootLauncher, cwd, path, staged = false)
+                    val changedFiles = if (!path.isNullOrBlank()) listOf(path) else snap.entries.map { it.path }
+                    val narration = com.codegram.android.runtime.JarvisDiffNarrator.narrate(snap.branch, changedFiles, diffRaw)
+                    return mapOf(
+                        "ok" to true,
+                        "branch" to narration.branch,
+                        "changed_count" to narration.changedFileCount,
+                        "additions" to narration.additions,
+                        "deletions" to narration.deletions,
+                        "files" to narration.filesSummary,
+                        "risky_flags" to narration.riskyFlags.joinToString("; ").ifBlank { "None" },
+                        "summary" to narration.spokenSummary
+                    )
+                }
+
+                override suspend fun readBuildOrCrashLog(): Map<String, Any?> {
+                    val activeId = _activeTerminalTabId.value ?: terminalEmulators.keys.firstOrNull()
+                    val termTail = if (activeId != null) {
+                        com.codegram.android.runtime.JarvisToolOutputSanitizer.tailTerminalLines(
+                            terminalEmulators[activeId]?.getCopyableText().orEmpty(),
+                            maxLines = 120
+                        )
+                    } else {
+                        ""
+                    }
+                    val combined = listOf(_activeCiStatus.value, termTail).filter { it.isNotBlank() }.joinToString("\n")
+                    if (combined.isBlank()) {
+                        return mapOf("ok" to false, "error" to "No build, CI, or crash log output found yet.")
+                    }
+                    val diagnosis = com.codegram.android.runtime.JarvisCrashLogAnalyzer.analyze(combined)
+                    return mapOf(
+                        "ok" to true,
+                        "error_line" to diagnosis.errorLine,
+                        "suggested_fix" to diagnosis.suggestedFix
+                    )
+                }
+
+                override suspend fun reviewPrDiff(): Map<String, Any?> {
+                    val cwd = _activeWorkspacePath.value.ifBlank { "/root/workspace" }
+                    val snap = com.codegram.android.workspace.GitWorkspaceManager.loadSnapshot(prootLauncher, cwd)
+                    if (!snap.isRepo) {
+                        return mapOf("ok" to false, "error" to "Current workspace ($cwd) is not a Git repository.")
+                    }
+                    val (code, branchDiff) = prootLauncher.runGuestCommand(
+                        shellCommand = "git diff --no-color origin/main...HEAD 2>/dev/null || git diff --no-color main...HEAD 2>/dev/null || true",
+                        guestCwd = cwd,
+                        inactivityTimeoutMs = 20_000L
+                    )
+                    val effectiveDiff = if (code == 0 && branchDiff.isNotBlank()) {
+                        branchDiff
+                    } else {
+                        com.codegram.android.workspace.GitWorkspaceManager.getDiff(prootLauncher, cwd, null, staged = false)
+                    }
+                    val files = if (code == 0 && branchDiff.isNotBlank()) {
+                        branchDiff.lineSequence()
+                            .filter { it.startsWith("diff --git ") }
+                            .map { it.substringAfter(" b/").trim() }
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                            .toList()
+                    } else {
+                        snap.entries.map { it.path }
+                    }
+                    val narration = com.codegram.android.runtime.JarvisDiffNarrator.narrate(snap.branch, files, effectiveDiff)
+                    return mapOf(
+                        "ok" to true,
+                        "branch" to narration.branch,
+                        "changed_count" to narration.changedFileCount,
+                        "additions" to narration.additions,
+                        "deletions" to narration.deletions,
+                        "files" to narration.filesSummary,
+                        "risky_flags" to narration.riskyFlags.joinToString("; ").ifBlank { "None" },
+                        "summary" to narration.spokenSummary
+                    )
+                }
+
+                override suspend fun mergePr(target: String): Map<String, Any?> {
+                    val clean = target.trim()
+                    if (clean.isEmpty() || !Regex("""^[A-Za-z0-9._/#-]+$""").matches(clean)) {
+                        return mapOf("ok" to false, "error" to "Invalid branch or PR target.")
+                    }
+                    val cwd = _activeWorkspacePath.value.ifBlank { "/root/workspace" }
+                    val quoted = com.codegram.android.workspace.GitWorkspaceManager.shellQuote(clean)
+                    val cmd = if (Regex("""^#?\d+$""").matches(clean)) {
+                        val prNum = clean.removePrefix("#")
+                        "gh pr merge $prNum --merge"
+                    } else {
+                        "git merge --no-ff --no-edit $quoted"
+                    }
+                    val (exitCode, out) = prootLauncher.runGuestCommand(
+                        shellCommand = cmd,
+                        guestCwd = cwd,
+                        inactivityTimeoutMs = 30_000L
+                    )
+                    val safeOut = com.codegram.android.runtime.JarvisToolOutputSanitizer.redactAndTruncate(out, 600)
+                    return mapOf(
+                        "ok" to (exitCode == 0),
+                        "exit_code" to exitCode,
+                        "target" to clean,
+                        "output" to safeOut.ifBlank { if (exitCode == 0) "Merge succeeded." else "Merge failed." }
+                    )
+                }
+
+                override suspend fun browserControl(action: String, url: String?): Map<String, Any?> {
+                    val cleanAction = action.trim().lowercase(java.util.Locale.US)
+                    val st = liveBrowserController.uiState.value
+                    return when (cleanAction) {
+                        "open" -> {
+                            val targetUrl = url?.trim().orEmpty()
+                            if (targetUrl.isEmpty()) {
+                                mapOf("ok" to false, "error" to "URL required for action=open")
+                            } else {
+                                val convId = _activeConversationId.value ?: "jarvis_browser"
+                                val msgId = st.previewMessageId ?: st.activeMessageId ?: "jarvis_preview"
+                                val ok = liveBrowserController.openInlinePreview(convId, msgId, targetUrl)
+                                if (ok) {
+                                    mapOf("ok" to true, "action" to "open", "url" to com.codegram.android.data.BrowserSecurityPolicy.redactSecrets(targetUrl))
+                                } else {
+                                    mapOf("ok" to false, "error" to "URL blocked or single WebView is busy with another turn.")
+                                }
+                            }
+                        }
+                        "read" -> mapOf(
+                            "ok" to true,
+                            "url" to st.previewUrl.ifBlank { "No page open" },
+                            "title" to st.previewTitle,
+                            "error" to st.previewError,
+                            "can_go_back" to st.canGoBack,
+                            "can_go_forward" to st.canGoForward,
+                            "pending_approval" to (st.pendingApproval != null),
+                            "recent_steps" to st.trace.steps.takeLast(5).joinToString("; ") { "${it.action}: ${it.summary}" }
+                        )
+                        "back" -> {
+                            liveBrowserController.userGoBack()
+                            mapOf("ok" to true, "action" to "back")
+                        }
+                        "forward" -> {
+                            liveBrowserController.userGoForward()
+                            mapOf("ok" to true, "action" to "forward")
+                        }
+                        "reload" -> {
+                            liveBrowserController.userReload()
+                            mapOf("ok" to true, "action" to "reload")
+                        }
+                        "take_over" -> {
+                            liveBrowserController.requestTakeOver()
+                            mapOf("ok" to true, "action" to "take_over")
+                        }
+                        "resume" -> {
+                            liveBrowserController.resumeAiFromTakeOver()
+                            mapOf("ok" to true, "action" to "resume")
+                        }
+                        "clear" -> {
+                            liveBrowserController.clearAllBrowserData()
+                            mapOf("ok" to true, "action" to "clear")
+                        }
+                        else -> mapOf("ok" to false, "error" to "Unknown browser action: $cleanAction")
+                    }
+                }
+
+                override suspend fun listMcpTools(): Map<String, Any?> {
+                    val metaMap = com.codegram.android.data.PluginsLogic.parseMetadataMap(settings.pluginsMetadataJson)
+                    val enabled = metaMap.entries.filter { it.value.enabled }
+                    if (enabled.isEmpty()) {
+                        return mapOf("ok" to true, "count" to 0, "plugins" to "No enabled stdio MCP plugins.")
+                    }
+                    val summary = enabled.joinToString("; ") { (id, meta) ->
+                        val toolNames = meta.cachedTools.take(8).joinToString(",") { it.name }.ifBlank { "unprobed" }
+                        "$id (health=${meta.healthStatus}, tools=$toolNames)"
+                    }
+                    return mapOf("ok" to true, "count" to enabled.size, "plugins" to summary)
+                }
+
                 override fun getDeviceTotalRamMb(): Long {
                     return runCatching {
                         val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
@@ -618,6 +797,15 @@ class CodeGramApp : Application() {
                     jarvisLiveController.enqueueProactiveAlert(
                         com.codegram.android.runtime.JarvisAlertPriority.BUILD,
                         "$notifTitle: $title"
+                    )
+                    val latestApkSummary = _detectedBuiltApks.value.firstOrNull()?.let { apk ->
+                        "${apk.fileName} (${apk.sizeBytes / 1024L} KB)"
+                    }.orEmpty()
+                    jarvisLiveController.finalizeBuildRunLedger(
+                        isError = isError,
+                        wasStopped = wasStopped,
+                        outcomeSummary = summary,
+                        apkSummary = latestApkSummary
                     )
                     val activeHandle = sessionManager.getHandle(chatId)
                     val taskGuestWorkspace = activeHandle?.workspacePath
@@ -2056,6 +2244,7 @@ class CodeGramApp : Application() {
                         )
                         upsertAssistantStep(step)
                         if (step.label.isNotBlank()) {
+                            jarvisLiveController.recordBuildStep(step.label, isError = step.status == StepStatus.ERROR)
                             jarvisLiveController.enqueueProactiveAlert(
                                 com.codegram.android.runtime.JarvisAlertPriority.STEP,
                                 "Step done: ${step.label.take(60)}"
@@ -3666,6 +3855,10 @@ $promptText"""
                                         }
                                     }.trim()
                                     sessionManager.appendSystemSummaryMessage(activeHandle, summary)
+                                    jarvisLiveController.recordCiOutcome(
+                                        green = true,
+                                        summary = "Green: $repoSlug run #${outcome.run.runNumber}"
+                                    )
                                     jarvisLiveController.enqueueProactiveAlert(
                                         com.codegram.android.runtime.JarvisAlertPriority.CI,
                                         "CI build green for $repoSlug run ${outcome.run.runNumber}."
@@ -3673,6 +3866,11 @@ $promptText"""
                                 }
                                 is com.codegram.android.data.CiLoopOutcome.Stopped -> {
                                     sessionManager.appendSystemSummaryMessage(activeHandle, outcome.reason)
+                                    jarvisLiveController.recordCiOutcome(
+                                        green = false,
+                                        summary = "Stopped: ${outcome.reason}",
+                                        wasStopped = true
+                                    )
                                     jarvisLiveController.enqueueProactiveAlert(
                                         com.codegram.android.runtime.JarvisAlertPriority.CI,
                                         "CI watch stopped."
@@ -3680,9 +3878,11 @@ $promptText"""
                                 }
                                 is com.codegram.android.data.CiLoopOutcome.Error -> {
                                     sessionManager.appendSystemSummaryMessage(activeHandle, "CI Watch: ${outcome.message}")
-                                    jarvisLiveController.enqueueProactiveAlert(
-                                        com.codegram.android.runtime.JarvisAlertPriority.CI,
-                                        "CI failed: ${outcome.message.take(70)}"
+                                    jarvisLiveController.recordCiOutcome(
+                                        green = false,
+                                        summary = outcome.message,
+                                        logTail = outcome.message,
+                                        allowAutoHealDispatch = true
                                     )
                                 }
                             }

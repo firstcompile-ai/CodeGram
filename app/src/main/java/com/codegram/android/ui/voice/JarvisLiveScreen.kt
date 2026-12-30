@@ -90,6 +90,8 @@ fun JarvisLiveScreen(
     onApproveOnScreen: () -> Unit = {},
     onDenyPending: () -> Unit = {},
     onDismissDirectorPlan: () -> Unit = {},
+    onOpenMasterPrompt: () -> Unit = {},
+    onDismissBuildRecap: () -> Unit = {},
     settingsActions: JarvisSettingsActions,
     onBack: () -> Unit
 ) {
@@ -163,6 +165,8 @@ fun JarvisLiveScreen(
                         onApproveOnScreen = onApproveOnScreen,
                         onDenyPending = onDenyPending,
                         onDismissDirectorPlan = onDismissDirectorPlan,
+                        onOpenMasterPrompt = onOpenMasterPrompt,
+                        onDismissBuildRecap = onDismissBuildRecap,
                         onSendTestHello = settingsActions.onSendTestHello
                     )
                 }
@@ -189,6 +193,8 @@ private fun JarvisCleanStage(
     onApproveOnScreen: () -> Unit,
     onDenyPending: () -> Unit,
     onDismissDirectorPlan: () -> Unit,
+    onOpenMasterPrompt: () -> Unit,
+    onDismissBuildRecap: () -> Unit,
     onSendTestHello: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
@@ -243,6 +249,13 @@ private fun JarvisCleanStage(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            IconButton(
+                onClick = onOpenMasterPrompt,
+                modifier = Modifier.size(48.dp)
+            ) {
+                CodeGramSvgIcon(R.drawable.ic_paste, "Paste Master Prompt", size = 20.dp, tint = c.textPrimary)
             }
 
             IconButton(
@@ -329,11 +342,19 @@ private fun JarvisCleanStage(
         // Quiet Inline Alert only when action is needed
         val pendingConfirm = uiState.pendingConfirmation
         val directorPlan = uiState.directorPlan
+        val finishedLedger = uiState.buildRunLedger?.takeIf { it.isFinished }
         if (pendingConfirm != null) {
             JarvisSafetyConfirmCard(
                 pending = pendingConfirm,
                 onApprove = onApproveOnScreen,
                 onDeny = onDenyPending,
+                modifier = Modifier.padding(horizontal = 18.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        } else if (finishedLedger != null) {
+            JarvisRunRecapCard(
+                ledger = finishedLedger,
+                onDismiss = onDismissBuildRecap,
                 modifier = Modifier.padding(horizontal = 18.dp)
             )
             Spacer(modifier = Modifier.height(8.dp))

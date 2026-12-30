@@ -1,0 +1,143 @@
+package com.codegram.android
+
+import com.codegram.android.runtime.JarvisBuildRunLedger
+import com.codegram.android.runtime.JarvisCiHealingTracker
+import com.codegram.android.runtime.JarvisCiRetryDecision
+import com.codegram.android.runtime.JarvisCrashLogAnalyzer
+import com.codegram.android.runtime.JarvisDiffNarrator
+import com.codegram.android.runtime.JarvisLiveProtocol
+import com.codegram.android.runtime.JarvisMasterPromptIntake
+import com.codegram.android.runtime.JarvisProjectPipeline
+import com.codegram.android.runtime.JarvisSafetyGate
+import com.codegram.android.runtime.JarvisToolRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class JarvisDirectorPhase3Test {
+
+    @Test
+    fun ciHealingTrackerEnforcesMaxThreeAttemptsAsksOutsidePlanAndForbidsDeletingTests() {
+        assertEquals(3, JarvisCiHealingTracker.MAX_ATTEMPTS)
+        assertEquals(
+            JarvisCiRetryDecision.AUTO_FIX_AND_RERUN,
+            JarvisCiHealingTracker.decideNextAction(isInsideApprovedPlan = true, attemptsUsed = 0)
+        )
+        assertEquals(
+            JarvisCiRetryDecision.AUTO_FIX_AND_RERUN,
+            JarvisCiHealingTracker.decideNextAction(isInsideApprovedPlan = true, attemptsUsed = 2)
+        )
+        assertEquals(
+            JarvisCiRetryDecision.STOP_AND_REPORT_MAX_RETRIES,
+            JarvisCiHealingTracker.decideNextAction(isInsideApprovedPlan = true, attemptsUsed = 3)
+        )
+        assertEquals(
+            JarvisCiRetryDecision.ASK_USER_FIRST,
+            JarvisCiHealingTracker.decideNextAction(isInsideApprovedPlan = false, attemptsUsed = 0)
+        )
+
+        val log = """
+            > Task :app:compileDebugKotlin FAILED
+            e: file:///repo/MainActivity.kt:42:10 Unresolved reference: fooBar with key AIzaSyABCDEF1234567890abcdef
+            FAILURE: Build failed with an exception.
+        """.trimIndent()
+        val root = JarvisCiHealingTracker.extractRootCauseLine(log)
+        assertTrue(root.contains("Unresolved reference: fooBar") || root.contains("FAILURE: Build failed"))
+        assertFalse(root.contains("AIzaSyABCDEF1234567890abcdef"))
+
+        val fixPrompt = JarvisCiHealingTracker.buildCiFixPrompt(root, attemptNumber = 2)
+        assertTrue(fixPrompt.contains("ATTEMPT 2/3"))
+        assertTrue(fixPrompt.contains("NEVER make CI pass by deleting, commenting out, or skipping any tests"))
+    }
+
+    @Test
+    fun diffNarratorCountsLinesFlagsRisksAndRedactsSecrets() {
+        val diff = """
+            --- a/app/src/main/AndroidManifest.xml
+            +++ b/app/src/main/AndroidManifest.xml
+            +<uses-permission android:name="android.permission.CAMERA"/>
+            +val key = "ghp_1234567890abcdefghij"
+            -    @Test
+        """.trimIndent()
+        val narration = JarvisDiffNarrator.narrate(
+            branch = "feat/demo",
+            changedFiles = listOf("app/src/main/AndroidManifest.xml"),
+            rawDiff = diff
+        )
+        assertEquals(1, narration.changedFileCount)
+        assertEquals(2, narration.additions)
+        assertEquals(1, narration.deletions)
+        assertTrue(narration.riskyFlags.any { it.contains("permission", ignoreCase = true) })
+        assertTrue(narration.riskyFlags.any { it.contains("secret", ignoreCase = true) })
+        assertTrue(narration.riskyFlags.any { it.contains("@Test") })
+        assertFalse(narration.spokenSummary.contains("ghp_1234567890abcdefghij"))
+    }
+
+    @Test
+    fun crashLogAnalyzerProducesExactLineAndActionableFix() {
+        val out = JarvisCrashLogAnalyzer.analyze(
+            "e: file:///src/BackNavigation.kt:54:9 'when' expression must be exhaustive"
+        )
+        assertTrue(out.errorLine.contains("must be exhaustive"))
+        assertTrue(out.suggestedFix.contains("branch", ignoreCase = true))
+
+        val npe = JarvisCrashLogAnalyzer.analyze("java.lang.NullPointerException: Attempt to invoke virtual method")
+        assertTrue(npe.errorLine.contains("NullPointerException"))
+        assertTrue(npe.suggestedFix.contains("null", ignoreCase = true))
+    }
+
+    @Test
+    fun masterPromptIntakeDetectsPipelineWordsAndSecretWarning() {
+        val meta = JarvisMasterPromptIntake.inspect(
+            "Build a modern React web landing page with dark sapphire cards and API key AIzaSyABCDEF1234567890abcdef"
+        )
+        assertEquals(JarvisProjectPipeline.WEB, meta.detectedPipeline)
+        assertTrue(meta.wordCount > 10)
+        assertTrue(meta.hasPotentialSecret)
+        assertFalse(meta.redactedPreview.contains("AIzaSyABCDEF1234567890abcdef"))
+    }
+
+    @Test
+    fun buildRunLedgerTracksStepsErrorsFixesCiAndBuildsFactualRecap() {
+        val ledger = JarvisBuildRunLedger(
+            runId = "run_1",
+            title = "Habit Tracker App",
+            startedAtMs = System.currentTimeMillis() - 12_000L,
+            isActive = true
+        )
+            .withStep("Scaffolded Compose UI", isError = false)
+            .withStep("Compile error in TimerView.kt", isError = true)
+            .withStep("Fixed missing import in TimerView.kt", isError = false)
+            .withCiStatus("Green: run #42", isFailure = false)
+            .copy(apkSummary = "CodeGram-debug.apk (14 MB)")
+            .finalizeRecap(isError = false, wasStopped = false, outcomeSummary = "Verified build completed.")
+
+        assertFalse(ledger.isActive)
+        assertTrue(ledger.isFinished)
+        assertTrue(ledger.finalRecapText.contains("Completed"))
+        assertTrue(ledger.finalRecapText.contains("Steps completed (2)"))
+        assertTrue(ledger.finalRecapText.contains("Issues encountered (1)"))
+        assertTrue(ledger.finalRecapText.contains("Fixes applied (1)"))
+        assertTrue(ledger.finalRecapText.contains("Green: run #42"))
+        assertTrue(ledger.finalRecapText.contains("CodeGram-debug.apk"))
+    }
+
+    @Test
+    fun mergePrRequiresExplicitOnScreenTapOnlyAndRegistryHasAll26Tools() {
+        assertEquals(
+            "merge",
+            JarvisSafetyGate.classifySensitiveAction(
+                JarvisLiveProtocol.TOOL_MERGE_PR,
+                mapOf("target" to "feat/demo")
+            )
+        )
+        assertTrue(JarvisSafetyGate.requiresOnScreenTap("merge"))
+        assertEquals(26, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
+        JarvisLiveProtocol.ALL_TOOL_NAMES.forEach { name ->
+            val spec = JarvisToolRegistry.specFor(name)
+            assertNotNull("Missing tool spec for $name", spec)
+        }
+    }
+}

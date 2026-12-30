@@ -951,7 +951,14 @@ private fun JarvisToolsSection(
         Triple(JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN, "Execute Project Plan", "Run approved Android/Web/Backend pipeline via agy"),
         Triple(JarvisLiveProtocol.TOOL_GET_DIRECTOR_STATUS, "Director Status", "Read active plan steps and task progress"),
         Triple(JarvisLiveProtocol.TOOL_STEER_ACTIVE_TURN, "Steer Active Turn", "Safe cancel-and-resume keeping completed work"),
-        Triple(JarvisLiveProtocol.TOOL_DISPATCH_PARALLEL_SUBAGENTS, "Parallel Subagents", "2 workers (4GB) / 3 workers (larger RAM)")
+        Triple(JarvisLiveProtocol.TOOL_DISPATCH_PARALLEL_SUBAGENTS, "Parallel Subagents", "2 workers (4GB) / 3 workers (larger RAM)"),
+        Triple(JarvisLiveProtocol.TOOL_REQUEST_MASTER_PROMPT_SHEET, "Master Prompt Sheet", "Open verbatim paste bottom sheet over any screen"),
+        Triple(JarvisLiveProtocol.TOOL_NARRATE_GIT_DIFF, "Narrate Git Diff", "Summarize changed files, +/- counts & risky lines"),
+        Triple(JarvisLiveProtocol.TOOL_READ_BUILD_OR_CRASH_LOG, "Read Crash / Build Log", "Exact failing line with plain-language fix"),
+        Triple(JarvisLiveProtocol.TOOL_REVIEW_PR_DIFF, "Voice PR Review", "Short branch diff summary before merge"),
+        Triple(JarvisLiveProtocol.TOOL_MERGE_PR, "Merge PR (Tap Required)", "ALWAYS requires explicit on-screen tap approval"),
+        Triple(JarvisLiveProtocol.TOOL_BROWSER_CONTROL, "Browser Control", "Drive existing codegram-browser inline WebView"),
+        Triple(JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS, "List MCP Tools", "Read connected zero-port stdio MCP plugins")
     )
 
     Column(

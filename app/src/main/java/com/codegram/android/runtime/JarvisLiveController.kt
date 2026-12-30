@@ -51,6 +51,18 @@ interface JarvisToolHost {
         mapOf("ok" to false, "error" to "No active turn to steer")
     suspend fun dispatchParallelSubagents(assignments: List<JarvisSubagentAssignment>, plan: JarvisProjectPlan?): Map<String, Any?> =
         mapOf("ok" to false, "error" to "Subagent dispatch unavailable")
+    suspend fun narrateGitDiff(path: String?): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "Git diff narration unavailable")
+    suspend fun readBuildOrCrashLog(): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "No build or crash log available")
+    suspend fun reviewPrDiff(): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "PR diff unavailable")
+    suspend fun mergePr(target: String): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "Merge unavailable")
+    suspend fun browserControl(action: String, url: String?): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "Browser unavailable")
+    suspend fun listMcpTools(): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "MCP plugin registry unavailable")
     fun getDeviceTotalRamMb(): Long = 4_096L
 }
 
@@ -119,6 +131,8 @@ class JarvisLiveController(
 
     @Volatile
     private var lastDetectedLanguage: JarvisDetectedLanguage = JarvisDetectedLanguage.ENGLISH
+    @Volatile
+    private var ciAttemptsUsed: Int = 0
 
     init {
         migrateLegacyJarvisMemoriesIntoSqliteOnce()
@@ -398,6 +412,189 @@ class JarvisLiveController(
         logEvent("Director plan dismissed")
     }
 
+    fun openMasterPromptSheet(note: String = "") {
+        _state.update { it.copy(masterPromptSheetRequestNote = note.trim()) }
+        logEvent("Master prompt sheet opened")
+    }
+
+    fun dismissMasterPromptSheet() {
+        _state.update { it.copy(masterPromptSheetRequestNote = null) }
+    }
+
+    fun dismissBuildRecap() {
+        _state.update { it.copy(buildRunLedger = null) }
+    }
+
+    fun submitMasterPrompt(rawPrompt: String): Boolean {
+        val exactPrompt = rawPrompt.trim()
+        if (exactPrompt.length < 5) return false
+        val now = System.currentTimeMillis()
+        val meta = JarvisMasterPromptIntake.inspect(exactPrompt)
+        ciAttemptsUsed = 0
+        val ledger = JarvisBuildRunLedger(
+            runId = "run_${UUID.randomUUID().toString().take(8)}",
+            title = meta.redactedPreview.take(60),
+            startedAtMs = now,
+            isActive = true
+        )
+        val brief = JarvisDiscoveryBrief(
+            projectName = meta.redactedPreview.take(40).ifBlank { "Master Prompt Build" },
+            projectTypeRaw = meta.detectedPipeline.id,
+            style = "As specified in master prompt",
+            keyFeatures = "Verbatim master prompt (${meta.wordCount} words)"
+        )
+        val plan = JarvisDirectorEngine.createPlan(brief, nowMs = now).copy(
+            phase = JarvisDirectorPhase.EXECUTING,
+            spokenApproved = true,
+            onScreenApproved = true,
+            approvedAtMs = now,
+            activeTaskId = ledger.runId,
+            statusMessage = "Master prompt sent verbatim to agy (${meta.wordCount} words)",
+            updatedAtMs = now
+        )
+        persistDirectorPlan(plan)
+        _state.update {
+            it.copy(
+                buildRunLedger = ledger,
+                masterPromptSheetRequestNote = null
+            )
+        }
+        logEvent("Master prompt dispatched verbatim (${meta.wordCount} words, ${meta.detectedPipeline.label})")
+
+        scope.launch {
+            val res = runCatching { toolHost.sendToAgy(exactPrompt, "task") }
+                .getOrElse { err ->
+                    mapOf("ok" to false, "error" to JarvisLiveProtocol.redactApiKey(err.message ?: "Dispatch failed", activeApiKey))
+                }
+            if (res["ok"] == false) {
+                val errMsg = res["error"]?.toString().orEmpty().ifBlank { "Dispatch failed" }
+                _state.update { cur ->
+                    val updatedLedger = cur.buildRunLedger?.takeIf { it.isActive }
+                        ?.withStep(errMsg, isError = true)
+                    cur.copy(buildRunLedger = updatedLedger ?: cur.buildRunLedger)
+                }
+                enqueueProactiveAlert(JarvisAlertPriority.CI, "Failed to start master prompt: ${errMsg.take(60)}")
+                return@launch
+            }
+            val ws = activeSocket
+            if (sessionActive.get() && setupCompleted.get() && ws != null) {
+                val notice = "The user submitted a ${meta.wordCount}-word master prompt (${meta.detectedPipeline.label}) directly to agy. " +
+                    "Preview: ${meta.redactedPreview}. Monitor live updates and when finished give a factual start-to-end recap."
+                runCatching { ws.send(JarvisLiveProtocol.buildTextTurnMessage(notice)) }
+            }
+            enqueueProactiveAlert(
+                JarvisAlertPriority.BUILD,
+                "Master prompt sent to agy. Monitoring ${meta.detectedPipeline.label} build live."
+            )
+        }
+        return true
+    }
+
+    fun recordBuildStep(label: String, isError: Boolean) {
+        _state.update { cur ->
+            val ledger = cur.buildRunLedger?.takeIf { it.isActive } ?: return@update cur
+            cur.copy(buildRunLedger = ledger.withStep(label, isError))
+        }
+    }
+
+    fun recordCiOutcome(
+        green: Boolean,
+        summary: String,
+        logTail: String = "",
+        wasStopped: Boolean = false,
+        allowAutoHealDispatch: Boolean = true
+    ) {
+        val safeSummary = JarvisToolOutputSanitizer.redactSecrets(summary).take(160)
+        _state.update { cur ->
+            val ledger = cur.buildRunLedger?.takeIf { it.isActive } ?: return@update cur
+            cur.copy(buildRunLedger = ledger.withCiStatus(safeSummary, isFailure = !green && !wasStopped))
+        }
+        if (wasStopped) return
+        if (green) {
+            ciAttemptsUsed = 0
+            return
+        }
+        val rootCause = JarvisCiHealingTracker.extractRootCauseLine(logTail.ifBlank { summary })
+        val hasApprovedPlan = _state.value.directorPlan?.let {
+            it.isApproved && it.phase == JarvisDirectorPhase.EXECUTING
+        } == true
+        when (JarvisCiHealingTracker.decideNextAction(hasApprovedPlan, ciAttemptsUsed)) {
+            JarvisCiRetryDecision.AUTO_FIX_AND_RERUN -> {
+                if (allowAutoHealDispatch) {
+                    ciAttemptsUsed++
+                    val attempt = ciAttemptsUsed
+                    logEvent("Self-healing CI auto-fix attempt $attempt/${JarvisCiHealingTracker.MAX_ATTEMPTS}")
+                    enqueueProactiveAlert(
+                        JarvisAlertPriority.CI,
+                        "CI failed: ${rootCause.take(55)}. Fixing attempt $attempt of ${JarvisCiHealingTracker.MAX_ATTEMPTS}."
+                    )
+                    val fixPrompt = JarvisCiHealingTracker.buildCiFixPrompt(rootCause, attempt)
+                    scope.launch {
+                        runCatching { toolHost.sendToAgy(fixPrompt, "task") }
+                    }
+                }
+            }
+            JarvisCiRetryDecision.STOP_AND_REPORT_MAX_RETRIES -> {
+                logEvent("Self-healing CI reached max ${JarvisCiHealingTracker.MAX_ATTEMPTS} attempts; stopping.")
+                enqueueProactiveAlert(
+                    JarvisAlertPriority.CI,
+                    "CI still failing after ${JarvisCiHealingTracker.MAX_ATTEMPTS} attempts. Stopping: ${rootCause.take(55)}"
+                )
+            }
+            JarvisCiRetryDecision.ASK_USER_FIRST -> {
+                enqueueProactiveAlert(
+                    JarvisAlertPriority.CI,
+                    "CI failed: ${rootCause.take(55)}. Should I fix it?"
+                )
+            }
+        }
+    }
+
+    fun finalizeBuildRunLedger(
+        isError: Boolean,
+        wasStopped: Boolean,
+        outcomeSummary: String,
+        apkSummary: String = ""
+    ) {
+        var finalized: JarvisBuildRunLedger? = null
+        var updatedPlanToPersist: JarvisProjectPlan? = null
+        _state.update { cur ->
+            val ledger = cur.buildRunLedger?.takeIf { it.isActive } ?: return@update cur
+            val withApk = if (apkSummary.isNotBlank()) ledger.copy(apkSummary = apkSummary.take(120)) else ledger
+            finalized = withApk.finalizeRecap(isError, wasStopped, outcomeSummary)
+            val nextPlanPhase = when {
+                wasStopped -> JarvisDirectorPhase.PAUSED
+                isError -> JarvisDirectorPhase.FAILED
+                else -> JarvisDirectorPhase.COMPLETED
+            }
+            val nextPlan = cur.directorPlan?.copy(
+                phase = nextPlanPhase,
+                statusMessage = finalized!!.title + " — " + nextPlanPhase.label,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            updatedPlanToPersist = nextPlan
+            cur.copy(
+                buildRunLedger = finalized,
+                directorPlan = nextPlan ?: cur.directorPlan
+            )
+        }
+        updatedPlanToPersist?.let {
+            settings.jarvisDirectorPlanJson = JarvisDirectorEngine.serializePlan(it)
+        }
+        val done = finalized ?: return
+        val statusWord = when {
+            wasStopped -> "stopped"
+            isError -> "failed"
+            else -> "completed"
+        }
+        val issueText = if (done.errorsSeen.isEmpty()) "zero errors recorded" else "${done.errorsSeen.size} issue(s)"
+        val fixText = if (done.fixesApplied.isEmpty()) "" else ", ${done.fixesApplied.size} fix(es)"
+        enqueueProactiveAlert(
+            JarvisAlertPriority.CI,
+            "Run $statusWord: ${done.completedSteps.size} steps, $issueText$fixText. Full recap is ready on screen."
+        )
+    }
+
     private fun persistDirectorPlan(plan: JarvisProjectPlan?) {
         settings.jarvisDirectorPlanJson = JarvisDirectorEngine.serializePlan(plan)
         _state.update { it.copy(directorPlan = plan) }
@@ -420,6 +617,8 @@ class JarvisLiveController(
                 when (consumed.toolName) {
                     JarvisLiveProtocol.TOOL_TRIGGER_CI ->
                         toolHost.triggerCi(consumed.args["reason"].orEmpty())
+                    JarvisLiveProtocol.TOOL_MERGE_PR ->
+                        toolHost.mergePr(consumed.args["target"].orEmpty())
                     JarvisLiveProtocol.TOOL_SWITCH_ACCOUNT ->
                         toolHost.switchAccount(consumed.args["account_query"].orEmpty())
                     JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN -> {
@@ -1153,12 +1352,14 @@ class JarvisLiveController(
                 "force_push" -> "Destructive Git Action"
                 else -> "Write / Mutating Command"
             }
-            val detail = call.args["reason"]
+            val detail = call.args["target"]
+                ?: call.args["reason"]
                 ?: call.args["account_query"]
                 ?: call.args["prompt"]
                 ?: call.args["command"]
                 ?: call.name
-            val target = call.args["account_query"]
+            val target = call.args["target"]
+                ?: call.args["account_query"]
                 ?: call.args["path"]
                 ?: call.args["reason"]
                 ?: call.args["command"]
@@ -1230,6 +1431,30 @@ class JarvisLiveController(
                     JarvisLiveProtocol.TOOL_RUN_BUILD_CHECK -> toolHost.runBuildCheck()
                     JarvisLiveProtocol.TOOL_TRIGGER_CI ->
                         mapOf("ok" to false, "error" to "Blocked: dual confirmation required")
+                    JarvisLiveProtocol.TOOL_MERGE_PR ->
+                        mapOf("ok" to false, "error" to "Blocked: on-screen tap confirmation required")
+                    JarvisLiveProtocol.TOOL_REQUEST_MASTER_PROMPT_SHEET -> {
+                        val note = call.args["note"]?.trim().orEmpty()
+                        openMasterPromptSheet(note)
+                        mapOf(
+                            "ok" to true,
+                            "status" to "sheet_opened",
+                            "message" to "Master Prompt bottom sheet opened on user's current screen."
+                        )
+                    }
+                    JarvisLiveProtocol.TOOL_NARRATE_GIT_DIFF ->
+                        toolHost.narrateGitDiff(call.args["path"]?.takeIf { it.isNotBlank() })
+                    JarvisLiveProtocol.TOOL_READ_BUILD_OR_CRASH_LOG ->
+                        toolHost.readBuildOrCrashLog()
+                    JarvisLiveProtocol.TOOL_REVIEW_PR_DIFF ->
+                        toolHost.reviewPrDiff()
+                    JarvisLiveProtocol.TOOL_BROWSER_CONTROL ->
+                        toolHost.browserControl(
+                            call.args["action"].orEmpty().trim(),
+                            call.args["url"]?.takeIf { it.isNotBlank() }
+                        )
+                    JarvisLiveProtocol.TOOL_LIST_MCP_TOOLS ->
+                        toolHost.listMcpTools()
                     JarvisLiveProtocol.TOOL_EXECUTE_APPROVED_PLAN ->
                         mapOf("ok" to false, "error" to "Blocked: plan approval required")
                     JarvisLiveProtocol.TOOL_START_PROJECT_DISCOVERY -> {
