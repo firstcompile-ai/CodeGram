@@ -709,8 +709,7 @@ class JarvisLiveController(
         fields: Map<String, Any?>,
         tag: String = ""
     ) {
-        val scheduling = if (activeSetupTier == JarvisSetupTier.FULL) "WHEN_IDLE" else null
-        val msg = JarvisLiveProtocol.buildToolResponseMessage(id, name, fields, scheduling = scheduling)
+        val msg = JarvisLiveProtocol.buildToolResponseMessage(id, name, fields, scheduling = null)
         val ok = runCatching { ws.send(msg) }.getOrDefault(false)
         val suffix = if (tag.isNotBlank()) " ($tag)" else ""
         if (ok) {
@@ -1100,7 +1099,11 @@ class JarvisLiveController(
                             enabledTools = brain.enabledTools,
                             setupTier = tier
                         )
-                        val declaredToolCount = if (tier == JarvisSetupTier.MINIMAL) 0 else brain.enabledTools.size
+                        val declaredToolCount = when (tier) {
+                            JarvisSetupTier.MINIMAL -> 0
+                            JarvisSetupTier.TOOLS_CORE -> brain.enabledTools.intersect(JarvisLiveProtocol.CORE_TOOL_NAMES).ifEmpty { JarvisLiveProtocol.CORE_TOOL_NAMES }.size
+                            JarvisSetupTier.FULL, JarvisSetupTier.TOOLS_COMPAT -> brain.enabledTools.size
+                        }
                         _state.update {
                             it.copy(
                                 memories = memoriesForSession,

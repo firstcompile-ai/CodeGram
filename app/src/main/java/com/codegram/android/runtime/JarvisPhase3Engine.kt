@@ -158,6 +158,7 @@ object JarvisMasterPromptIntake {
         "paste my prompt",
         "prompt sheet",
         "prompt box",
+        "prompt popup",
         "apna prompt",
         "khud ka prompt",
         "apna khud ka prompt",
@@ -170,7 +171,18 @@ object JarvisMasterPromptIntake {
         "own prompt",
         "long prompt",
         "custom prompt",
-        "write my prompt"
+        "write my prompt",
+        "मास्टर प्रॉम्प्ट",
+        "अपना प्रॉम्प्ट",
+        "खुद का प्रॉम्प्ट",
+        "मेरा प्रॉम्प्ट",
+        "बड़ा प्रॉम्प्ट",
+        "लंबा प्रॉम्प्ट",
+        "पूरा प्रॉम्प्ट",
+        "डिटेल प्रॉम्प्ट",
+        "प्रॉम्प्ट शीट",
+        "प्रॉम्प्ट पेस्ट",
+        "पेस्ट प्रॉम्प्ट"
     )
 
     private val EXCLUDED_INFO_QUESTIONS = listOf(
@@ -178,28 +190,35 @@ object JarvisMasterPromptIntake {
         "what is a prompt",
         "last prompt",
         "previous prompt",
-        "pichla prompt"
+        "pichla prompt",
+        "प्रॉम्प्ट क्या होता",
+        "पिछला प्रॉम्प्ट"
     )
 
     /**
-     * Detects when the user asks Jarvis to take their own detailed / pasted prompt,
-     * triggering the root bottom popup sheet automatically with zero manual header button.
+     * Detects when the user asks Jarvis to take their own detailed / pasted prompt
+     * across English, Hinglish, AND Devanagari Hindi (Gemini Live STT emits Devanagari for Hindi!),
+     * opening the bottom popup sheet automatically with zero manual header button.
      */
     fun isMasterPromptRequest(utterance: String): Boolean {
         val norm = utterance.lowercase(Locale.US)
-            .replace(Regex("""[^a-z0-9\s]"""), " ")
+            .replace(Regex("""[^\p{L}\p{N}\p{M}\s]"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        if (norm.length < 8) return false
+        if (norm.length < 6) return false
         if (EXCLUDED_INFO_QUESTIONS.any { norm.contains(it) }) return false
         if (MASTER_PROMPT_PHRASES.any { norm.contains(it) }) return true
-        val hasPromptWord = norm.contains("prompt")
+        val hasPromptWord = norm.contains("prompt") || norm.contains("प्रॉम्प्ट") || norm.contains("प्राम्प्ट")
         val hasGiveIntent = norm.contains("paste") || norm.contains("dena") || norm.contains("dunga") ||
             norm.contains("doonga") || norm.contains("send") || norm.contains("bhej") ||
-            norm.contains("open") || norm.contains("khol") || norm.contains("type") || norm.contains("likh")
+            norm.contains("open") || norm.contains("khol") || norm.contains("type") || norm.contains("likh") ||
+            norm.contains("पेस्ट") || norm.contains("देना") || norm.contains("दूंगा") ||
+            norm.contains("भेज") || norm.contains("खोल") || norm.contains("लिख")
         val hasOwnHint = norm.contains("apna") || norm.contains("khud") || norm.contains("mera") ||
-            norm.contains("my ") || norm.contains("detail") || norm.contains("full") || norm.contains("master")
-        return hasPromptWord && hasGiveIntent && hasOwnHint
+            norm.contains("my ") || norm.contains("detail") || norm.contains("full") || norm.contains("master") ||
+            norm.contains("अपना") || norm.contains("खुद") || norm.contains("मेरा") ||
+            norm.contains("डिटेल") || norm.contains("पूरा") || norm.contains("मास्टर") || norm.contains("बड़ा")
+        return hasPromptWord && (hasGiveIntent || hasOwnHint)
     }
 
     fun inspect(rawPrompt: String): JarvisMasterPromptMeta {

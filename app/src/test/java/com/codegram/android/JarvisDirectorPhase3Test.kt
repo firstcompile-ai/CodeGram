@@ -145,11 +145,33 @@ class JarvisDirectorPhase3Test {
     fun toolsCompatTierKeepsAllToolsWithoutNonBlockingAndOmitsSchedulingWhenNull() {
         val compatTier = com.codegram.android.runtime.JarvisSetupTier.FULL.nextFallback()
         assertEquals(com.codegram.android.runtime.JarvisSetupTier.TOOLS_COMPAT, compatTier)
+        val coreTier = compatTier!!.nextFallback()
+        assertEquals(com.codegram.android.runtime.JarvisSetupTier.TOOLS_CORE, coreTier)
         assertEquals(
             com.codegram.android.runtime.JarvisSetupTier.MINIMAL,
-            compatTier!!.nextFallback()
+            coreTier!!.nextFallback()
         )
         assertEquals(null, com.codegram.android.runtime.JarvisSetupTier.MINIMAL.nextFallback())
+
+        // Zero-arg tools MUST omit `parameters` so Gemini Live v1beta never rejects empty `properties: {}`
+        val fullRaw = JarvisLiveProtocol.buildSetupPayload(
+            model = com.codegram.android.runtime.JarvisLiveModel.GEMINI_LIVE_1,
+            voice = com.codegram.android.runtime.JarvisVoicePreset.CHARON,
+            languageMode = com.codegram.android.runtime.VoiceLanguageMode.AUTO,
+            setupTier = com.codegram.android.runtime.JarvisSetupTier.FULL
+        )
+        val fullDecls = org.json.JSONObject(fullRaw).getJSONObject("setup")
+            .getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        assertEquals(26, fullDecls.length())
+        for (i in 0 until fullDecls.length()) {
+            val d = fullDecls.getJSONObject(i)
+            if (d.has("parameters")) {
+                assertTrue(
+                    "Tool ${d.getString("name")} must not send empty parameters.properties",
+                    d.getJSONObject("parameters").getJSONObject("properties").length() > 0
+                )
+            }
+        }
 
         val raw = JarvisLiveProtocol.buildSetupPayload(
             model = com.codegram.android.runtime.JarvisLiveModel.GEMINI_LIVE_1,
@@ -164,11 +186,29 @@ class JarvisDirectorPhase3Test {
         assertEquals(26, decls.length())
         assertFalse(decls.getJSONObject(0).has("behavior"))
 
+        val coreRaw = JarvisLiveProtocol.buildSetupPayload(
+            model = com.codegram.android.runtime.JarvisLiveModel.GEMINI_LIVE_1,
+            voice = com.codegram.android.runtime.JarvisVoicePreset.CHARON,
+            languageMode = com.codegram.android.runtime.VoiceLanguageMode.AUTO,
+            setupTier = com.codegram.android.runtime.JarvisSetupTier.TOOLS_CORE
+        )
+        val coreDecls = org.json.JSONObject(coreRaw).getJSONObject("setup")
+            .getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        assertEquals(JarvisLiveProtocol.CORE_TOOL_NAMES.size, coreDecls.length())
+
         val compatResp = org.json.JSONObject(
             JarvisLiveProtocol.buildToolResponseMessage("c1", "open_screen", mapOf("ok" to true), scheduling = null)
         )
         val fr = compatResp.getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
         assertFalse(fr.has("scheduling"))
+        assertFalse(fr.getJSONObject("response").has("scheduling"))
+
+        val scheduledResp = org.json.JSONObject(
+            JarvisLiveProtocol.buildToolResponseMessage("c2", "open_screen", mapOf("ok" to true), scheduling = "WHEN_IDLE")
+        )
+        val fr2 = scheduledResp.getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
+        assertFalse(fr2.has("scheduling"))
+        assertEquals("WHEN_IDLE", fr2.getJSONObject("response").getString("scheduling"))
     }
 
     @Test
@@ -176,8 +216,13 @@ class JarvisDirectorPhase3Test {
         assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("bhai mujhe apna khud ka prompt dena hai"))
         assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("I have a detailed master prompt to paste"))
         assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("mera bada prompt bhejna hai"))
+        // Devanagari Hindi STT emitted by Gemini Live inputAudioTranscription
+        assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("मुझे अपना प्रॉम्प्ट देना है"))
+        assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("मास्टर प्रॉम्प्ट खोल दो"))
+        assertTrue(JarvisMasterPromptIntake.isMasterPromptRequest("अपना खुद का प्रॉम्प्ट पेस्ट करना है"))
         assertFalse(JarvisMasterPromptIntake.isMasterPromptRequest("what is a prompt"))
         assertFalse(JarvisMasterPromptIntake.isMasterPromptRequest("show my last prompt"))
+        assertFalse(JarvisMasterPromptIntake.isMasterPromptRequest("प्रॉम्प्ट क्या होता है"))
 
         // Harmless coding requests MUST NOT get trapped inside confirmation gates
         assertEquals(

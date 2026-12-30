@@ -203,11 +203,13 @@ data class JarvisLiveUiState(
 enum class JarvisSetupTier(val label: String) {
     FULL("Full"),
     TOOLS_COMPAT("Tools Compat"),
+    TOOLS_CORE("Core Tools"),
     MINIMAL("Minimal Audio");
 
     fun nextFallback(): JarvisSetupTier? = when (this) {
         FULL -> TOOLS_COMPAT
-        TOOLS_COMPAT -> MINIMAL
+        TOOLS_COMPAT -> TOOLS_CORE
+        TOOLS_CORE -> MINIMAL
         MINIMAL -> null
     }
 }
@@ -292,6 +294,19 @@ object JarvisLiveProtocol {
         TOOL_LIST_MCP_TOOLS
     )
 
+    val CORE_TOOL_NAMES: Set<String> = linkedSetOf(
+        TOOL_SEND_TO_AGY,
+        TOOL_STOP_ACTIVE_TURN,
+        TOOL_GET_APP_STATUS,
+        TOOL_LIST_SAVED_ACCOUNTS,
+        TOOL_OPEN_SCREEN,
+        TOOL_READ_TERMINAL_TAIL,
+        TOOL_GET_GIT_STATUS_AND_DIFF,
+        TOOL_READ_ACTIVE_FILE,
+        TOOL_RUN_BUILD_CHECK,
+        TOOL_REQUEST_MASTER_PROMPT_SHEET
+    )
+
     fun buildSystemInstruction(
         languageMode: VoiceLanguageMode,
         customPersonaNote: String = ""
@@ -332,25 +347,24 @@ object JarvisLiveProtocol {
             props: JSONObject,
             required: List<String> = emptyList()
         ): JSONObject {
-            return JSONObject()
+            val obj = JSONObject()
                 .put("name", name)
                 .put("description", desc)
-                .apply {
-                    if (includeNonBlockingBehavior) {
-                        put("behavior", "NON_BLOCKING")
-                    }
+            if (includeNonBlockingBehavior) {
+                obj.put("behavior", "NON_BLOCKING")
+            }
+            // Gemini Live v1beta rejects empty `parameters.properties: {}` with 400 INVALID_ARGUMENT.
+            // Omit `parameters` entirely for zero-argument functions!
+            if (props.length() > 0) {
+                val params = JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", props)
+                if (required.isNotEmpty()) {
+                    params.put("required", JSONArray(required))
                 }
-                .put(
-                    "parameters",
-                    JSONObject()
-                        .put("type", "OBJECT")
-                        .put("properties", props)
-                        .apply {
-                            if (required.isNotEmpty()) {
-                                put("required", JSONArray(required))
-                            }
-                        }
-                )
+                obj.put("parameters", params)
+            }
+            return obj
         }
 
         val allDefs = listOf(
@@ -607,6 +621,13 @@ object JarvisLiveProtocol {
                     setup.put("tools", toolsArr)
                 }
             }
+            JarvisSetupTier.TOOLS_CORE -> {
+                val coreEnabled = enabledTools.intersect(CORE_TOOL_NAMES).ifEmpty { CORE_TOOL_NAMES }
+                val toolsArr = buildToolDeclarations(coreEnabled, includeNonBlockingBehavior = false)
+                if (toolsArr.length() > 0) {
+                    setup.put("tools", toolsArr)
+                }
+            }
             JarvisSetupTier.MINIMAL -> Unit
         }
 
@@ -640,19 +661,20 @@ object JarvisLiveProtocol {
         id: String,
         name: String,
         responseFields: Map<String, Any?>,
-        scheduling: String? = "WHEN_IDLE"
+        scheduling: String? = null
     ): String {
         val respJson = JSONObject()
         responseFields.forEach { (k, v) ->
             respJson.put(k, v ?: JSONObject.NULL)
         }
+        if (!scheduling.isNullOrBlank()) {
+            // Per Gemini Live API docs, scheduling lives inside `response` when explicitly specified.
+            respJson.put("scheduling", scheduling)
+        }
         val fr = JSONObject()
             .put("id", id)
             .put("name", name)
             .put("response", respJson)
-        if (!scheduling.isNullOrBlank()) {
-            fr.put("scheduling", scheduling)
-        }
         return JSONObject().put(
             "toolResponse",
             JSONObject().put(

@@ -1,6 +1,7 @@
 package com.codegram.android.ui.voice
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -27,7 +28,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -74,9 +75,9 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Clean, flagship **Jarvis Live Voice** stage with a living harmonic Aurora Orb.
- * All configuration (Models & Key, Voice & Audio, Long-Term Memory, AI Smart Brain,
- * Tools & Permissions, Diagnostics) lives neatly inside the dedicated Settings Hub (`ic_settings`).
+ * Polished futuristic **Jarvis Live Voice** stage with a 3D Glassmorphic Living Aurora Core,
+ * real-time Tools Status micro-chips, active tool pulse banner, and elevated vector icon-only dock.
+ * Master Prompt bottom popup sheet opens automatically on voice intent or tool call — zero manual paste button.
  * Zero Android `TextToSpeech` anywhere.
  */
 @Composable
@@ -97,6 +98,7 @@ fun JarvisLiveScreen(
     val c = CodeGramThemeTokens.colors
     val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
     val amber = if (c.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
+    val cyan = if (c.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
     val reduceMotion = LocalCodeGramReduceMotion.current
 
     var settingsOpen by remember { mutableStateOf(false) }
@@ -114,8 +116,8 @@ fun JarvisLiveScreen(
 
     val statusColor = when (uiState.connectionState) {
         JarvisConnectionState.LISTENING -> emerald
-        JarvisConnectionState.SPEAKING -> c.accent
-        JarvisConnectionState.TOOL_RUNNING, JarvisConnectionState.THINKING -> Color(0xFF818CF8)
+        JarvisConnectionState.SPEAKING -> cyan
+        JarvisConnectionState.TOOL_RUNNING, JarvisConnectionState.THINKING -> Color(0xFFA78BFA)
         JarvisConnectionState.CONNECTING, JarvisConnectionState.RESUMING, JarvisConnectionState.KEY_MISSING -> amber
         JarvisConnectionState.ERROR -> c.danger
         JarvisConnectionState.IDLE -> c.textMuted
@@ -151,6 +153,7 @@ fun JarvisLiveScreen(
                         statusColor = statusColor,
                         emerald = emerald,
                         amber = amber,
+                        cyan = cyan,
                         reduceMotion = reduceMotion,
                         onBack = onBack,
                         onOpenSettings = { section ->
@@ -181,6 +184,7 @@ private fun JarvisCleanStage(
     statusColor: Color,
     emerald: Color,
     amber: Color,
+    cyan: Color,
     reduceMotion: Boolean,
     onBack: () -> Unit,
     onOpenSettings: (JarvisSettingsSection) -> Unit,
@@ -202,8 +206,25 @@ private fun JarvisCleanStage(
         }
     }
 
+    val liveToolCount = if (isSessionActive && uiState.diagnostics.setupCompleted) {
+        uiState.diagnostics.enabledToolsCount
+    } else {
+        uiState.brainConfig.enabledTools.size
+    }
+    val toolChipColor = when {
+        isSessionActive && uiState.diagnostics.setupCompleted && liveToolCount == 0 -> amber
+        liveToolCount >= 20 -> emerald
+        liveToolCount > 0 -> cyan
+        else -> amber
+    }
+    val toolChipLabel = when {
+        isSessionActive && uiState.diagnostics.setupCompleted && liveToolCount == 0 -> "Voice-only"
+        isSessionActive && uiState.diagnostics.setupCompleted -> "$liveToolCount tools live"
+        else -> "$liveToolCount tools ready"
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // Ultra-Clean Minimal Header: Back | Jarvis title | Settings Gear
+        // Futuristic Glass Header: Back | Jarvis Wordmark | Settings Gear (zero manual paste button)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -224,19 +245,20 @@ private fun JarvisCleanStage(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
+                            .size(8.dp)
                             .clip(CircleShape)
                             .background(statusColor)
                     )
                     Text(
-                        text = "Jarvis",
+                        text = "JARVIS",
                         color = c.textPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.6.sp
                     )
                 }
                 Text(
@@ -256,11 +278,42 @@ private fun JarvisCleanStage(
             }
         }
 
-        // Living Harmonic Aurora Orb
+        // Sleek Live Telemetry Micro-Chips Row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            GlassMicroChip(
+                text = toolChipLabel,
+                accent = toolChipColor,
+                onClick = { onOpenSettings(JarvisSettingsSection.DIAGNOSTICS) }
+            )
+            if (isSessionActive) {
+                Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                GlassMicroChip(
+                    text = "${formatJarvisTime(uiState.elapsedSeconds)} · ${uiState.diagnostics.audioRoute}",
+                    accent = if (c.isDark) Color(0xFF93C5FD) else c.accent,
+                    monospace = true,
+                    onClick = { onOpenSettings(JarvisSettingsSection.VOICE) }
+                )
+            } else if (uiState.memories.isNotEmpty() && uiState.brainConfig.injectMemories) {
+                Spacer(modifier = Modifier.padding(horizontal = 4.dp))
+                GlassMicroChip(
+                    text = "${uiState.memories.size} memories",
+                    accent = if (c.isDark) Color(0xFFA78BFA) else c.accent,
+                    onClick = { onOpenSettings(JarvisSettingsSection.MEMORY) }
+                )
+            }
+        }
+
+        // 3D Glassmorphic Living Aurora Core
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(255.dp),
+                .height(258.dp),
             contentAlignment = Alignment.Center
         ) {
             JarvisLivingAuroraOrb(
@@ -272,7 +325,7 @@ private fun JarvisCleanStage(
             )
         }
 
-        // Clean Status & Single Active Meta Row
+        // Status Headline + Active Tool Pulse Banner
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -281,53 +334,52 @@ private fun JarvisCleanStage(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = if (uiState.activeToolLabel.isNotBlank()) {
-                    uiState.activeToolLabel.replaceFirstChar { it.uppercase() }
-                } else {
-                    uiState.connectionState.label
-                },
+                text = uiState.connectionState.label,
                 color = statusColor,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.2.sp
+                letterSpacing = 0.4.sp
             )
 
-            if (isSessionActive) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = formatJarvisTime(uiState.elapsedSeconds),
-                        color = c.textMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text("·", color = c.textMuted, fontSize = 12.sp)
-                    Text(
-                        text = uiState.diagnostics.audioRoute,
-                        color = emerald,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    val idleLeft = uiState.idleSecondsRemaining
-                    if (idleLeft != null && idleLeft <= 60) {
-                        Text("·", color = c.textMuted, fontSize = 12.sp)
+            AnimatedVisibility(visible = uiState.activeToolLabel.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xFFA78BFA).copy(alpha = if (c.isDark) 0.16f else 0.10f),
+                    border = BorderStroke(1.dp, Color(0xFFA78BFA).copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            color = Color(0xFFA78BFA),
+                            strokeWidth = 1.8.dp
+                        )
                         Text(
-                            text = "Idle ${idleLeft}s",
-                            color = amber,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace
+                            text = uiState.activeToolLabel.replaceFirstChar { it.uppercase() },
+                            color = c.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-            } else if (uiState.memories.isNotEmpty() && uiState.brainConfig.injectMemories) {
+            }
+
+            if (isSessionActive && uiState.idleSecondsRemaining != null && uiState.idleSecondsRemaining <= 60) {
                 Text(
-                    text = "${uiState.brainConfig.persona.label} · ${uiState.memories.size} memories ready",
-                    color = c.textMuted,
-                    fontSize = 12.sp
+                    text = "Idle auto-pause in ${uiState.idleSecondsRemaining}s",
+                    color = amber,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         // Quiet Inline Alert only when action is needed
         val pendingConfirm = uiState.pendingConfirmation
@@ -377,7 +429,7 @@ private fun JarvisCleanStage(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Spacious Live Caption Stream
+        // Spacious Glass Live Caption Stream
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -392,9 +444,9 @@ private fun JarvisCleanStage(
                 ) {
                     Text(
                         text = if (isSessionActive) {
-                            "Listening in ${uiState.languageMode.displayName}."
+                            "Ask anything or say \"apna prompt dena hai\"."
                         } else {
-                            "Tap the waveform to talk."
+                            "Tap the orb to start Jarvis Live."
                         },
                         color = c.textMuted,
                         fontSize = 13.5.sp,
@@ -433,68 +485,128 @@ private fun JarvisCleanStage(
             }
         }
 
-        // Ultra-Clean Vector Icon-Only Bottom Dock
-        Row(
+        // Elevated Glass Vector Icon-Only Control Dock
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 32.dp, vertical = 22.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 28.dp, vertical = 18.dp),
+            contentAlignment = Alignment.Center
         ) {
-            OrbDockButton(
-                iconRes = if (uiState.isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic,
-                contentDesc = if (uiState.isMuted) "Unmute mic" else "Mute mic",
-                bg = if (uiState.isMuted) amber.copy(alpha = 0.22f) else c.card,
-                border = if (uiState.isMuted) amber else c.borderStrong,
-                tint = if (uiState.isMuted) amber else c.textPrimary,
-                enabled = isSessionActive,
-                onClick = onToggleMute
-            )
-
             Surface(
-                shape = CircleShape,
-                color = if (isSessionActive) c.danger else c.accent,
-                border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.18f)),
-                modifier = Modifier
-                    .size(68.dp)
-                    .pressScaleAnimation(pressedScale = 0.92f)
-                    .clip(CircleShape)
-                    .clickable { if (isSessionActive) onStop() else onStartOrReconnect() }
-                    .semantics {
-                        contentDescription = if (isSessionActive) "End Jarvis session" else "Start Jarvis session"
-                    }
+                shape = RoundedCornerShape(999.dp),
+                color = if (c.isDark) Color(0xCC09132E) else Color(0xF5FFFFFF),
+                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF38BDF8).copy(alpha = 0.24f) else c.borderStrong.copy(alpha = 0.7f)),
+                shadowElevation = 10.dp
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (uiState.connectionState == JarvisConnectionState.CONNECTING ||
-                        uiState.connectionState == JarvisConnectionState.RESUMING
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OrbDockButton(
+                        iconRes = if (uiState.isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic,
+                        contentDesc = if (uiState.isMuted) "Unmute mic" else "Mute mic",
+                        bg = if (uiState.isMuted) amber.copy(alpha = 0.22f) else c.chip,
+                        border = if (uiState.isMuted) amber else c.borderStrong,
+                        tint = if (uiState.isMuted) amber else c.textPrimary,
+                        enabled = isSessionActive,
+                        onClick = onToggleMute
+                    )
+
+                    Surface(
+                        shape = CircleShape,
+                        color = if (isSessionActive) c.danger else Color(0xFF1D4ED8),
+                        border = BorderStroke(
+                            2.dp,
+                            Brush.linearGradient(
+                                listOf(
+                                    Color.White.copy(alpha = 0.65f),
+                                    if (isSessionActive) Color(0xFFFCA5A5) else Color(0xFF38BDF8)
+                                )
+                            )
+                        ),
+                        shadowElevation = 12.dp,
+                        modifier = Modifier
+                            .size(66.dp)
+                            .pressScaleAnimation(pressedScale = 0.92f)
+                            .clip(CircleShape)
+                            .clickable { if (isSessionActive) onStop() else onStartOrReconnect() }
+                            .semantics {
+                                contentDescription = if (isSessionActive) "End Jarvis session" else "Start Jarvis session"
+                            }
                     ) {
-                        CircularProgressIndicator(modifier = Modifier.size(26.dp), color = Color.White, strokeWidth = 2.5.dp)
-                    } else {
-                        CodeGramSvgIcon(
-                            resId = if (isSessionActive) R.drawable.ic_close else R.drawable.ic_jarvis_wave,
-                            contentDescription = null,
-                            size = 27.dp,
-                            tint = Color.White
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            if (uiState.connectionState == JarvisConnectionState.CONNECTING ||
+                                uiState.connectionState == JarvisConnectionState.RESUMING
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(26.dp), color = Color.White, strokeWidth = 2.5.dp)
+                            } else {
+                                CodeGramSvgIcon(
+                                    resId = if (isSessionActive) R.drawable.ic_close else R.drawable.ic_jarvis_wave,
+                                    contentDescription = null,
+                                    size = 27.dp,
+                                    tint = Color.White
+                                )
+                            }
+                        }
                     }
+
+                    OrbDockButton(
+                        iconRes = R.drawable.ic_stop_square,
+                        contentDesc = "Interrupt speaking",
+                        bg = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan.copy(alpha = 0.2f) else c.chip,
+                        border = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan else c.borderStrong,
+                        tint = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan else c.textMuted,
+                        enabled = isSessionActive,
+                        onClick = onInterrupt
+                    )
                 }
             }
+        }
+    }
+}
 
-            OrbDockButton(
-                iconRes = R.drawable.ic_stop_square,
-                contentDesc = "Interrupt speaking",
-                bg = if (uiState.connectionState == JarvisConnectionState.SPEAKING) c.accent.copy(alpha = 0.2f) else c.card,
-                border = if (uiState.connectionState == JarvisConnectionState.SPEAKING) c.accent else c.borderStrong,
-                tint = if (uiState.connectionState == JarvisConnectionState.SPEAKING) c.accent else c.textMuted,
-                enabled = isSessionActive,
-                onClick = onInterrupt
+@Composable
+private fun GlassMicroChip(
+    text: String,
+    accent: Color,
+    monospace: Boolean = false,
+    onClick: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = accent.copy(alpha = if (c.isDark) 0.14f else 0.10f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.38f)),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(accent)
+            )
+            Text(
+                text = text,
+                color = if (c.isDark) accent else c.textPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                maxLines = 1
             )
         }
     }
 }
 
 /**
- * Multi-layered harmonic Aurora Orb reacting smoothly to real-time mic & speaker PCM RMS.
+ * Futuristic 3D Glassmorphic Living Aurora Core reacting smoothly to real-time mic & speaker PCM RMS.
  * Freezes gently when Android Reduce Motion (`ANIMATOR_DURATION_SCALE == 0f`) is enabled.
  */
 @Composable
@@ -506,13 +618,13 @@ private fun JarvisLivingAuroraOrb(
     reduceMotion: Boolean
 ) {
     val energy = when (connectionState) {
-        JarvisConnectionState.SPEAKING -> outputRms.coerceIn(0.22f, 1f)
+        JarvisConnectionState.SPEAKING -> outputRms.coerceIn(0.24f, 1f)
         JarvisConnectionState.LISTENING -> micRms.coerceIn(0.08f, 1f)
         JarvisConnectionState.THINKING,
         JarvisConnectionState.TOOL_RUNNING,
         JarvisConnectionState.CONNECTING,
-        JarvisConnectionState.RESUMING -> 0.42f
-        else -> 0.06f
+        JarvisConnectionState.RESUMING -> 0.46f
+        else -> 0.08f
     }
 
     val transition = rememberInfiniteTransition(label = "jarvisAurora")
@@ -529,17 +641,18 @@ private fun JarvisLivingAuroraOrb(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 9000, easing = LinearEasing),
+            animation = tween(durationMillis = 8200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "jarvisOrbit"
     )
     val breathe = if (reduceMotion) 0.5f else animBreathe
-    val phaseRad = if (reduceMotion) 0f else (animAngleDeg * PI / 180.0).toFloat()
+    val orbitDeg = if (reduceMotion) 0f else animAngleDeg
+    val phaseRad = if (reduceMotion) 0f else (orbitDeg * PI / 180.0).toFloat()
 
     val palette = when (connectionState) {
         JarvisConnectionState.LISTENING -> Triple(Color(0xFF34D399), Color(0xFF06B6D4), Color(0xFF064E3B))
-        JarvisConnectionState.SPEAKING -> Triple(Color(0xFF60A5FA), Color(0xFF818CF8), Color(0xFF0A1638))
+        JarvisConnectionState.SPEAKING -> Triple(Color(0xFF2DD4BF), Color(0xFF38BDF8), Color(0xFF0A1D4E))
         JarvisConnectionState.THINKING,
         JarvisConnectionState.TOOL_RUNNING -> Triple(Color(0xFFA78BFA), Color(0xFF38BDF8), Color(0xFF1E1B4B))
         JarvisConnectionState.CONNECTING,
@@ -547,25 +660,25 @@ private fun JarvisLivingAuroraOrb(
         JarvisConnectionState.KEY_MISSING -> Triple(Color(0xFFFBBF24), Color(0xFFF97316), Color(0xFF451A03))
         JarvisConnectionState.ERROR -> Triple(Color(0xFFF87171), Color(0xFFEF4444), Color(0xFF450A0A))
         JarvisConnectionState.IDLE -> if (isDark) {
-            Triple(Color(0xFF3B82F6), Color(0xFF0EA5E9), Color(0xFF0A1638))
+            Triple(Color(0xFF38BDF8), Color(0xFF2563EB), Color(0xFF0A1638))
         } else {
             Triple(Color(0xFF2563EB), Color(0xFF0284C7), Color(0xFF1E3A8A))
         }
     }
 
-    Canvas(modifier = Modifier.size(236.dp)) {
+    Canvas(modifier = Modifier.size(244.dp)) {
         val center = this.center
-        val coreBase = size.minDimension * 0.23f
+        val coreBase = size.minDimension * 0.24f
         val energyPx = energy * 20.dp.toPx()
         val breathePx = breathe * 6.dp.toPx()
         val coreRadius = coreBase + energyPx * 0.42f + breathePx * 0.4f
 
-        // 1. Soft ambient aurora bloom
+        // 1. Wide luminous aurora halo
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    palette.first.copy(alpha = 0.24f + energy * 0.18f),
-                    palette.second.copy(alpha = 0.10f + energy * 0.08f),
+                    palette.first.copy(alpha = 0.28f + energy * 0.20f),
+                    palette.second.copy(alpha = 0.12f + energy * 0.08f),
                     Color.Transparent
                 ),
                 center = center,
@@ -575,86 +688,118 @@ private fun JarvisLivingAuroraOrb(
             center = center
         )
 
-        // 2. Three gentle harmonic wave rings
-        for (ring in 0..2) {
-            val offset = ring * 14.dp.toPx()
-            val alpha = (0.34f - ring * 0.09f) + energy * 0.16f
+        // 2. Dual rotating orbital glass arcs
+        val arcR1 = coreRadius + 30.dp.toPx() + energyPx * 0.45f
+        val arcR2 = coreRadius + 40.dp.toPx() + energyPx * 0.35f
+        drawArc(
+            color = palette.first.copy(alpha = 0.45f),
+            startAngle = orbitDeg,
+            sweepAngle = 110f,
+            useCenter = false,
+            topLeft = Offset(center.x - arcR1, center.y - arcR1),
+            size = Size(arcR1 * 2f, arcR1 * 2f),
+            style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+        )
+        drawArc(
+            color = palette.second.copy(alpha = 0.35f),
+            startAngle = -orbitDeg * 0.7f + 160f,
+            sweepAngle = 95f,
+            useCenter = false,
+            topLeft = Offset(center.x - arcR2, center.y - arcR2),
+            size = Size(arcR2 * 2f, arcR2 * 2f),
+            style = Stroke(width = 1.2.dp.toPx(), cap = StrokeCap.Round)
+        )
+
+        // 3. Soft harmonic inner rings
+        for (ring in 0..1) {
+            val offset = (ring + 1) * 14.dp.toPx()
             drawCircle(
-                color = (if (ring % 2 == 0) palette.first else palette.second).copy(alpha = alpha.coerceIn(0.06f, 0.65f)),
-                radius = coreRadius + offset + energyPx * 0.55f + breathePx * 0.5f,
+                color = (if (ring == 0) palette.first else palette.second)
+                    .copy(alpha = (0.34f - ring * 0.10f) + energy * 0.16f),
+                radius = coreRadius + offset + energyPx * 0.45f + breathePx * 0.45f,
                 center = center,
-                style = Stroke(width = (1.8f - ring * 0.4f).dp.toPx())
+                style = Stroke(width = 1.3.dp.toPx())
             )
         }
 
-        // 3. Twelve radial harmonic equalizer ticks around outer orbit
-        val tickCount = 12
-        val innerOrbit = coreRadius + 16.dp.toPx() + energyPx * 0.45f
+        // 4. Twenty radial harmonic equalizer bars around orbit
+        val tickCount = 20
+        val innerOrbit = coreRadius + 15.dp.toPx() + energyPx * 0.42f
         for (i in 0 until tickCount) {
             val theta = phaseRad + (i * (2.0 * PI / tickCount)).toFloat()
-            val wave = ((sin(theta * 3f + phaseRad * 2f) + 1f) * 0.5f)
-            val tickLen = 3.dp.toPx() + wave * energy * 14.dp.toPx()
-            val start = Offset(
-                center.x + cos(theta) * innerOrbit,
-                center.y + sin(theta) * innerOrbit
-            )
-            val end = Offset(
-                center.x + cos(theta) * (innerOrbit + tickLen),
-                center.y + sin(theta) * (innerOrbit + tickLen)
-            )
+            val wave = ((sin(theta * 4f + phaseRad * 2f) + 1f) * 0.5f)
+            val tickLen = 2.5.dp.toPx() + wave * energy * 15.dp.toPx()
             drawLine(
-                color = palette.first.copy(alpha = 0.35f + wave * 0.45f * energy.coerceAtLeast(0.35f)),
-                start = start,
-                end = end,
-                strokeWidth = 2.2.dp.toPx(),
+                color = (if (i % 2 == 0) palette.first else palette.second)
+                    .copy(alpha = 0.32f + wave * 0.50f * energy.coerceAtLeast(0.35f)),
+                start = Offset(center.x + cos(theta) * innerOrbit, center.y + sin(theta) * innerOrbit),
+                end = Offset(center.x + cos(theta) * (innerOrbit + tickLen), center.y + sin(theta) * (innerOrbit + tickLen)),
+                strokeWidth = 2.dp.toPx(),
                 cap = StrokeCap.Round
             )
         }
 
-        // 4. Orbiting highlight dot
-        val dotRadius = coreRadius + 28.dp.toPx() + energyPx * 0.4f
-        val dotCenter = Offset(
-            center.x + cos(phaseRad) * dotRadius,
-            center.y + sin(phaseRad) * dotRadius
+        // 5. Twin orbiting photon nodes
+        val dotR = coreRadius + 30.dp.toPx() + energyPx * 0.45f
+        drawCircle(
+            color = palette.first.copy(alpha = 0.92f),
+            radius = 3.4.dp.toPx(),
+            center = Offset(center.x + cos(phaseRad) * dotR, center.y + sin(phaseRad) * dotR)
         )
         drawCircle(
-            color = palette.second.copy(alpha = 0.85f),
-            radius = 3.2.dp.toPx(),
-            center = dotCenter
+            color = Color.White.copy(alpha = 0.75f),
+            radius = 2.2.dp.toPx(),
+            center = Offset(center.x + cos(phaseRad + PI.toFloat()) * dotR, center.y + sin(phaseRad + PI.toFloat()) * dotR)
         )
 
-        // 5. Liquid luminous inner sphere
+        // 6. 3D Glassmorphic liquid inner sphere
         val shimmerOffset = Offset(
-            center.x + cos(phaseRad) * coreRadius * 0.35f,
-            center.y - coreRadius * 0.32f
+            center.x + cos(phaseRad) * coreRadius * 0.36f,
+            center.y - coreRadius * 0.30f
         )
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = if (isDark) 0.55f else 0.72f),
+                    Color.White.copy(alpha = if (isDark) 0.70f else 0.85f),
                     palette.first,
-                    palette.second.copy(alpha = 0.88f),
+                    palette.second.copy(alpha = 0.90f),
                     palette.third
                 ),
                 center = shimmerOffset,
-                radius = coreRadius * 1.45f
+                radius = coreRadius * 1.48f
             ),
             radius = coreRadius,
             center = center
         )
 
-        // 6. Crisp specular rim
+        // 7. Curved top-left glass gloss reflection
+        drawArc(
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.80f),
+                    Color.White.copy(alpha = 0f)
+                )
+            ),
+            startAngle = 200f,
+            sweepAngle = 72f,
+            useCenter = false,
+            topLeft = Offset(center.x - coreRadius * 0.74f, center.y - coreRadius * 0.76f),
+            size = Size(coreRadius * 1.48f, coreRadius * 1.48f),
+            style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round)
+        )
+
+        // 8. Crisp specular outer glass rim
         drawCircle(
             brush = Brush.linearGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = 0.48f),
-                    palette.first.copy(alpha = 0.12f),
-                    palette.second.copy(alpha = 0.35f)
+                    Color.White.copy(alpha = 0.68f),
+                    palette.first.copy(alpha = 0.22f),
+                    palette.second.copy(alpha = 0.45f)
                 )
             ),
             radius = coreRadius,
             center = center,
-            style = Stroke(width = 1.2.dp.toPx())
+            style = Stroke(width = 1.4.dp.toPx())
         )
     }
 }
@@ -729,13 +874,13 @@ private fun JarvisCaptionBubble(entry: JarvisTranscriptEntry) {
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = if (entry.isUser) {
-                if (c.isDark) Color(0xFF14234A) else Color(0xFFEFF5FF)
+                if (c.isDark) Color(0xFF10214A) else Color(0xFFEFF5FF)
             } else {
-                c.card
+                if (c.isDark) Color(0xFF0A142D) else c.card
             },
             border = BorderStroke(
                 1.dp,
-                if (entry.isUser) c.accent.copy(alpha = 0.35f) else c.borderStrong.copy(alpha = 0.55f)
+                if (entry.isUser) Color(0xFF38BDF8).copy(alpha = 0.40f) else c.borderStrong.copy(alpha = 0.55f)
             ),
             modifier = Modifier.widthIn(max = 290.dp)
         ) {
@@ -765,7 +910,7 @@ private fun OrbDockButton(
         color = if (enabled) bg else bg.copy(alpha = 0.5f),
         border = BorderStroke(1.dp, if (enabled) border else border.copy(alpha = 0.4f)),
         modifier = Modifier
-            .size(52.dp)
+            .size(50.dp)
             .pressScaleAnimation(enabled = enabled, pressedScale = 0.92f)
             .clip(CircleShape)
             .clickable(enabled = enabled, onClick = onClick)
@@ -775,7 +920,7 @@ private fun OrbDockButton(
             CodeGramSvgIcon(
                 resId = iconRes,
                 contentDescription = null,
-                size = 22.dp,
+                size = 21.dp,
                 tint = if (enabled) tint else tint.copy(alpha = 0.42f)
             )
         }

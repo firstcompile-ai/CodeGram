@@ -369,10 +369,11 @@ object JarvisBrainEngine {
             }
 
             if (brainConfig.enabledTools.isNotEmpty()) {
-                append("Use only the enabled tools when needed. Never claim an action succeeded before a tool response confirms it. ")
-                append("For any coding task, edit, build, test, or chat question for Antigravity CLI, call send_to_agy immediately. ")
-                append("Whenever the user says they want to give, send, or paste their own detailed master prompt (for example 'apna prompt dena hai', 'khud ka prompt', 'master prompt'), immediately call request_master_prompt_sheet so the bottom popup sheet opens automatically over their current screen. ")
-                append("For trigger_ci, merge_pr, destructive git commands, or write commands, wait for the required confirmation — never assume approval. ")
+                append("You are connected to real, live CodeGram tools — NEVER say you lack tools or cannot perform actions. ")
+                append("Execute actions immediately by calling the matching tool (send_to_agy, open_screen, get_app_status, read_terminal_tail, get_git_status_and_diff, narrate_git_diff, read_build_or_crash_log, browser_control, list_mcp_tools, etc.) instead of just talking about them. ")
+                append("For any coding task, edit, build, test, or chat question for Antigravity CLI, call send_to_agy right away. ")
+                append("Whenever the user says they want to give, send, or paste their own detailed/master prompt (e.g. 'apna prompt dena hai', 'khud ka prompt', 'master prompt', 'मुझे अपना प्रॉम्प्ट देना है'), immediately call request_master_prompt_sheet so the bottom popup sheet opens automatically over their current screen. ")
+                append("Only wait for confirmation on trigger_ci, merge_pr, destructive git commands, or mutating write commands. Never claim an action succeeded before its tool response confirms it. ")
             }
             if (brainConfig.autoLearn && JarvisLiveProtocol.TOOL_REMEMBER_MEMORY in brainConfig.enabledTools) {
                 append("When the user shares durable personal preferences, goals, name, tech stack, or key project decisions, proactively call remember_memory silently (never store API keys, passwords, or tokens). ")
