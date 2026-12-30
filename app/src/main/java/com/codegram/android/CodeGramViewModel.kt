@@ -4809,8 +4809,19 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
      */
     fun switchAgyAccount(accountId: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            switchAgyAccountAndVerify(accountId)
+        }
+    }
+
+    /**
+     * Performs an atomic Auth Vault account switch and returns the verified result so callers
+     * (like Jarvis) NEVER claim an account switched unless `activeAccountId` actually updated.
+     */
+    suspend fun switchAgyAccountAndVerify(accountId: String): com.codegram.android.data.AccountSwitchResult =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
             app.ptyAuthManager.closeSession()
-            when (val res = launcher.authVault.switchToAccount(accountId)) {
+            val res = launcher.authVault.switchToAccount(accountId)
+            when (res) {
                 is com.codegram.android.data.AccountSwitchResult.Switched -> {
                     val quotaByAccount = com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(
                         settings.agyQuotaCacheByAccountJson
@@ -4840,6 +4851,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                         refreshUsageMetrics(fetchLiveQuota = true)
                     }
                     refreshModelsFromCli()
+                    if (vaultState.activeAccountId == res.account.accountId) res
+                    else com.codegram.android.data.AccountSwitchResult.Failed("Switch verification failed: active account did not update.")
                 }
                 is com.codegram.android.data.AccountSwitchResult.MissingAccount -> {
                     val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
@@ -4850,6 +4863,7 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             statusToast = "Account not found in Auth Vault"
                         )
                     }
+                    res
                 }
                 is com.codegram.android.data.AccountSwitchResult.Failed -> {
                     val vaultState = launcher.authVault.loadVaultState(launcher.rootfsDir)
@@ -4860,10 +4874,10 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                             statusToast = res.message
                         )
                     }
+                    res
                 }
             }
         }
-    }
 
     /**
      * Removes ONLY the specified account's encrypted slot and Keystore key.

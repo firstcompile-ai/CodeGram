@@ -160,7 +160,7 @@ class JarvisShieldAndOwnerTest {
 
     @Test
     fun strictHinglishLockPersonasReactionsAndZeroHardcodedConfirmWordsInPrompt() {
-        assertEquals(8, JarvisPersonaPreset.entries.size)
+        assertEquals(9, JarvisPersonaPreset.entries.size)
         assertEquals(3, JarvisReactionLevel.entries.size)
 
         val prompt = JarvisBrainEngine.buildFullSystemInstruction(

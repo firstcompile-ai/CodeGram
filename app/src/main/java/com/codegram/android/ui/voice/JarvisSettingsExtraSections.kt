@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.runtime.JarvisAnimIntensity
 import com.codegram.android.runtime.JarvisCaptionSize
+import com.codegram.android.runtime.JarvisGender
 import com.codegram.android.runtime.JarvisHinglishRegister
 import com.codegram.android.runtime.JarvisHumanVoiceVibe
 import com.codegram.android.runtime.JarvisIdleTimeoutOption
@@ -49,9 +50,111 @@ import com.codegram.android.runtime.JarvisPersonaPreset
 import com.codegram.android.runtime.JarvisReactionLevel
 import com.codegram.android.runtime.JarvisSphereSize
 import com.codegram.android.runtime.JarvisTechMixLevel
+import com.codegram.android.runtime.JarvisUserGender
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.theme.CodeGramThemeTokens
 import kotlinx.coroutines.launch
+
+@Composable
+internal fun JarvisPersonalInfoSection(
+    uiState: JarvisLiveUiState,
+    actions: JarvisSettingsActions
+) {
+    val c = CodeGramThemeTokens.colors
+    val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
+    val brain = uiState.brainConfig
+    var userNameDraft by remember(brain.userName) { mutableStateOf(brain.userName) }
+    var assistantNameDraft by remember(brain.displayName) { mutableStateOf(brain.displayName) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        JarvisCardGroup(title = "YOUR PROFILE") {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Your Name", color = c.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                JarvisTextInput(
+                    value = userNameDraft,
+                    placeholder = "Enter your name...",
+                    singleLine = true,
+                    onValueChange = { userNameDraft = it.take(40) }
+                )
+                JarvisActionButton("Save Your Name", c.accent, Color.White) {
+                    actions.onUpdateConfigValue { it.jarvisUserName = userNameDraft.trim().take(40) }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Your Gender (grammar addressing)", color = c.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    JarvisUserGender.entries.forEach { ug ->
+                        JarvisChoiceChip(
+                            Modifier.weight(1f),
+                            if (ug == JarvisUserGender.UNSPECIFIED) "Neutral" else ug.label,
+                            ug == brain.userGender
+                        ) {
+                            actions.onUpdateConfigValue { it.jarvisUserGender = ug }
+                        }
+                    }
+                }
+            }
+        }
+
+        JarvisCardGroup(title = "JARVIS IDENTITY & AUTO-GENDER SYNC") {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Assistant Name", color = c.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                JarvisTextInput(
+                    value = assistantNameDraft,
+                    placeholder = "Jarvis",
+                    singleLine = true,
+                    onValueChange = { assistantNameDraft = it.take(24) }
+                )
+                JarvisActionButton("Save Assistant Name", c.accent, Color.White) {
+                    actions.onUpdateConfigValue { it.jarvisDisplayName = assistantNameDraft.trim().ifBlank { "Jarvis" }.take(24) }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Jarvis Gender (syncs grammar + matching voice)", color = c.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                JarvisGender.entries.forEach { g ->
+                    val active = brain.jarvisGender == g
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (active) c.accent.copy(alpha = if (c.isDark) 0.18f else 0.12f) else c.chip,
+                        border = BorderStroke(1.dp, if (active) c.accent else c.border),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { actions.onSelectJarvisGender(g) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${g.label} Voice & Grammar",
+                                    color = if (active) emerald else c.textPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (g == JarvisGender.MALE) {
+                                        "\"Main aapki kya madad kar sakta hoon!\" · Auto voice: ${g.defaultVoice.voiceName}"
+                                    } else {
+                                        "\"Main aapki kya madad kar sakti hoon!\" · Auto voice: ${g.defaultVoice.voiceName}"
+                                    },
+                                    color = c.textMuted,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            if (active) CodeGramSvgIcon(R.drawable.ic_check, "Selected", size = 18.dp, tint = emerald)
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+    }
+}
 
 @Composable
 internal fun JarvisPersonaSection(
@@ -401,6 +504,8 @@ internal fun JarvisOwnerVoiceSection(
     val samples = remember { mutableStateListOf<FloatArray>() }
     var busy by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
+    var lastTestScore by remember { mutableFloatStateOf(uiState.diagnostics.ownerMatchScore) }
+    var consistencyPct by remember(enrolled) { mutableStateOf(actions.onLoadOwnerConsistency()) }
     var statusMsg by remember { mutableStateOf("") }
 
     Column(
@@ -417,7 +522,7 @@ internal fun JarvisOwnerVoiceSection(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "Offline DSP Voiceprint (default OFF). Blocks casual/background voices & TV chatter locally inside Android Keystore. Zero cloud upload — not a bank-grade biometric lock.",
+                text = "Honest Note: Gemini Live API has no built-in Voice Match endpoint. This uses an upgraded local 24-dim MFCC + Pitch F0 DSP filter (zero cloud, lightweight for 4 GB RAM). Better at rejecting background voices — NOT a bank-grade biometric lock.",
                 color = c.textPrimary,
                 fontSize = 12.sp,
                 lineHeight = 16.sp,
@@ -448,16 +553,31 @@ internal fun JarvisOwnerVoiceSection(
             }
         }
 
-        JarvisCardGroup(title = "ENROLL VOICE (3-5 SAMPLES)") {
+        JarvisCardGroup(title = "ENROLL 24-DIM MFCC VOICE (3-5 SAMPLES)") {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Status: ${if (enrolled) "Enrolled" else "Not enrolled"} · Draft samples: ${samples.size}/${JarvisOwnerVoiceprint.MIN_ENROLL_SAMPLES}",
+                    text = "Status: ${if (enrolled) "Enrolled" else "Not enrolled"}${consistencyPct?.let { " · Quality $it%" }.orEmpty()} · Draft: ${samples.size}/${JarvisOwnerVoiceprint.MAX_ENROLL_SAMPLES}",
                     color = if (enrolled) emerald else c.textPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+                if (lastTestScore > 0f) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Last Live Match: ${(lastTestScore * 100f).toInt()}% (Threshold: ${(brain.ownerVoiceThreshold * 100f).toInt()}%)",
+                            color = if (lastTestScore >= brain.ownerVoiceThreshold) emerald else c.danger,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        LinearProgressIndicator(
+                            progress = { lastTestScore.coerceIn(0f, 1f) },
+                            color = if (lastTestScore >= brain.ownerVoiceThreshold) emerald else c.danger,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
                 Text(
-                    text = "Speak naturally in Hinglish for ~2 seconds per sample (quiet room works best).",
+                    text = "Speak naturally in Hinglish for ~2 seconds per sample (5 samples recommended for cleaner centroid).",
                     color = c.textMuted,
                     fontSize = 12.sp
                 )
@@ -485,7 +605,8 @@ internal fun JarvisOwnerVoiceSection(
                                     if (samples.size >= JarvisOwnerVoiceprint.MIN_ENROLL_SAMPLES) {
                                         val saved = actions.onSaveOwnerVoiceprint(samples.toList())
                                         if (saved) {
-                                            statusMsg = "Owner voiceprint saved & Keystore-encrypted! You can toggle lock ON now."
+                                            consistencyPct = actions.onLoadOwnerConsistency()
+                                            statusMsg = "24-dim MFCC voiceprint saved & Keystore-encrypted! Record up to 5 samples for best stability."
                                         }
                                     }
                                 } else {
@@ -506,6 +627,7 @@ internal fun JarvisOwnerVoiceSection(
                                     val res = actions.onTestOwnerVoice { p -> progress = p }
                                     busy = false
                                     statusMsg = if (res != null) {
+                                        lastTestScore = res.first
                                         val pct = (res.first * 100f).toInt()
                                         if (res.second) "MATCHED ($pct%) — recognized as owner."
                                         else "NOT MATCHED ($pct%) — below threshold."

@@ -228,21 +228,31 @@ class MainActivity : FragmentActivity() {
                         isActive = it.accountId == s.activeAuthAccountId
                     )
                 }
-                val match = if (query.equals("next", ignoreCase = true) || query.equals("backup", ignoreCase = true)) {
-                    val inactive = refs.firstOrNull { !it.isActive }
-                        ?: return mapOf("ok" to false, "error" to "No backup account available in Auth Vault.")
-                    inactive
-                } else {
-                    com.codegram.android.runtime.JarvisToolPolicy.resolveAccountByQuery(refs, query)
-                        ?: return mapOf("ok" to false, "error" to "No saved account matched '$query'.")
+                val match = com.codegram.android.runtime.JarvisToolPolicy.resolveAccountByQuery(refs, query)
+                    ?: return mapOf("ok" to false, "error" to "No saved account matched '$query'. Available: ${refs.joinToString(", ") { it.displayTitle }}")
+                if (match.isActive && refs.size <= 1) {
+                    return mapOf("ok" to false, "error" to "Only 1 account (${match.displayTitle}) is saved in Auth Vault. Add another account first.")
                 }
                 if (match.isActive) {
                     return mapOf("ok" to true, "status" to "already_active", "account" to match.displayTitle)
                 }
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    viewModel.switchAgyAccount(match.accountId)
+                return when (val switchRes = viewModel.switchAgyAccountAndVerify(match.accountId)) {
+                    is com.codegram.android.data.AccountSwitchResult.Switched -> mapOf(
+                        "ok" to true,
+                        "status" to "switched",
+                        "account" to switchRes.account.displayTitle,
+                        "active_account_id" to switchRes.account.accountId,
+                        "message" to "Account verified & switched to ${switchRes.account.displayTitle}."
+                    )
+                    is com.codegram.android.data.AccountSwitchResult.MissingAccount -> mapOf(
+                        "ok" to false,
+                        "error" to "Account '${match.displayTitle}' missing in Auth Vault."
+                    )
+                    is com.codegram.android.data.AccountSwitchResult.Failed -> mapOf(
+                        "ok" to false,
+                        "error" to switchRes.message
+                    )
                 }
-                return mapOf("ok" to true, "status" to "switched", "account" to match.displayTitle)
             }
 
             override suspend fun compareAccountsQuota(): Map<String, Any?> {
@@ -2801,6 +2811,16 @@ class MainActivity : FragmentActivity() {
                 },
                 onRefreshAccessibilityState = {
                     jarvisLiveController.syncPreferences()
+                },
+                onSelectJarvisGender = { gender ->
+                    jarvisLiveController.selectJarvisGender(gender)
+                    viewModel.showToast("Jarvis set to ${gender.label} voice & grammar")
+                },
+                onLoadToolContracts = {
+                    jarvisLiveController.loadToolContracts()
+                },
+                onLoadOwnerConsistency = {
+                    jarvisLiveController.getOwnerVoiceConsistencyPct()
                 }
             )
         }

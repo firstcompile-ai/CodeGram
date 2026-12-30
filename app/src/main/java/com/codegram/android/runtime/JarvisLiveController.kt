@@ -148,6 +148,9 @@ class JarvisLiveController(
 
     private fun loadBrainConfigFromSettings(): JarvisBrainConfig = JarvisBrainConfig(
         displayName = settings.jarvisDisplayName,
+        userName = settings.jarvisUserName,
+        userGender = settings.jarvisUserGender,
+        jarvisGender = settings.jarvisGender,
         persona = settings.jarvisPersonaPreset,
         customDirective = settings.jarvisCustomDirective,
         responseStyle = settings.jarvisResponseStyle,
@@ -316,6 +319,31 @@ class JarvisLiveController(
         com.codegram.android.voice.JarvisAccessibilityService.openAccessibilitySettings(appContext)
     }
 
+    fun selectJarvisGender(gender: JarvisGender) {
+        settings.jarvisGender = gender
+        val currentVoiceGender = JarvisVoiceCatalog.genderOf(_state.value.activeVoice)
+        val expectedVoiceGender = if (gender == JarvisGender.FEMALE) JarvisVoiceGender.FEMALE else JarvisVoiceGender.MALE
+        val nextVoice = if (currentVoiceGender != expectedVoiceGender) gender.defaultVoice else _state.value.activeVoice
+        if (nextVoice != _state.value.activeVoice) {
+            settings.jarvisVoicePreset = nextVoice
+        }
+        val nextConfig = loadBrainConfigFromSettings()
+        _state.update { it.copy(brainConfig = nextConfig, activeVoice = nextVoice) }
+        logEvent("Jarvis gender -> ${gender.label} (voice=${nextVoice.voiceName})")
+        if (sessionActive.get()) {
+            resumptionHandle = null
+            reconnectFresh()
+        }
+    }
+
+    fun loadToolContracts(): JarvisToolContractCatalog =
+        JarvisToolContractRegistry.getCachedOrLoad {
+            appContext.assets.open(JarvisToolContractRegistry.ASSET_PATH).bufferedReader().use { it.readText() }
+        }
+
+    fun getOwnerVoiceConsistencyPct(): Int? =
+        loadOwnerVoiceprint()?.let { (it.consistencyScore * 100f).toInt().coerceIn(0, 100) }
+
     // --- Long-Term Memory CRUD (consolidated into SQLite `brain_memories`, strictly per-repo!) ---
 
     fun addMemory(
@@ -479,14 +507,16 @@ class JarvisLiveController(
 
     fun saveEnrolledOwnerVoiceprint(samples: List<FloatArray>): Boolean {
         val avg = JarvisVoiceprintFeatureExtractor.averageVectors(samples) ?: return false
+        val consistency = JarvisVoiceprintFeatureExtractor.computeConsistency(samples, avg)
         val profile = JarvisOwnerVoiceprint(
             features = avg,
             sampleCount = samples.size,
-            enrolledAtMs = System.currentTimeMillis()
+            enrolledAtMs = System.currentTimeMillis(),
+            consistencyScore = consistency
         )
         settings.jarvisOwnerVoiceprintJson = profile.toJson()
         pushAudioEngineConfig()
-        logEvent("Owner voiceprint enrolled (${samples.size} samples)")
+        logEvent("Owner MFCC voiceprint enrolled (${samples.size} samples, consistency=${(consistency * 100).toInt()}%)")
         return true
     }
 

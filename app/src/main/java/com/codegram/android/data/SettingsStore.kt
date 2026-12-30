@@ -517,6 +517,22 @@ class SettingsStore(context: Context) {
             prefs.edit().putString(KEY_JARVIS_DISPLAY_NAME, clean).apply()
         }
 
+    var jarvisUserName: String
+        get() = (prefs.getString(KEY_JARVIS_USER_NAME, "") ?: "").trim().take(40)
+        set(value) = prefs.edit().putString(KEY_JARVIS_USER_NAME, value.trim().take(40)).apply()
+
+    var jarvisUserGender: com.codegram.android.runtime.JarvisUserGender
+        get() = com.codegram.android.runtime.JarvisUserGender.fromId(
+            prefs.getString(KEY_JARVIS_USER_GENDER, com.codegram.android.runtime.JarvisUserGender.UNSPECIFIED.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_USER_GENDER, value.id).apply()
+
+    var jarvisGender: com.codegram.android.runtime.JarvisGender
+        get() = com.codegram.android.runtime.JarvisGender.fromId(
+            prefs.getString(KEY_JARVIS_GENDER, com.codegram.android.runtime.JarvisGender.MALE.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_GENDER, value.id).apply()
+
     var jarvisClayThemeEnabled: Boolean
         get() = prefs.getBoolean(KEY_JARVIS_CLAY_THEME, false)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_CLAY_THEME, value).apply()
@@ -895,6 +911,9 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_PERSONA = "jarvis_persona_preset"
         private const val KEY_JARVIS_CUSTOM_DIRECTIVE = "jarvis_custom_directive"
         private const val KEY_JARVIS_DISPLAY_NAME = "jarvis_display_name"
+        private const val KEY_JARVIS_USER_NAME = "jarvis_user_name"
+        private const val KEY_JARVIS_USER_GENDER = "jarvis_user_gender"
+        private const val KEY_JARVIS_GENDER = "jarvis_gender"
         private const val KEY_JARVIS_CLAY_THEME = "jarvis_clay_theme_enabled"
         private const val KEY_JARVIS_RESPONSE_STYLE = "jarvis_response_style"
         private const val KEY_JARVIS_AUTO_LEARN = "jarvis_auto_learn"

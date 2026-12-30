@@ -983,13 +983,23 @@ object JarvisToolPolicy {
     fun canSwitchAccountNow(isTurnRunning: Boolean): Boolean = !isTurnRunning
 
     fun resolveAccountByQuery(accounts: List<AccountRef>, query: String): AccountRef? {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) return null
-        return accounts.firstOrNull { it.accountId.lowercase() == q }
-            ?: accounts.firstOrNull { it.email.lowercase() == q }
-            ?: accounts.firstOrNull { it.displayTitle.lowercase() == q }
+        if (accounts.isEmpty()) return null
+        val q = query.trim().lowercase(java.util.Locale.US)
+        // Natural backup/other aliases ("doosra", "other", "next", "backup", "second", "2nd", "alternate")
+        val backupAliases = setOf("next", "backup", "other", "doosra", "dusra", "second", "2nd", "alternate", "switch", "change")
+        if (q.isEmpty() || q in backupAliases) {
+            return accounts.firstOrNull { !it.isActive } ?: accounts.firstOrNull()
+        }
+        val numMatch = Regex("""^(?:#|account\s*|slot\s*)?(\d+)$""").find(q)
+        if (numMatch != null) {
+            val idx = numMatch.groupValues[1].toIntOrNull()?.minus(1)
+            if (idx != null && idx in accounts.indices) return accounts[idx]
+        }
+        return accounts.firstOrNull { it.accountId.lowercase(java.util.Locale.US) == q }
+            ?: accounts.firstOrNull { it.email.lowercase(java.util.Locale.US) == q }
+            ?: accounts.firstOrNull { it.displayTitle.lowercase(java.util.Locale.US) == q }
             ?: accounts.firstOrNull {
-                it.email.lowercase().contains(q) || it.displayTitle.lowercase().contains(q)
+                it.email.lowercase(java.util.Locale.US).contains(q) || it.displayTitle.lowercase(java.util.Locale.US).contains(q)
             }
     }
 

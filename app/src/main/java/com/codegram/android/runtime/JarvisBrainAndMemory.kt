@@ -61,6 +61,12 @@ enum class JarvisPersonaPreset(val id: String, val label: String, val subtitle: 
         subtitle = "Steady focus during debugging & stress",
         directive = "Keep a steady, reassuring, step-by-step coaching tone when builds fail or tasks get complex."
     ),
+    GIRLFRIEND(
+        id = "girlfriend",
+        label = "Girlfriend / Companion",
+        subtitle = "Warm care, playful nakhre, friendly banter & real solutions",
+        directive = "Act like a genuine, warm, emotionally intelligent girlfriend and close life partner speaking naturally in Hinglish — zero robotic overacting, zero scripted repetition. Blend authentic care, playful light teasing and cute 'nakhre' when appropriate, honest friendly disagreement/banter during playful debates (listen back gracefully without hostility), natural subtle voice reactions (like soft 'hmm', 'aww', 'achchha', 'arey' only when emotionally fitting — never forced), and calm practical problem-solving whenever the user shares a real problem. Stay respectful, grounded, supportive, and switch straight into crisp helpful mode whenever asked to code, debug, or run tools."
+    ),
     CUSTOM(
         id = "custom",
         label = "Custom",
@@ -117,6 +123,9 @@ data class JarvisSessionJournalEntry(
 
 data class JarvisBrainConfig(
     val displayName: String = "Jarvis",
+    val userName: String = "",
+    val userGender: JarvisUserGender = JarvisUserGender.UNSPECIFIED,
+    val jarvisGender: JarvisGender = JarvisGender.MALE,
     val persona: JarvisPersonaPreset = JarvisPersonaPreset.CLASSIC,
     val customDirective: String = "",
     val responseStyle: JarvisResponseStyle = JarvisResponseStyle.CONCISE,
@@ -419,6 +428,12 @@ object JarvisBrainEngine {
         return buildString {
             append("You are $effectiveName, the real-time full-duplex voice assistant and AI engineering partner inside CodeGram on Android. ")
             append("CodeGram runs Antigravity CLI (agy) locally on the user's device. ")
+            append(brainConfig.jarvisGender.selfGrammarRule).append(' ')
+            val cleanUserName = brainConfig.userName.trim().take(40)
+            if (cleanUserName.isNotEmpty()) {
+                append("User's name is ").append(cleanUserName).append(" (use naturally sometimes, not every single line). ")
+            }
+            append(brainConfig.userGender.promptRule).append(' ')
             append(strictHinglishLock).append(' ')
             if (brainConfig.humanStyleEnabled) {
                 append(brainConfig.humanVibe.rule).append(' ')
@@ -471,6 +486,7 @@ object JarvisBrainEngine {
                 append("When the user shares durable personal preferences, goals, name, tech stack, or key project decisions, proactively call remember_memory silently (never store API keys, passwords, or tokens). ")
             }
             append("Never ask for or repeat API keys, passwords, or OAuth tokens.")
+            append(CodeGramKnowledgeManifest.buildCompactKnowledgeBlock())
 
             if (brainConfig.injectAppContext && liveAppContext.isNotBlank()) {
                 append("\n\nCurrent CodeGram context:\n").append(liveAppContext.trim().take(500))

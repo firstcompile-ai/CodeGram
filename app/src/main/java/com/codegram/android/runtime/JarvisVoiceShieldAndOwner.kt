@@ -15,6 +15,42 @@ enum class JarvisVoiceGender(val label: String) {
     NEUTRAL("Neutral")
 }
 
+enum class JarvisUserGender(val id: String, val label: String, val promptRule: String) {
+    UNSPECIFIED("unspecified", "Prefer not to say", "Address the user neutrally and respectfully."),
+    MALE("male", "Male", "The user is male; use natural masculine Hindi/Hinglish pronouns/verbs when addressing them (e.g., 'aap kaise ho', 'kar rahe ho')."),
+    FEMALE("female", "Female", "The user is female; use natural feminine Hindi/Hinglish pronouns/verbs when addressing them (e.g., 'aap kaisi ho', 'kar rahi ho').");
+
+    companion object {
+        fun fromId(raw: String?): JarvisUserGender =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: UNSPECIFIED
+    }
+}
+
+enum class JarvisGender(
+    val id: String,
+    val label: String,
+    val defaultVoice: JarvisVoicePreset,
+    val selfGrammarRule: String
+) {
+    MALE(
+        id = "male",
+        label = "Male",
+        defaultVoice = JarvisVoicePreset.CHARON,
+        selfGrammarRule = "SELF-GENDER LOCK (MALE): Always speak about yourself strictly using MALE Hindi/Hinglish grammar — e.g. 'Main aapki kya madad kar sakta hoon', 'Main check kar raha hoon', 'Maine kar diya'. NEVER switch to feminine self-verbs like 'sakti' or 'rahi'."
+    ),
+    FEMALE(
+        id = "female",
+        label = "Female",
+        defaultVoice = JarvisVoicePreset.AOEDE,
+        selfGrammarRule = "SELF-GENDER LOCK (FEMALE): Always speak about yourself strictly using FEMALE Hindi/Hinglish grammar — e.g. 'Main aapki kya madad kar sakti hoon', 'Main check kar rahi hoon', 'Maine bhej diya'. NEVER switch to masculine self-verbs like 'sakta' or 'raha'."
+    );
+
+    companion object {
+        fun fromId(raw: String?): JarvisGender =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: MALE
+    }
+}
+
 enum class JarvisVoiceTab(val label: String) {
     MALE("Male"),
     FEMALE("Female"),
@@ -332,24 +368,28 @@ class JarvisSilenceKeepalivePolicy(
 }
 
 /**
- * Compact 10-feature offline DSP voiceprint engine (zero cloud, zero heavy ML SDKs, <1ms per chunk).
- * Note: Blocks casual/background voices & TV chatter effectively; NOT a bank-grade biometric lock.
+ * 24-dim offline Multi-Feature MFCC DSP voiceprint engine (zero cloud, zero heavy ML SDKs, <1ms per chunk).
+ * Note: Blocks casual/background voices & TV chatter noticeably better than basic energy filters;
+ * NOT a bank-grade biometric lock or Google Voice Match.
  */
 data class JarvisOwnerVoiceprint(
     val features: List<Float>,
     val sampleCount: Int,
-    val enrolledAtMs: Long
+    val enrolledAtMs: Long,
+    val consistencyScore: Float = 1f
 ) {
     fun toJson(): String = JSONObject()
-        .put("v", 1)
+        .put("v", 2)
         .put("sampleCount", sampleCount)
         .put("enrolledAtMs", enrolledAtMs)
+        .put("consistencyScore", consistencyScore.toDouble())
         .put("features", JSONArray(features.map { it.toDouble() }))
         .toString()
 
     companion object {
         const val DEFAULT_MATCH_THRESHOLD = 0.78f
         const val MIN_ENROLL_SAMPLES = 3
+        const val RECOMMENDED_ENROLL_SAMPLES = 5
         const val MAX_ENROLL_SAMPLES = 5
 
         fun fromJson(raw: String): JarvisOwnerVoiceprint? = runCatching {
@@ -361,23 +401,27 @@ data class JarvisOwnerVoiceprint(
             JarvisOwnerVoiceprint(
                 features = vec,
                 sampleCount = o.optInt("sampleCount", 0),
-                enrolledAtMs = o.optLong("enrolledAtMs", 0L)
+                enrolledAtMs = o.optLong("enrolledAtMs", 0L),
+                consistencyScore = o.optDouble("consistencyScore", 1.0).toFloat().coerceIn(0f, 1f)
             )
         }.getOrNull()
     }
 }
 
 object JarvisVoiceprintFeatureExtractor {
-    const val FEATURE_DIM = 10
-    private val BAND_FREQS_HZ = arrayOf(
-        floatArrayOf(130f, 175f, 220f),
-        floatArrayOf(280f, 350f, 420f),
-        floatArrayOf(520f, 680f, 840f),
-        floatArrayOf(1000f, 1220f, 1450f),
-        floatArrayOf(1680f, 2000f, 2320f),
-        floatArrayOf(2600f, 3000f, 3450f)
-    )
-    private val BAND_CENTERS_HZ = floatArrayOf(175f, 350f, 680f, 1220f, 2000f, 3000f)
+    const val FEATURE_DIM = 24
+    private const val NUM_MEL_BINS = 16
+    private const val NUM_MFCC = 13
+    private val MEL_CENTERS_HZ: FloatArray = run {
+        fun hzToMel(f: Double) = 2595.0 * kotlin.math.log10(1.0 + f / 700.0)
+        fun melToHz(m: Double) = 700.0 * (Math.pow(10.0, m / 2595.0) - 1.0)
+        val lo = hzToMel(120.0)
+        val hi = hzToMel(3800.0)
+        FloatArray(NUM_MEL_BINS) { i ->
+            melToHz(lo + (hi - lo) * i / (NUM_MEL_BINS - 1).toDouble()).toFloat()
+        }
+    }
+    private val COARSE_BAND_STARTS = intArrayOf(0, 2, 5, 8, 11, 13)
 
     fun extractNormalized(pcm16Le: ByteArray, length: Int, sampleRateHz: Int = JarvisLiveProtocol.INPUT_SAMPLE_RATE_HZ): FloatArray? {
         val sampleCount = minOf(length, pcm16Le.size) / 2
@@ -404,35 +448,69 @@ object JarvisVoiceprintFeatureExtractor {
             windowed[i] = samples[i] * invRms * hann
         }
 
-        val out = FloatArray(FEATURE_DIM)
-        var bandSum = 0.0
+        val melPowers = DoubleArray(NUM_MEL_BINS)
+        val logMels = DoubleArray(NUM_MEL_BINS)
+        var totalMelPower = 1e-9
         var weightedFreqSum = 0.0
-        var highBandEnergy = 0.0
-        for (b in BAND_FREQS_HZ.indices) {
-            val freqs = BAND_FREQS_HZ[b]
-            var avgPower = 0.0
-            for (hz in freqs) {
-                avgPower += goertzelPower(windowed, hz, sampleRateHz)
-            }
-            avgPower /= freqs.size.toDouble()
-            val logE = ln(1.0 + avgPower * 8.0).toFloat()
-            out[b] = logE
-            bandSum += logE
-            weightedFreqSum += logE * BAND_CENTERS_HZ[b]
-            if (b >= 3) highBandEnergy += logE
+        var highBandPower = 0.0
+        var logGeoSum = 0.0
+        for (i in 0 until NUM_MEL_BINS) {
+            val p = goertzelPower(windowed, MEL_CENTERS_HZ[i], sampleRateHz)
+            melPowers[i] = p
+            logMels[i] = ln(1e-4 + p * 25.0)
+            totalMelPower += p
+            weightedFreqSum += p * MEL_CENTERS_HZ[i]
+            if (i >= 8) highBandPower += p
+            logGeoSum += ln(p + 1e-8)
         }
 
-        // Balance spectral bands with pitch proxy, centroid, high-band ratio, and ZCR
-        val pitchHz = estimatePitchHz(samples, sampleRateHz)
-        val centroidNorm = if (bandSum > 1e-5) (weightedFreqSum / bandSum / 3200.0).toFloat().coerceIn(0f, 1f) else 0f
-        val highRatio = if (bandSum > 1e-5) (highBandEnergy / bandSum).toFloat().coerceIn(0f, 1f) else 0f
-        val zcr = computeZeroCrossingRate(pcm16Le, length)
+        val out = FloatArray(FEATURE_DIM)
+        // 13 MFCCs (c1..c13, omitting c0 for volume invariance)
+        val dctScale = sqrt(2.0 / NUM_MEL_BINS.toDouble())
+        for (k in 1..NUM_MFCC) {
+            var sum = 0.0
+            for (n in 0 until NUM_MEL_BINS) {
+                sum += logMels[n] * cos(PI * k * (n + 0.5) / NUM_MEL_BINS.toDouble())
+            }
+            out[k - 1] = (sum * dctScale).toFloat()
+        }
 
-        out[6] = ((pitchHz - 70f) / 290f).coerceIn(0f, 1f) * 1.4f
-        out[7] = centroidNorm * 1.2f
-        out[8] = highRatio * 1.2f
-        out[9] = (zcr * 2.2f).coerceIn(0f, 1f) * 1.0f
+        // 6 coarse Mel energy bands
+        for (bi in COARSE_BAND_STARTS.indices) {
+            val start = COARSE_BAND_STARTS[bi]
+            var avg = 0.0
+            var cnt = 0
+            for (j in start until minOf(start + 3, NUM_MEL_BINS)) {
+                avg += melPowers[j]
+                cnt++
+            }
+            if (cnt > 0) avg /= cnt.toDouble()
+            out[NUM_MFCC + bi] = ln(1.0 + avg * 12.0).toFloat()
+        }
+
+        // Pitch F0 + spectral centroid + high-band ratio + ZCR + spectral flatness
+        val pitchHz = estimatePitchHz(samples, sampleRateHz)
+        val centroidNorm = (weightedFreqSum / totalMelPower / 3800.0).toFloat().coerceIn(0f, 1f)
+        val highRatio = (highBandPower / totalMelPower).toFloat().coerceIn(0f, 1f)
+        val zcr = computeZeroCrossingRate(pcm16Le, length)
+        val geomMean = kotlin.math.exp(logGeoSum / NUM_MEL_BINS.toDouble())
+        val flatness = (geomMean / (totalMelPower / NUM_MEL_BINS.toDouble())).toFloat().coerceIn(0f, 1f)
+
+        out[19] = ((pitchHz - 70f) / 290f).coerceIn(0f, 1f) * 1.4f
+        out[20] = centroidNorm * 1.2f
+        out[21] = highRatio * 1.2f
+        out[22] = (zcr * 2.2f).coerceIn(0f, 1f)
+        out[23] = flatness * 0.6f
         return l2Normalize(out)
+    }
+
+    fun computeConsistency(samples: List<FloatArray>, centroid: List<Float>): Float {
+        val valid = samples.filter { it.size == FEATURE_DIM }
+        if (valid.isEmpty()) return 0f
+        return valid.map { cosineSimilarity(it.toList(), centroid).coerceIn(0f, 1f) }
+            .average()
+            .toFloat()
+            .coerceIn(0f, 1f)
     }
 
     fun averageVectors(samples: List<FloatArray>): List<Float>? {
