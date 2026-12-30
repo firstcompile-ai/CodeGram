@@ -438,6 +438,30 @@ class SettingsStore(context: Context) {
             else prefs.edit().putString(KEY_GEMINI_API_KEY_ENC, TokenCipher.encrypt(clean)).apply()
         }
 
+    var jarvisLiveModel: com.codegram.android.runtime.JarvisLiveModel
+        get() = com.codegram.android.runtime.JarvisLiveModel.fromId(
+            prefs.getString(KEY_JARVIS_LIVE_MODEL, com.codegram.android.runtime.JarvisLiveModel.GEMINI_LIVE_1.modelId)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_LIVE_MODEL, value.modelId).apply()
+
+    var jarvisVoicePreset: com.codegram.android.runtime.JarvisVoicePreset
+        get() = com.codegram.android.runtime.JarvisVoicePreset.fromName(
+            prefs.getString(KEY_JARVIS_VOICE_PRESET, com.codegram.android.runtime.JarvisVoicePreset.CHARON.voiceName)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_VOICE_PRESET, value.voiceName).apply()
+
+    var jarvisThinkingLevel: com.codegram.android.runtime.JarvisThinkingLevel
+        get() = com.codegram.android.runtime.JarvisThinkingLevel.fromId(
+            prefs.getString(KEY_JARVIS_THINKING_LEVEL, com.codegram.android.runtime.JarvisThinkingLevel.LOW.apiValue)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_THINKING_LEVEL, value.apiValue).apply()
+
+    var jarvisIdleTimeout: com.codegram.android.runtime.JarvisIdleTimeoutOption
+        get() = com.codegram.android.runtime.JarvisIdleTimeoutOption.fromId(
+            prefs.getString(KEY_JARVIS_IDLE_TIMEOUT, com.codegram.android.runtime.JarvisIdleTimeoutOption.MIN_5.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_IDLE_TIMEOUT, value.id).apply()
+
     fun setApiKey(agentId: AgentId, key: String) {
         val clean = key.trim()
         if (clean.isEmpty()) {
@@ -536,5 +560,9 @@ class SettingsStore(context: Context) {
         private const val KEY_VOICE_AUTO_FALLBACK = "voice_auto_fallback"
         private const val KEY_GROQ_API_KEY_ENC = "groq_api_key_enc"
         private const val KEY_GEMINI_API_KEY_ENC = "gemini_api_key_enc"
+        private const val KEY_JARVIS_LIVE_MODEL = "jarvis_live_model"
+        private const val KEY_JARVIS_VOICE_PRESET = "jarvis_voice_preset"
+        private const val KEY_JARVIS_THINKING_LEVEL = "jarvis_thinking_level"
+        private const val KEY_JARVIS_IDLE_TIMEOUT = "jarvis_idle_timeout"
     }
 }

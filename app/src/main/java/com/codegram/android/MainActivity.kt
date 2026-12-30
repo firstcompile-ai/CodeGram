@@ -126,6 +126,7 @@ class MainActivity : FragmentActivity() {
     private var notificationPermissionRequestedOnce = false
     private var pendingCameraUri: Uri? = null
     private var pendingMicTestAfterPermission = false
+    private var pendingJarvisAfterPermission = false
     private val liveVoiceTranscriber by lazy {
         com.codegram.android.runtime.LiveVoiceTranscriber(
             context = this,
@@ -134,6 +135,110 @@ class MainActivity : FragmentActivity() {
             viewModel.setVoiceListening(false)
             viewModel.showToast(msg)
         }
+    }
+    private val jarvisLiveController by lazy {
+        val cgApp = application as CodeGramApp
+        com.codegram.android.runtime.JarvisLiveController(
+            context = this,
+            settings = cgApp.settings,
+            toolHost = object : com.codegram.android.runtime.JarvisToolHost {
+                override suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?> =
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        val sessionMode = if (mode == "task") {
+                            com.codegram.android.data.SessionMode.TASK
+                        } else {
+                            com.codegram.android.data.SessionMode.CHAT
+                        }
+                        viewModel.setSessionMode(sessionMode)
+                        viewModel.sendPrompt(prompt)
+                        mapOf(
+                            "ok" to true,
+                            "status" to "dispatched",
+                            "mode" to mode,
+                            "prompt_preview" to prompt.take(120)
+                        )
+                    }
+
+                override suspend fun stopActiveTurn(): Map<String, Any?> =
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        viewModel.stopActiveTurn()
+                        mapOf("ok" to true, "status" to "stop_requested")
+                    }
+
+                override suspend fun getAppStatus(): Map<String, Any?> {
+                    val s = viewModel.uiState.value
+                    val activeAcct = s.savedAuthAccounts.firstOrNull { it.accountId == s.activeAuthAccountId }
+                    val quotaSummary = s.agyQuota?.let { q ->
+                        listOfNotNull(
+                            q.weekly?.let { "weekly ${it.remainingPercent}% remaining" },
+                            q.fiveHour?.let { "5h ${it.remainingPercent}% remaining" }
+                        ).joinToString(", ")
+                    }.orEmpty().ifBlank { "Not cached yet" }
+                    return mapOf(
+                        "ok" to true,
+                        "screen" to s.currentScreen.name,
+                        "mode" to s.sessionMode.value,
+                        "is_turn_running" to (s.isGenerating || s.activeCiStatus.isNotBlank()),
+                        "active_account" to (activeAcct?.displayTitle ?: "None"),
+                        "saved_account_count" to s.savedAuthAccounts.size,
+                        "repo" to s.githubRepoSlug.ifBlank { "None" },
+                        "branch" to s.activeBranch,
+                        "quota_summary" to quotaSummary
+                    )
+                }
+
+                override suspend fun listSavedAccounts(): Map<String, Any?> {
+                    val s = viewModel.uiState.value
+                    val items = s.savedAuthAccounts.map { acct ->
+                        "${acct.displayTitle} (id=${acct.accountId}, active=${acct.accountId == s.activeAuthAccountId}, needs_reauth=${acct.needsReauth})"
+                    }
+                    return mapOf(
+                        "ok" to true,
+                        "count" to items.size,
+                        "accounts" to items.joinToString("; ").ifBlank { "No saved accounts" }
+                    )
+                }
+
+                override suspend fun switchAccount(query: String): Map<String, Any?> {
+                    val s = viewModel.uiState.value
+                    val running = s.isGenerating || s.activeCiStatus.isNotBlank()
+                    if (!com.codegram.android.runtime.JarvisToolPolicy.canSwitchAccountNow(running)) {
+                        return mapOf(
+                            "ok" to false,
+                            "error" to "An agy turn is currently running. Ask the user to stop it before switching accounts."
+                        )
+                    }
+                    val refs = s.savedAuthAccounts.map {
+                        com.codegram.android.runtime.JarvisToolPolicy.AccountRef(
+                            accountId = it.accountId,
+                            displayTitle = it.displayTitle,
+                            email = it.email,
+                            isActive = it.accountId == s.activeAuthAccountId
+                        )
+                    }
+                    val match = com.codegram.android.runtime.JarvisToolPolicy.resolveAccountByQuery(refs, query)
+                        ?: return mapOf("ok" to false, "error" to "No saved account matched '$query'.")
+                    if (match.isActive) {
+                        return mapOf("ok" to true, "status" to "already_active", "account" to match.displayTitle)
+                    }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        viewModel.switchAgyAccount(match.accountId)
+                    }
+                    return mapOf("ok" to true, "status" to "switched", "account" to match.displayTitle)
+                }
+
+                override suspend fun openScreen(screen: String): Map<String, Any?> {
+                    val targetName = com.codegram.android.runtime.JarvisToolPolicy.parseTargetScreen(screen)
+                        ?: return mapOf("ok" to false, "error" to "Unknown screen '$screen'.")
+                    val target = runCatching { AppScreen.valueOf(targetName) }.getOrNull()
+                        ?: return mapOf("ok" to false, "error" to "Unavailable screen '$targetName'.")
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        viewModel.navigateTo(target)
+                    }
+                    return mapOf("ok" to true, "screen" to target.name)
+                }
+            }
+        )
     }
     private val biometricGuardController by lazy {
         BiometricGuardController(
@@ -202,9 +307,14 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         val runMicTest = pendingMicTestAfterPermission
+        val startJarvis = pendingJarvisAfterPermission
         pendingMicTestAfterPermission = false
+        pendingJarvisAfterPermission = false
         if (!granted) {
             viewModel.showToast("Microphone permission denied")
+        } else if (startJarvis) {
+            endVoiceBeforeThreadChange()
+            jarvisLiveController.startSession()
         } else if (runMicTest) {
             liveVoiceTranscriber.runMicTest()
         } else {
@@ -776,7 +886,25 @@ class MainActivity : FragmentActivity() {
     override fun onDestroy() {
         viewModel.flushCurrentDraftNow()
         liveVoiceTranscriber.destroy()
+        jarvisLiveController.destroy()
         super.onDestroy()
+    }
+
+    private fun openJarvisLive() {
+        endVoiceBeforeThreadChange()
+        jarvisLiveController.syncPreferences()
+        viewModel.navigateTo(AppScreen.JARVIS_LIVE)
+    }
+
+    private fun startJarvisWithPermissionCheck() {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            endVoiceBeforeThreadChange()
+            jarvisLiveController.startSession()
+        } else {
+            pendingJarvisAfterPermission = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     private fun handleIncomingIntent(incoming: Intent?, trigger: String = "intent") {
@@ -1264,6 +1392,7 @@ class MainActivity : FragmentActivity() {
                                     viewModel.startNewChat()
                                 },
                                 onOpenTerminal = { navigateStoppingVoice(AppScreen.TERMINAL) },
+                                onOpenJarvis = { openJarvisLive() },
                                 onOpenFilesSection = { navigateStoppingVoice(AppScreen.FILES) },
                                 onOpenGitSection = { navigateStoppingVoice(AppScreen.GIT) },
                                 onOpenPreviewSection = { navigateStoppingVoice(AppScreen.PREVIEW) },
@@ -1964,6 +2093,8 @@ class MainActivity : FragmentActivity() {
 
                     AppScreen.SETTINGS_VOICE -> RenderVoiceSettingsScreen()
 
+                    AppScreen.JARVIS_LIVE -> RenderJarvisLiveScreen()
+
                     AppScreen.SETTINGS_ABOUT -> RenderAboutScreen(
                         appUpdateState = appUpdateState,
                         agyUpdateState = agyUpdateState,
@@ -2298,6 +2429,7 @@ class MainActivity : FragmentActivity() {
             onOpenAppearance = { viewModel.navigateTo(AppScreen.SETTINGS_APPEARANCE) },
             onOpenSecurity = { viewModel.navigateTo(AppScreen.SETTINGS_SECURITY) },
             onOpenVoice = { viewModel.navigateTo(AppScreen.SETTINGS_VOICE) },
+            onOpenJarvis = { openJarvisLive() },
             onClearBrowserData = { viewModel.clearBrowserData() },
             voiceSummaryLabel = run {
                 val s = (application as CodeGramApp).settings
@@ -2307,6 +2439,10 @@ class MainActivity : FragmentActivity() {
                     hasGeminiKey = s.geminiApiKey.isNotBlank()
                 )
                 "${resolved.engine.displayName} · ${s.voiceLanguageMode.shortLabel}"
+            },
+            jarvisSummaryLabel = run {
+                val s = (application as CodeGramApp).settings
+                "${s.jarvisLiveModel.displayName} · ${s.jarvisVoicePreset.voiceName}"
             },
             onCopyAgentDiagnostics = {
                 viewModel.copyAgentDiagnostics { text ->
@@ -2335,6 +2471,42 @@ class MainActivity : FragmentActivity() {
             onOpenPrivacy = { viewModel.navigateTo(AppScreen.SETTINGS_PRIVACY) },
             onOpenLicenses = { viewModel.navigateTo(AppScreen.SETTINGS_LICENSES) },
             onSignOut = { viewModel.cleanLogoutAndSwitchAccount() }
+        )
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RenderJarvisLiveScreen() {
+        val settings = (application as CodeGramApp).settings
+        val jarvisState by jarvisLiveController.state.collectAsState()
+        val hasGeminiKey = remember(jarvisState.connectionState, jarvisState.errorMessage) {
+            settings.geminiApiKey.isNotBlank()
+        }
+
+        LaunchedEffect(Unit) {
+            jarvisLiveController.syncPreferences()
+        }
+
+        com.codegram.android.ui.voice.JarvisLiveScreen(
+            uiState = jarvisState,
+            hasGeminiKey = hasGeminiKey,
+            onStartOrReconnect = { startJarvisWithPermissionCheck() },
+            onStop = { jarvisLiveController.stopSession(keepTranscripts = true) },
+            onToggleMute = { jarvisLiveController.toggleMute() },
+            onInterrupt = { jarvisLiveController.interruptSpeaking() },
+            onSelectModel = { jarvisLiveController.selectModel(it) },
+            onSelectVoice = { jarvisLiveController.selectVoice(it) },
+            onSelectThinkingLevel = { jarvisLiveController.selectThinkingLevel(it) },
+            onSelectLanguageMode = { jarvisLiveController.selectLanguageMode(it) },
+            onSelectIdleTimeout = { jarvisLiveController.selectIdleTimeout(it) },
+            onProbeAllModels = { jarvisLiveController.probeAllModels() },
+            onOpenVoiceSettings = {
+                jarvisLiveController.stopSession(keepTranscripts = true)
+                viewModel.navigateTo(AppScreen.SETTINGS_VOICE)
+            },
+            onBack = {
+                jarvisLiveController.stopSession(keepTranscripts = true)
+                viewModel.navigateTo(AppScreen.MAIN_CHAT)
+            }
         )
     }
 

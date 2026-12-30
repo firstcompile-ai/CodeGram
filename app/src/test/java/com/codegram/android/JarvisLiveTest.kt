@@ -1,0 +1,235 @@
+package com.codegram.android
+
+import com.codegram.android.runtime.JarvisLiveModel
+import com.codegram.android.runtime.JarvisLiveProtocol
+import com.codegram.android.runtime.JarvisServerEvent
+import com.codegram.android.runtime.JarvisThinkingLevel
+import com.codegram.android.runtime.JarvisToolPolicy
+import com.codegram.android.runtime.JarvisVoicePreset
+import com.codegram.android.runtime.VoiceLanguageMode
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class JarvisLiveTest {
+
+    @Test
+    fun onlyOfficialGeminiLiveVoiceModelsAreIncludedAndAllFourRequestedExist() {
+        val ids = JarvisLiveModel.entries.map { it.modelId }
+        assertTrue(ids.contains("gemini-live-1"))
+        assertTrue(ids.contains("gemini-live-duplex-1"))
+        assertTrue(ids.contains("gemini-4-live"))
+        assertTrue(ids.contains("gemini-3.8-live"))
+        assertTrue(ids.contains("gemini-3.1-flash-live-preview"))
+        assertEquals(5, ids.size)
+
+        // Ensure zero TTS-only, STT-only, or non-Gemini entries slipped in
+        assertTrue(ids.none { it.contains("transcribe", ignoreCase = true) })
+        assertTrue(ids.none { it.contains("-tts", ignoreCase = true) })
+        assertTrue(ids.none { it.contains("whisper", ignoreCase = true) })
+        assertTrue(ids.none { it.contains("eleven", ignoreCase = true) })
+        assertTrue(ids.all { it.startsWith("gemini-") })
+
+        // Unknown / blank falls back safely to stable GA gemini-live-1
+        assertEquals(JarvisLiveModel.GEMINI_LIVE_1, JarvisLiveModel.fromId(null))
+        assertEquals(JarvisLiveModel.GEMINI_LIVE_1, JarvisLiveModel.fromId("unknown-model"))
+        assertEquals(JarvisLiveModel.GEMINI_4_LIVE, JarvisLiveModel.fromId("gemini-4-live"))
+        assertTrue(JarvisLiveModel.GEMINI_4_LIVE.supportsThinkingLevel)
+        assertFalse(JarvisLiveModel.GEMINI_LIVE_1.supportsThinkingLevel)
+        assertFalse(JarvisLiveModel.GEMINI_LIVE_DUPLEX_1.supportsThinkingLevel)
+    }
+
+    @Test
+    fun allThirtyOfficialPrebuiltVoicesAreAvailableWithUniqueNames() {
+        val names = JarvisVoicePreset.entries.map { it.voiceName }
+        assertEquals(30, names.size)
+        assertEquals(30, names.distinct().size)
+        assertTrue(names.contains("Charon"))
+        assertTrue(names.contains("Orus"))
+        assertTrue(names.contains("Puck"))
+        assertTrue(names.contains("Zephyr"))
+        assertTrue(names.contains("Kore"))
+        assertTrue(names.contains("Aoede"))
+        assertTrue(names.contains("Sulafat"))
+        assertEquals(JarvisVoicePreset.CHARON, JarvisVoicePreset.fromName("does-not-exist"))
+        assertEquals(JarvisVoicePreset.ORUS, JarvisVoicePreset.fromName("orus"))
+    }
+
+    @Test
+    fun setupPayloadIncludesAudioModalityVoiceCompressionResumptionAndNonBlockingTools() {
+        val raw = JarvisLiveProtocol.buildSetupPayload(
+            model = JarvisLiveModel.GEMINI_LIVE_DUPLEX_1,
+            voice = JarvisVoicePreset.CHARON,
+            languageMode = VoiceLanguageMode.AUTO,
+            thinkingLevel = JarvisThinkingLevel.MEDIUM,
+            resumptionHandle = "resume_tok_123",
+            customPersonaNote = "Keep answers crisp."
+        )
+        val setup = JSONObject(raw).getJSONObject("setup")
+        assertEquals("models/gemini-live-duplex-1", setup.getString("model"))
+
+        val gen = setup.getJSONObject("generationConfig")
+        assertEquals("AUDIO", gen.getJSONArray("responseModalities").getString(0))
+        assertEquals(
+            "Charon",
+            gen.getJSONObject("speechConfig")
+                .getJSONObject("voiceConfig")
+                .getJSONObject("prebuiltVoiceConfig")
+                .getString("voiceName")
+        )
+        // Thinking config omitted when model does not advertise thinkingLevel support
+        assertFalse(gen.has("thinkingConfig"))
+
+        assertTrue(setup.has("inputAudioTranscription"))
+        assertTrue(setup.has("outputAudioTranscription"))
+        assertTrue(setup.getJSONObject("contextWindowCompression").has("slidingWindow"))
+        assertEquals("resume_tok_123", setup.getJSONObject("sessionResumption").getString("handle"))
+
+        val sysText = setup.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(sysText.contains("Hinglish"))
+        assertTrue(sysText.contains("Keep answers crisp."))
+
+        val declarations = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        assertEquals(6, declarations.length())
+        for (i in 0 until declarations.length()) {
+            assertEquals("NON_BLOCKING", declarations.getJSONObject(i).getString("behavior"))
+        }
+    }
+
+    @Test
+    fun setupPayloadIncludesThinkingConfigOnlyForGemini4Live() {
+        val raw = JarvisLiveProtocol.buildSetupPayload(
+            model = JarvisLiveModel.GEMINI_4_LIVE,
+            voice = JarvisVoicePreset.ORUS,
+            languageMode = VoiceLanguageMode.ENGLISH,
+            thinkingLevel = JarvisThinkingLevel.HIGH,
+            resumptionHandle = null
+        )
+        val setup = JSONObject(raw).getJSONObject("setup")
+        assertEquals("models/gemini-4-live", setup.getString("model"))
+        assertEquals(
+            "HIGH",
+            setup.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
+        )
+        assertFalse(setup.getJSONObject("sessionResumption").has("handle"))
+    }
+
+    @Test
+    fun parseServerFrameHandlesAudioTranscriptsInterruptedGoAwayResumptionToolsAndErrors() {
+        assertEquals(
+            listOf(JarvisServerEvent.SetupComplete),
+            JarvisLiveProtocol.parseServerFrame("""{"setupComplete":{}}""")
+        )
+
+        val audioFrame = """
+            {
+              "serverContent": {
+                "inputTranscription": {"text": "bhai quota check karo"},
+                "outputTranscription": {"text": "Check kar raha hoon"},
+                "modelTurn": {
+                  "parts": [
+                    {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQIDBA=="}},
+                    {"text": "ignored text"}
+                  ]
+                },
+                "interrupted": true,
+                "turnComplete": true
+              }
+            }
+        """.trimIndent()
+        val parsed = JarvisLiveProtocol.parseServerFrame(audioFrame)
+        assertTrue(parsed.contains(JarvisServerEvent.Interrupted))
+        assertTrue(parsed.contains(JarvisServerEvent.InputTranscript("bhai quota check karo")))
+        assertTrue(parsed.contains(JarvisServerEvent.OutputTranscript("Check kar raha hoon")))
+        assertTrue(parsed.contains(JarvisServerEvent.AudioChunk("AQIDBA==")))
+        assertTrue(parsed.contains(JarvisServerEvent.TurnComplete))
+
+        val goAwayEvents = JarvisLiveProtocol.parseServerFrame(
+            """{"goAway":{"timeLeft":"30s"},"sessionResumptionUpdate":{"newHandle":"h_99","resumable":true}}"""
+        )
+        assertTrue(goAwayEvents.contains(JarvisServerEvent.ResumptionUpdate("h_99", true)))
+        assertTrue(goAwayEvents.contains(JarvisServerEvent.GoAway("30s")))
+
+        val toolEvents = JarvisLiveProtocol.parseServerFrame(
+            """{"toolCall":{"functionCalls":[{"id":"c1","name":"send_to_agy","args":{"prompt":"fix build","mode":"task"}}]}}"""
+        )
+        val tc = toolEvents.filterIsInstance<JarvisServerEvent.ToolCalls>().single().calls.single()
+        assertEquals("c1", tc.id)
+        assertEquals("send_to_agy", tc.name)
+        assertEquals("fix build", tc.args["prompt"])
+        assertEquals("task", tc.args["mode"])
+
+        val err = JarvisLiveProtocol.parseServerFrame(
+            """{"error":{"code":403,"message":"API key invalid"}}"""
+        ).filterIsInstance<JarvisServerEvent.Error>().single()
+        assertEquals("HTTP 403: API key invalid", err.message)
+    }
+
+    @Test
+    fun realtimeAudioAndToolResponseMessagesMatchBidiSchema() {
+        val audioJson = JSONObject(JarvisLiveProtocol.buildRealtimeAudioMessage("AAAA"))
+        val chunk = audioJson.getJSONObject("realtimeInput").getJSONArray("mediaChunks").getJSONObject(0)
+        assertEquals("audio/pcm;rate=16000", chunk.getString("mimeType"))
+        assertEquals("AAAA", chunk.getString("data"))
+
+        val toolResp = JSONObject(
+            JarvisLiveProtocol.buildToolResponseMessage("c1", "open_screen", mapOf("ok" to true, "screen" to "TERMINAL"))
+        )
+        val fr = toolResp.getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
+        assertEquals("c1", fr.getString("id"))
+        assertEquals("open_screen", fr.getString("name"))
+        assertTrue(fr.getJSONObject("response").getBoolean("ok"))
+        assertEquals("TERMINAL", fr.getJSONObject("response").getString("screen"))
+    }
+
+    @Test
+    fun apiKeyRedactionAndToolPoliciesProtectSecretsAndActiveTurns() {
+        val secret = "AIzaSySecretKey999"
+        val leaked = "Failed wss://example.com/ws?key=$secret with $secret"
+        val clean = JarvisLiveProtocol.redactApiKey(leaked, secret)
+        assertFalse(clean.contains(secret))
+        assertTrue(clean.contains("[REDACTED]"))
+
+        assertFalse(JarvisToolPolicy.canSwitchAccountNow(isTurnRunning = true))
+        assertTrue(JarvisToolPolicy.canSwitchAccountNow(isTurnRunning = false))
+
+        assertEquals("MAIN_CHAT", JarvisToolPolicy.parseTargetScreen("chat"))
+        assertEquals("TERMINAL", JarvisToolPolicy.parseTargetScreen("shell"))
+        assertEquals("SETTINGS_USAGE", JarvisToolPolicy.parseTargetScreen("quota"))
+        assertEquals("AGENT_ACCOUNT_AUTH", JarvisToolPolicy.parseTargetScreen("accounts"))
+        assertNull(JarvisToolPolicy.parseTargetScreen("nonexistent_screen"))
+
+        assertEquals("task", JarvisToolPolicy.parseSessionMode("TASK"))
+        assertEquals("chat", JarvisToolPolicy.parseSessionMode(null))
+
+        val accounts = listOf(
+            JarvisToolPolicy.AccountRef("acc_1", "alpha@gmail.com", "alpha@gmail.com", true),
+            JarvisToolPolicy.AccountRef("acc_2", "work@company.com", "work@company.com", false)
+        )
+        assertEquals("acc_2", JarvisToolPolicy.resolveAccountByQuery(accounts, "work")?.accountId)
+        assertEquals("acc_1", JarvisToolPolicy.resolveAccountByQuery(accounts, "acc_1")?.accountId)
+        assertNull(JarvisToolPolicy.resolveAccountByQuery(accounts, "unknown"))
+    }
+
+    @Test
+    fun appSourceContainsZeroDefaultAndroidTextToSpeechUsage() {
+        val mainJavaDir = File("app/src/main/java").takeIf { it.isDirectory }
+            ?: File("src/main/java")
+        assertTrue("Expected main java dir at ${mainJavaDir.absolutePath}", mainJavaDir.isDirectory)
+        val offenders = mainJavaDir.walkTopDown()
+            .filter { it.isFile && (it.extension == "kt" || it.extension == "java") }
+            .filter { file ->
+                val text = file.readText()
+                text.contains("android.speech.tts") || Regex("""\bTextToSpeech\s*\(""").containsMatchIn(text)
+            }
+            .map { it.name }
+            .toList()
+        assertNotNull(offenders)
+        assertTrue("Default Android TTS is forbidden in Jarvis/CodeGram: $offenders", offenders.isEmpty())
+    }
+}
