@@ -155,7 +155,7 @@ class JarvisAudioEngine(context: Context) {
         } else {
             // Loudspeaker Echo-Safe Duplex: protects against self-interruption while keeping natural interrupt!
             noiseGate.echoCooldownMs = maxOf(configuredEchoCooldownMs, 260L)
-            bargeInController.setSpeechThreshold(maxOf(configuredBargeInThreshold, 0.34f))
+            bargeInController.setSpeechThreshold(maxOf(configuredBargeInThreshold, ECHO_BARGE_IN_THRESHOLD_RMS))
             bargeInController.setRequiredChunks(maxOf(configuredBargeInChunks, 3))
         }
     }
@@ -376,7 +376,7 @@ class JarvisAudioEngine(context: Context) {
                     val nowMs = System.currentTimeMillis()
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(chunk, read)
                     onMicRms(rms)
-                    val isSpeakingNow = isSpeakingProvider() || (lastPlaybackActiveMs > 0L && (nowMs - lastPlaybackActiveMs) < 350L)
+                    val isSpeakingNow = isSpeakingProvider() || (lastPlaybackActiveMs > 0L && (nowMs - lastPlaybackActiveMs) < POST_SPEECH_ECHO_TAIL_MS)
                     val profile = ownerVoiceprint
                     val ownerLockActive = ownerVoiceLockEnabled && profile != null
                     val pureFullDuplex = isPureFullDuplexActive()
@@ -686,6 +686,8 @@ class JarvisAudioEngine(context: Context) {
     }
 
     companion object {
+        const val POST_SPEECH_ECHO_TAIL_MS = 350L
+        const val ECHO_BARGE_IN_THRESHOLD_RMS = 0.34f
         private const val MIC_CHUNK_BYTES_50MS = 1_600 // 16 kHz * 2 bytes * 0.05s
         private const val MAX_QUEUED_CHUNKS = 160
         private val ZERO_SILENCE_50MS_B64: String by lazy {

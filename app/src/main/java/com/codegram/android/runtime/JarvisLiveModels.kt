@@ -131,6 +131,20 @@ enum class JarvisConnectionState(val label: String) {
     ERROR("Error")
 }
 
+enum class JarvisToolChipStatus {
+    RUNNING,
+    SUCCESS,
+    FAILED
+}
+
+data class JarvisToolChipEvent(
+    val id: String,
+    val toolName: String,
+    val resultText: String = "",
+    val status: JarvisToolChipStatus = JarvisToolChipStatus.RUNNING,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
 data class JarvisTranscriptEntry(
     val id: String,
     val isUser: Boolean,
@@ -171,6 +185,7 @@ data class JarvisDiagnosticsSnapshot(
     val ownerMatchScore: Float = 0f,
     val ownerVoiceMatched: Boolean = true,
     val ownerVoiceEnrolled: Boolean = false,
+    val isAccessibilityEnabled: Boolean = false,
     val eventLog: List<String> = emptyList()
 )
 
@@ -199,6 +214,7 @@ data class JarvisLiveUiState(
     val statusDetail: String = "",
     val errorMessage: String = "",
     val transcripts: List<JarvisTranscriptEntry> = emptyList(),
+    val toolEvents: List<JarvisToolChipEvent> = emptyList(),
     val modelProbes: Map<JarvisLiveModel, JarvisModelProbeResult> = emptyMap(),
     val isProbingModels: Boolean = false,
     val sessionResumedCount: Int = 0,
@@ -614,10 +630,13 @@ object JarvisLiveProtocol {
             ),
             fn(
                 name = TOOL_DEVICE_CONTROL_GATEWAY,
-                desc = "Execute native Android hardware/device controls DIRECTLY (NEVER delegate to agy): get_time, get_network_info, set_torch (on/off/toggle), get_volume, set_volume (0-100/up/down/max/mute), mute_vibrate (silent/vibrate/normal), get_brightness, set_brightness (0-100/auto/max/dim), get_wifi_status, set_wifi, get_bluetooth_status, set_bluetooth, get_dnd_status, set_dnd, open_settings_panel, audio_routing_info.",
+                desc = "Execute native Android hardware/device & scoped automation controls DIRECTLY (NEVER delegate to agy): get_time, get_battery, get_network_info, set_torch (on/off/toggle), get_volume, set_volume (0-100/up/down/max/mute), mute_vibrate (silent/vibrate/normal), get_brightness, set_brightness (0-100/auto/max/dim), get_wifi_status, set_wifi, get_bluetooth_status, set_bluetooth, get_dnd_status, set_dnd, open_settings_panel, audio_routing_info, whatsapp_message (args: name, message), play_youtube (args: query).",
                 props = JSONObject()
                     .put("action", stringProp("Exact action name from the supported list."))
                     .put("value", stringProp("Optional value: on/off/toggle, 0-100, up/down/max/mute, auto/dim, silent/vibrate/normal, or panel name."))
+                    .put("name", stringProp("Optional contact display name for whatsapp_message."))
+                    .put("message", stringProp("Optional full text body for whatsapp_message."))
+                    .put("query", stringProp("Optional search query for play_youtube."))
                     .put("stream", stringProp("Optional audio stream: media, ring, alarm, notification, or call."))
                     .put("panel", stringProp("Optional settings panel: wifi, internet, volume, sound, display, bluetooth, dnd, battery, apps, storage, date, location, accessibility, developer, overlay.")),
                 required = listOf("action")

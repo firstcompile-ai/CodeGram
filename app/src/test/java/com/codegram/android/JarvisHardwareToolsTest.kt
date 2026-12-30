@@ -24,7 +24,7 @@ class JarvisHardwareToolsTest {
 
     @Test
     fun policyNormalizesActionsAndDirectAliasesCleanly() {
-        assertEquals(16, JarvisHardwarePolicy.SUPPORTED_ACTIONS.size)
+        assertEquals(19, JarvisHardwarePolicy.SUPPORTED_ACTIONS.size)
         assertEquals("set_torch", JarvisHardwarePolicy.normalizeAction("flashlight"))
         assertEquals("set_torch", JarvisHardwarePolicy.resolveAliasAction("toggle_flashlight"))
         assertEquals("get_time", JarvisHardwarePolicy.normalizeAction("clock"))

@@ -152,6 +152,7 @@ class CodeGramApp : Application() {
         suspend fun runBuildCheck(): Map<String, Any?>
         suspend fun triggerCi(reason: String): Map<String, Any?>
         suspend fun compareAccountsQuota(): Map<String, Any?> = mapOf("ok" to false, "error" to "Unavailable")
+        fun requestContactsPermission() {}
     }
 
     @Volatile
@@ -557,7 +558,12 @@ class CodeGramApp : Application() {
                     com.codegram.android.runtime.JarvisDeviceTools.getSystemStatsMap(this@CodeGramApp)
 
                 override suspend fun deviceControl(action: String, args: Map<String, String>): Map<String, Any?> =
-                    com.codegram.android.runtime.JarvisHardwareTools.executeAction(this@CodeGramApp, action, args)
+                    com.codegram.android.runtime.JarvisHardwareTools.executeAction(
+                        context = this@CodeGramApp,
+                        rawAction = action,
+                        args = args,
+                        onRequestContactsPermission = { jarvisUiBridge?.requestContactsPermission() }
+                    )
 
                 private fun resolveTargetApkFile(rawPath: String?): File? {
                     val clean = rawPath?.trim().orEmpty()

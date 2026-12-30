@@ -510,6 +510,17 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_JARVIS_CUSTOM_DIRECTIVE, "") ?: ""
         set(value) = prefs.edit().putString(KEY_JARVIS_CUSTOM_DIRECTIVE, value.trim().take(600)).apply()
 
+    var jarvisDisplayName: String
+        get() = (prefs.getString(KEY_JARVIS_DISPLAY_NAME, "Jarvis") ?: "Jarvis").trim().ifBlank { "Jarvis" }.take(24)
+        set(value) {
+            val clean = value.trim().ifBlank { "Jarvis" }.take(24)
+            prefs.edit().putString(KEY_JARVIS_DISPLAY_NAME, clean).apply()
+        }
+
+    var jarvisClayThemeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_CLAY_THEME, false)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_CLAY_THEME, value).apply()
+
     var jarvisResponseStyle: com.codegram.android.runtime.JarvisResponseStyle
         get() = com.codegram.android.runtime.JarvisResponseStyle.fromId(
             prefs.getString(KEY_JARVIS_RESPONSE_STYLE, com.codegram.android.runtime.JarvisResponseStyle.CONCISE.id)
@@ -883,6 +894,8 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_IDLE_TIMEOUT = "jarvis_idle_timeout"
         private const val KEY_JARVIS_PERSONA = "jarvis_persona_preset"
         private const val KEY_JARVIS_CUSTOM_DIRECTIVE = "jarvis_custom_directive"
+        private const val KEY_JARVIS_DISPLAY_NAME = "jarvis_display_name"
+        private const val KEY_JARVIS_CLAY_THEME = "jarvis_clay_theme_enabled"
         private const val KEY_JARVIS_RESPONSE_STYLE = "jarvis_response_style"
         private const val KEY_JARVIS_AUTO_LEARN = "jarvis_auto_learn"
         private const val KEY_JARVIS_INJECT_MEMORIES = "jarvis_inject_memories"

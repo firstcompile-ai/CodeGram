@@ -31,6 +31,67 @@ data class JarvisApkVerification(
 )
 
 /**
+ * Pure JVM fuzzy app matching and honest battery summary helpers.
+ */
+object JarvisAppMatcher {
+    data class MatchOutcome(
+        val matched: Pair<String, String>?,
+        val suggestions: List<String> = emptyList()
+    )
+
+    fun match(query: String, apps: List<Pair<String, String>>): MatchOutcome {
+        val q = query.trim().lowercase(Locale.US)
+        if (q.isEmpty() || apps.isEmpty()) return MatchOutcome(null, emptyList())
+        apps.firstOrNull { it.second.lowercase(Locale.US) == q }?.let { return MatchOutcome(it) }
+        apps.firstOrNull { it.first.lowercase(Locale.US) == q }?.let { return MatchOutcome(it) }
+        apps.firstOrNull { it.first.lowercase(Locale.US).contains(q) || it.second.lowercase(Locale.US).contains(q) }
+            ?.let { return MatchOutcome(it) }
+
+        val ranked = apps.map { app ->
+            val labelLower = app.first.lowercase(Locale.US)
+            val dist = minOf(
+                JarvisContactMatcher.levenshtein(q, labelLower),
+                labelLower.split(Regex("""\s+""")).minOfOrNull { JarvisContactMatcher.levenshtein(q, it) } ?: Int.MAX_VALUE
+            )
+            app to dist
+        }.sortedWith(compareBy<Pair<Pair<String, String>, Int>> { it.second }.thenBy { it.first.first.lowercase(Locale.US) })
+
+        val best = ranked.firstOrNull()
+        val maxDist = maxOf(1, q.length / 3)
+        return if (best != null && best.second <= maxDist) {
+            MatchOutcome(best.first)
+        } else {
+            MatchOutcome(null, ranked.take(3).map { it.first.first }.distinct())
+        }
+    }
+}
+
+object JarvisBatteryFormatter {
+    fun resolveCharging(pluggedCode: Int, statusCode: Int): Boolean =
+        pluggedCode > 0 || statusCode == BatteryManager.BATTERY_STATUS_CHARGING || statusCode == BatteryManager.BATTERY_STATUS_FULL
+
+    fun formatLine(percent: Int?, pluggedCode: Int, statusCode: Int): String {
+        if (percent == null) return "battery status unavailable"
+        val isFull = statusCode == BatteryManager.BATTERY_STATUS_FULL || (percent >= 100 && pluggedCode > 0)
+        val isCharging = resolveCharging(pluggedCode, statusCode)
+        val source = when (pluggedCode) {
+            BatteryManager.BATTERY_PLUGGED_AC -> "AC"
+            BatteryManager.BATTERY_PLUGGED_USB -> "USB"
+            BatteryManager.BATTERY_PLUGGED_WIRELESS -> "wireless"
+            BatteryManager.BATTERY_PLUGGED_DOCK -> "dock"
+            else -> ""
+        }
+        return when {
+            isFull && source.isNotEmpty() -> "$percent%, poori charge ($source)"
+            isFull -> "$percent%, poori charge"
+            isCharging && source.isNotEmpty() -> "$percent%, charge ho rahi hai ($source)"
+            isCharging -> "$percent%, charge ho rahi hai"
+            else -> "$percent%, charge nahi ho rahi"
+        }
+    }
+}
+
+/**
  * Phase 4 real-device tools (zero fakes, zero OS dialog bypass, zero `QUERY_ALL_PACKAGES`).
  * Uses `PendingIntent.getActivity(...).send()` on explicit user-confirmed calls so `CodeGramApp.kt`
  * stays strictly free of `startActivity(`.
@@ -141,19 +202,23 @@ object JarvisDeviceTools {
     }
 
     fun resolveApp(context: Context, query: String): Pair<String, String>? {
-        val q = query.trim().lowercase(Locale.US)
-        if (q.isEmpty()) return null
         val apps = listInstalledLauncherApps(context, maxCount = 250)
-        return apps.firstOrNull { it.second.lowercase(Locale.US) == q }
-            ?: apps.firstOrNull { it.first.lowercase(Locale.US) == q }
-            ?: apps.firstOrNull { it.first.lowercase(Locale.US).contains(q) || it.second.lowercase(Locale.US).contains(q) }
+        return JarvisAppMatcher.match(query, apps).matched
     }
 
     fun getAppInfoMap(context: Context, query: String): Map<String, Any?> {
-        val match = resolveApp(context, query)
+        val apps = listInstalledLauncherApps(context, maxCount = 250)
+        val outcome = JarvisAppMatcher.match(query, apps)
+        val match = outcome.matched
             ?: return mapOf(
                 "ok" to false,
-                "error" to "App '$query' not found among launcher-visible apps (QUERY_ALL_PACKAGES is not requested)."
+                "suggestions" to outcome.suggestions.joinToString(", "),
+                "error" to buildString {
+                    append("app nahi mili: $query")
+                    if (outcome.suggestions.isNotEmpty()) {
+                        append(". Milte-julte apps: ${outcome.suggestions.joinToString(", ")}")
+                    }
+                }
             )
         val pm = context.packageManager
         val info = runCatching {
@@ -173,8 +238,19 @@ object JarvisDeviceTools {
     }
 
     fun launchApp(context: Context, query: String): Map<String, Any?> {
-        val match = resolveApp(context, query)
-            ?: return mapOf("ok" to false, "error" to "App '$query' not found among launcher-visible apps.")
+        val apps = listInstalledLauncherApps(context, maxCount = 250)
+        val outcome = JarvisAppMatcher.match(query, apps)
+        val match = outcome.matched
+            ?: return mapOf(
+                "ok" to false,
+                "suggestions" to outcome.suggestions.joinToString(", "),
+                "error" to buildString {
+                    append("app nahi mili: $query")
+                    if (outcome.suggestions.isNotEmpty()) {
+                        append(". Milte-julte apps: ${outcome.suggestions.joinToString(", ")}")
+                    }
+                }
+            )
         val launchIntent = context.packageManager.getLaunchIntentForPackage(match.second)
             ?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
             ?: return mapOf("ok" to false, "error" to "${match.first} has no launchable activity.")
@@ -185,10 +261,32 @@ object JarvisDeviceTools {
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             ).send()
-            mapOf("ok" to true, "name" to match.first, "package_name" to match.second)
+            mapOf("ok" to true, "name" to match.first, "package_name" to match.second, "message" to "opened ${match.first}")
         }.getOrElse { err ->
             mapOf("ok" to false, "error" to (err.message ?: "Failed to launch ${match.first}"))
         }
+    }
+
+    fun getBatterySummaryMap(context: Context): Map<String, Any?> {
+        val batIntent = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull() ?: return mapOf("ok" to false, "error" to "Battery info unavailable")
+        val level = batIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = batIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val percent = if (level >= 0 && scale > 0) (level * 100) / scale else null
+        val plugged = batIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val status = batIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val charging = JarvisBatteryFormatter.resolveCharging(plugged, status)
+        val summary = JarvisBatteryFormatter.formatLine(percent, plugged, status)
+        return mapOf(
+            "ok" to true,
+            "action" to "get_battery",
+            "percent" to (percent ?: "unavailable"),
+            "isCharging" to charging,
+            "pluggedType" to JarvisSystemStatsParser.formatPluggedType(plugged),
+            "summary" to summary,
+            "message" to summary
+        )
     }
 
     fun openUninstallDialog(context: Context, query: String): Map<String, Any?> {
@@ -227,8 +325,9 @@ object JarvisDeviceTools {
         val isCharging = runCatching {
             if (batIntent == null) return@runCatching null
             val status = batIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-            if (status < 0) null
-            else status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+            val plugged = batIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+            if (status < 0 && plugged <= 0) null
+            else JarvisBatteryFormatter.resolveCharging(plugged, status)
         }.getOrNull()
 
         val pluggedType = runCatching {

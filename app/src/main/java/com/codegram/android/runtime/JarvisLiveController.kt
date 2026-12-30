@@ -146,6 +146,7 @@ class JarvisLiveController(
     }
 
     private fun loadBrainConfigFromSettings(): JarvisBrainConfig = JarvisBrainConfig(
+        displayName = settings.jarvisDisplayName,
         persona = settings.jarvisPersonaPreset,
         customDirective = settings.jarvisCustomDirective,
         responseStyle = settings.jarvisResponseStyle,
@@ -169,6 +170,7 @@ class JarvisLiveController(
         ownerVoiceLockEnabled = settings.jarvisOwnerVoiceLockEnabled,
         ownerVoiceThreshold = settings.jarvisOwnerVoiceThreshold,
         orbStyle = settings.jarvisOrbStyle,
+        clayThemeEnabled = settings.jarvisClayThemeEnabled,
         sphereSize = settings.jarvisSphereSize,
         glowIntensity = settings.jarvisGlowIntensity,
         bubbleRestitution = settings.jarvisBubbleRestitution,
@@ -289,6 +291,7 @@ class JarvisLiveController(
     fun syncPreferences() {
         migrateLegacyJarvisMemoriesIntoSqliteOnce()
         val repoKey = currentRepoKey()
+        val accEnabled = com.codegram.android.voice.JarvisAccessibilityService.isEnabled(appContext)
         _state.update {
             it.copy(
                 activeModel = settings.jarvisLiveModel,
@@ -300,9 +303,16 @@ class JarvisLiveController(
                 memories = loadProjectScopedMemories(),
                 sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson),
                 directorPlan = JarvisDirectorEngine.deserializePlan(settings.jarvisDirectorPlanJson),
-                diagnostics = it.diagnostics.copy(activeProjectRepoKey = repoKey)
+                diagnostics = it.diagnostics.copy(
+                    activeProjectRepoKey = repoKey,
+                    isAccessibilityEnabled = accEnabled
+                )
             )
         }
+    }
+
+    fun openAccessibilitySettings() {
+        com.codegram.android.voice.JarvisAccessibilityService.openAccessibilitySettings(appContext)
     }
 
     // --- Long-Term Memory CRUD (consolidated into SQLite `brain_memories`, strictly per-repo!) ---
@@ -1051,6 +1061,7 @@ class JarvisLiveController(
                 idleSecondsRemaining = null,
                 sessionJournal = nextJournal,
                 transcripts = if (keepTranscripts) it.transcripts else emptyList(),
+                toolEvents = if (keepTranscripts) it.toolEvents else emptyList(),
                 diagnostics = it.diagnostics.copy(setupCompleted = false)
             )
         }
@@ -1705,11 +1716,24 @@ class JarvisLiveController(
             return
         }
 
+        val chipId = "tc_${UUID.randomUUID().toString().take(8)}"
+        val chipDisplayName = if (call.name == JarvisLiveProtocol.TOOL_DEVICE_CONTROL_GATEWAY) {
+            call.args["action"]?.trim()?.takeIf { it.isNotEmpty() } ?: call.name
+        } else {
+            call.name
+        }
+        val runningChip = JarvisToolChipEvent(
+            id = chipId,
+            toolName = chipDisplayName,
+            resultText = "running...",
+            status = JarvisToolChipStatus.RUNNING
+        )
         _state.update {
             it.copy(
                 connectionState = JarvisConnectionState.TOOL_RUNNING,
-                activeToolLabel = call.name.replace('_', ' '),
-                statusDetail = "Running ${call.name}..."
+                activeToolLabel = chipDisplayName.replace('_', ' '),
+                statusDetail = "Running $chipDisplayName...",
+                toolEvents = (it.toolEvents + runningChip).takeLast(20)
             )
         }
         scope.launch {
@@ -1950,8 +1974,41 @@ class JarvisLiveController(
 
                     else -> {
                         val hwAlias = JarvisHardwarePolicy.resolveAliasAction(call.name)
+                        val lower = call.name.trim().lowercase(Locale.US)
                         when {
                             JarvisDirectToolRouter.isSystemStatsTool(call.name) -> toolHost.getSystemStats()
+                            lower == "open_app" -> toolHost.launchApp(
+                                (call.args["name"] ?: call.args["app_query"] ?: call.args["app"]).orEmpty().trim()
+                            )
+                            lower == "remember" -> {
+                                val fact = (call.args["fact"] ?: call.args["content"]).orEmpty().trim()
+                                val saved = addMemory(fact, JarvisMemoryCategory.FACT, 3, pinned = false, source = "jarvis")
+                                if (saved != null) mapOf("ok" to true, "message" to "yaad rakh liya: ${saved.content}")
+                                else mapOf("ok" to false, "error" to "Memory rejected (empty or secret).")
+                            }
+                            lower == "forget" -> {
+                                val q = (call.args["about"] ?: call.args["query"]).orEmpty().trim()
+                                val (updated, removed) = JarvisBrainEngine.deleteMatchingQuery(_state.value.memories, q)
+                                if (removed.isEmpty()) mapOf("ok" to false, "error" to "No memory matched '$q'.")
+                                else {
+                                    val db = database
+                                    if (db != null) {
+                                        removed.forEach { db.deleteMemory(it.id) }
+                                        _state.update { it.copy(memories = loadProjectScopedMemories()) }
+                                    } else {
+                                        persistMemories(updated)
+                                    }
+                                    mapOf("ok" to true, "message" to "bhool gaya: ${removed.first().content}")
+                                }
+                            }
+                            lower == "list_memories" -> {
+                                val mems = _state.value.memories
+                                mapOf(
+                                    "ok" to true,
+                                    "count" to mems.size,
+                                    "memories" to if (mems.isEmpty()) "Koi memory saved nahi hai." else mems.joinToString("; ") { it.content }
+                                )
+                            }
                             hwAlias != null -> toolHost.deviceControl(hwAlias, call.args)
                             else -> mapOf("ok" to false, "error" to "Unknown tool: ${call.name}")
                         }
@@ -1962,6 +2019,25 @@ class JarvisLiveController(
                 mapOf(
                     "ok" to false,
                     "error" to JarvisLiveProtocol.redactApiKey(err.message ?: "Tool execution failed", activeApiKey)
+                )
+            }
+
+            val chipOk = resultMap["ok"] == true
+            val chipDetail = (
+                resultMap["message"]
+                    ?: resultMap["summary"]
+                    ?: resultMap["error"]
+                    ?: resultMap["status"]
+                    ?: if (chipOk) "done" else "failed"
+                ).toString().replace(Regex("""\s+"""), " ").trim().take(72)
+            _state.update { st ->
+                st.copy(
+                    toolEvents = st.toolEvents.map { ev ->
+                        if (ev.id == chipId) ev.copy(
+                            resultText = chipDetail,
+                            status = if (chipOk) JarvisToolChipStatus.SUCCESS else JarvisToolChipStatus.FAILED
+                        ) else ev
+                    }
                 )
             }
 

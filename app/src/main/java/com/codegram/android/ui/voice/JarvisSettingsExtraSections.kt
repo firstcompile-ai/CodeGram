@@ -60,6 +60,7 @@ internal fun JarvisPersonaSection(
 ) {
     val c = CodeGramThemeTokens.colors
     val brain = uiState.brainConfig
+    var nameDraft by remember(brain.displayName) { mutableStateOf(brain.displayName) }
     var directiveDraft by remember(brain.customDirective) { mutableStateOf(brain.customDirective) }
 
     Column(
@@ -69,6 +70,21 @@ internal fun JarvisPersonaSection(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        JarvisCardGroup(title = "ASSISTANT NAME") {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                JarvisTextInput(
+                    value = nameDraft,
+                    placeholder = "Jarvis",
+                    singleLine = true,
+                    onValueChange = { nameDraft = it.take(24) }
+                )
+                JarvisActionButton("Save Name", c.accent, Color.White) {
+                    val clean = nameDraft.trim().ifBlank { "Jarvis" }.take(24)
+                    actions.onUpdateConfigValue { it.jarvisDisplayName = clean }
+                }
+            }
+        }
+
         JarvisCardGroup(title = "HUMAN CONVERSATION ENGINE") {
             JarvisToggleRow("Natural Human Voice Mode", "Warm lively cadence instead of robotic Q&A", brain.humanStyleEnabled) { checked ->
                 actions.onUpdateConfigValue { s -> s.jarvisHumanStyleEnabled = checked }
@@ -171,6 +187,16 @@ internal fun JarvisOrbBubbleSection(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        JarvisCardGroup(title = "STAGE LOOK") {
+            JarvisToggleRow(
+                title = "3D Clay Pastel Stage",
+                subtitle = "Soft pastel gradient, blurred orbs, clay bubbles & 3D sphere (Settings stays standard theme)",
+                checked = brain.clayThemeEnabled
+            ) { checked ->
+                actions.onUpdateConfigValue { it.jarvisClayThemeEnabled = checked }
+            }
+        }
+
         SectionCaption("ORB STYLE")
         Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             JarvisOrbStyle.entries.forEach { st ->

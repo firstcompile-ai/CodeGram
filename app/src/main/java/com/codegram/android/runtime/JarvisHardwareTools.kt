@@ -31,6 +31,7 @@ import kotlin.math.roundToInt
 object JarvisHardwarePolicy {
     val SUPPORTED_ACTIONS: Set<String> = linkedSetOf(
         "get_time",
+        "get_battery",
         "get_network_info",
         "set_torch",
         "get_volume",
@@ -45,12 +46,16 @@ object JarvisHardwarePolicy {
         "get_dnd_status",
         "set_dnd",
         "open_settings_panel",
-        "audio_routing_info"
+        "audio_routing_info",
+        "whatsapp_message",
+        "play_youtube"
     )
 
     private val DIRECT_TOOL_ALIASES: Map<String, String> = mapOf(
         "get_time" to "get_time",
         "get_date_time" to "get_time",
+        "get_battery" to "get_battery",
+        "battery_status" to "get_battery",
         "get_network_info" to "get_network_info",
         "set_torch" to "set_torch",
         "toggle_flashlight" to "set_torch",
@@ -74,7 +79,11 @@ object JarvisHardwarePolicy {
         "open_system_settings_panel" to "open_settings_panel",
         "open_settings_panel" to "open_settings_panel",
         "audio_routing_and_bt_info" to "audio_routing_info",
-        "audio_routing_info" to "audio_routing_info"
+        "audio_routing_info" to "audio_routing_info",
+        "whatsapp_message" to "whatsapp_message",
+        "send_whatsapp" to "whatsapp_message",
+        "play_youtube" to "play_youtube",
+        "youtube_play" to "play_youtube"
     )
 
     fun resolveAliasAction(toolName: String): String? =
@@ -88,8 +97,9 @@ object JarvisHardwarePolicy {
         if (clean in SUPPORTED_ACTIONS) return clean
         return when (clean) {
             "time", "clock", "date" -> "get_time"
+            "battery", "charge", "charging" -> "get_battery"
             "network", "internet", "signal" -> "get_network_info"
-            "torch", "flashlight", "flash" -> "set_torch"
+            "torch", "flashlight", "flash", "light" -> "set_torch"
             "volume", "vol" -> "set_volume"
             "mute", "vibrate", "silent", "ringer" -> "mute_vibrate"
             "brightness", "screen_brightness" -> "set_brightness"
@@ -98,6 +108,8 @@ object JarvisHardwarePolicy {
             "dnd", "do_not_disturb" -> "get_dnd_status"
             "settings", "panel", "settings_panel" -> "open_settings_panel"
             "audio", "audio_routing", "headphones", "bt_audio" -> "audio_routing_info"
+            "whatsapp", "wa_message", "wa" -> "whatsapp_message"
+            "youtube", "yt", "play_song" -> "play_youtube"
             else -> DIRECT_TOOL_ALIASES[clean]
         }
     }
@@ -168,10 +180,11 @@ object JarvisHardwareTools {
     @Volatile
     private var lastTorchEnabled: Boolean = false
 
-    fun executeAction(
+    suspend fun executeAction(
         context: Context,
         rawAction: String?,
-        args: Map<String, String>
+        args: Map<String, String>,
+        onRequestContactsPermission: () -> Unit = {}
     ): Map<String, Any?> {
         val action = JarvisHardwarePolicy.normalizeAction(rawAction)
             ?: return mapOf(
@@ -182,10 +195,11 @@ object JarvisHardwareTools {
         return runCatching {
             when (action) {
                 "get_time" -> getTimeMap()
+                "get_battery" -> JarvisDeviceTools.getBatterySummaryMap(appCtx)
                 "get_network_info" -> getNetworkInfoMap(appCtx)
-                "set_torch" -> setTorchMap(appCtx, args["value"] ?: args["enabled"] ?: args["state"])
+                "set_torch" -> setTorchMap(appCtx, args["value"] ?: args["on"] ?: args["enabled"] ?: args["state"])
                 "get_volume" -> getVolumeMap(appCtx, args["stream"])
-                "set_volume" -> setVolumeMap(appCtx, args["stream"], args["value"] ?: args["level"])
+                "set_volume" -> setVolumeMap(appCtx, args["stream"], args["value"] ?: args["percent"] ?: args["level"])
                 "mute_vibrate" -> setRingerModeMap(appCtx, args["value"] ?: args["mode"])
                 "get_brightness" -> getBrightnessMap(appCtx)
                 "set_brightness" -> setBrightnessMap(appCtx, args["value"] ?: args["level"])
@@ -197,6 +211,16 @@ object JarvisHardwareTools {
                 "set_dnd" -> setDndMap(appCtx, args["value"] ?: args["enabled"] ?: args["mode"])
                 "open_settings_panel" -> openSettingsPanelMap(appCtx, args["panel"] ?: args["value"])
                 "audio_routing_info" -> getAudioRoutingInfoMap(appCtx)
+                "whatsapp_message" -> JarvisAutomationTools.sendWhatsAppMessage(
+                    context = appCtx,
+                    rawName = args["name"] ?: args["contact"] ?: args["recipient"],
+                    rawMessage = args["message"] ?: args["text"] ?: args["value"],
+                    onRequestContactsPermission = onRequestContactsPermission
+                )
+                "play_youtube" -> JarvisAutomationTools.playYouTube(
+                    context = appCtx,
+                    rawQuery = args["query"] ?: args["song"] ?: args["video"] ?: args["value"] ?: args["name"]
+                )
                 else -> mapOf("ok" to false, "error" to "Unhandled action: $action")
             }
         }.getOrElse { err ->
@@ -207,12 +231,15 @@ object JarvisHardwareTools {
     private fun getTimeMap(): Map<String, Any?> {
         val now = Date()
         val tz = TimeZone.getDefault()
-        val timeFmt = SimpleDateFormat("hh:mm a", Locale.US).apply { timeZone = tz }
+        val timeFmt = SimpleDateFormat("h:mm a", Locale.US).apply { timeZone = tz }
         val time24Fmt = SimpleDateFormat("HH:mm:ss", Locale.US).apply { timeZone = tz }
         val dateFmt = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.US).apply { timeZone = tz }
+        val formattedLine = "${dateFmt.format(now)}, ${timeFmt.format(now)}"
         return mapOf(
             "ok" to true,
             "action" to "get_time",
+            "summary" to formattedLine,
+            "message" to formattedLine,
             "time_12h" to timeFmt.format(now),
             "time_24h" to time24Fmt.format(now),
             "date" to dateFmt.format(now),
@@ -265,7 +292,8 @@ object JarvisHardwareTools {
         val target = JarvisHardwarePolicy.parseBooleanToggle(rawValue) ?: !lastTorchEnabled
         cm.setTorchMode(camId, target)
         lastTorchEnabled = target
-        return mapOf("ok" to true, "action" to "set_torch", "torch_enabled" to target)
+        val stateLabel = if (target) "torch on" else "torch off"
+        return mapOf("ok" to true, "action" to "set_torch", "torch_enabled" to target, "message" to stateLabel)
     }
 
     private fun streamConstant(key: String): Int = when (key) {
@@ -319,9 +347,31 @@ object JarvisHardwareTools {
             }
         }
         return runCatching {
+            val targetPct = JarvisHardwarePolicy.streamIndexToPercent(targetIndex, max)
             am.setStreamVolume(stream, targetIndex, 0)
+            var voiceCallPct: Int? = null
+            // Keep STREAM_VOICE_CALL in sync when adjusting default/media volume during MODE_IN_COMMUNICATION
+            if (key == "media") {
+                val callMax = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                val callIdx = JarvisHardwarePolicy.percentToStreamIndex(targetPct, callMax)
+                runCatching {
+                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, callIdx, 0)
+                    voiceCallPct = JarvisHardwarePolicy.streamIndexToPercent(am.getStreamVolume(AudioManager.STREAM_VOICE_CALL), callMax)
+                }
+            }
             val newPct = JarvisHardwarePolicy.streamIndexToPercent(am.getStreamVolume(stream), max)
-            mapOf("ok" to true, "action" to "set_volume", "stream" to key, "percent" to newPct, "index" to "${am.getStreamVolume(stream)}/$max")
+            val result = linkedMapOf<String, Any?>(
+                "ok" to true,
+                "action" to "set_volume",
+                "stream" to key,
+                "percent" to newPct,
+                "index" to "${am.getStreamVolume(stream)}/$max",
+                "message" to "volume $newPct%"
+            )
+            if (voiceCallPct != null) {
+                result["voice_call_percent"] = voiceCallPct
+            }
+            result
         }.getOrElse { err ->
             mapOf("ok" to false, "error" to (err.message ?: "Unable to change $key volume (DND policy may be required)."))
         }

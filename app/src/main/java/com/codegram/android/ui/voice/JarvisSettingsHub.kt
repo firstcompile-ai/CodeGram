@@ -128,7 +128,9 @@ data class JarvisSettingsActions(
     val onSaveOwnerVoiceprint: (List<FloatArray>) -> Boolean = { false },
     val onTestOwnerVoice: suspend ((Float) -> Unit) -> Pair<Float, Boolean>? = { null },
     val onClearOwnerVoiceprint: () -> Unit = {},
-    val onCalibrateNoiseFloor: suspend ((Float) -> Unit) -> Float? = { null }
+    val onCalibrateNoiseFloor: suspend ((Float) -> Unit) -> Float? = { null },
+    val onOpenAccessibilitySettings: () -> Unit = {},
+    val onRefreshAccessibilityState: () -> Unit = {}
 )
 
 @Composable
@@ -252,6 +254,9 @@ internal fun JarvisSettingsRouter(
 
                 JarvisSettingsSection.TOOLS -> JarvisToolsSection(
                     enabledTools = uiState.brainConfig.enabledTools,
+                    isAccessibilityEnabled = uiState.diagnostics.isAccessibilityEnabled,
+                    onOpenAccessibilitySettings = actions.onOpenAccessibilitySettings,
+                    onRefreshAccessibilityState = actions.onRefreshAccessibilityState,
                     onToggleTool = actions.onToggleToolEnabled
                 )
 
@@ -929,8 +934,14 @@ private fun JarvisBrainSection(
 @Composable
 private fun JarvisToolsSection(
     enabledTools: Set<String>,
+    isAccessibilityEnabled: Boolean,
+    onOpenAccessibilitySettings: () -> Unit,
+    onRefreshAccessibilityState: () -> Unit,
     onToggleTool: (String, Boolean) -> Unit
 ) {
+    val c = CodeGramThemeTokens.colors
+    val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
+    val amber = if (c.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
     val items = listOf(
         Triple(JarvisLiveProtocol.TOOL_SEND_TO_AGY, "Run agy Prompts", "Dispatch chat or coding tasks to Antigravity CLI"),
         Triple(JarvisLiveProtocol.TOOL_STOP_ACTIVE_TURN, "Stop Active Turn", "Cancel running agy tasks by voice"),
@@ -977,6 +988,41 @@ private fun JarvisToolsSection(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        JarvisCardGroup(title = "SCOPED ACCESSIBILITY (WHATSAPP & YOUTUBE)") {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Jarvis Voice Actions", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Armed-flag only (10s WhatsApp Send, 15s YouTube play). Zero background clicks.",
+                            color = c.textMuted,
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                    JarvisPill(
+                        text = if (isAccessibilityEnabled) "ON" else "OFF",
+                        fg = if (isAccessibilityEnabled) emerald else amber,
+                        bg = (if (isAccessibilityEnabled) emerald else amber).copy(alpha = 0.14f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    JarvisActionButton(
+                        label = if (isAccessibilityEnabled) "Manage Accessibility" else "Enable Accessibility",
+                        bg = if (isAccessibilityEnabled) c.chip else c.accent,
+                        fg = if (isAccessibilityEnabled) c.textPrimary else Color.White,
+                        onClick = onOpenAccessibilitySettings
+                    )
+                    IconButton(onClick = onRefreshAccessibilityState, modifier = Modifier.size(48.dp)) {
+                        CodeGramSvgIcon(R.drawable.ic_refresh, "Refresh accessibility status", size = 18.dp, tint = c.textPrimary)
+                    }
+                }
+            }
+        }
         JarvisCardGroup(title = "NON_BLOCKING VOICE TOOLS") {
             items.forEachIndexed { idx, (name, title, desc) ->
                 if (idx > 0) JarvisDivider()

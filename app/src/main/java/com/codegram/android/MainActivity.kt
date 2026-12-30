@@ -332,6 +332,18 @@ class MainActivity : FragmentActivity() {
                 }
                 return mapOf("ok" to true, "status" to "ci_refresh_requested", "repo" to slug, "reason" to reason)
             }
+
+            override fun requestContactsPermission() {
+                runOnUiThread {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.READ_CONTACTS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                    }
+                }
+            }
         }
     }
 
@@ -445,6 +457,16 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) launchCameraCapture() else viewModel.showToast("Camera permission denied")
+    }
+
+    private val contactsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.showToast("Contacts access enabled for Jarvis")
+        } else {
+            viewModel.showToast("Contacts permission denied")
+        }
     }
 
     private val cameraCaptureLauncher = registerForActivityResult(
@@ -2773,6 +2795,12 @@ class MainActivity : FragmentActivity() {
                 },
                 onCalibrateNoiseFloor = { onProgress ->
                     jarvisLiveController.calibrateRoomNoiseFloor(onProgress)
+                },
+                onOpenAccessibilitySettings = {
+                    jarvisLiveController.openAccessibilitySettings()
+                },
+                onRefreshAccessibilityState = {
+                    jarvisLiveController.syncPreferences()
                 }
             )
         }

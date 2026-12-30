@@ -82,7 +82,8 @@ enum class JarvisOrbStyle(val id: String, val label: String) {
     AURORA_CORE("aurora", "Aurora Core"),
     GLASS_LIQUID("glass", "Glass Liquid"),
     MINIMAL_RING("ring", "Minimal Ring"),
-    HUD_PULSE("hud", "HUD Pulse");
+    HUD_PULSE("hud", "HUD Pulse"),
+    CLAY_3D("clay_3d", "3D Clay");
 
     companion object {
         fun fromId(raw: String?): JarvisOrbStyle =

@@ -39,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,12 +48,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -61,9 +64,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.codegram.android.R
 import com.codegram.android.runtime.JarvisConnectionState
 import com.codegram.android.runtime.JarvisLiveUiState
+import com.codegram.android.runtime.JarvisOrbStyle
+import com.codegram.android.runtime.JarvisToolChipEvent
+import com.codegram.android.runtime.JarvisToolChipStatus
 import com.codegram.android.runtime.JarvisTranscriptEntry
 import com.codegram.android.ui.components.CodeGramSvgIcon
 import com.codegram.android.ui.components.pressScaleAnimation
@@ -103,6 +110,23 @@ fun JarvisLiveScreen(
 
     var settingsOpen by remember { mutableStateOf(false) }
     var settingsEntrySection by remember { mutableStateOf(JarvisSettingsSection.HUB) }
+
+    val isClayStage = uiState.brainConfig.clayThemeEnabled ||
+        uiState.brainConfig.orbStyle == JarvisOrbStyle.CLAY_3D
+    val view = LocalView.current
+    DisposableEffect(view, settingsOpen, isClayStage, c.isDark) {
+        val window = (view.context as? android.app.Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        val prevLightStatus = controller?.isAppearanceLightStatusBars
+        if (!settingsOpen && isClayStage && controller != null) {
+            controller.isAppearanceLightStatusBars = true
+        }
+        onDispose {
+            if (controller != null && prevLightStatus != null) {
+                controller.isAppearanceLightStatusBars = prevLightStatus
+            }
+        }
+    }
 
     val hasGeminiKey = geminiSavedKey.isNotBlank()
     val isSessionActive = uiState.connectionState in setOf(
@@ -146,33 +170,89 @@ fun JarvisLiveScreen(
                         onCloseHub = { settingsOpen = false }
                     )
                 } else {
-                    JarvisCleanStage(
-                        uiState = uiState,
-                        hasGeminiKey = hasGeminiKey,
-                        isSessionActive = isSessionActive,
-                        statusColor = statusColor,
-                        emerald = emerald,
-                        amber = amber,
-                        cyan = cyan,
-                        reduceMotion = reduceMotion,
-                        onBack = onBack,
-                        onOpenSettings = { section ->
-                            settingsEntrySection = section
-                            settingsOpen = true
-                        },
-                        onStartOrReconnect = onStartOrReconnect,
-                        onStop = onStop,
-                        onToggleMute = onToggleMute,
-                        onInterrupt = onInterrupt,
-                        onApproveOnScreen = onApproveOnScreen,
-                        onDenyPending = onDenyPending,
-                        onDismissDirectorPlan = onDismissDirectorPlan,
-                        onDismissBuildRecap = onDismissBuildRecap,
-                        onSendTestHello = settingsActions.onSendTestHello
-                    )
+                    val stageWrapper: @Composable (@Composable () -> Unit) -> Unit = { content ->
+                        if (isClayStage) {
+                            JarvisClayPastelBackground(content = content)
+                        } else {
+                            content()
+                        }
+                    }
+                    stageWrapper {
+                        JarvisCleanStage(
+                            uiState = uiState,
+                            hasGeminiKey = hasGeminiKey,
+                            isSessionActive = isSessionActive,
+                            isClayStage = isClayStage,
+                            statusColor = statusColor,
+                            emerald = emerald,
+                            amber = amber,
+                            cyan = cyan,
+                            reduceMotion = reduceMotion,
+                            onBack = onBack,
+                            onOpenSettings = { section ->
+                                settingsEntrySection = section
+                                settingsOpen = true
+                            },
+                            onStartOrReconnect = onStartOrReconnect,
+                            onStop = onStop,
+                            onToggleMute = onToggleMute,
+                            onInterrupt = onInterrupt,
+                            onApproveOnScreen = onApproveOnScreen,
+                            onDenyPending = onDenyPending,
+                            onDismissDirectorPlan = onDismissDirectorPlan,
+                            onDismissBuildRecap = onDismissBuildRecap,
+                            onSendTestHello = settingsActions.onSendTestHello
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun JarvisClayPastelBackground(content: @Composable () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFFEEF1FB), Color(0xFFDCE3F6))
+                )
+            )
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0x66F7C9DD), Color.Transparent),
+                    center = Offset(w * 0.14f, h * 0.18f),
+                    radius = w * 0.62f
+                ),
+                radius = w * 0.62f,
+                center = Offset(w * 0.14f, h * 0.18f)
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0x70BFE3FF), Color.Transparent),
+                    center = Offset(w * 0.88f, h * 0.34f),
+                    radius = w * 0.64f
+                ),
+                radius = w * 0.64f,
+                center = Offset(w * 0.88f, h * 0.34f)
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0x66D3C8FF), Color.Transparent),
+                    center = Offset(w * 0.48f, h * 0.86f),
+                    radius = w * 0.72f
+                ),
+                radius = w * 0.72f,
+                center = Offset(w * 0.48f, h * 0.86f)
+            )
+        }
+        content()
     }
 }
 
@@ -181,6 +261,7 @@ private fun JarvisCleanStage(
     uiState: JarvisLiveUiState,
     hasGeminiKey: Boolean,
     isSessionActive: Boolean,
+    isClayStage: Boolean,
     statusColor: Color,
     emerald: Color,
     amber: Color,
@@ -199,10 +280,14 @@ private fun JarvisCleanStage(
     onSendTestHello: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    val stagePrimaryText = if (isClayStage) Color(0xFF2B3350) else c.textPrimary
+    val stageMutedText = if (isClayStage) Color(0xFF5F6B8C) else c.textMuted
+    val headerName = uiState.brainConfig.displayName.trim().ifBlank { "Jarvis" }.uppercase(java.util.Locale.US)
     val listState = rememberLazyListState()
-    LaunchedEffect(uiState.transcripts.size, uiState.transcripts.lastOrNull()?.text) {
-        if (uiState.transcripts.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.transcripts.lastIndex)
+    LaunchedEffect(uiState.transcripts.size, uiState.transcripts.lastOrNull()?.text, uiState.toolEvents.size) {
+        val lastIdx = (uiState.transcripts.size + uiState.toolEvents.size) - 1
+        if (lastIdx >= 0) {
+            listState.animateScrollToItem(lastIdx)
         }
     }
 
@@ -232,7 +317,7 @@ private fun JarvisCleanStage(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
+                CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = stagePrimaryText)
             }
 
             Column(
@@ -254,8 +339,8 @@ private fun JarvisCleanStage(
                             .background(statusColor)
                     )
                     Text(
-                        text = "JARVIS",
-                        color = c.textPrimary,
+                        text = headerName,
+                        color = stagePrimaryText,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.6.sp
@@ -263,7 +348,7 @@ private fun JarvisCleanStage(
                 }
                 Text(
                     text = "${uiState.activeModel.displayName} · ${uiState.activeVoice.voiceName}",
-                    color = c.textMuted,
+                    color = stageMutedText,
                     fontSize = 11.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -274,7 +359,7 @@ private fun JarvisCleanStage(
                 onClick = { onOpenSettings(JarvisSettingsSection.HUB) },
                 modifier = Modifier.size(48.dp)
             ) {
-                CodeGramSvgIcon(R.drawable.ic_settings, "Open Jarvis Settings", size = 22.dp, tint = c.textPrimary)
+                CodeGramSvgIcon(R.drawable.ic_settings, "Open Jarvis Settings", size = 22.dp, tint = stagePrimaryText)
             }
         }
 
@@ -320,15 +405,24 @@ private fun JarvisCleanStage(
                 .height(stageOrbHeight),
             contentAlignment = Alignment.Center
         ) {
-            JarvisLivingAuroraOrb(
-                connectionState = uiState.connectionState,
-                micRms = uiState.micRms,
-                outputRms = uiState.outputRms,
-                isDark = c.isDark,
-                reduceMotion = effectiveReduceMotion,
-                orbStyle = uiState.brainConfig.orbStyle,
-                glowIntensity = uiState.brainConfig.glowIntensity
-            )
+            if (isClayStage) {
+                JarvisClay3DSphereOrb(
+                    connectionState = uiState.connectionState,
+                    micRms = uiState.micRms,
+                    outputRms = uiState.outputRms,
+                    reduceMotion = effectiveReduceMotion
+                )
+            } else {
+                JarvisLivingAuroraOrb(
+                    connectionState = uiState.connectionState,
+                    micRms = uiState.micRms,
+                    outputRms = uiState.outputRms,
+                    isDark = c.isDark,
+                    reduceMotion = effectiveReduceMotion,
+                    orbStyle = uiState.brainConfig.orbStyle,
+                    glowIntensity = uiState.brainConfig.glowIntensity
+                )
+            }
         }
 
         // Status Headline + Active Tool Pulse Banner
@@ -439,7 +533,7 @@ private fun JarvisCleanStage(
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
         ) {
-            if (!uiState.brainConfig.showTranscripts || uiState.transcripts.isEmpty()) {
+            if (!uiState.brainConfig.showTranscripts || (uiState.transcripts.isEmpty() && uiState.toolEvents.isEmpty())) {
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
@@ -450,7 +544,7 @@ private fun JarvisCleanStage(
                         color = if (uiState.activeToolLabel.isNotBlank() || uiState.pendingConfirmation != null) {
                             statusColor
                         } else {
-                            c.textMuted
+                            stageMutedText
                         },
                         fontSize = 14.sp,
                         fontWeight = if (uiState.activeToolLabel.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
@@ -464,7 +558,10 @@ private fun JarvisCleanStage(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(uiState.transcripts, key = { it.id }) { entry ->
-                        JarvisCaptionBubble(entry, uiState.brainConfig.captionSize.spValue)
+                        JarvisCaptionBubble(entry, uiState.brainConfig.captionSize.spValue, isClayStage = isClayStage)
+                    }
+                    items(uiState.toolEvents, key = { it.id }) { ev ->
+                        JarvisToolExecutionChip(ev, isClayStage = isClayStage)
                     }
                 }
             }
@@ -479,9 +576,14 @@ private fun JarvisCleanStage(
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = if (c.isDark) Color(0xCC09132E) else Color(0xF5FFFFFF),
-                border = BorderStroke(1.dp, if (c.isDark) Color(0xFF38BDF8).copy(alpha = 0.24f) else c.borderStrong.copy(alpha = 0.7f)),
-                shadowElevation = 10.dp
+                color = if (isClayStage) Color(0xFFF3F6FD) else if (c.isDark) Color(0xCC09132E) else Color(0xF5FFFFFF),
+                border = BorderStroke(
+                    if (isClayStage) 1.5.dp else 1.dp,
+                    if (isClayStage) Color.White.copy(alpha = 0.92f)
+                    else if (c.isDark) Color(0xFF38BDF8).copy(alpha = 0.24f)
+                    else c.borderStrong.copy(alpha = 0.7f)
+                ),
+                shadowElevation = if (isClayStage) 14.dp else 10.dp
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
@@ -491,22 +593,22 @@ private fun JarvisCleanStage(
                     OrbDockButton(
                         iconRes = if (uiState.isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic,
                         contentDesc = if (uiState.isMuted) "Unmute mic" else "Mute mic",
-                        bg = if (uiState.isMuted) amber.copy(alpha = 0.22f) else c.chip,
-                        border = if (uiState.isMuted) amber else c.borderStrong,
-                        tint = if (uiState.isMuted) amber else c.textPrimary,
+                        bg = if (uiState.isMuted) amber.copy(alpha = 0.22f) else if (isClayStage) Color(0xFFE9EEF9) else c.chip,
+                        border = if (uiState.isMuted) amber else if (isClayStage) Color.White.copy(alpha = 0.92f) else c.borderStrong,
+                        tint = if (uiState.isMuted) amber else stagePrimaryText,
                         enabled = isSessionActive,
                         onClick = onToggleMute
                     )
 
                     Surface(
                         shape = CircleShape,
-                        color = if (isSessionActive) c.danger else Color(0xFF1D4ED8),
+                        color = if (isSessionActive) c.danger else if (isClayStage) Color(0xFF5B7CFA) else Color(0xFF1D4ED8),
                         border = BorderStroke(
                             2.dp,
                             Brush.linearGradient(
                                 listOf(
-                                    Color.White.copy(alpha = 0.65f),
-                                    if (isSessionActive) Color(0xFFFCA5A5) else Color(0xFF38BDF8)
+                                    Color.White.copy(alpha = 0.75f),
+                                    if (isSessionActive) Color(0xFFFCA5A5) else if (isClayStage) Color(0xFF5AD7F5) else Color(0xFF38BDF8)
                                 )
                             )
                         ),
@@ -539,9 +641,9 @@ private fun JarvisCleanStage(
                     OrbDockButton(
                         iconRes = R.drawable.ic_stop_square,
                         contentDesc = "Interrupt speaking",
-                        bg = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan.copy(alpha = 0.2f) else c.chip,
-                        border = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan else c.borderStrong,
-                        tint = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan else c.textMuted,
+                        bg = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan.copy(alpha = 0.2f) else if (isClayStage) Color(0xFFE9EEF9) else c.chip,
+                        border = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan else if (isClayStage) Color.White.copy(alpha = 0.92f) else c.borderStrong,
+                        tint = if (uiState.connectionState == JarvisConnectionState.SPEAKING) cyan else stageMutedText,
                         enabled = isSessionActive,
                         onClick = onInterrupt
                     )
@@ -867,31 +969,175 @@ private fun InlineNoticeCard(
 }
 
 @Composable
-private fun JarvisCaptionBubble(entry: JarvisTranscriptEntry, fontSizeSp: Float = 13.5f) {
+private fun JarvisClay3DSphereOrb(
+    connectionState: JarvisConnectionState,
+    micRms: Float,
+    outputRms: Float,
+    reduceMotion: Boolean
+) {
+    val energy = when (connectionState) {
+        JarvisConnectionState.SPEAKING -> outputRms.coerceIn(0.18f, 1f)
+        JarvisConnectionState.LISTENING -> micRms.coerceIn(0.06f, 1f)
+        JarvisConnectionState.THINKING,
+        JarvisConnectionState.TOOL_RUNNING,
+        JarvisConnectionState.CONNECTING,
+        JarvisConnectionState.RESUMING -> 0.36f
+        else -> 0.04f
+    }
+    val transition = rememberInfiniteTransition(label = "jarvisClayOrb")
+    val animBreathe by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "clayBreathe"
+    )
+    val breathe = if (reduceMotion) 0.5f else animBreathe
+    val (lightTint, deepTint) = when (connectionState) {
+        JarvisConnectionState.LISTENING -> Color(0xFF7BE8D2) to Color(0xFF42A5E6)
+        JarvisConnectionState.THINKING, JarvisConnectionState.TOOL_RUNNING -> Color(0xFFCBB6FF) to Color(0xFF6B84F8)
+        JarvisConnectionState.ERROR -> Color(0xFFFFB2B8) to Color(0xFFDF5C6A)
+        else -> Color(0xFF5AD7F5) to Color(0xFF5B7CFA)
+    }
+
+    Canvas(modifier = Modifier.size(238.dp)) {
+        val center = Offset(size.width / 2f, size.height * 0.45f)
+        val baseR = size.minDimension * 0.30f
+        val squash = energy * 0.08f
+        val rx = baseR * (1f + breathe * 0.03f + squash)
+        val ry = baseR * (1f + breathe * 0.03f - squash * 0.65f)
+
+        // Soft ground shadow scaling with orb pulse
+        drawOval(
+            brush = Brush.radialGradient(
+                colors = listOf(Color(0x36475882), Color.Transparent),
+                center = Offset(center.x, center.y + ry + 34.dp.toPx()),
+                radius = rx * 0.88f
+            ),
+            topLeft = Offset(center.x - rx * 0.78f, center.y + ry + 18.dp.toPx()),
+            size = Size(rx * 1.56f, 24.dp.toPx())
+        )
+
+        // Puffy 3D clay sphere (no spinning rings)
+        drawOval(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFF6FDFF),
+                    lightTint,
+                    deepTint
+                ),
+                center = Offset(center.x - rx * 0.28f, center.y - ry * 0.30f),
+                radius = maxOf(rx, ry) * 1.65f
+            ),
+            topLeft = Offset(center.x - rx, center.y - ry),
+            size = Size(rx * 2f, ry * 2f)
+        )
+
+        // Soft top-left matte clay highlight spot
+        drawOval(
+            color = Color.White.copy(alpha = 0.56f),
+            topLeft = Offset(center.x - rx * 0.54f, center.y - ry * 0.58f),
+            size = Size(rx * 0.56f, ry * 0.36f)
+        )
+    }
+}
+
+@Composable
+private fun JarvisToolExecutionChip(event: JarvisToolChipEvent, isClayStage: Boolean) {
     val c = CodeGramThemeTokens.colors
+    val fg = when (event.status) {
+        JarvisToolChipStatus.RUNNING -> if (isClayStage) Color(0xFF9A6700) else Color(0xFFFBBF24)
+        JarvisToolChipStatus.SUCCESS -> if (isClayStage) Color(0xFF0B6B4D) else Color(0xFF34D399)
+        JarvisToolChipStatus.FAILED -> if (isClayStage) Color(0xFF9F1239) else Color(0xFFF87171)
+    }
+    val bg = when (event.status) {
+        JarvisToolChipStatus.RUNNING -> if (isClayStage) Color(0xFFFEF3C7) else Color(0xFFFBBF24).copy(alpha = 0.14f)
+        JarvisToolChipStatus.SUCCESS -> if (isClayStage) Color(0xFFD1FAE5) else Color(0xFF34D399).copy(alpha = 0.14f)
+        JarvisToolChipStatus.FAILED -> if (isClayStage) Color(0xFFFFE4E6) else Color(0xFFF87171).copy(alpha = 0.14f)
+    }
+    val shape = RoundedCornerShape(if (isClayStage) 28.dp else 999.dp)
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+        Surface(
+            shape = shape,
+            color = bg,
+            border = BorderStroke(
+                1.dp,
+                if (isClayStage) Color.White.copy(alpha = 0.85f) else fg.copy(alpha = 0.38f)
+            ),
+            shadowElevation = if (isClayStage) 4.dp else 0.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                when (event.status) {
+                    JarvisToolChipStatus.RUNNING -> CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        color = fg,
+                        strokeWidth = 1.8.dp
+                    )
+                    JarvisToolChipStatus.SUCCESS -> CodeGramSvgIcon(
+                        R.drawable.ic_check_circle,
+                        "Tool succeeded",
+                        size = 14.dp,
+                        tint = fg
+                    )
+                    JarvisToolChipStatus.FAILED -> CodeGramSvgIcon(
+                        R.drawable.ic_error_circle,
+                        "Tool failed",
+                        size = 14.dp,
+                        tint = fg
+                    )
+                }
+                Text(
+                    text = "${event.toolName}: ${event.resultText}",
+                    color = if (isClayStage) Color(0xFF2B3350) else c.textPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 260.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun JarvisCaptionBubble(entry: JarvisTranscriptEntry, fontSizeSp: Float = 13.5f, isClayStage: Boolean = false) {
+    val c = CodeGramThemeTokens.colors
+    val shape = RoundedCornerShape(if (isClayStage) 28.dp else 16.dp)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (entry.isUser) Arrangement.End else Arrangement.Start
     ) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = if (entry.isUser) {
+            shape = shape,
+            color = if (isClayStage) {
+                if (entry.isUser) Color(0xFFD9EEFF) else Color(0xFFF6F8FE)
+            } else if (entry.isUser) {
                 if (c.isDark) Color(0xFF10214A) else Color(0xFFEFF5FF)
             } else {
                 if (c.isDark) Color(0xFF0A142D) else c.card
             },
             border = BorderStroke(
-                1.dp,
-                if (entry.isUser) Color(0xFF38BDF8).copy(alpha = 0.40f) else c.borderStrong.copy(alpha = 0.55f)
+                if (isClayStage) 1.5.dp else 1.dp,
+                if (isClayStage) Color.White.copy(alpha = 0.90f)
+                else if (entry.isUser) Color(0xFF38BDF8).copy(alpha = 0.40f)
+                else c.borderStrong.copy(alpha = 0.55f)
             ),
+            shadowElevation = if (isClayStage) 7.dp else 0.dp,
             modifier = Modifier.widthIn(max = 290.dp)
         ) {
             Text(
                 text = entry.text,
-                color = c.textPrimary,
+                color = if (isClayStage) Color(0xFF2B3350) else c.textPrimary,
                 fontSize = fontSizeSp.sp,
                 lineHeight = (fontSizeSp + 5.5f).sp,
-                modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
             )
         }
     }

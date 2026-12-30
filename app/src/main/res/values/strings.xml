@@ -5,4 +5,6 @@
     <string name="notif_channel_desc">Keeps on-device PRoot PTY and coding agent pipes running.</string>
     <string name="notif_runtime_title">CodeGram Runtime Active</string>
     <string name="notif_runtime_body">On-device ARM64 Linux PTY session is running</string>
+    <string name="jarvis_accessibility_label">Jarvis Voice Actions</string>
+    <string name="jarvis_accessibility_description">Optional scoped helper for Jarvis to tap WhatsApp Send and the first non-ad YouTube video only during an active voice command (10-15s armed window).</string>
 </resources>
