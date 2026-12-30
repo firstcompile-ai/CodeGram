@@ -65,6 +65,7 @@ class JarvisAudioEngine(context: Context) {
 
     @SuppressLint("MissingPermission")
     fun start(
+        preferSpeaker: Boolean = true,
         onMicChunkBase64: (String) -> Unit,
         onMicRms: (Float) -> Unit,
         onOutputRms: (Float) -> Unit,
@@ -73,7 +74,7 @@ class JarvisAudioEngine(context: Context) {
     ): Boolean {
         if (running.getAndSet(true)) return true
 
-        val routeLabel = configureCommunicationRouting()
+        val routeLabel = configureCommunicationRouting(preferSpeaker)
         onRouteChanged(routeLabel)
 
         val track = createOutputTrack()
@@ -257,7 +258,7 @@ class JarvisAudioEngine(context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun configureCommunicationRouting(): String {
+    private fun configureCommunicationRouting(preferSpeaker: Boolean): String {
         val am = audioManager ?: return "Default"
         return runCatching {
             savedAudioMode = am.mode
@@ -287,7 +288,8 @@ class JarvisAudioEngine(context: Context) {
                             it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                             it.type == AudioDeviceInfo.TYPE_USB_HEADSET
                     }
-                    else -> commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    preferSpeaker -> commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    else -> commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
                 }
                 if (preferred != null && am.setCommunicationDevice(preferred)) {
                     usedCommunicationDeviceApi = true
@@ -297,6 +299,7 @@ class JarvisAudioEngine(context: Context) {
                         AudioDeviceInfo.TYPE_WIRED_HEADSET,
                         AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
                         AudioDeviceInfo.TYPE_USB_HEADSET -> "Headset"
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Earpiece"
                         else -> "Speaker"
                     }
                 }
@@ -304,8 +307,8 @@ class JarvisAudioEngine(context: Context) {
 
             if (!hasBluetooth && !hasWired) {
                 savedSpeakerphoneOn = am.isSpeakerphoneOn
-                am.isSpeakerphoneOn = true
-                "Speaker"
+                am.isSpeakerphoneOn = preferSpeaker
+                if (preferSpeaker) "Speaker" else "Earpiece"
             } else if (hasBluetooth) {
                 "Bluetooth"
             } else {

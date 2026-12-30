@@ -160,6 +160,8 @@ data class JarvisDiagnosticsSnapshot(
     val rxBinaryFrames: Long = 0L,
     val rxAudioBytes: Long = 0L,
     val audioRoute: String = "Default",
+    val memoriesLoadedCount: Int = 0,
+    val enabledToolsCount: Int = 0,
     val eventLog: List<String> = emptyList()
 )
 
@@ -170,6 +172,9 @@ data class JarvisLiveUiState(
     val thinkingLevel: JarvisThinkingLevel = JarvisThinkingLevel.LOW,
     val languageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO,
     val idleTimeout: JarvisIdleTimeoutOption = JarvisIdleTimeoutOption.MIN_5,
+    val brainConfig: JarvisBrainConfig = JarvisBrainConfig(),
+    val memories: List<JarvisMemoryItem> = emptyList(),
+    val sessionJournal: List<JarvisSessionJournalEntry> = emptyList(),
     val isMuted: Boolean = false,
     val micRms: Float = 0f,
     val outputRms: Float = 0f,
@@ -215,6 +220,21 @@ object JarvisLiveProtocol {
     const val TOOL_LIST_SAVED_ACCOUNTS = "list_saved_accounts"
     const val TOOL_SWITCH_ACCOUNT = "switch_account"
     const val TOOL_OPEN_SCREEN = "open_screen"
+    const val TOOL_REMEMBER_MEMORY = "remember_memory"
+    const val TOOL_RECALL_MEMORY = "recall_memory"
+    const val TOOL_FORGET_MEMORY = "forget_memory"
+
+    val ALL_TOOL_NAMES: Set<String> = linkedSetOf(
+        TOOL_SEND_TO_AGY,
+        TOOL_STOP_ACTIVE_TURN,
+        TOOL_GET_APP_STATUS,
+        TOOL_LIST_SAVED_ACCOUNTS,
+        TOOL_SWITCH_ACCOUNT,
+        TOOL_OPEN_SCREEN,
+        TOOL_REMEMBER_MEMORY,
+        TOOL_RECALL_MEMORY,
+        TOOL_FORGET_MEMORY
+    )
 
     fun buildSystemInstruction(
         languageMode: VoiceLanguageMode,
@@ -240,9 +260,12 @@ object JarvisLiveProtocol {
         }
     }
 
-    fun buildToolDeclarations(): JSONArray {
+    fun buildToolDeclarations(enabledTools: Set<String> = ALL_TOOL_NAMES): JSONArray {
         fun stringProp(desc: String): JSONObject =
             JSONObject().put("type", "STRING").put("description", desc)
+
+        fun intProp(desc: String): JSONObject =
+            JSONObject().put("type", "INTEGER").put("description", desc)
 
         fun fn(
             name: String,
@@ -267,58 +290,76 @@ object JarvisLiveProtocol {
                 )
         }
 
-        val declarations = JSONArray()
-            .put(
-                fn(
-                    name = TOOL_SEND_TO_AGY,
-                    desc = "Dispatch a coding or chat prompt to Antigravity CLI (agy) inside CodeGram.",
-                    props = JSONObject()
-                        .put("prompt", stringProp("The exact user request to send to agy."))
-                        .put("mode", stringProp("Optional session mode: 'chat' or 'task'.")),
-                    required = listOf("prompt")
-                )
+        val allDefs = listOf(
+            fn(
+                name = TOOL_SEND_TO_AGY,
+                desc = "Dispatch a coding or chat prompt to Antigravity CLI (agy) inside CodeGram.",
+                props = JSONObject()
+                    .put("prompt", stringProp("The exact user request to send to agy."))
+                    .put("mode", stringProp("Optional session mode: 'chat' or 'task'.")),
+                required = listOf("prompt")
+            ),
+            fn(
+                name = TOOL_STOP_ACTIVE_TURN,
+                desc = "Immediately stop the currently running agy coding or chat turn.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_GET_APP_STATUS,
+                desc = "Read current CodeGram status including active screen, mode, turn running state, active account label, repo/branch, and cached quota.",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_LIST_SAVED_ACCOUNTS,
+                desc = "List saved Google accounts in the Auth Vault (labels and active flag only, never secrets).",
+                props = JSONObject()
+            ),
+            fn(
+                name = TOOL_SWITCH_ACCOUNT,
+                desc = "Switch to a saved inactive Google account if no agy turn is currently running.",
+                props = JSONObject()
+                    .put("account_query", stringProp("Saved account ID, email, or display label.")),
+                required = listOf("account_query")
+            ),
+            fn(
+                name = TOOL_OPEN_SCREEN,
+                desc = "Navigate CodeGram UI to a screen: chat, jarvis, terminal, files, git, preview, usage, accounts, voice, or settings.",
+                props = JSONObject()
+                    .put("screen", stringProp("Target screen name.")),
+                required = listOf("screen")
+            ),
+            fn(
+                name = TOOL_REMEMBER_MEMORY,
+                desc = "Save a durable non-secret fact, preference, project note, routine, or decision to Jarvis long-term memory.",
+                props = JSONObject()
+                    .put("content", stringProp("Concise fact or preference to remember (never secrets/keys/passwords)."))
+                    .put("category", stringProp("One of: fact, preference, project, routine, decision."))
+                    .put("importance", intProp("Importance from 1 (low) to 5 (critical).")),
+                required = listOf("content")
+            ),
+            fn(
+                name = TOOL_RECALL_MEMORY,
+                desc = "Search Jarvis long-term memory for previously saved facts or preferences.",
+                props = JSONObject()
+                    .put("query", stringProp("Keyword or topic to recall.")),
+                required = listOf("query")
+            ),
+            fn(
+                name = TOOL_FORGET_MEMORY,
+                desc = "Remove a matching memory entry from Jarvis long-term memory when the user asks to forget it.",
+                props = JSONObject()
+                    .put("query", stringProp("Topic or exact phrase to forget.")),
+                required = listOf("query")
             )
-            .put(
-                fn(
-                    name = TOOL_STOP_ACTIVE_TURN,
-                    desc = "Immediately stop the currently running agy coding or chat turn.",
-                    props = JSONObject()
-                )
-            )
-            .put(
-                fn(
-                    name = TOOL_GET_APP_STATUS,
-                    desc = "Read current CodeGram status including active screen, mode, turn running state, active account label, repo/branch, and cached quota.",
-                    props = JSONObject()
-                )
-            )
-            .put(
-                fn(
-                    name = TOOL_LIST_SAVED_ACCOUNTS,
-                    desc = "List saved Google accounts in the Auth Vault (labels and active flag only, never secrets).",
-                    props = JSONObject()
-                )
-            )
-            .put(
-                fn(
-                    name = TOOL_SWITCH_ACCOUNT,
-                    desc = "Switch to a saved inactive Google account if no agy turn is currently running.",
-                    props = JSONObject()
-                        .put("account_query", stringProp("Saved account ID, email, or display label.")),
-                    required = listOf("account_query")
-                )
-            )
-            .put(
-                fn(
-                    name = TOOL_OPEN_SCREEN,
-                    desc = "Navigate CodeGram UI to a screen: chat, terminal, files, git, preview, usage, accounts, voice, or settings.",
-                    props = JSONObject()
-                        .put("screen", stringProp("Target screen name.")),
-                    required = listOf("screen")
-                )
-            )
+        )
 
-        return JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+        val declarations = JSONArray()
+        allDefs.filter { it.getString("name") in enabledTools }.forEach { declarations.put(it) }
+        return if (declarations.length() == 0) {
+            JSONArray()
+        } else {
+            JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+        }
     }
 
     /**
@@ -334,7 +375,9 @@ object JarvisLiveProtocol {
         thinkingLevel: JarvisThinkingLevel = JarvisThinkingLevel.LOW,
         resumptionHandle: String? = null,
         customPersonaNote: String = "",
-        minimal: Boolean = false
+        minimal: Boolean = false,
+        systemInstructionOverride: String? = null,
+        enabledTools: Set<String> = ALL_TOOL_NAMES
     ): String {
         val genConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
@@ -355,6 +398,9 @@ object JarvisLiveProtocol {
             )
         }
 
+        val resolvedSysInstruction = systemInstructionOverride?.takeIf { it.isNotBlank() }
+            ?: buildSystemInstruction(languageMode, customPersonaNote)
+
         val setup = JSONObject()
             .put("model", "models/${model.modelId}")
             .put("generationConfig", genConfig)
@@ -363,7 +409,7 @@ object JarvisLiveProtocol {
                 JSONObject().put(
                     "parts",
                     JSONArray().put(
-                        JSONObject().put("text", buildSystemInstruction(languageMode, customPersonaNote))
+                        JSONObject().put("text", resolvedSysInstruction)
                     )
                 )
             )
@@ -379,7 +425,10 @@ object JarvisLiveProtocol {
             setup
                 .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
                 .put("sessionResumption", resumption)
-                .put("tools", buildToolDeclarations())
+            val toolsArr = buildToolDeclarations(enabledTools)
+            if (toolsArr.length() > 0) {
+                setup.put("tools", toolsArr)
+            }
         }
 
         return JSONObject().put("setup", setup).toString()

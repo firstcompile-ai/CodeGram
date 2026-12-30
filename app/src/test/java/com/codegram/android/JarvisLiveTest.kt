@@ -1,11 +1,20 @@
 package com.codegram.android
 
+import com.codegram.android.runtime.JarvisBrainConfig
+import com.codegram.android.runtime.JarvisBrainEngine
 import com.codegram.android.runtime.JarvisLiveModel
 import com.codegram.android.runtime.JarvisLiveProtocol
+import com.codegram.android.runtime.JarvisMemoryCategory
+import com.codegram.android.runtime.JarvisMemoryItem
+import com.codegram.android.runtime.JarvisPersonaPreset
+import com.codegram.android.runtime.JarvisResponseStyle
 import com.codegram.android.runtime.JarvisServerEvent
+import com.codegram.android.runtime.JarvisSessionJournalEntry
 import com.codegram.android.runtime.JarvisThinkingLevel
 import com.codegram.android.runtime.JarvisToolPolicy
+import com.codegram.android.runtime.JarvisTranscriptEntry
 import com.codegram.android.runtime.JarvisVoicePreset
+import com.codegram.android.runtime.JarvisVoiceStyleGroup
 import com.codegram.android.runtime.VoiceLanguageMode
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -95,7 +104,7 @@ class JarvisLiveTest {
         assertTrue(sysText.contains("Keep answers crisp."))
 
         val declarations = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
-        assertEquals(6, declarations.length())
+        assertEquals(9, declarations.length())
         for (i in 0 until declarations.length()) {
             assertEquals("NON_BLOCKING", declarations.getJSONObject(i).getString("behavior"))
         }
@@ -254,5 +263,140 @@ class JarvisLiveTest {
             .toList()
         assertNotNull(offenders)
         assertTrue("Default Android TTS is forbidden in Jarvis/CodeGram: $offenders", offenders.isEmpty())
+    }
+
+    @Test
+    fun longTermMemoryBlocksSecretsDeduplicatesAndPreservesPinnedOnCapacity() {
+        val (afterSecret, rejected) = JarvisBrainEngine.addOrMergeMemory(
+            existing = emptyList(),
+            rawContent = "My key is AIzaSyABCDEF1234567890abcdef",
+            category = JarvisMemoryCategory.FACT
+        )
+        assertNull(rejected)
+        assertTrue(afterSecret.isEmpty())
+        assertTrue(JarvisBrainEngine.containsSensitiveSecret("password=supersecret"))
+        assertTrue(JarvisBrainEngine.containsSensitiveSecret("ghp_1234567890abcdefghij"))
+        assertFalse(JarvisBrainEngine.containsSensitiveSecret("I prefer Kotlin and Jetpack Compose"))
+
+        val (list1, added) = JarvisBrainEngine.addOrMergeMemory(
+            existing = emptyList(),
+            rawContent = "User prefers Hinglish concise replies",
+            category = JarvisMemoryCategory.PREFERENCE,
+            importance = 3,
+            nowMs = 100L
+        )
+        assertNotNull(added)
+        val (list2, merged) = JarvisBrainEngine.addOrMergeMemory(
+            existing = list1,
+            rawContent = "user prefers hinglish concise replies!",
+            category = JarvisMemoryCategory.PREFERENCE,
+            importance = 5,
+            pinned = true,
+            nowMs = 200L
+        )
+        assertEquals(1, list2.size)
+        assertEquals(5, merged!!.importance)
+        assertTrue(merged.pinned)
+        assertEquals(1, merged.hitCount)
+
+        // Serialization round-trip drops nothing safe
+        val roundTripped = JarvisBrainEngine.deserializeMemories(JarvisBrainEngine.serializeMemories(list2))
+        assertEquals(1, roundTripped.size)
+        assertEquals(merged.content, roundTripped.first().content)
+
+        // Capacity enforcement retains pinned item even when adding > 200 unpinned memories
+        var pool = list2
+        for (i in 1..205) {
+            pool = JarvisBrainEngine.addOrMergeMemory(
+                existing = pool,
+                rawContent = "Project detail note number $i for testing capacity",
+                category = JarvisMemoryCategory.PROJECT,
+                importance = 2,
+                nowMs = 1000L + i
+            ).first
+        }
+        assertEquals(JarvisBrainEngine.MAX_MEMORIES, pool.size)
+        assertTrue(pool.any { it.pinned && it.content.contains("Hinglish", ignoreCase = true) })
+    }
+
+    @Test
+    fun brainSearchForgetSystemPromptFusionAndVoiceFiltersWorkCleanly() {
+        var mems = JarvisBrainEngine.addOrMergeMemory(
+            emptyList(), "Building CodeGram Android app in Kotlin", JarvisMemoryCategory.PROJECT, 5, true, nowMs = 10L
+        ).first
+        mems = JarvisBrainEngine.addOrMergeMemory(
+            mems, "Prefers evening workout reminders", JarvisMemoryCategory.ROUTINE, 2, false, nowMs = 20L
+        ).first
+
+        val searchHit = JarvisBrainEngine.searchMemories(mems, "kotlin codegram")
+        assertEquals(1, searchHit.size)
+        assertTrue(searchHit.first().content.contains("CodeGram"))
+
+        val (afterForget, removed) = JarvisBrainEngine.deleteMatchingQuery(mems, "workout")
+        assertEquals(1, removed.size)
+        assertEquals(1, afterForget.size)
+
+        val journal = JarvisBrainEngine.appendJournalEntry(
+            emptyList(),
+            JarvisSessionJournalEntry(
+                id = "jj_1",
+                startedAtMs = 5000L,
+                durationSeconds = 95,
+                modelId = "gemini-live-1",
+                voiceName = "Charon",
+                turnCount = 4,
+                snippet = JarvisBrainEngine.buildSessionSnippet(
+                    listOf(
+                        JarvisTranscriptEntry("1", true, "Build status check karo"),
+                        JarvisTranscriptEntry("2", false, "CI green hai")
+                    )
+                )
+            )
+        )
+        assertEquals(1, JarvisBrainEngine.deserializeJournal(JarvisBrainEngine.serializeJournal(journal)).size)
+
+        val sysPrompt = JarvisBrainEngine.buildFullSystemInstruction(
+            brainConfig = JarvisBrainConfig(
+                persona = JarvisPersonaPreset.CO_FOUNDER,
+                customDirective = "Always push back on bloat.",
+                responseStyle = JarvisResponseStyle.CONCISE,
+                autoLearn = true,
+                injectMemories = true,
+                injectCustomInstructions = true,
+                injectAppContext = true,
+                saveSessionJournal = true,
+                enabledTools = setOf(JarvisLiveProtocol.TOOL_REMEMBER_MEMORY, JarvisLiveProtocol.TOOL_GET_APP_STATUS)
+            ),
+            languageMode = VoiceLanguageMode.AUTO,
+            memories = afterForget,
+            journal = journal,
+            customInstructions = "Never skip unit tests.",
+            liveAppContext = "Repo=firstcompile-ai/CodeGram, Branch=main"
+        )
+        assertTrue(sysPrompt.contains("co-founder"))
+        assertTrue(sysPrompt.contains("Always push back on bloat."))
+        assertTrue(sysPrompt.contains("remember_memory"))
+        assertTrue(sysPrompt.contains("CodeGram Android app"))
+        assertTrue(sysPrompt.contains("Never skip unit tests."))
+        assertTrue(sysPrompt.contains("Repo=firstcompile-ai/CodeGram"))
+        assertTrue(sysPrompt.contains("CI green hai"))
+
+        // Tool filtering omits disabled tools from setup payload
+        val filteredSetup = JSONObject(
+            JarvisLiveProtocol.buildSetupPayload(
+                model = JarvisLiveModel.GEMINI_LIVE_1,
+                voice = JarvisVoicePreset.CHARON,
+                languageMode = VoiceLanguageMode.AUTO,
+                enabledTools = setOf(JarvisLiveProtocol.TOOL_GET_APP_STATUS)
+            )
+        ).getJSONObject("setup")
+        val fns = filteredSetup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        assertEquals(1, fns.length())
+        assertEquals(JarvisLiveProtocol.TOOL_GET_APP_STATUS, fns.getJSONObject(0).getString("name"))
+
+        // Voice filter groups
+        assertEquals(30, JarvisBrainEngine.filterVoices("", JarvisVoiceStyleGroup.ALL).size)
+        assertTrue(JarvisBrainEngine.filterVoices("char", JarvisVoiceStyleGroup.ALL).any { it == JarvisVoicePreset.CHARON })
+        assertTrue(JarvisBrainEngine.filterVoices("", JarvisVoiceStyleGroup.FIRM).contains(JarvisVoicePreset.ORUS))
     }
 }

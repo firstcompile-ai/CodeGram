@@ -462,6 +462,89 @@ class SettingsStore(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_JARVIS_IDLE_TIMEOUT, value.id).apply()
 
+    var jarvisPersonaPreset: com.codegram.android.runtime.JarvisPersonaPreset
+        get() = com.codegram.android.runtime.JarvisPersonaPreset.fromId(
+            prefs.getString(KEY_JARVIS_PERSONA, com.codegram.android.runtime.JarvisPersonaPreset.CLASSIC.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_PERSONA, value.id).apply()
+
+    var jarvisCustomDirective: String
+        get() = prefs.getString(KEY_JARVIS_CUSTOM_DIRECTIVE, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_JARVIS_CUSTOM_DIRECTIVE, value.trim().take(600)).apply()
+
+    var jarvisResponseStyle: com.codegram.android.runtime.JarvisResponseStyle
+        get() = com.codegram.android.runtime.JarvisResponseStyle.fromId(
+            prefs.getString(KEY_JARVIS_RESPONSE_STYLE, com.codegram.android.runtime.JarvisResponseStyle.CONCISE.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_RESPONSE_STYLE, value.id).apply()
+
+    var jarvisAutoLearn: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_AUTO_LEARN, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_AUTO_LEARN, value).apply()
+
+    var jarvisInjectMemories: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_INJECT_MEMORIES, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_INJECT_MEMORIES, value).apply()
+
+    var jarvisInjectCustomInstructions: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_INJECT_CUSTOM_INSTRUCTIONS, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_INJECT_CUSTOM_INSTRUCTIONS, value).apply()
+
+    var jarvisInjectAppContext: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_INJECT_APP_CONTEXT, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_INJECT_APP_CONTEXT, value).apply()
+
+    var jarvisSaveSessionJournal: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_SAVE_JOURNAL, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_SAVE_JOURNAL, value).apply()
+
+    var jarvisPreferSpeaker: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_PREFER_SPEAKER, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_PREFER_SPEAKER, value).apply()
+
+    var jarvisAutoBargeIn: Boolean
+        get() = prefs.getBoolean(KEY_JARVIS_AUTO_BARGE_IN, true)
+        set(value) = prefs.edit().putBoolean(KEY_JARVIS_AUTO_BARGE_IN, value).apply()
+
+    var jarvisEnabledTools: Set<String>
+        get() {
+            val raw = prefs.getString(KEY_JARVIS_ENABLED_TOOLS, null)
+                ?: return com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES
+            if (raw.isBlank()) return emptySet()
+            return raw.split(",")
+                .map { it.trim() }
+                .filter { it in com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES }
+                .toSet()
+        }
+        set(value) {
+            val clean = value
+                .filter { it in com.codegram.android.runtime.JarvisLiveProtocol.ALL_TOOL_NAMES }
+                .joinToString(",")
+            prefs.edit().putString(KEY_JARVIS_ENABLED_TOOLS, clean).apply()
+        }
+
+    var jarvisLongTermMemoryJson: String
+        get() {
+            val enc = prefs.getString(KEY_JARVIS_MEMORY_ENC, "") ?: ""
+            return if (enc.isBlank()) "" else runCatching { TokenCipher.decrypt(enc) }.getOrDefault("")
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) prefs.edit().remove(KEY_JARVIS_MEMORY_ENC).apply()
+            else prefs.edit().putString(KEY_JARVIS_MEMORY_ENC, TokenCipher.encrypt(clean)).apply()
+        }
+
+    var jarvisSessionJournalJson: String
+        get() {
+            val enc = prefs.getString(KEY_JARVIS_JOURNAL_ENC, "") ?: ""
+            return if (enc.isBlank()) "" else runCatching { TokenCipher.decrypt(enc) }.getOrDefault("")
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) prefs.edit().remove(KEY_JARVIS_JOURNAL_ENC).apply()
+            else prefs.edit().putString(KEY_JARVIS_JOURNAL_ENC, TokenCipher.encrypt(clean)).apply()
+        }
+
     fun setApiKey(agentId: AgentId, key: String) {
         val clean = key.trim()
         if (clean.isEmpty()) {
@@ -564,5 +647,18 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_VOICE_PRESET = "jarvis_voice_preset"
         private const val KEY_JARVIS_THINKING_LEVEL = "jarvis_thinking_level"
         private const val KEY_JARVIS_IDLE_TIMEOUT = "jarvis_idle_timeout"
+        private const val KEY_JARVIS_PERSONA = "jarvis_persona_preset"
+        private const val KEY_JARVIS_CUSTOM_DIRECTIVE = "jarvis_custom_directive"
+        private const val KEY_JARVIS_RESPONSE_STYLE = "jarvis_response_style"
+        private const val KEY_JARVIS_AUTO_LEARN = "jarvis_auto_learn"
+        private const val KEY_JARVIS_INJECT_MEMORIES = "jarvis_inject_memories"
+        private const val KEY_JARVIS_INJECT_CUSTOM_INSTRUCTIONS = "jarvis_inject_custom_instructions"
+        private const val KEY_JARVIS_INJECT_APP_CONTEXT = "jarvis_inject_app_context"
+        private const val KEY_JARVIS_SAVE_JOURNAL = "jarvis_save_session_journal"
+        private const val KEY_JARVIS_PREFER_SPEAKER = "jarvis_prefer_speaker"
+        private const val KEY_JARVIS_AUTO_BARGE_IN = "jarvis_auto_barge_in"
+        private const val KEY_JARVIS_ENABLED_TOOLS = "jarvis_enabled_tools_csv"
+        private const val KEY_JARVIS_MEMORY_ENC = "jarvis_long_term_memory_enc"
+        private const val KEY_JARVIS_JOURNAL_ENC = "jarvis_session_journal_enc"
     }
 }

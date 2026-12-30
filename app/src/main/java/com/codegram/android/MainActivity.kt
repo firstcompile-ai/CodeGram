@@ -2492,6 +2492,78 @@ class MainActivity : FragmentActivity() {
             geminiKey = settings.geminiApiKey
         }
 
+        val actions = remember(jarvisLiveController) {
+            com.codegram.android.ui.voice.JarvisSettingsActions(
+                onSelectModel = { jarvisLiveController.selectModel(it) },
+                onSelectVoice = { jarvisLiveController.selectVoice(it) },
+                onSelectThinkingLevel = { jarvisLiveController.selectThinkingLevel(it) },
+                onSelectLanguageMode = { jarvisLiveController.selectLanguageMode(it) },
+                onSelectIdleTimeout = { jarvisLiveController.selectIdleTimeout(it) },
+                onSaveGeminiKey = { raw ->
+                    settings.geminiApiKey = raw
+                    geminiKey = settings.geminiApiKey
+                    viewModel.showToast(if (geminiKey.isNotBlank()) "Gemini API key encrypted & saved" else "Gemini API key cleared")
+                },
+                onClearGeminiKey = {
+                    settings.geminiApiKey = ""
+                    geminiKey = ""
+                    jarvisLiveController.stopSession(keepTranscripts = true)
+                    viewModel.showToast("Gemini API key cleared")
+                },
+                onProbeAllModels = { jarvisLiveController.probeAllModels() },
+                onSelectPersona = { jarvisLiveController.selectPersona(it) },
+                onUpdateCustomDirective = {
+                    jarvisLiveController.updateCustomDirective(it)
+                    viewModel.showToast("Jarvis brain directive saved")
+                },
+                onSelectResponseStyle = { jarvisLiveController.selectResponseStyle(it) },
+                onToggleAutoLearn = { jarvisLiveController.updateBrainToggle(autoLearn = it) },
+                onToggleInjectMemories = { jarvisLiveController.updateBrainToggle(injectMemories = it) },
+                onToggleInjectCustomInstructions = { jarvisLiveController.updateBrainToggle(injectCustomInstructions = it) },
+                onToggleInjectAppContext = { jarvisLiveController.updateBrainToggle(injectAppContext = it) },
+                onToggleSaveSessionJournal = { jarvisLiveController.updateBrainToggle(saveSessionJournal = it) },
+                onTogglePreferSpeaker = { jarvisLiveController.updateBrainToggle(preferSpeaker = it) },
+                onToggleAutoBargeIn = { jarvisLiveController.updateBrainToggle(autoBargeIn = it) },
+                onToggleToolEnabled = { tool, enabled -> jarvisLiveController.toggleToolEnabled(tool, enabled) },
+                onAddMemory = { content, category, importance, pinned ->
+                    val saved = jarvisLiveController.addMemory(content, category, importance, pinned, source = "user")
+                    if (saved != null) viewModel.showToast("Memory encrypted & saved")
+                    saved != null
+                },
+                onUpdateMemory = { id, content, category, importance, pinned ->
+                    val ok = jarvisLiveController.updateMemory(id, content, category, importance, pinned)
+                    if (ok) viewModel.showToast("Memory updated")
+                    ok
+                },
+                onToggleMemoryPin = { jarvisLiveController.toggleMemoryPin(it) },
+                onDeleteMemory = {
+                    jarvisLiveController.deleteMemory(it)
+                    viewModel.showToast("Memory deleted")
+                },
+                onClearAllMemories = {
+                    jarvisLiveController.clearAllMemories()
+                    viewModel.showToast("All Jarvis memories cleared")
+                },
+                onExportMemories = {
+                    val json = jarvisLiveController.exportMemoriesJson()
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Jarvis Memories", json))
+                    viewModel.showToast("Memories JSON copied")
+                },
+                onClearSessionJournal = {
+                    jarvisLiveController.clearSessionJournal()
+                    viewModel.showToast("Session journal cleared")
+                },
+                onSendTestHello = { jarvisLiveController.sendTestHello() },
+                onCopyDiagnostics = {
+                    val report = jarvisLiveController.buildDiagnosticsReport()
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("CodeGram Jarvis Diagnostics", report))
+                    viewModel.showToast("Jarvis diagnostics copied")
+                }
+            )
+        }
+
         com.codegram.android.ui.voice.JarvisLiveScreen(
             uiState = jarvisState,
             geminiSavedKey = geminiKey,
@@ -2499,30 +2571,7 @@ class MainActivity : FragmentActivity() {
             onStop = { jarvisLiveController.stopSession(keepTranscripts = true) },
             onToggleMute = { jarvisLiveController.toggleMute() },
             onInterrupt = { jarvisLiveController.interruptSpeaking() },
-            onSendTestHello = { jarvisLiveController.sendTestHello() },
-            onSelectModel = { jarvisLiveController.selectModel(it) },
-            onSelectVoice = { jarvisLiveController.selectVoice(it) },
-            onSelectThinkingLevel = { jarvisLiveController.selectThinkingLevel(it) },
-            onSelectLanguageMode = { jarvisLiveController.selectLanguageMode(it) },
-            onSelectIdleTimeout = { jarvisLiveController.selectIdleTimeout(it) },
-            onSaveGeminiKey = { raw ->
-                settings.geminiApiKey = raw
-                geminiKey = settings.geminiApiKey
-                viewModel.showToast(if (geminiKey.isNotBlank()) "Gemini API key encrypted & saved" else "Gemini API key cleared")
-            },
-            onClearGeminiKey = {
-                settings.geminiApiKey = ""
-                geminiKey = ""
-                jarvisLiveController.stopSession(keepTranscripts = true)
-                viewModel.showToast("Gemini API key cleared")
-            },
-            onProbeAllModels = { jarvisLiveController.probeAllModels() },
-            onCopyDiagnostics = {
-                val report = jarvisLiveController.buildDiagnosticsReport()
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("CodeGram Jarvis Diagnostics", report))
-                viewModel.showToast("Jarvis diagnostics copied")
-            },
+            settingsActions = actions,
             onBack = {
                 jarvisLiveController.stopSession(keepTranscripts = true)
                 viewModel.navigateTo(AppScreen.MAIN_CHAT)

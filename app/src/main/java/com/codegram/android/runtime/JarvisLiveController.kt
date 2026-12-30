@@ -68,13 +68,30 @@ class JarvisLiveController(
     private val audioEngine = JarvisAudioEngine(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private fun loadBrainConfigFromSettings(): JarvisBrainConfig = JarvisBrainConfig(
+        persona = settings.jarvisPersonaPreset,
+        customDirective = settings.jarvisCustomDirective,
+        responseStyle = settings.jarvisResponseStyle,
+        autoLearn = settings.jarvisAutoLearn,
+        injectMemories = settings.jarvisInjectMemories,
+        injectCustomInstructions = settings.jarvisInjectCustomInstructions,
+        injectAppContext = settings.jarvisInjectAppContext,
+        saveSessionJournal = settings.jarvisSaveSessionJournal,
+        preferSpeaker = settings.jarvisPreferSpeaker,
+        autoBargeIn = settings.jarvisAutoBargeIn,
+        enabledTools = settings.jarvisEnabledTools
+    )
+
     private val _state = MutableStateFlow(
         JarvisLiveUiState(
             activeModel = settings.jarvisLiveModel,
             activeVoice = settings.jarvisVoicePreset,
             thinkingLevel = settings.jarvisThinkingLevel,
             languageMode = settings.voiceLanguageMode,
-            idleTimeout = settings.jarvisIdleTimeout
+            idleTimeout = settings.jarvisIdleTimeout,
+            brainConfig = loadBrainConfigFromSettings(),
+            memories = JarvisBrainEngine.deserializeMemories(settings.jarvisLongTermMemoryJson),
+            sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson)
         )
     )
     val state: StateFlow<JarvisLiveUiState> = _state.asStateFlow()
@@ -122,9 +139,129 @@ class JarvisLiveController(
                 activeVoice = settings.jarvisVoicePreset,
                 thinkingLevel = settings.jarvisThinkingLevel,
                 languageMode = settings.voiceLanguageMode,
-                idleTimeout = settings.jarvisIdleTimeout
+                idleTimeout = settings.jarvisIdleTimeout,
+                brainConfig = loadBrainConfigFromSettings(),
+                memories = JarvisBrainEngine.deserializeMemories(settings.jarvisLongTermMemoryJson),
+                sessionJournal = JarvisBrainEngine.deserializeJournal(settings.jarvisSessionJournalJson)
             )
         }
+    }
+
+    // --- Long-Term Memory CRUD (encrypted via Android Keystore TokenCipher) ---
+
+    fun addMemory(
+        content: String,
+        category: JarvisMemoryCategory,
+        importance: Int = 3,
+        pinned: Boolean = false,
+        source: String = "user"
+    ): JarvisMemoryItem? {
+        val (updated, saved) = JarvisBrainEngine.addOrMergeMemory(
+            existing = _state.value.memories,
+            rawContent = content,
+            category = category,
+            importance = importance,
+            pinned = pinned,
+            source = source
+        )
+        if (saved == null) {
+            logEvent("Memory rejected (empty or sensitive secret)")
+            return null
+        }
+        persistMemories(updated)
+        logEvent("Memory saved (${saved.category.label}, ${saved.source})")
+        return saved
+    }
+
+    fun updateMemory(
+        id: String,
+        content: String,
+        category: JarvisMemoryCategory,
+        importance: Int,
+        pinned: Boolean
+    ): Boolean {
+        val updated = JarvisBrainEngine.updateMemory(
+            existing = _state.value.memories,
+            id = id,
+            newContent = content,
+            newCategory = category,
+            newImportance = importance,
+            newPinned = pinned
+        ) ?: return false
+        persistMemories(updated)
+        logEvent("Memory updated")
+        return true
+    }
+
+    fun toggleMemoryPin(id: String) {
+        persistMemories(JarvisBrainEngine.togglePin(_state.value.memories, id))
+    }
+
+    fun deleteMemory(id: String) {
+        persistMemories(JarvisBrainEngine.deleteById(_state.value.memories, id))
+        logEvent("Memory deleted")
+    }
+
+    fun clearAllMemories() {
+        persistMemories(emptyList())
+        logEvent("All long-term memories cleared")
+    }
+
+    fun exportMemoriesJson(): String = JarvisBrainEngine.serializeMemories(_state.value.memories)
+
+    fun clearSessionJournal() {
+        settings.jarvisSessionJournalJson = ""
+        _state.update { it.copy(sessionJournal = emptyList()) }
+        logEvent("Session journal cleared")
+    }
+
+    private fun persistMemories(items: List<JarvisMemoryItem>) {
+        settings.jarvisLongTermMemoryJson = JarvisBrainEngine.serializeMemories(items)
+        _state.update { it.copy(memories = items) }
+    }
+
+    // --- AI Smart Brain & Tools Config ---
+
+    fun selectPersona(preset: JarvisPersonaPreset) {
+        settings.jarvisPersonaPreset = preset
+        _state.update { it.copy(brainConfig = it.brainConfig.copy(persona = preset)) }
+    }
+
+    fun updateCustomDirective(text: String) {
+        val clean = text.trim().take(600)
+        settings.jarvisCustomDirective = clean
+        _state.update { it.copy(brainConfig = it.brainConfig.copy(customDirective = clean)) }
+    }
+
+    fun selectResponseStyle(style: JarvisResponseStyle) {
+        settings.jarvisResponseStyle = style
+        _state.update { it.copy(brainConfig = it.brainConfig.copy(responseStyle = style)) }
+    }
+
+    fun updateBrainToggle(
+        autoLearn: Boolean? = null,
+        injectMemories: Boolean? = null,
+        injectCustomInstructions: Boolean? = null,
+        injectAppContext: Boolean? = null,
+        saveSessionJournal: Boolean? = null,
+        preferSpeaker: Boolean? = null,
+        autoBargeIn: Boolean? = null
+    ) {
+        autoLearn?.let { settings.jarvisAutoLearn = it }
+        injectMemories?.let { settings.jarvisInjectMemories = it }
+        injectCustomInstructions?.let { settings.jarvisInjectCustomInstructions = it }
+        injectAppContext?.let { settings.jarvisInjectAppContext = it }
+        saveSessionJournal?.let { settings.jarvisSaveSessionJournal = it }
+        preferSpeaker?.let { settings.jarvisPreferSpeaker = it }
+        autoBargeIn?.let { settings.jarvisAutoBargeIn = it }
+        _state.update { it.copy(brainConfig = loadBrainConfigFromSettings()) }
+    }
+
+    fun toggleToolEnabled(toolName: String, enabled: Boolean) {
+        val next = _state.value.brainConfig.enabledTools.toMutableSet()
+        if (enabled) next.add(toolName) else next.remove(toolName)
+        settings.jarvisEnabledTools = next
+        _state.update { it.copy(brainConfig = it.brainConfig.copy(enabledTools = next)) }
     }
 
     fun selectModel(model: JarvisLiveModel) {
@@ -227,6 +364,14 @@ class JarvisLiveController(
     }
 
     fun stopSession(keepTranscripts: Boolean = true) {
+        val wasActive = sessionActive.get()
+        val prevTranscripts = _state.value.transcripts
+        val prevDuration = _state.value.elapsedSeconds
+        val prevStarted = startedAtMs
+        val prevModel = _state.value.activeModel.modelId
+        val prevVoice = _state.value.activeVoice.voiceName
+        val shouldSaveJournal = wasActive && _state.value.brainConfig.saveSessionJournal && prevTranscripts.isNotEmpty()
+
         sessionActive.set(false)
         setupCompleted.set(false)
         generation.incrementAndGet()
@@ -246,6 +391,23 @@ class JarvisLiveController(
         activeJarvisTurnId = null
         resumptionHandle = null
 
+        val nextJournal = if (shouldSaveJournal) {
+            val entry = JarvisSessionJournalEntry(
+                id = "jj_${UUID.randomUUID().toString().take(8)}",
+                startedAtMs = prevStarted.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                durationSeconds = prevDuration,
+                modelId = prevModel,
+                voiceName = prevVoice,
+                turnCount = prevTranscripts.size,
+                snippet = JarvisBrainEngine.buildSessionSnippet(prevTranscripts)
+            )
+            val updated = JarvisBrainEngine.appendJournalEntry(_state.value.sessionJournal, entry)
+            settings.jarvisSessionJournalJson = JarvisBrainEngine.serializeJournal(updated)
+            updated
+        } else {
+            _state.value.sessionJournal
+        }
+
         _state.update {
             it.copy(
                 connectionState = JarvisConnectionState.IDLE,
@@ -254,6 +416,7 @@ class JarvisLiveController(
                 activeToolLabel = "",
                 statusDetail = "",
                 idleSecondsRemaining = null,
+                sessionJournal = nextJournal,
                 transcripts = if (keepTranscripts) it.transcripts else emptyList(),
                 diagnostics = it.diagnostics.copy(setupCompleted = false)
             )
@@ -353,6 +516,8 @@ class JarvisLiveController(
             appendLine("State: ${s.connectionState.name}")
             appendLine("Setup mode: ${d.setupMode} (completed=${d.setupCompleted})")
             appendLine("Audio route: ${d.audioRoute}")
+            appendLine("Memories loaded: ${d.memoriesLoadedCount} / ${s.memories.size} total")
+            appendLine("Enabled tools: ${d.enabledToolsCount}")
             appendLine("TX audio chunks: ${d.txAudioChunks}")
             appendLine("RX text frames: ${d.rxTextFrames}")
             appendLine("RX binary frames: ${d.rxBinaryFrames}")
@@ -418,17 +583,48 @@ class JarvisLiveController(
                         webSocket.close(1000, "stale")
                         return
                     }
-                    val setup = JarvisLiveProtocol.buildSetupPayload(
-                        model = snap.activeModel,
-                        voice = snap.activeVoice,
-                        languageMode = snap.languageMode,
-                        thinkingLevel = snap.thinkingLevel,
-                        resumptionHandle = handleToResume,
-                        customPersonaNote = settings.activeCustomInstructions(),
-                        minimal = minimal
-                    )
-                    logEvent("WS open (HTTP ${response.code}), sending ${if (minimal) "MINIMAL" else "FULL"} setup")
-                    webSocket.send(setup)
+                    scope.launch {
+                        if (gen != generation.get() || !sessionActive.get()) return@launch
+                        val brain = _state.value.brainConfig
+                        val appCtxSummary = if (brain.injectAppContext) {
+                            runCatching {
+                                val st = toolHost.getAppStatus()
+                                "Mode=${st["mode"]}, ActiveAccount=${st["active_account"]}, Repo=${st["repo"]}, Branch=${st["branch"]}, Quota=${st["quota_summary"]}, TurnRunning=${st["is_turn_running"]}"
+                            }.getOrDefault("")
+                        } else {
+                            ""
+                        }
+                        val memoriesForSession = if (brain.injectMemories) _state.value.memories else emptyList()
+                        val journalForSession = if (brain.saveSessionJournal) _state.value.sessionJournal else emptyList()
+                        val sysPrompt = JarvisBrainEngine.buildFullSystemInstruction(
+                            brainConfig = brain,
+                            languageMode = snap.languageMode,
+                            memories = memoriesForSession,
+                            journal = journalForSession,
+                            customInstructions = settings.activeCustomInstructions(),
+                            liveAppContext = appCtxSummary
+                        )
+                        val setup = JarvisLiveProtocol.buildSetupPayload(
+                            model = snap.activeModel,
+                            voice = snap.activeVoice,
+                            languageMode = snap.languageMode,
+                            thinkingLevel = snap.thinkingLevel,
+                            resumptionHandle = handleToResume,
+                            minimal = minimal,
+                            systemInstructionOverride = sysPrompt,
+                            enabledTools = brain.enabledTools
+                        )
+                        _state.update {
+                            it.copy(
+                                diagnostics = it.diagnostics.copy(
+                                    memoriesLoadedCount = memoriesForSession.size,
+                                    enabledToolsCount = if (minimal) 0 else brain.enabledTools.size
+                                )
+                            )
+                        }
+                        logEvent("WS open (HTTP ${response.code}), ${if (minimal) "MINIMAL" else "FULL"} setup (mem=${memoriesForSession.size}, tools=${if (minimal) 0 else brain.enabledTools.size})")
+                        webSocket.send(setup)
+                    }
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -596,16 +792,20 @@ class JarvisLiveController(
                 }
 
                 JarvisServerEvent.Interrupted -> {
-                    audioEngine.flushPlayback()
-                    finalizeActiveTurnTranscript(isUser = false)
-                    touchActivity()
-                    logEvent("RX interrupted (barge-in)")
-                    _state.update {
-                        it.copy(
-                            connectionState = JarvisConnectionState.LISTENING,
-                            outputRms = 0f,
-                            statusDetail = "Listening"
-                        )
+                    if (_state.value.brainConfig.autoBargeIn) {
+                        audioEngine.flushPlayback()
+                        finalizeActiveTurnTranscript(isUser = false)
+                        touchActivity()
+                        logEvent("RX interrupted (barge-in)")
+                        _state.update {
+                            it.copy(
+                                connectionState = JarvisConnectionState.LISTENING,
+                                outputRms = 0f,
+                                statusDetail = "Listening"
+                            )
+                        }
+                    } else {
+                        logEvent("RX interrupted (ignored: Auto Barge-In OFF)")
                     }
                 }
 
@@ -639,6 +839,7 @@ class JarvisLiveController(
         if (audioStartedForGen == gen) return
         audioStartedForGen = gen
         val ok = audioEngine.start(
+            preferSpeaker = _state.value.brainConfig.preferSpeaker,
             onMicChunkBase64 = { b64 ->
                 if (!sessionActive.get() || !setupCompleted.get()) return@start
                 val ws = activeSocket ?: return@start
@@ -706,6 +907,44 @@ class JarvisLiveController(
                     JarvisLiveProtocol.TOOL_OPEN_SCREEN -> {
                         val screen = call.args["screen"].orEmpty().trim()
                         toolHost.openScreen(screen)
+                    }
+
+                    JarvisLiveProtocol.TOOL_REMEMBER_MEMORY -> {
+                        val content = call.args["content"].orEmpty().trim()
+                        val cat = JarvisMemoryCategory.fromId(call.args["category"])
+                        val imp = call.args["importance"]?.toIntOrNull() ?: 3
+                        val saved = addMemory(content, cat, imp, pinned = false, source = "jarvis")
+                        if (saved != null) {
+                            mapOf("ok" to true, "id" to saved.id, "category" to saved.category.label, "content" to saved.content)
+                        } else {
+                            mapOf("ok" to false, "error" to "Memory rejected (empty or contains a sensitive key/secret).")
+                        }
+                    }
+
+                    JarvisLiveProtocol.TOOL_RECALL_MEMORY -> {
+                        val q = call.args["query"].orEmpty().trim()
+                        val matches = JarvisBrainEngine.searchMemories(_state.value.memories, q, limit = 6)
+                        mapOf(
+                            "ok" to true,
+                            "count" to matches.size,
+                            "memories" to if (matches.isEmpty()) {
+                                "No matching memories found."
+                            } else {
+                                matches.joinToString("; ") { "(${it.category.label}) ${it.content}" }
+                            }
+                        )
+                    }
+
+                    JarvisLiveProtocol.TOOL_FORGET_MEMORY -> {
+                        val q = call.args["query"].orEmpty().trim()
+                        val (updated, removed) = JarvisBrainEngine.deleteMatchingQuery(_state.value.memories, q)
+                        if (removed.isEmpty()) {
+                            mapOf("ok" to false, "error" to "No memory matched '$q'.")
+                        } else {
+                            persistMemories(updated)
+                            logEvent("Memory forgotten by Jarvis")
+                            mapOf("ok" to true, "removed" to removed.first().content)
+                        }
                     }
 
                     else -> mapOf("ok" to false, "error" to "Unknown tool: ${call.name}")
