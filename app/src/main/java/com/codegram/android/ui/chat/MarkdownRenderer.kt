@@ -366,7 +366,7 @@ object MarkdownParser {
     private val filePathRegex = Regex(
         """(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:kt|java|py|js|jsx|ts|tsx|json|xml|yml|yaml|md|sh|kts|gradle|toml|rs|go|c|cpp|h|css|html|sql|txt)|[A-Za-z0-9_-]+\.(?:kt|java|py|js|ts|json|xml|yml|yaml|md|sh|kts|gradle|toml|txt))(?![A-Za-z0-9_/-])"""
     )
-    private val headingLineRegex = Regex("""^#{1,6}\s+(.+)$""")
+    private val headingLineRegex = Regex("""^(#{1,6})\s+(.+)$""")
     private val bulletLineRegex = Regex("""^(\s*)[-*]\s+(.+)$""")
     private val numberedLineRegex = Regex("""^\s*(\d+)\.\s+(.+)$""")
     private val tableSeparatorRegex = Regex("""^\|?[\s:|-]+\|[\s:|-]*$""")
