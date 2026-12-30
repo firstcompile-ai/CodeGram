@@ -308,6 +308,19 @@ class JarvisOverlayManager(
         val interruptBtn = iconBtn(R.drawable.ic_stop_square, "Interrupt", Color.parseColor("#38BDF8")) { onInterrupt() }
         val expandBtn = iconBtn(R.drawable.ic_expand, "Open full Jarvis stage", Color.WHITE) {
             collapseToSphere()
+            val intent = android.content.Intent(appContext, com.codegram.android.MainActivity::class.java).apply {
+                flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                    android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(com.codegram.android.MainActivity.EXTRA_OPEN_JARVIS, true)
+            }
+            val pi = android.app.PendingIntent.getActivity(
+                appContext,
+                4110,
+                intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+            runCatching { pi.send() }
             onExpand()
         }
 

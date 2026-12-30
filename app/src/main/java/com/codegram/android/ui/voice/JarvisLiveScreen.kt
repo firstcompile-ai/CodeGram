@@ -429,7 +429,7 @@ private fun JarvisCleanStage(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Spacious Glass Live Caption Stream (zero "Say Hello Test" button; dynamic live subtitle)
+        // Spacious Glass Live Caption Stream with dynamic live tool/step subtitle
         val liveSubtitle = com.codegram.android.runtime.JarvisLiquidSpherePhysics.resolveLiveSubtitle(
             state = uiState.connectionState,
             activeToolLabel = uiState.activeToolLabel,
