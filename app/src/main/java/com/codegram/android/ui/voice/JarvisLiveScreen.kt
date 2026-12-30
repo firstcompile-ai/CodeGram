@@ -210,7 +210,15 @@ fun JarvisLiveScreen(
                             if (combined.isNotBlank()) settingsActions.onCopyText("Jarvis Transcript", combined)
                         },
                         onCopyOne = { label, text -> settingsActions.onCopyText(label, text) },
-                        onClearAll = settingsActions.onClearTranscripts
+                        onClearAll = settingsActions.onClearTranscripts,
+                        onCreateSession = settingsActions.onCreateVoiceSession,
+                        onSwitchSession = settingsActions.onSwitchVoiceSession,
+                        onRenameSession = settingsActions.onRenameVoiceSession,
+                        onDeleteSession = settingsActions.onDeleteVoiceSession,
+                        onOpenContextSettings = {
+                            settingsEntrySection = JarvisSettingsSection.BRAIN
+                            activeTab = JarvisBottomTab.MORE
+                        }
                     )
 
                     JarvisBottomTab.MEMORY -> JarvisMemoryTab(
@@ -345,10 +353,18 @@ private fun JarvisReadOnlyChatTab(
     onBack: () -> Unit,
     onCopyAll: () -> Unit,
     onCopyOne: (String, String) -> Unit,
-    onClearAll: () -> Unit
+    onClearAll: () -> Unit,
+    onCreateSession: () -> Unit,
+    onSwitchSession: (String) -> Unit,
+    onRenameSession: (String, String) -> Unit,
+    onDeleteSession: (String) -> Unit,
+    onOpenContextSettings: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
     val listState = rememberLazyListState()
+    var showSessionsDialog by remember { mutableStateOf(false) }
+    var renamingSession by remember { mutableStateOf<com.codegram.android.runtime.JarvisVoiceSessionRecord?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
     LaunchedEffect(uiState.transcripts.size, uiState.transcripts.lastOrNull()?.text, uiState.toolEvents.size) {
         val lastIdx = (uiState.transcripts.size + uiState.toolEvents.size) - 1
         if (lastIdx >= 0) listState.animateScrollToItem(lastIdx)
@@ -358,49 +374,185 @@ private fun JarvisReadOnlyChatTab(
     val botLabel = uiState.brainConfig.displayName.trim().ifBlank { "Jarvis" }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Read-Only Live Transcript Header (NO text composer / NO send button!)
+        // Multi-Session Read-Only Live Transcript Header (NO text composer / NO send button!)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
+                .padding(horizontal = 4.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                CodeGramSvgIcon(R.drawable.ic_back, "Back", size = 22.dp, tint = c.textPrimary)
+            IconButton(onClick = { showSessionsDialog = true }, modifier = Modifier.size(48.dp)) {
+                CodeGramSvgIcon(R.drawable.ic_menu, "Open voice sessions", size = 21.dp, tint = c.textPrimary)
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text("Live Transcript", color = c.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { showSessionsDialog = true }
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = uiState.activeVoiceSessionTitle.ifBlank { "New Chat" },
+                        color = c.textPrimary,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = statusColor.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f))
+                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
+                        modifier = Modifier.clickable { onOpenContextSettings() }
                     ) {
                         Text(
-                            text = if (isSessionActive) "LIVE" else "READ-ONLY",
+                            text = if (isSessionActive) "LIVE · ${uiState.brainConfig.contextPreset.shortBadge}" else uiState.brainConfig.contextPreset.shortBadge,
                             color = statusColor,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
                     }
                 }
                 Text(
-                    text = "Voice-only live captions & tool status (no send box)",
+                    text = "${uiState.voiceSessions.size.coerceAtLeast(1)} sessions · Read-only transcript",
                     color = c.textMuted,
                     fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            IconButton(onClick = onCreateSession, modifier = Modifier.size(44.dp)) {
+                CodeGramSvgIcon(R.drawable.ic_add_box, "New voice session", size = 20.dp, tint = c.accent)
+            }
             if (uiState.transcripts.isNotEmpty()) {
-                IconButton(onClick = onCopyAll, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = onCopyAll, modifier = Modifier.size(42.dp)) {
                     CodeGramSvgIcon(R.drawable.ic_copy, "Copy full transcript", size = 18.dp, tint = c.textPrimary)
                 }
-                IconButton(onClick = onClearAll, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = onClearAll, modifier = Modifier.size(42.dp)) {
                     CodeGramSvgIcon(R.drawable.ic_trash, "Clear transcript", size = 18.dp, tint = c.danger)
                 }
             }
+        }
+
+        if (showSessionsDialog) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showSessionsDialog = false },
+                title = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Voice Sessions (${uiState.voiceSessions.size})", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        androidx.compose.material3.TextButton(onClick = {
+                            showSessionsDialog = false
+                            onCreateSession()
+                        }) { Text("+ New") }
+                    }
+                },
+                text = {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val sessions = uiState.voiceSessions
+                        if (sessions.isEmpty()) {
+                            Text("No saved sessions yet.", color = c.textMuted, fontSize = 13.sp)
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(280.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                items(sessions, key = { it.id }) { rec ->
+                                    val active = rec.id == uiState.activeVoiceSessionId
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (active) c.accent.copy(alpha = 0.14f) else c.chip,
+                                        border = BorderStroke(1.dp, if (active) c.accent else c.border),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                showSessionsDialog = false
+                                                onSwitchSession(rec.id)
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = rec.title,
+                                                    color = if (active) c.accent else c.textPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${rec.transcripts.size} msgs${if (rec.rollingSummary.isNotBlank()) " · recap saved" else ""}",
+                                                    color = c.textMuted,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    renameDraft = rec.title
+                                                    renamingSession = rec
+                                                },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                CodeGramSvgIcon(R.drawable.ic_edit, "Rename session", size = 16.dp, tint = c.textMuted)
+                                            }
+                                            IconButton(
+                                                onClick = { onDeleteSession(rec.id) },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                CodeGramSvgIcon(R.drawable.ic_trash, "Delete session", size = 16.dp, tint = c.danger)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = { showSessionsDialog = false }) {
+                        Text("Close")
+                    }
+                }
+            )
+        }
+
+        val pendingRename = renamingSession
+        if (pendingRename != null) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { renamingSession = null },
+                title = { Text("Rename Session") },
+                text = {
+                    JarvisTextInput(
+                        value = renameDraft,
+                        placeholder = "Session title...",
+                        onValueChange = { renameDraft = it.take(48) }
+                    )
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = {
+                        onRenameSession(pendingRename.id, renameDraft)
+                        renamingSession = null
+                    }) { Text("Save") }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = { renamingSession = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
 
         if (uiState.transcripts.isEmpty() && uiState.toolEvents.isEmpty()) {

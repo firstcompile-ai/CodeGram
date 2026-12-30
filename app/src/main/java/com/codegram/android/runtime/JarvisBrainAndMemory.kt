@@ -140,7 +140,7 @@ data class JarvisBrainConfig(
     val humanAcknowledgments: Boolean = true,
     val emotionMirroring: Boolean = true,
     val proactiveFollowUp: Boolean = true,
-    val turnPauseMs: Int = 580,
+    val turnPauseMs: Int = 380,
     val noiseShieldMode: JarvisNoiseShieldMode = JarvisNoiseShieldMode.BALANCED,
     val noiseSensitivity: Float = 0.72f,
     val noiseFloorRms: Float = 0.012f,
@@ -167,6 +167,7 @@ data class JarvisBrainConfig(
     val lowQuotaAutopilotEnabled: Boolean = true,
     val lowQuotaThresholdPct: Int = JarvisQuotaAutopilot.LOW_QUOTA_THRESHOLD_PCT,
     val autoLearn: Boolean = true,
+    val contextPreset: JarvisContextWindowPreset = JarvisContextWindowPreset.BALANCED,
     val injectMemories: Boolean = true,
     val injectCustomInstructions: Boolean = true,
     val injectAppContext: Boolean = true,
@@ -413,7 +414,8 @@ object JarvisBrainEngine {
         memories: List<JarvisMemoryItem>,
         journal: List<JarvisSessionJournalEntry>,
         customInstructions: String = "",
-        liveAppContext: String = ""
+        liveAppContext: String = "",
+        rollingSummary: String = ""
     ): String {
         // PERMANENT STRICT HINGLISH LOCK — ZERO hardcoded catchphrases or canned scripts!
         val strictHinglishLock = buildString {
@@ -495,10 +497,19 @@ object JarvisBrainEngine {
                 append("\n\nUser global instructions:\n").append(customInstructions.trim().take(600))
             }
             if (brainConfig.injectMemories) {
-                val memBlock = buildMemoryContextBlock(memories)
+                val relevant = JarvisMultiSessionEngine.selectTopKRelevantMemories(
+                    allMemories = memories,
+                    topicQuery = rollingSummary,
+                    preset = brainConfig.contextPreset
+                )
+                val memBlock = buildMemoryContextBlock(relevant, maxChars = brainConfig.contextPreset.memoryMaxChars)
                 if (memBlock.isNotEmpty()) {
-                    append("\n\nLong-term memory about the user:\n").append(memBlock)
+                    append("\n\nRelevant long-term memory (top ${relevant.size}/${memories.size}):\n").append(memBlock)
                 }
+            }
+            if (rollingSummary.isNotBlank()) {
+                append("\n\nCurrent session rolling recap (continue naturally from here):\n")
+                    .append(rollingSummary.trim().take(JarvisMultiSessionEngine.MAX_ROLLING_SUMMARY_CHARS))
             }
             if (brainConfig.saveSessionJournal) {
                 val journalBlock = buildJournalContextBlock(journal)

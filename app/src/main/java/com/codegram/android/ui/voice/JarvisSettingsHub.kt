@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.codegram.android.R
 import com.codegram.android.runtime.JarvisBrainEngine
+import com.codegram.android.runtime.JarvisContextWindowPreset
 import com.codegram.android.runtime.JarvisDeviceTestStatus
 import com.codegram.android.runtime.JarvisGender
 import com.codegram.android.runtime.JarvisIdleTimeoutOption
@@ -140,7 +141,11 @@ data class JarvisSettingsActions(
     val onLoadToolContracts: () -> JarvisToolContractCatalog? = { null },
     val onLoadOwnerConsistency: () -> Int? = { null },
     val onClearTranscripts: () -> Unit = {},
-    val onCopyText: (String, String) -> Unit = { _, _ -> }
+    val onCopyText: (String, String) -> Unit = { _, _ -> },
+    val onCreateVoiceSession: () -> Unit = {},
+    val onSwitchVoiceSession: (String) -> Unit = {},
+    val onRenameVoiceSession: (String, String) -> Unit = { _, _ -> },
+    val onDeleteVoiceSession: (String) -> Unit = {}
 )
 
 @Composable
@@ -258,6 +263,7 @@ internal fun JarvisSettingsRouter(
                 JarvisSettingsSection.BRAIN -> JarvisBrainSection(
                     uiState = uiState,
                     onSelectStyle = actions.onSelectResponseStyle,
+                    onUpdateConfigValue = actions.onUpdateConfigValue,
                     onToggleAutoLearn = actions.onToggleAutoLearn,
                     onToggleInjectMemories = actions.onToggleInjectMemories,
                     onToggleInjectCustomInstructions = actions.onToggleInjectCustomInstructions,
@@ -1005,6 +1011,7 @@ private fun MemoryEditorDialog(
 private fun JarvisBrainSection(
     uiState: JarvisLiveUiState,
     onSelectStyle: (JarvisResponseStyle) -> Unit,
+    onUpdateConfigValue: ((SettingsStore) -> Unit) -> Unit,
     onToggleAutoLearn: (Boolean) -> Unit,
     onToggleInjectMemories: (Boolean) -> Unit,
     onToggleInjectCustomInstructions: (Boolean) -> Unit,
@@ -1013,7 +1020,9 @@ private fun JarvisBrainSection(
     onClearJournal: () -> Unit
 ) {
     val c = CodeGramThemeTokens.colors
+    val emerald = if (c.isDark) Color(0xFF34D399) else Color(0xFF059669)
     val brain = uiState.brainConfig
+    val isDuplexModel = uiState.activeModel == JarvisLiveModel.GEMINI_LIVE_DUPLEX_1
 
     Column(
         modifier = Modifier
@@ -1022,6 +1031,50 @@ private fun JarvisBrainSection(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        JarvisCardGroup(title = "CHATGPT-STYLE CONTEXT WINDOW") {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    JarvisContextWindowPreset.entries.forEach { preset ->
+                        JarvisChoiceChip(Modifier.weight(1f), preset.shortBadge, preset == brain.contextPreset) {
+                            onUpdateConfigValue { it.jarvisContextPreset = preset }
+                        }
+                    }
+                }
+                Text(
+                    text = brain.contextPreset.subtitle,
+                    color = c.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = if (isDuplexModel) {
+                        "Note: ${uiState.activeModel.displayName} uses local rolling summary (server compression not supported on this model)."
+                    } else {
+                        "Server sliding window active (${brain.contextPreset.triggerTokens / 1000}k -> ${brain.contextPreset.targetTokens / 1000}k) + local rolling recap."
+                    },
+                    color = c.textMuted,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Memories injected", color = c.textMuted, fontSize = 11.5.sp)
+                    Text("${uiState.diagnostics.memoriesLoadedCount}/${uiState.memories.size} (Top-K)", color = emerald, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Est. active context", color = c.textMuted, fontSize = 11.5.sp)
+                    Text("~${uiState.diagnostics.estimatedContextChars} chars (${uiState.transcripts.size} turns)", color = c.textPrimary, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                }
+                if (uiState.activeRollingSummary.isNotBlank()) {
+                    Surface(shape = RoundedCornerShape(10.dp), color = c.chip, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("ROLLING RECAP (ACTIVE SESSION)", color = c.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text(uiState.activeRollingSummary, color = c.textPrimary, fontSize = 11.5.sp, lineHeight = 15.sp)
+                        }
+                    }
+                }
+            }
+        }
+
         SectionCaption("RESPONSE STYLE")
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             JarvisResponseStyle.entries.forEach { st ->

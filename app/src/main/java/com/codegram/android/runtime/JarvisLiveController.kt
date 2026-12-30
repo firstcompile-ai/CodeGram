@@ -192,6 +192,7 @@ class JarvisLiveController(
         lowQuotaAutopilotEnabled = settings.jarvisLowQuotaAutopilotEnabled,
         lowQuotaThresholdPct = settings.jarvisLowQuotaThresholdPct,
         autoLearn = settings.jarvisAutoLearn,
+        contextPreset = settings.jarvisContextPreset,
         injectMemories = settings.jarvisInjectMemories,
         injectCustomInstructions = settings.jarvisInjectCustomInstructions,
         injectAppContext = settings.jarvisInjectAppContext,
@@ -231,9 +232,184 @@ class JarvisLiveController(
     private var startupBriefingSentForGen: Long = -1L
     @Volatile
     private var lowQuotaOfferedThisSession: Boolean = false
+    @Volatile
+    private var turnsSinceLastSummary: Int = 0
 
     init {
         migrateLegacyJarvisMemoriesIntoSqliteOnce()
+        hydrateVoiceSessions()
+    }
+
+    private fun hydrateVoiceSessions() {
+        val loaded = JarvisMultiSessionEngine.deserializeSessions(settings.jarvisVoiceSessionsJson)
+        val savedId = settings.jarvisActiveSessionId
+        val active = loaded.firstOrNull { it.id == savedId }
+            ?: loaded.firstOrNull()
+            ?: JarvisMultiSessionEngine.createEmptySession(
+                modelId = _state.value.activeModel.modelId,
+                voiceName = _state.value.activeVoice.voiceName,
+                personaId = _state.value.brainConfig.persona.id
+            )
+        val normalized = if (loaded.any { it.id == active.id }) loaded else listOf(active) + loaded
+        settings.jarvisActiveSessionId = active.id
+        settings.jarvisVoiceSessionsJson = JarvisMultiSessionEngine.serializeSessions(normalized)
+        _state.update {
+            it.copy(
+                voiceSessions = normalized,
+                activeVoiceSessionId = active.id,
+                activeVoiceSessionTitle = active.title,
+                activeRollingSummary = active.rollingSummary,
+                transcripts = active.transcripts,
+                toolEvents = active.toolEvents,
+                diagnostics = it.diagnostics.copy(
+                    contextPresetLabel = it.brainConfig.contextPreset.label
+                )
+            )
+        }
+    }
+
+    private fun persistActiveVoiceSession(forceSummary: Boolean = false) {
+        val st = _state.value
+        val activeId = st.activeVoiceSessionId.ifBlank { return }
+        val existing = st.voiceSessions.firstOrNull { it.id == activeId }
+        val shouldSummarize = forceSummary || turnsSinceLastSummary >= JarvisMultiSessionEngine.SUMMARY_EVERY_N_TURNS
+        val nextSummary = if (shouldSummarize) {
+            turnsSinceLastSummary = 0
+            JarvisMultiSessionEngine.buildRollingSummary(st.transcripts, st.toolEvents, st.activeRollingSummary)
+        } else {
+            st.activeRollingSummary
+        }
+        val derivedTitle = if (existing == null || existing.title == "New Chat") {
+            JarvisMultiSessionEngine.deriveSmartTitle(st.transcripts, fallback = "New Chat")
+        } else {
+            existing.title
+        }
+        val record = JarvisVoiceSessionRecord(
+            id = activeId,
+            title = derivedTitle,
+            createdAtMs = existing?.createdAtMs ?: System.currentTimeMillis(),
+            updatedAtMs = System.currentTimeMillis(),
+            modelId = st.activeModel.modelId,
+            voiceName = st.activeVoice.voiceName,
+            personaId = st.brainConfig.persona.id,
+            rollingSummary = nextSummary,
+            transcripts = st.transcripts,
+            toolEvents = st.toolEvents
+        )
+        val updatedList = JarvisMultiSessionEngine.upsertSession(st.voiceSessions, record)
+        settings.jarvisVoiceSessionsJson = JarvisMultiSessionEngine.serializeSessions(updatedList)
+        _state.update {
+            it.copy(
+                voiceSessions = updatedList,
+                activeVoiceSessionTitle = derivedTitle,
+                activeRollingSummary = nextSummary
+            )
+        }
+    }
+
+    fun createNewVoiceSession() {
+        persistActiveVoiceSession(forceSummary = true)
+        val st = _state.value
+        val fresh = JarvisMultiSessionEngine.createEmptySession(
+            modelId = st.activeModel.modelId,
+            voiceName = st.activeVoice.voiceName,
+            personaId = st.brainConfig.persona.id
+        )
+        val nextList = JarvisMultiSessionEngine.upsertSession(st.voiceSessions, fresh)
+        settings.jarvisActiveSessionId = fresh.id
+        settings.jarvisVoiceSessionsJson = JarvisMultiSessionEngine.serializeSessions(nextList)
+        activeUserTurnId = null
+        activeJarvisTurnId = null
+        turnsSinceLastSummary = 0
+        resumptionHandle = null
+        _state.update {
+            it.copy(
+                voiceSessions = nextList,
+                activeVoiceSessionId = fresh.id,
+                activeVoiceSessionTitle = fresh.title,
+                activeRollingSummary = "",
+                transcripts = emptyList(),
+                toolEvents = emptyList(),
+                diagnostics = it.diagnostics.copy(estimatedContextChars = 0)
+            )
+        }
+        logEvent("Started new voice session: ${fresh.id}")
+        if (sessionActive.get()) reconnectFresh()
+    }
+
+    fun switchVoiceSession(sessionId: String) {
+        if (sessionId == _state.value.activeVoiceSessionId) return
+        persistActiveVoiceSession(forceSummary = true)
+        val target = _state.value.voiceSessions.firstOrNull { it.id == sessionId } ?: return
+        settings.jarvisActiveSessionId = target.id
+        activeUserTurnId = null
+        activeJarvisTurnId = null
+        turnsSinceLastSummary = 0
+        resumptionHandle = null
+        _state.update {
+            it.copy(
+                activeVoiceSessionId = target.id,
+                activeVoiceSessionTitle = target.title,
+                activeRollingSummary = target.rollingSummary,
+                transcripts = target.transcripts,
+                toolEvents = target.toolEvents
+            )
+        }
+        logEvent("Switched to voice session: ${target.title}")
+        if (sessionActive.get()) reconnectFresh()
+    }
+
+    fun renameVoiceSession(sessionId: String, newTitle: String) {
+        val next = JarvisMultiSessionEngine.renameSession(_state.value.voiceSessions, sessionId, newTitle)
+        settings.jarvisVoiceSessionsJson = JarvisMultiSessionEngine.serializeSessions(next)
+        _state.update { st ->
+            st.copy(
+                voiceSessions = next,
+                activeVoiceSessionTitle = if (st.activeVoiceSessionId == sessionId) {
+                    next.firstOrNull { it.id == sessionId }?.title ?: st.activeVoiceSessionTitle
+                } else st.activeVoiceSessionTitle
+            )
+        }
+    }
+
+    fun deleteVoiceSession(sessionId: String) {
+        val deletingActive = sessionId == _state.value.activeVoiceSessionId
+        val remaining = JarvisMultiSessionEngine.deleteSession(_state.value.voiceSessions, sessionId)
+        val nextActive = if (deletingActive) {
+            remaining.firstOrNull() ?: JarvisMultiSessionEngine.createEmptySession(
+                modelId = _state.value.activeModel.modelId,
+                voiceName = _state.value.activeVoice.voiceName,
+                personaId = _state.value.brainConfig.persona.id
+            )
+        } else {
+            remaining.firstOrNull { it.id == _state.value.activeVoiceSessionId }
+        }
+        val normalized = if (nextActive != null && remaining.none { it.id == nextActive.id }) {
+            listOf(nextActive) + remaining
+        } else {
+            remaining
+        }
+        settings.jarvisVoiceSessionsJson = JarvisMultiSessionEngine.serializeSessions(normalized)
+        if (deletingActive && nextActive != null) {
+            settings.jarvisActiveSessionId = nextActive.id
+            activeUserTurnId = null
+            activeJarvisTurnId = null
+            turnsSinceLastSummary = 0
+            resumptionHandle = null
+            _state.update {
+                it.copy(
+                    voiceSessions = normalized,
+                    activeVoiceSessionId = nextActive.id,
+                    activeVoiceSessionTitle = nextActive.title,
+                    activeRollingSummary = nextActive.rollingSummary,
+                    transcripts = nextActive.transcripts,
+                    toolEvents = nextActive.toolEvents
+                )
+            }
+            if (sessionActive.get()) reconnectFresh()
+        } else {
+            _state.update { it.copy(voiceSessions = normalized) }
+        }
     }
 
     private fun currentRepoKey(): String = projectRepoKeyProvider().trim().ifBlank { "local/default" }
@@ -349,7 +525,9 @@ class JarvisLiveController(
     fun clearTranscriptsOnly() {
         activeUserTurnId = null
         activeJarvisTurnId = null
-        _state.update { it.copy(transcripts = emptyList(), toolEvents = emptyList()) }
+        turnsSinceLastSummary = 0
+        _state.update { it.copy(transcripts = emptyList(), toolEvents = emptyList(), activeRollingSummary = "") }
+        persistActiveVoiceSession(forceSummary = true)
         logEvent("Transcript cleared")
     }
 
@@ -1103,9 +1281,12 @@ class JarvisLiveController(
                 sessionJournal = nextJournal,
                 transcripts = if (keepTranscripts) it.transcripts else emptyList(),
                 toolEvents = if (keepTranscripts) it.toolEvents else emptyList(),
-                diagnostics = it.diagnostics.copy(setupCompleted = false)
+                diagnostics = it.diagnostics.copy(
+                    setupCompleted = false
+                )
             )
         }
+        persistActiveVoiceSession(forceSummary = true)
         alertQueue.clear()
         lifecycleCallbacks?.onSessionActiveChanged(false, false, "Off")
     }
@@ -1303,12 +1484,14 @@ class JarvisLiveController(
                                 memories = memoriesForSession,
                                 journal = journalForSession,
                                 customInstructions = settings.activeCustomInstructions(),
-                                liveAppContext = appCtxSummary
+                                liveAppContext = appCtxSummary,
+                                rollingSummary = liveSnap.activeRollingSummary
                             ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
                                 "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)."
                             val routeNow = audioEngine.detectPreferredRouteLabel(brain.preferSpeaker)
                             val pureHeadsetNow = brain.duplexMode == JarvisDuplexMode.PURE_HEADSET ||
                                 (brain.duplexMode == JarvisDuplexMode.AUTO && (routeNow == "Bluetooth" || routeNow == "Headset"))
+                            val preset = brain.contextPreset
                             val setup = JarvisLiveProtocol.buildSetupPayload(
                                 model = liveSnap.activeModel,
                                 voice = liveSnap.activeVoice,
@@ -1327,7 +1510,21 @@ class JarvisLiveController(
                                 setupTier = tier,
                                 turnSilenceDurationMs = if (tier == JarvisSetupTier.FULL) brain.turnPauseMs else null,
                                 // ChatGPT-grade speaker protection: prevent loudspeaker echo from triggering server self-cutoffs!
-                                autoBargeIn = brain.autoBargeIn && pureHeadsetNow
+                                autoBargeIn = brain.autoBargeIn && pureHeadsetNow,
+                                compressionTriggerTokens = preset.triggerTokens,
+                                compressionTargetTokens = preset.targetTokens
+                            )
+                            val topKCount = if (brain.injectMemories) {
+                                JarvisMultiSessionEngine.selectTopKRelevantMemories(
+                                    memoriesForSession,
+                                    liveSnap.activeRollingSummary,
+                                    preset
+                                ).size
+                            } else 0
+                            val estChars = JarvisMultiSessionEngine.estimateContextChars(
+                                sysPrompt.length,
+                                liveSnap.activeRollingSummary,
+                                liveSnap.transcripts
                             )
                             val declaredToolCount = when (tier) {
                                 JarvisSetupTier.MINIMAL -> 0
@@ -1339,10 +1536,12 @@ class JarvisLiveController(
                                     memories = memoriesForSession,
                                     diagnostics = it.diagnostics.copy(
                                         setupMode = tier.label,
-                                        memoriesLoadedCount = memoriesForSession.size,
+                                        memoriesLoadedCount = topKCount,
                                         enabledToolsCount = declaredToolCount,
                                         effectiveStyleLabel = effectiveStyle.label,
-                                        activeProjectRepoKey = currentRepoKey()
+                                        activeProjectRepoKey = currentRepoKey(),
+                                        estimatedContextChars = estChars,
+                                        contextPresetLabel = preset.label
                                     )
                                 )
                             }
@@ -2176,9 +2375,12 @@ class JarvisLiveController(
                 outputRms = 0f,
                 activeToolLabel = "",
                 idleSecondsRemaining = null,
-                diagnostics = it.diagnostics.copy(setupCompleted = false)
+                diagnostics = it.diagnostics.copy(
+                    setupCompleted = false
+                )
             )
         }
+        persistActiveVoiceSession(forceSummary = true)
         alertQueue.clear()
         lifecycleCallbacks?.onSessionActiveChanged(false, false, "Error")
     }
@@ -2287,6 +2489,8 @@ class JarvisLiveController(
             }
             current.copy(transcripts = updated)
         }
+        turnsSinceLastSummary++
+        persistActiveVoiceSession(forceSummary = false)
     }
 
     private suspend fun probeSingleModel(apiKey: String, model: JarvisLiveModel): JarvisModelProbeResult =

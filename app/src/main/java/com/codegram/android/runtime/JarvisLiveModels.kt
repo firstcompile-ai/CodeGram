@@ -186,6 +186,8 @@ data class JarvisDiagnosticsSnapshot(
     val ownerVoiceMatched: Boolean = true,
     val ownerVoiceEnrolled: Boolean = false,
     val isAccessibilityEnabled: Boolean = false,
+    val estimatedContextChars: Int = 0,
+    val contextPresetLabel: String = "Balanced",
     val eventLog: List<String> = emptyList()
 )
 
@@ -200,6 +202,10 @@ data class JarvisLiveUiState(
     val brainConfig: JarvisBrainConfig = JarvisBrainConfig(),
     val memories: List<JarvisMemoryItem> = emptyList(),
     val sessionJournal: List<JarvisSessionJournalEntry> = emptyList(),
+    val voiceSessions: List<JarvisVoiceSessionRecord> = emptyList(),
+    val activeVoiceSessionId: String = "",
+    val activeVoiceSessionTitle: String = "New Chat",
+    val activeRollingSummary: String = "",
     val directorPlan: JarvisProjectPlan? = null,
     val buildRunLedger: JarvisBuildRunLedger? = null,
     val masterPromptSheetRequestNote: String? = null,
@@ -680,7 +686,9 @@ object JarvisLiveProtocol {
         enabledTools: Set<String> = ALL_TOOL_NAMES,
         setupTier: JarvisSetupTier = if (minimal) JarvisSetupTier.MINIMAL else JarvisSetupTier.FULL,
         turnSilenceDurationMs: Int? = null,
-        autoBargeIn: Boolean = true
+        autoBargeIn: Boolean = true,
+        compressionTriggerTokens: Int = 28_000,
+        compressionTargetTokens: Int = 12_000
     ): String {
         val effectiveTier = if (minimal) JarvisSetupTier.MINIMAL else setupTier
         val useNonBlocking = effectiveTier == JarvisSetupTier.FULL &&
@@ -736,8 +744,8 @@ object JarvisLiveProtocol {
                         .put(
                             "contextWindowCompression",
                             JSONObject()
-                                .put("triggerTokens", "28000")
-                                .put("slidingWindow", JSONObject().put("targetTokens", "12000"))
+                                .put("triggerTokens", compressionTriggerTokens.coerceIn(12_000, 64_000).toString())
+                                .put("slidingWindow", JSONObject().put("targetTokens", compressionTargetTokens.coerceIn(4_000, 32_000).toString()))
                         )
                         .put("sessionResumption", resumption)
                 }
@@ -750,10 +758,10 @@ object JarvisLiveProtocol {
                         "automaticActivityDetection",
                         JSONObject()
                             .put("disabled", false)
-                            .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                            .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                             .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                            .put("prefixPaddingMs", 260)
-                            .put("silenceDurationMs", turnSilenceDurationMs.coerceIn(380, 900))
+                            .put("prefixPaddingMs", 140)
+                            .put("silenceDurationMs", turnSilenceDurationMs.coerceIn(320, 900))
                     )
                 }
                 setup.put("realtimeInputConfig", realtimeCfg)

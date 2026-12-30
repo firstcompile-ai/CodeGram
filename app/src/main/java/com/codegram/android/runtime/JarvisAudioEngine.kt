@@ -688,12 +688,15 @@ class JarvisAudioEngine(context: Context) {
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
         return runCatching {
-            AudioTrack.Builder()
+            val builder = AudioTrack.Builder()
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes((minOutBuf * 4).coerceAtLeast(OUTPUT_BUFFER_MIN_BYTES))
-                .build()
+                .setBufferSizeInBytes((minOutBuf * 3).coerceAtLeast(OUTPUT_BUFFER_MIN_BYTES))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            builder.build()
                 .takeIf { it.state == AudioTrack.STATE_INITIALIZED }
         }.getOrNull()
     }
@@ -726,7 +729,7 @@ class JarvisAudioEngine(context: Context) {
     companion object {
         const val POST_SPEECH_ECHO_TAIL_MS = 350L
         const val PLAYBACK_DRAIN_TAIL_MS = 650L
-        const val OUTPUT_BUFFER_MIN_BYTES = 28_800 // ~600ms smooth jitter buffer @ 24 kHz 16-bit mono
+        const val OUTPUT_BUFFER_MIN_BYTES = 19_200 // ~400ms low-latency + jitter-safe @ 24 kHz 16-bit mono
         const val ECHO_BARGE_IN_THRESHOLD_RMS = 0.34f
         private const val MIC_CHUNK_BYTES_50MS = 1_600 // 16 kHz * 2 bytes * 0.05s
         private const val MAX_QUEUED_CHUNKS = 480

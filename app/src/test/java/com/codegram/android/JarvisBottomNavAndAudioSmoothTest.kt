@@ -21,8 +21,8 @@ class JarvisBottomNavAndAudioSmoothTest {
     @Test
     fun audioEngineUsesSmoothJitterBufferAndPreservesEchoTailConstant() {
         assertTrue(
-            "AudioTrack buffer should be >= 600ms (28800B @ 24kHz 16-bit mono)",
-            JarvisAudioEngine.OUTPUT_BUFFER_MIN_BYTES >= 28_800
+            "AudioTrack buffer should be >= 400ms (19200B @ 24kHz 16-bit mono)",
+            JarvisAudioEngine.OUTPUT_BUFFER_MIN_BYTES >= 19_200
         )
         assertTrue(JarvisAudioEngine.PLAYBACK_DRAIN_TAIL_MS >= JarvisAudioEngine.POST_SPEECH_ECHO_TAIL_MS)
         assertEquals(350L, JarvisAudioEngine.POST_SPEECH_ECHO_TAIL_MS)

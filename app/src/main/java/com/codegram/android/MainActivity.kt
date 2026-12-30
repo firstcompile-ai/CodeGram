@@ -2830,6 +2830,21 @@ class MainActivity : FragmentActivity() {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText(label, text))
                     viewModel.showToast("$label copied")
+                },
+                onCreateVoiceSession = {
+                    jarvisLiveController.createNewVoiceSession()
+                    viewModel.showToast("New Jarvis session created")
+                },
+                onSwitchVoiceSession = { id ->
+                    jarvisLiveController.switchVoiceSession(id)
+                },
+                onRenameVoiceSession = { id, title ->
+                    jarvisLiveController.renameVoiceSession(id, title)
+                    viewModel.showToast("Session renamed")
+                },
+                onDeleteVoiceSession = { id ->
+                    jarvisLiveController.deleteVoiceSession(id)
+                    viewModel.showToast("Session deleted")
                 }
             )
         }

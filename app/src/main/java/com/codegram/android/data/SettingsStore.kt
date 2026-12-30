@@ -533,6 +533,27 @@ class SettingsStore(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_JARVIS_GENDER, value.id).apply()
 
+    var jarvisContextPreset: com.codegram.android.runtime.JarvisContextWindowPreset
+        get() = com.codegram.android.runtime.JarvisContextWindowPreset.fromId(
+            prefs.getString(KEY_JARVIS_CONTEXT_PRESET, com.codegram.android.runtime.JarvisContextWindowPreset.BALANCED.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_CONTEXT_PRESET, value.id).apply()
+
+    var jarvisActiveSessionId: String
+        get() = prefs.getString(KEY_JARVIS_ACTIVE_SESSION_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_JARVIS_ACTIVE_SESSION_ID, value.trim()).commit().let { }
+
+    var jarvisVoiceSessionsJson: String
+        get() {
+            val enc = prefs.getString(KEY_JARVIS_SESSIONS_ENC, "") ?: ""
+            return if (enc.isBlank()) "" else runCatching { TokenCipher.decrypt(enc) }.getOrDefault("")
+        }
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) prefs.edit().remove(KEY_JARVIS_SESSIONS_ENC).commit()
+            else prefs.edit().putString(KEY_JARVIS_SESSIONS_ENC, TokenCipher.encrypt(clean)).commit()
+        }
+
     var jarvisClayThemeEnabled: Boolean
         get() = prefs.getBoolean(KEY_JARVIS_CLAY_THEME, false)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_CLAY_THEME, value).apply()
@@ -614,7 +635,7 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_PROACTIVE_FOLLOWUP, value).apply()
 
     var jarvisTurnPauseMs: Int
-        get() = prefs.getInt(KEY_JARVIS_TURN_PAUSE_MS, 580).coerceIn(320, 1000)
+        get() = prefs.getInt(KEY_JARVIS_TURN_PAUSE_MS, 380).coerceIn(320, 1000)
         set(value) = prefs.edit().putInt(KEY_JARVIS_TURN_PAUSE_MS, value.coerceIn(320, 1000)).apply()
 
     var jarvisReactionLevel: com.codegram.android.runtime.JarvisReactionLevel
@@ -914,6 +935,9 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_USER_NAME = "jarvis_user_name"
         private const val KEY_JARVIS_USER_GENDER = "jarvis_user_gender"
         private const val KEY_JARVIS_GENDER = "jarvis_gender"
+        private const val KEY_JARVIS_CONTEXT_PRESET = "jarvis_context_preset"
+        private const val KEY_JARVIS_ACTIVE_SESSION_ID = "jarvis_active_session_id"
+        private const val KEY_JARVIS_SESSIONS_ENC = "jarvis_voice_sessions_enc"
         private const val KEY_JARVIS_CLAY_THEME = "jarvis_clay_theme_enabled"
         private const val KEY_JARVIS_RESPONSE_STYLE = "jarvis_response_style"
         private const val KEY_JARVIS_AUTO_LEARN = "jarvis_auto_learn"
