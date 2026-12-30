@@ -93,7 +93,7 @@ class JarvisBargeInController(
     }
 
     fun setRequiredChunks(value: Int) {
-        requiredConsecutiveChunks = value.coerceIn(1, 3)
+        requiredConsecutiveChunks = value.coerceIn(1, 5)
     }
     private val epoch = AtomicLong(0L)
     @Volatile
@@ -148,6 +148,26 @@ class JarvisBargeInController(
         const val DEFAULT_SPEECH_THRESHOLD_RMS = 0.28f
         const val REQUIRED_CONSECUTIVE_CHUNKS = 3
         const val TARGET_SILENCE_MS = 300L
+
+        /**
+         * Pure JVM speaker-echo protection: when Jarvis plays audio on loudspeaker (no headset/BT),
+         * require direct user voice clearly above speaker bleed before interrupting or streaming mic audio.
+         */
+        fun speakerOverrideThreshold(
+            baseThreshold: Float,
+            speakerOutputRms: Float
+        ): Float = maxOf(baseThreshold.coerceIn(0.28f, 0.55f), 0.34f, speakerOutputRms * 1.15f)
+
+        fun isLikelySpeakerEcho(
+            micRms: Float,
+            speakerOutputRms: Float,
+            isSpeakingNow: Boolean,
+            isPureFullDuplex: Boolean,
+            baseThreshold: Float = DEFAULT_SPEECH_THRESHOLD_RMS
+        ): Boolean {
+            if (!isSpeakingNow || isPureFullDuplex) return false
+            return micRms < speakerOverrideThreshold(baseThreshold, speakerOutputRms)
+        }
     }
 }
 

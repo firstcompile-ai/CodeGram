@@ -9,12 +9,22 @@ class SettingsStore(context: Context) {
         // One-time upgrade off legacy slow/choppy audio gate defaults so speech is crisp & fast immediately
         if (!prefs.getBoolean(KEY_JARVIS_AUDIO_LATENCY_V2, false)) {
             prefs.edit()
-                .putInt(KEY_JARVIS_TURN_PAUSE_MS, 480)
+                .putInt(KEY_JARVIS_TURN_PAUSE_MS, 580)
                 .putString(KEY_JARVIS_NOISE_SHIELD, com.codegram.android.runtime.JarvisNoiseShieldMode.BALANCED.id)
                 .putFloat(KEY_JARVIS_NOISE_SENSITIVITY, 0.72f)
                 .putFloat(KEY_JARVIS_NOISE_FLOOR_RMS, 0.012f)
-                .putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 220)
+                .putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 280)
                 .putBoolean(KEY_JARVIS_AUDIO_LATENCY_V2, true)
+                .apply()
+        }
+        // One-time upgrade: disable unsolicited startup briefing & harden speaker self-interrupt guard
+        if (!prefs.getBoolean(KEY_JARVIS_CHATGPT_VOICE_V3, false)) {
+            prefs.edit()
+                .putBoolean(KEY_JARVIS_STARTUP_BRIEFING, false)
+                .putInt(KEY_JARVIS_TURN_PAUSE_MS, 580)
+                .putInt(KEY_JARVIS_BARGE_IN_CHUNKS, 3)
+                .putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 280)
+                .putBoolean(KEY_JARVIS_CHATGPT_VOICE_V3, true)
                 .apply()
         }
     }
@@ -563,7 +573,7 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_PROACTIVE_FOLLOWUP, value).apply()
 
     var jarvisTurnPauseMs: Int
-        get() = prefs.getInt(KEY_JARVIS_TURN_PAUSE_MS, 480).coerceIn(320, 1000)
+        get() = prefs.getInt(KEY_JARVIS_TURN_PAUSE_MS, 580).coerceIn(320, 1000)
         set(value) = prefs.edit().putInt(KEY_JARVIS_TURN_PAUSE_MS, value.coerceIn(320, 1000)).apply()
 
     var jarvisReactionLevel: com.codegram.android.runtime.JarvisReactionLevel
@@ -579,8 +589,8 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_JARVIS_DUPLEX_MODE, value.id).apply()
 
     var jarvisBargeInChunks: Int
-        get() = prefs.getInt(KEY_JARVIS_BARGE_IN_CHUNKS, 2).coerceIn(1, 3)
-        set(value) = prefs.edit().putInt(KEY_JARVIS_BARGE_IN_CHUNKS, value.coerceIn(1, 3)).apply()
+        get() = prefs.getInt(KEY_JARVIS_BARGE_IN_CHUNKS, 3).coerceIn(1, 4)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_BARGE_IN_CHUNKS, value.coerceIn(1, 4)).apply()
 
     var jarvisOrbStyle: com.codegram.android.runtime.JarvisOrbStyle
         get() = com.codegram.android.runtime.JarvisOrbStyle.fromId(
@@ -661,7 +671,7 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putFloat(KEY_JARVIS_NOISE_FLOOR_RMS, value.coerceIn(0.003f, 0.10f)).apply()
 
     var jarvisEchoCooldownMs: Int
-        get() = prefs.getInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 220).coerceIn(120, 800)
+        get() = prefs.getInt(KEY_JARVIS_ECHO_COOLDOWN_MS, 280).coerceIn(120, 800)
         set(value) = prefs.edit().putInt(KEY_JARVIS_ECHO_COOLDOWN_MS, value.coerceIn(120, 800)).apply()
 
     var jarvisBargeInThreshold: Float
@@ -688,7 +698,7 @@ class SettingsStore(context: Context) {
         }
 
     var jarvisStartupBriefingEnabled: Boolean
-        get() = prefs.getBoolean(KEY_JARVIS_STARTUP_BRIEFING, true)
+        get() = prefs.getBoolean(KEY_JARVIS_STARTUP_BRIEFING, false)
         set(value) = prefs.edit().putBoolean(KEY_JARVIS_STARTUP_BRIEFING, value).apply()
 
     var jarvisLowQuotaAutopilotEnabled: Boolean
@@ -899,6 +909,7 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_NOISE_SHIELD = "jarvis_noise_shield_mode"
         private const val KEY_JARVIS_NOISE_SENSITIVITY = "jarvis_noise_sensitivity"
         private const val KEY_JARVIS_AUDIO_LATENCY_V2 = "jarvis_audio_latency_v2_migrated"
+        private const val KEY_JARVIS_CHATGPT_VOICE_V3 = "jarvis_chatgpt_voice_v3_migrated"
         private const val KEY_JARVIS_NOISE_FLOOR_RMS = "jarvis_noise_floor_rms"
         private const val KEY_JARVIS_ECHO_COOLDOWN_MS = "jarvis_echo_cooldown_ms"
         private const val KEY_JARVIS_BARGE_IN_THRESHOLD = "jarvis_barge_in_threshold"

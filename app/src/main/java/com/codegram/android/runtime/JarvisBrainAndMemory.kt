@@ -125,16 +125,16 @@ data class JarvisBrainConfig(
     val humanVibe: JarvisHumanVoiceVibe = JarvisHumanVoiceVibe.NATURAL_HUMAN,
     val reactionLevel: JarvisReactionLevel = JarvisReactionLevel.NATURAL,
     val duplexMode: JarvisDuplexMode = JarvisDuplexMode.AUTO,
-    val bargeInChunks: Int = 2,
+    val bargeInChunks: Int = 3,
     val naturalTurnPauses: Boolean = true,
     val humanAcknowledgments: Boolean = true,
     val emotionMirroring: Boolean = true,
     val proactiveFollowUp: Boolean = true,
-    val turnPauseMs: Int = 480,
+    val turnPauseMs: Int = 580,
     val noiseShieldMode: JarvisNoiseShieldMode = JarvisNoiseShieldMode.BALANCED,
     val noiseSensitivity: Float = 0.72f,
     val noiseFloorRms: Float = 0.012f,
-    val echoCooldownMs: Int = 220,
+    val echoCooldownMs: Int = 280,
     val bargeInThreshold: Float = JarvisBargeInController.DEFAULT_SPEECH_THRESHOLD_RMS,
     val ownerVoiceLockEnabled: Boolean = false,
     val ownerVoiceThreshold: Float = JarvisOwnerVoiceprint.DEFAULT_MATCH_THRESHOLD,
@@ -152,7 +152,7 @@ data class JarvisBrainConfig(
     val hapticsEnabled: Boolean = true,
     val animIntensity: JarvisAnimIntensity = JarvisAnimIntensity.FULL,
     val compactStageLayout: Boolean = false,
-    val startupBriefingEnabled: Boolean = true,
+    val startupBriefingEnabled: Boolean = false,
     val lowQuotaAutopilotEnabled: Boolean = true,
     val lowQuotaThresholdPct: Int = JarvisQuotaAutopilot.LOW_QUOTA_THRESHOLD_PCT,
     val autoLearn: Boolean = true,
@@ -420,6 +420,8 @@ object JarvisBrainEngine {
             if (brainConfig.humanStyleEnabled) {
                 append(brainConfig.humanVibe.rule).append(' ')
                 append(brainConfig.reactionLevel.rule).append(' ')
+                append("Always finish your spoken thought smoothly in complete sentences — never stop abruptly mid-idea. ")
+                append("Do NOT give unsolicited startup briefings, repo recaps, or account status unless the user specifically asks. ")
                 append("Vary your wording organically on every turn — never repeat fixed catchphrases, never use robotic boilerplate, markdown symbols, bullet glyphs, or emojis. ")
                 if (brainConfig.naturalTurnPauses) {
                     append("Respect natural mid-sentence pauses and full-duplex interruptions; if interrupted, stop cleanly and adapt straight to what the user just said. ")

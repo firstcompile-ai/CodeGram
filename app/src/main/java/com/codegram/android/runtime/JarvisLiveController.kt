@@ -1254,6 +1254,9 @@ class JarvisLiveController(
                                 liveAppContext = appCtxSummary
                             ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
                                 "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)."
+                            val routeNow = audioEngine.detectPreferredRouteLabel(brain.preferSpeaker)
+                            val pureHeadsetNow = brain.duplexMode == JarvisDuplexMode.PURE_HEADSET ||
+                                (brain.duplexMode == JarvisDuplexMode.AUTO && (routeNow == "Bluetooth" || routeNow == "Headset"))
                             val setup = JarvisLiveProtocol.buildSetupPayload(
                                 model = liveSnap.activeModel,
                                 voice = liveSnap.activeVoice,
@@ -1271,7 +1274,8 @@ class JarvisLiveController(
                                 enabledTools = brain.enabledTools,
                                 setupTier = tier,
                                 turnSilenceDurationMs = if (tier == JarvisSetupTier.FULL) brain.turnPauseMs else null,
-                                autoBargeIn = brain.autoBargeIn
+                                // ChatGPT-grade speaker protection: prevent loudspeaker echo from triggering server self-cutoffs!
+                                autoBargeIn = brain.autoBargeIn && pureHeadsetNow
                             )
                             val declaredToolCount = when (tier) {
                                 JarvisSetupTier.MINIMAL -> 0
@@ -1525,11 +1529,13 @@ class JarvisLiveController(
                 }
 
                 JarvisServerEvent.Interrupted -> {
-                    if (_state.value.brainConfig.autoBargeIn) {
+                    val allowInterrupt = _state.value.brainConfig.autoBargeIn &&
+                        (audioEngine.isPureFullDuplexActive() || audioEngine.hadRecentDirectUserSpeech(900L))
+                    if (allowInterrupt) {
                         audioEngine.flushPlayback()
                         finalizeActiveTurnTranscript(isUser = false)
                         touchActivity()
-                        logEvent("RX interrupted (barge-in)")
+                        logEvent("RX interrupted (real user barge-in)")
                         _state.update {
                             it.copy(
                                 connectionState = JarvisConnectionState.LISTENING,
@@ -1538,7 +1544,7 @@ class JarvisLiveController(
                             )
                         }
                     } else {
-                        logEvent("RX interrupted (ignored: Auto Barge-In OFF)")
+                        logEvent("RX interrupted (suppressed echo self-cutoff)")
                     }
                 }
 

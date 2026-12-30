@@ -250,5 +250,45 @@ class JarvisShieldAndOwnerTest {
         assertTrue(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION in JarvisLiveProtocol.ALL_TOOL_NAMES)
         assertEquals(36, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
         assertNotNull(JarvisToolRegistry.specFor(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION))
+
+        // Speaker echo guard stops Jarvis from cutting itself off mid-sentence on loudspeaker
+        assertFalse(JarvisBrainConfig().startupBriefingEnabled)
+        assertEquals(3, JarvisBrainConfig().bargeInChunks)
+        assertTrue(
+            com.codegram.android.runtime.JarvisBargeInController.isLikelySpeakerEcho(
+                micRms = 0.25f,
+                speakerOutputRms = 0.22f,
+                isSpeakingNow = true,
+                isPureFullDuplex = false
+            )
+        )
+        assertFalse(
+            com.codegram.android.runtime.JarvisBargeInController.isLikelySpeakerEcho(
+                micRms = 0.55f,
+                speakerOutputRms = 0.22f,
+                isSpeakingNow = true,
+                isPureFullDuplex = false
+            )
+        )
+        // Headset / Bluetooth keeps instant full-duplex barge-in
+        assertFalse(
+            com.codegram.android.runtime.JarvisBargeInController.isLikelySpeakerEcho(
+                micRms = 0.12f,
+                speakerOutputRms = 0.22f,
+                isSpeakingNow = true,
+                isPureFullDuplex = true
+            )
+        )
+        // Speaker setup sends NO_INTERRUPTION so server VAD never cuts Jarvis off from echo
+        val speakerSetup = JSONObject(
+            JarvisLiveProtocol.buildSetupPayload(
+                model = JarvisLiveModel.GEMINI_LIVE_1,
+                voice = JarvisVoicePreset.FENRIR,
+                languageMode = VoiceLanguageMode.AUTO,
+                turnSilenceDurationMs = 580,
+                autoBargeIn = false
+            )
+        ).getJSONObject("setup")
+        assertEquals("NO_INTERRUPTION", speakerSetup.getJSONObject("realtimeInputConfig").getString("activityHandling"))
     }
 }

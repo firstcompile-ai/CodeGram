@@ -47,6 +47,41 @@ class JarvisAudioEngine(context: Context) {
     private var ownerMatchHoldUntilMs: Long = 0L
     @Volatile
     private var gateWasOpen: Boolean = false
+    @Volatile
+    private var lastOutputRms: Float = 0f
+    @Volatile
+    private var lastPlaybackActiveMs: Long = 0L
+    @Volatile
+    private var lastDirectUserSpeechMs: Long = 0L
+
+    fun hadRecentDirectUserSpeech(windowMs: Long = 900L): Boolean {
+        val last = lastDirectUserSpeechMs
+        return last > 0L && (System.currentTimeMillis() - last) <= windowMs
+    }
+
+    @Suppress("DEPRECATION")
+    fun detectPreferredRouteLabel(preferSpeaker: Boolean): String {
+        val am = audioManager ?: return "Speaker"
+        return runCatching {
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val hasBt = outputs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            val hasWired = outputs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+            when {
+                hasBt -> "Bluetooth"
+                hasWired -> "Headset"
+                preferSpeaker -> "Speaker"
+                else -> "Earpiece"
+            }
+        }.getOrDefault("Speaker")
+    }
 
     @Volatile
     var ownerVoiceprint: JarvisOwnerVoiceprint? = null
@@ -94,8 +129,9 @@ class JarvisAudioEngine(context: Context) {
     ) {
         duplexMode = duplex
         configuredBargeInThreshold = bargeInThreshold
-        configuredBargeInChunks = bargeInChunks.coerceIn(1, 3)
+        configuredBargeInChunks = bargeInChunks.coerceIn(1, 5)
         configuredEchoCooldownMs = echoCooldownMs
+        currentRouteLabel = detectPreferredRouteLabel(preferSpeaker = true)
         noiseGate.mode = mode
         noiseGate.sensitivity = sensitivity
         noiseGate.resetBaseline(baselineFloor)
@@ -118,9 +154,9 @@ class JarvisAudioEngine(context: Context) {
             bargeInController.setRequiredChunks(1)
         } else {
             // Loudspeaker Echo-Safe Duplex: protects against self-interruption while keeping natural interrupt!
-            noiseGate.echoCooldownMs = configuredEchoCooldownMs
-            bargeInController.setSpeechThreshold(configuredBargeInThreshold)
-            bargeInController.setRequiredChunks(configuredBargeInChunks)
+            noiseGate.echoCooldownMs = maxOf(configuredEchoCooldownMs, 260L)
+            bargeInController.setSpeechThreshold(maxOf(configuredBargeInThreshold, 0.34f))
+            bargeInController.setRequiredChunks(maxOf(configuredBargeInChunks, 3))
         }
     }
 
@@ -248,6 +284,8 @@ class JarvisAudioEngine(context: Context) {
                         continue
                     }
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(pcm, pcm.size)
+                    lastOutputRms = rms
+                    lastPlaybackActiveMs = System.currentTimeMillis()
                     onOutputRms(rms)
                     var written = 0
                     while (written < pcm.size && isActive && running.get()) {
@@ -263,6 +301,7 @@ class JarvisAudioEngine(context: Context) {
                     }
                 }
             } finally {
+                lastOutputRms = 0f
                 onOutputRms(0f)
             }
         }
@@ -337,20 +376,42 @@ class JarvisAudioEngine(context: Context) {
                     val nowMs = System.currentTimeMillis()
                     val rms = LiveVoiceTranscriptMerger.computePcmRmsFromBytes(chunk, read)
                     onMicRms(rms)
-                    val isSpeakingNow = isSpeakingProvider()
+                    val isSpeakingNow = isSpeakingProvider() || (lastPlaybackActiveMs > 0L && (nowMs - lastPlaybackActiveMs) < 350L)
                     val profile = ownerVoiceprint
                     val ownerLockActive = ownerVoiceLockEnabled && profile != null
-                    val bypassGateForPureHeadset = isPureFullDuplexActive() && !ownerLockActive
+                    val pureFullDuplex = isPureFullDuplexActive()
+                    val bypassGateForPureHeadset = pureFullDuplex && !ownerLockActive
 
                     if (bypassGateForPureHeadset) {
                         onNoiseTelemetry(true, noiseGate.currentNoiseFloor())
                         gateWasOpen = true
+                        if (rms >= 0.08f) lastDirectUserSpeechMs = nowMs
                         if (bargeInController.onLocalMicRms(rms, isSpeakingNow, autoBargeInProvider())) {
                             onLocalSpeechBargeIn()
                         }
                         val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
                         silencePolicy.onSpeechSent(nowMs)
                         onMicChunkBase64(Base64.encodeToString(slice, Base64.NO_WRAP))
+                        continue
+                    }
+
+                    // Speaker echo guard: never feed Jarvis's own loudspeaker voice back to Gemini Live
+                    // (otherwise server VAD thinks user interrupted and cuts Jarvis off mid-sentence!)
+                    if (JarvisBargeInController.isLikelySpeakerEcho(
+                            micRms = rms,
+                            speakerOutputRms = lastOutputRms,
+                            isSpeakingNow = isSpeakingNow,
+                            isPureFullDuplex = pureFullDuplex,
+                            baseThreshold = configuredBargeInThreshold
+                        )
+                    ) {
+                        preRollBuffer.clear()
+                        gateWasOpen = false
+                        bargeInController.onLocalMicRms(0f, isSpeakingNow, autoBargeInProvider())
+                        onNoiseTelemetry(false, noiseGate.currentNoiseFloor())
+                        if (silencePolicy.shouldEmitZeroSilence(nowMs)) {
+                            onMicChunkBase64(ZERO_SILENCE_50MS_B64)
+                        }
                         continue
                     }
 
@@ -365,6 +426,9 @@ class JarvisAudioEngine(context: Context) {
                             onMicChunkBase64(ZERO_SILENCE_50MS_B64)
                         }
                         continue
+                    }
+                    if (gate.isSpeechFrame) {
+                        lastDirectUserSpeechMs = nowMs
                     }
                     if (ownerLockActive && profile != null) {
                         if (gate.isSpeechFrame && (nowMs - lastOwnerCheckMs >= 160L || nowMs > ownerMatchHoldUntilMs)) {
