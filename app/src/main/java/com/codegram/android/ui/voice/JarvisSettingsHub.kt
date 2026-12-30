@@ -965,7 +965,8 @@ private fun JarvisToolsSection(
         Triple(JarvisLiveProtocol.TOOL_GET_APP_INFO, "Get App Info", "Read package name & version of an app"),
         Triple(JarvisLiveProtocol.TOOL_LAUNCH_APP, "Launch App", "Open any launcher-visible app by voice"),
         Triple(JarvisLiveProtocol.TOOL_UNINSTALL_APP, "Uninstall App", "Open Android system uninstall dialog (voice confirm)"),
-        Triple(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, "System Telemetry", "Battery, charging, thermal, storage, RAM & swap"),
+        Triple(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, "System Telemetry", "Battery, charging, thermal, storage, RAM, swap & device info"),
+        Triple(JarvisLiveProtocol.TOOL_DEVICE_CONTROL_GATEWAY, "Device & Hardware Control", "Time, network, torch, volume, mute/vibrate, brightness, Wi-Fi/BT/DND & panels"),
         Triple(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION, "Natural Intent Confirm", "Approves/cancels pending action from natural user speech")
     )
 

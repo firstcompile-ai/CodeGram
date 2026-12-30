@@ -221,7 +221,7 @@ class JarvisShieldAndOwnerTest {
             }
         }
         assertTrue(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION in JarvisLiveProtocol.ALL_TOOL_NAMES)
-        assertEquals(35, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
+        assertEquals(36, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
         assertNotNull(JarvisToolRegistry.specFor(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION))
     }
 }

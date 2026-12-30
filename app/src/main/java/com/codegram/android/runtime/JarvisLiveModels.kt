@@ -277,6 +277,7 @@ object JarvisLiveProtocol {
     const val TOOL_LAUNCH_APP = "launch_app"
     const val TOOL_UNINSTALL_APP = "uninstall_app"
     const val TOOL_GET_SYSTEM_STATS = "get_system_stats"
+    const val TOOL_DEVICE_CONTROL_GATEWAY = "device_control_gateway"
     const val TOOL_RESOLVE_PENDING_CONFIRMATION = "resolve_pending_confirmation"
 
     val ALL_TOOL_NAMES: Set<String> = linkedSetOf(
@@ -314,6 +315,7 @@ object JarvisLiveProtocol {
         TOOL_LAUNCH_APP,
         TOOL_UNINSTALL_APP,
         TOOL_GET_SYSTEM_STATS,
+        TOOL_DEVICE_CONTROL_GATEWAY,
         TOOL_RESOLVE_PENDING_CONFIRMATION
     )
 
@@ -331,6 +333,7 @@ object JarvisLiveProtocol {
         TOOL_RUN_BUILD_CHECK,
         TOOL_REQUEST_MASTER_PROMPT_SHEET,
         TOOL_GET_SYSTEM_STATS,
+        TOOL_DEVICE_CONTROL_GATEWAY,
         TOOL_RESOLVE_PENDING_CONFIRMATION
     )
 
@@ -608,6 +611,16 @@ object JarvisLiveProtocol {
                 name = TOOL_GET_SYSTEM_STATS,
                 desc = "Read real device info & live stats DIRECTLY from native Android APIs (NEVER delegate to agy or shell): manufacturer, model, Android version, SDK, ABIs, battery %, charging, plugged type, temperature, voltage, thermal status, RAM total/used/available/%, low-memory flag, storage total/used/free GB, swap/zram, and loadavg (restricted values return 'unavailable').",
                 props = JSONObject()
+            ),
+            fn(
+                name = TOOL_DEVICE_CONTROL_GATEWAY,
+                desc = "Execute native Android hardware/device controls DIRECTLY (NEVER delegate to agy): get_time, get_network_info, set_torch (on/off/toggle), get_volume, set_volume (0-100/up/down/max/mute), mute_vibrate (silent/vibrate/normal), get_brightness, set_brightness (0-100/auto/max/dim), get_wifi_status, set_wifi, get_bluetooth_status, set_bluetooth, get_dnd_status, set_dnd, open_settings_panel, audio_routing_info.",
+                props = JSONObject()
+                    .put("action", stringProp("Exact action name from the supported list."))
+                    .put("value", stringProp("Optional value: on/off/toggle, 0-100, up/down/max/mute, auto/dim, silent/vibrate/normal, or panel name."))
+                    .put("stream", stringProp("Optional audio stream: media, ring, alarm, notification, or call."))
+                    .put("panel", stringProp("Optional settings panel: wifi, internet, volume, sound, display, bluetooth, dnd, battery, apps, storage, date, location, accessibility, developer, overlay.")),
+                required = listOf("action")
             ),
             fn(
                 name = TOOL_RESOLVE_PENDING_CONFIRMATION,

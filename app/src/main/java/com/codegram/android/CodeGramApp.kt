@@ -556,6 +556,9 @@ class CodeGramApp : Application() {
                 override suspend fun getSystemStats(): Map<String, Any?> =
                     com.codegram.android.runtime.JarvisDeviceTools.getSystemStatsMap(this@CodeGramApp)
 
+                override suspend fun deviceControl(action: String, args: Map<String, String>): Map<String, Any?> =
+                    com.codegram.android.runtime.JarvisHardwareTools.executeAction(this@CodeGramApp, action, args)
+
                 private fun resolveTargetApkFile(rawPath: String?): File? {
                     val clean = rawPath?.trim().orEmpty()
                     if (clean.isNotEmpty()) {

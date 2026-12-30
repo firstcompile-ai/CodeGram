@@ -79,6 +79,8 @@ interface JarvisToolHost {
         mapOf("ok" to false, "error" to "Uninstall unavailable")
     suspend fun getSystemStats(): Map<String, Any?> =
         mapOf("ok" to false, "error" to "System stats unavailable")
+    suspend fun deviceControl(action: String, args: Map<String, String>): Map<String, Any?> =
+        mapOf("ok" to false, "error" to "Device control unavailable")
     fun getDeviceTotalRamMb(): Long = 4_096L
 }
 
@@ -1753,6 +1755,8 @@ class JarvisLiveController(
                         mapOf("ok" to false, "error" to "Blocked: voice confirmation required")
                     JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS ->
                         toolHost.getSystemStats()
+                    JarvisLiveProtocol.TOOL_DEVICE_CONTROL_GATEWAY ->
+                        toolHost.deviceControl(call.args["action"].orEmpty(), call.args)
                     JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION -> {
                         if (!audioEngine.isLastSpeakerOwner()) {
                             mapOf("ok" to false, "error" to "Blocked: speaker voice did not match enrolled owner.")
@@ -1909,10 +1913,11 @@ class JarvisLiveController(
                     }
 
                     else -> {
-                        if (JarvisDirectToolRouter.isSystemStatsTool(call.name)) {
-                            toolHost.getSystemStats()
-                        } else {
-                            mapOf("ok" to false, "error" to "Unknown tool: ${call.name}")
+                        val hwAlias = JarvisHardwarePolicy.resolveAliasAction(call.name)
+                        when {
+                            JarvisDirectToolRouter.isSystemStatsTool(call.name) -> toolHost.getSystemStats()
+                            hwAlias != null -> toolHost.deviceControl(hwAlias, call.args)
+                            else -> mapOf("ok" to false, "error" to "Unknown tool: ${call.name}")
                         }
                     }
                 }

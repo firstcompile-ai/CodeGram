@@ -114,7 +114,7 @@ class JarvisDirectorPhase2Test {
     @Test
     fun toolRegistryDefinesFullContractForEveryJarvisTool() {
         val allNames = JarvisLiveProtocol.ALL_TOOL_NAMES
-        assertEquals(35, allNames.size)
+        assertEquals(36, allNames.size)
         for (name in allNames) {
             val spec = JarvisToolRegistry.specFor(name)
             assertNotNull("Missing tool spec for $name", spec)

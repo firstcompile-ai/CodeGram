@@ -134,7 +134,7 @@ class JarvisDirectorPhase3Test {
             )
         )
         assertTrue(JarvisSafetyGate.requiresOnScreenTap("merge"))
-        assertEquals(35, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
+        assertEquals(36, JarvisLiveProtocol.ALL_TOOL_NAMES.size)
         JarvisLiveProtocol.ALL_TOOL_NAMES.forEach { name ->
             val spec = JarvisToolRegistry.specFor(name)
             assertNotNull("Missing tool spec for $name", spec)
@@ -162,7 +162,7 @@ class JarvisDirectorPhase3Test {
         )
         val fullDecls = org.json.JSONObject(fullRaw).getJSONObject("setup")
             .getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
-        assertEquals(35, fullDecls.length())
+        assertEquals(36, fullDecls.length())
         for (i in 0 until fullDecls.length()) {
             val d = fullDecls.getJSONObject(i)
             if (d.has("parameters")) {
@@ -183,7 +183,7 @@ class JarvisDirectorPhase3Test {
         assertFalse(setup.has("contextWindowCompression"))
         assertFalse(setup.has("sessionResumption"))
         val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
-        assertEquals(35, decls.length())
+        assertEquals(36, decls.length())
         assertFalse(decls.getJSONObject(0).has("behavior"))
 
         val coreRaw = JarvisLiveProtocol.buildSetupPayload(
