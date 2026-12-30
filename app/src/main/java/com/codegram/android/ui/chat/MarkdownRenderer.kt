@@ -36,7 +36,9 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,8 +62,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -1386,48 +1391,16 @@ fun RichMarkdownView(
                     }
                 }
                 is MarkdownBlock.TableBlock -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .border(1.dp, c.border, RoundedCornerShape(10.dp))
-                            .horizontalScroll(rememberScrollState())
-                            .background(tableBg)
-                    ) {
-                        Row(modifier = Modifier.background(tableHeaderBg)) {
-                            block.headers.forEach { header ->
-                                InlineLinkedText(
-                                    raw = header,
-                                    isDark = c.isDark,
-                                    defaultColor = primaryColor,
-                                    accentColor = accentColor,
-                                    fontSize = 13.sp,
-                                    lineHeight = 19.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    onOpenFile = onOpenFile,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(128.dp)
-                                )
-                            }
-                        }
-                        block.rows.forEach { row ->
-                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
-                            Row {
-                                row.forEach { cell ->
-                                    InlineLinkedText(
-                                        raw = cell,
-                                        isDark = c.isDark,
-                                        defaultColor = secondaryColor,
-                                        accentColor = accentColor,
-                                        fontSize = 13.sp,
-                                        lineHeight = 19.sp,
-                                        fontWeight = FontWeight.Normal,
-                                        onOpenFile = onOpenFile,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(128.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    MarkdownTableCard(
+                        headers = block.headers,
+                        rows = block.rows,
+                        primaryColor = primaryColor,
+                        secondaryColor = secondaryColor,
+                        accentColor = accentColor,
+                        tableBg = tableBg,
+                        tableHeaderBg = tableHeaderBg,
+                        onOpenFile = onOpenFile
+                    )
                 }
                 is MarkdownBlock.Paragraph -> {
                     InlineLinkedText(
@@ -1863,6 +1836,173 @@ private fun InlineLinkedText(
     )
 }
 
+object MarkdownTableFormatter {
+    fun toMarkdown(headers: List<String>, rows: List<List<String>>): String = buildString {
+        if (headers.isNotEmpty()) {
+            append("| ").append(headers.joinToString(" | ")).append(" |")
+            append('\n')
+            append("| ").append(headers.joinToString(" | ") { "---" }).append(" |")
+        }
+        for (row in rows) {
+            if (isNotEmpty()) append('\n')
+            append("| ").append(row.joinToString(" | ")).append(" |")
+        }
+    }
+
+    fun rowToText(row: List<String>): String = row.joinToString(" | ")
+}
+
+object CodeLineSearchHelper {
+    /** Returns 1-based line numbers and matching lines (case-insensitive). */
+    fun filterMatchingLines(code: String, query: String): List<Pair<Int, String>> {
+        val lines = code.split('\n')
+        val q = query.trim()
+        if (q.isEmpty()) return lines.mapIndexed { idx, line -> (idx + 1) to line }
+        return buildList {
+            lines.forEachIndexed { idx, line ->
+                if (line.contains(q, ignoreCase = true)) {
+                    add((idx + 1) to line)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTableCard(
+    headers: List<String>,
+    rows: List<List<String>>,
+    primaryColor: Color,
+    secondaryColor: Color,
+    accentColor: Color,
+    tableBg: Color,
+    tableHeaderBg: Color,
+    onOpenFile: (String) -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
+    var tableCopied by remember { mutableStateOf(false) }
+    var copiedRowIdx by remember { mutableIntStateOf(-1) }
+    val emerald = Color(0xFF10B981)
+
+    LaunchedEffect(tableCopied) {
+        if (tableCopied) {
+            delay(1_600L)
+            tableCopied = false
+        }
+    }
+    LaunchedEffect(copiedRowIdx) {
+        if (copiedRowIdx >= 0) {
+            delay(1_400L)
+            copiedRowIdx = -1
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+            .background(tableBg)
+    ) {
+        DisableSelection {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(tableHeaderBg.copy(alpha = 0.72f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "${rows.size} rows \u00B7 ${headers.size} cols",
+                    color = c.textMuted,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium
+                )
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            clipboard.setText(AnnotatedString(MarkdownTableFormatter.toMarkdown(headers, rows)))
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            tableCopied = true
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    CodeGramSvgIcon(
+                        resId = if (tableCopied) R.drawable.ic_check else R.drawable.ic_copy,
+                        contentDescription = if (tableCopied) "Table copied" else "Copy table",
+                        size = 13.dp,
+                        tint = if (tableCopied) emerald else c.textMuted
+                    )
+                }
+            }
+        }
+        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
+        Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            Row(modifier = Modifier.background(tableHeaderBg), verticalAlignment = Alignment.CenterVertically) {
+                headers.forEach { header ->
+                    InlineLinkedText(
+                        raw = header,
+                        isDark = c.isDark,
+                        defaultColor = primaryColor,
+                        accentColor = accentColor,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        onOpenFile = onOpenFile,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).width(128.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(34.dp))
+            }
+            rows.forEachIndexed { rIdx, row ->
+                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    row.forEach { cell ->
+                        InlineLinkedText(
+                            raw = cell,
+                            isDark = c.isDark,
+                            defaultColor = secondaryColor,
+                            accentColor = accentColor,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = FontWeight.Normal,
+                            onOpenFile = onOpenFile,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).width(128.dp)
+                        )
+                    }
+                    DisableSelection {
+                        val isRowCopied = copiedRowIdx == rIdx
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(MarkdownTableFormatter.rowToText(row)))
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    copiedRowIdx = rIdx
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(
+                                resId = if (isRowCopied) R.drawable.ic_check else R.drawable.ic_copy,
+                                contentDescription = if (isRowCopied) "Row copied" else "Copy row",
+                                size = 12.5.dp,
+                                tint = if (isRowCopied) emerald else c.textMuted.copy(alpha = 0.72f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun FencedCodeBlockCard(language: String, code: String) {
     val c = CodeGramThemeTokens.colors
@@ -1871,6 +2011,7 @@ private fun FencedCodeBlockCard(language: String, code: String) {
     var copied by remember { mutableStateOf(false) }
     var showLineNumbers by remember { mutableStateOf(false) }
     var wrapLines by remember { mutableStateOf(false) }
+    var showFullscreen by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -1933,6 +2074,20 @@ private fun FencedCodeBlockCard(language: String, code: String) {
                             active = wrapLines,
                             onClick = { wrapLines = !wrapLines }
                         )
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { showFullscreen = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CodeGramSvgIcon(
+                                resId = R.drawable.ic_fullscreen,
+                                contentDescription = "Expand code viewer",
+                                size = 13.dp,
+                                tint = headerLabelColor
+                            )
+                        }
                         AnimatedContent(
                             targetState = copied,
                             transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
@@ -1998,6 +2153,186 @@ private fun FencedCodeBlockCard(language: String, code: String) {
                 }
                 Text(
                     text = highlighted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
+                    softWrap = wrapLines,
+                    modifier = if (wrapLines) Modifier.weight(1f) else Modifier
+                )
+            }
+        }
+    }
+
+    if (showFullscreen) {
+        FullscreenCodeViewerDialog(
+            language = language,
+            code = code,
+            onDismiss = { showFullscreen = false }
+        )
+    }
+}
+
+@Composable
+private fun FullscreenCodeViewerDialog(
+    language: String,
+    code: String,
+    onDismiss: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
+    var query by remember { mutableStateOf("") }
+    var showLineNumbers by remember { mutableStateOf(true) }
+    var wrapLines by remember { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_600L)
+            copied = false
+        }
+    }
+
+    val allLineCount = remember(code) { code.count { it == '\n' } + 1 }
+    val filteredLines = remember(code, query) { CodeLineSearchHelper.filterMatchingLines(code, query) }
+    val displayCode = remember(filteredLines) { filteredLines.joinToString("\n") { it.second } }
+    val gutterText = remember(filteredLines) { filteredLines.joinToString("\n") { it.first.toString() } }
+    val highlighted = remember(displayCode, language, c.isDark) {
+        SyntaxHighlighter.highlight(displayCode, language, c.isDark)
+    }
+    val bgCol = if (c.isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
+    val barCol = if (c.isDark) Color(0xFF0A1638) else Color(0xFFF1F5FB)
+    val emerald = Color(0xFF10B981)
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.94f)
+                .padding(horizontal = 10.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .border(1.dp, if (c.isDark) Color(0xFF4C8BF5).copy(alpha = 0.34f) else c.border, RoundedCornerShape(18.dp))
+                .background(bgCol)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(barCol)
+                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = CodeBlockLanguageFormatter.canonicalLabel(language),
+                        color = c.textPrimary,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (query.isBlank()) "$allLineCount lines" else "${filteredLines.size}/$allLineCount matches",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                CodeHeaderActionChip(R.drawable.ic_line_numbers, "Lines", showLineNumbers) { showLineNumbers = !showLineNumbers }
+                Spacer(modifier = Modifier.width(4.dp))
+                CodeHeaderActionChip(R.drawable.ic_text_wrap, "Wrap", wrapLines) { wrapLines = !wrapLines }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            clipboard.setText(AnnotatedString(code))
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            copied = true
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    CodeGramSvgIcon(
+                        resId = if (copied) R.drawable.ic_check else R.drawable.ic_copy,
+                        contentDescription = if (copied) "Copied" else "Copy code",
+                        size = 18.dp,
+                        tint = if (copied) emerald else c.textPrimary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CodeGramSvgIcon(
+                        resId = R.drawable.ic_close,
+                        contentDescription = "Close code viewer",
+                        size = 19.dp,
+                        tint = c.textPrimary
+                    )
+                }
+            }
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (c.isDark) Color(0xFF060E26) else Color(0xFFF8FAFC))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CodeGramSvgIcon(R.drawable.ic_search, "Search code", size = 16.dp, tint = c.textMuted)
+                Box(modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text("Filter lines...", color = c.textMuted, fontSize = 12.5.sp)
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = c.textPrimary, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier.size(28.dp).clip(CircleShape).clickable { query = "" },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CodeGramSvgIcon(R.drawable.ic_close, "Clear search", size = 14.dp, tint = c.textMuted)
+                    }
+                }
+            }
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(c.border.copy(alpha = 0.65f)))
+            val bodyScroll = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+            val innerRowMod = if (wrapLines) {
+                bodyScroll.padding(12.dp)
+            } else {
+                bodyScroll.horizontalScroll(rememberScrollState()).padding(12.dp)
+            }
+            Row(modifier = innerRowMod, verticalAlignment = Alignment.Top) {
+                if (showLineNumbers && filteredLines.isNotEmpty()) {
+                    DisableSelection {
+                        Text(
+                            text = gutterText,
+                            color = c.textMuted.copy(alpha = 0.72f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.5.sp,
+                            lineHeight = 19.sp,
+                            modifier = Modifier.padding(end = 12.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = if (filteredLines.isEmpty()) AnnotatedString("No matching lines.") else highlighted,
+                    color = if (filteredLines.isEmpty()) c.textMuted else Color.Unspecified,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.5.sp,
                     lineHeight = 19.sp,
@@ -2345,13 +2680,15 @@ object InlineMathFormatter {
         var s = expr.replace(Regex("""\s*\n\s*"""), " ").trim()
         if (s.isEmpty()) return ""
 
-        // 1. \frac{a}{b} -> a/b (parenthesize compound parts)
+        // 1. \frac{a}{b} -> Unicode vulgar fraction for common ratios, else a/b
         s = replaceCommandTwoArgs(s, "frac") { num, den ->
             val fNum = format(num)
             val fDen = format(den)
-            val nPart = if (fNum.any { it == '+' || it == '-' || it == ' ' }) "($fNum)" else fNum
-            val dPart = if (fDen.any { it == '+' || it == '-' || it == ' ' || it == '/' }) "($fDen)" else fDen
-            "$nPart/$dPart"
+            COMMON_FRACTIONS["$fNum/$fDen"] ?: run {
+                val nPart = if (fNum.any { it == '+' || it == '-' || it == ' ' }) "($fNum)" else fNum
+                val dPart = if (fDen.any { it == '+' || it == '-' || it == ' ' || it == '/' }) "($fDen)" else fDen
+                "$nPart/$dPart"
+            }
         }
 
         // 2. \sqrt{x} -> √x or √(x)
@@ -2393,12 +2730,76 @@ object InlineMathFormatter {
             }
         }
 
-        // 7. Unwrap simple sub/superscript braces: GL_{n} -> GL_n, x^{2} -> x^2
-        s = BRACED_SUB_SUP_RE.replace(s) { m ->
-            "${m.groupValues[1]}${m.groupValues[2]}"
+        // 7. Convert simple standalone ratios (e.g. 1/2, 1/4, 3/4) to Unicode vulgar fractions
+        s = STANDALONE_FRACTION_RE.replace(s) { m ->
+            COMMON_FRACTIONS[m.value] ?: m.value
+        }
+
+        // 8. Convert supported sub/superscripts to clean Unicode (with safe fallback)
+        s = SUB_SUP_RE.replace(s) { m ->
+            val op = m.groupValues[1]
+            val body = m.groupValues[2].ifEmpty { m.groupValues[3] }
+            if (op == "^") {
+                toUnicodeSuperscript(body) ?: "^$body"
+            } else {
+                toUnicodeSubscript(body) ?: "_$body"
+            }
         }
 
         return s.replace(Regex("""\s{2,}"""), " ").trim()
+    }
+
+    private val COMMON_FRACTIONS: Map<String, String> = mapOf(
+        "1/2" to "\u00BD",
+        "1/4" to "\u00BC",
+        "3/4" to "\u00BE",
+        "1/3" to "\u2153",
+        "2/3" to "\u2154",
+        "1/5" to "\u2155",
+        "1/8" to "\u215B"
+    )
+
+    private val SUPERSCRIPT_MAP: Map<Char, Char> = mapOf(
+        '0' to '\u2070', '1' to '\u00B9', '2' to '\u00B2', '3' to '\u00B3',
+        '4' to '\u2074', '5' to '\u2075', '6' to '\u2076', '7' to '\u2077',
+        '8' to '\u2078', '9' to '\u2079', '+' to '\u207A', '-' to '\u207B',
+        '=' to '\u207C', '(' to '\u207D', ')' to '\u207E', 'n' to '\u207F',
+        'i' to '\u2071'
+    )
+
+    private val SUBSCRIPT_MAP: Map<Char, Char> = mapOf(
+        '0' to '\u2080', '1' to '\u2081', '2' to '\u2082', '3' to '\u2083',
+        '4' to '\u2084', '5' to '\u2085', '6' to '\u2086', '7' to '\u2087',
+        '8' to '\u2088', '9' to '\u2089', '+' to '\u208A', '-' to '\u208B',
+        '=' to '\u208C', '(' to '\u208D', ')' to '\u208E', ',' to ',',
+        'a' to '\u2090', 'e' to '\u2091', 'h' to '\u2095', 'i' to '\u1D62',
+        'j' to '\u2C7C', 'k' to '\u2096', 'l' to '\u2097', 'm' to '\u2098',
+        'n' to '\u2099', 'o' to '\u2092', 'p' to '\u209A', 'r' to '\u1D63',
+        's' to '\u209B', 't' to '\u209C', 'u' to '\u1D64', 'v' to '\u1D65',
+        'x' to '\u2093'
+    )
+
+    private val STANDALONE_FRACTION_RE = Regex("""(?<![A-Za-z0-9/])(?:1/2|1/4|3/4|1/3|2/3|1/5|1/8)(?![A-Za-z0-9/])""")
+    private val SUB_SUP_RE = Regex("""([_^])(?:\{([A-Za-z0-9,+\-]+)\}|([A-Za-z0-9]))""")
+
+    private fun toUnicodeSuperscript(body: String): String? {
+        if (body.isEmpty()) return null
+        val sb = StringBuilder(body.length)
+        for (ch in body) {
+            val mapped = SUPERSCRIPT_MAP[ch] ?: return null
+            sb.append(mapped)
+        }
+        return sb.toString()
+    }
+
+    private fun toUnicodeSubscript(body: String): String? {
+        if (body.isEmpty()) return null
+        val sb = StringBuilder(body.length)
+        for (ch in body) {
+            val mapped = SUBSCRIPT_MAP[ch] ?: return null
+            sb.append(mapped)
+        }
+        return sb.toString()
     }
 
     private fun readBalancedBraces(text: String, openBraceIdx: Int): Pair<String, Int>? {

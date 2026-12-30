@@ -227,13 +227,16 @@ class MarkdownInlineSpanParserTest {
 
     @Test
     fun formatsSimpleInlineLatexCleanlyWhileLeavingPricesAndShellVarsUntouched() {
-        // Direct formatter checks
-        assertEquals("GL_n", InlineMathFormatter.format("GL_n"))
-        assertEquals("\u03BB = 1/4", InlineMathFormatter.format("""\lambda = 1/4"""))
+        // Direct formatter checks (rich Unicode subscripts, superscripts & common fractions)
+        assertEquals("GL\u2099", InlineMathFormatter.format("GL_n"))
+        assertEquals("\u03BB = \u00BC", InlineMathFormatter.format("""\lambda = 1/4"""))
         assertEquals("\u03BB/4", InlineMathFormatter.format("""\frac{\lambda}{4}"""))
-        assertEquals("1/4", InlineMathFormatter.format("""\frac{1}{4}"""))
+        assertEquals("\u00BC", InlineMathFormatter.format("""\frac{1}{4}"""))
+        assertEquals("\u00BD", InlineMathFormatter.format("""\frac{1}{2}"""))
         assertEquals("\u03B1 \u2264 \u03B2", InlineMathFormatter.format("""\alpha \leq \beta"""))
-        assertEquals("dim(GL_n(\u211D)) = n^2", InlineMathFormatter.format("""\dim(GL_{n}(\mathbb{R})) = n^{2}"""))
+        assertEquals("dim(GL\u2099(\u211D)) = n\u00B2", InlineMathFormatter.format("""\dim(GL_{n}(\mathbb{R})) = n^{2}"""))
+        assertEquals("x\u207F\u207A\u00B9", InlineMathFormatter.format("x^{n+1}"))
+        assertEquals("a\u1D62,\u2C7C", InlineMathFormatter.format("a_{i,j}"))
         assertEquals("\u221A2", InlineMathFormatter.format("""\sqrt{2}"""))
         assertEquals("\u221A(x + 1)", InlineMathFormatter.format("""\sqrt{x + 1}"""))
 
@@ -244,17 +247,17 @@ class MarkdownInlineSpanParserTest {
             defaultColor = Color.White
         )
         assertFalse("Raw $ delimiter must not leak for inline math: ${styled.text}", styled.text.contains("$"))
-        assertTrue(styled.text.contains("Group GL_n,"))
-        assertTrue(styled.text.contains("eigenvalue \u03BB = 1/4,"))
+        assertTrue(styled.text.contains("Group GL\u2099,"))
+        assertTrue(styled.text.contains("eigenvalue \u03BB = \u00BC,"))
         assertTrue(styled.text.contains("bold \u03B1 + \u03B2,"))
-        assertTrue(styled.text.contains("On GL_n and \u03BB = 1/4"))
-        assertTrue(styled.text.contains("x^2 + y^2 = z^2."))
+        assertTrue(styled.text.contains("On GL\u2099 and \u03BB = \u00BC"))
+        assertTrue(styled.text.contains("x\u00B2 + y\u00B2 = z\u00B2."))
 
-        // Underscore inside $GL_n$ must NOT be turned into italic
-        val glStart = styled.text.indexOf("GL_n")
+        // Subscript inside $GL_n$ must NOT be turned into italic
+        val glStart = styled.text.indexOf("GL\u2099")
         assertFalse(
             styled.spanStyles.any {
-                it.start <= glStart && it.end >= glStart + "GL_n".length &&
+                it.start <= glStart && it.end >= glStart + "GL\u2099".length &&
                     it.item.fontStyle == FontStyle.Italic
             }
         )
@@ -263,7 +266,7 @@ class MarkdownInlineSpanParserTest {
         val anns = styled.getStringAnnotations(tag = "URL_LINK", start = 0, end = styled.length)
         assertEquals(1, anns.size)
         assertEquals("https://example.com/math-notes?t=1", anns[0].item)
-        assertEquals("On GL_n and \u03BB = 1/4", styled.text.substring(anns[0].start, anns[0].end))
+        assertEquals("On GL\u2099 and \u03BB = \u00BC", styled.text.substring(anns[0].start, anns[0].end))
 
         // Prices & shell variables MUST remain 100% untouched
         val untouchedCases = listOf(
