@@ -1182,7 +1182,7 @@ class JarvisLiveController(
             return
         }
 
-        stopSession(keepTranscripts = false)
+        stopSession(keepTranscripts = true)
         activeApiKey = key
         resumptionHandle = null
         reconnectAttempts = 0
@@ -1782,7 +1782,7 @@ class JarvisLiveController(
 
                 JarvisServerEvent.Interrupted -> {
                     val allowInterrupt = _state.value.brainConfig.autoBargeIn &&
-                        (audioEngine.isPureFullDuplexActive() || audioEngine.hadRecentDirectUserSpeech(900L))
+                        audioEngine.isPureFullDuplexActive()
                     if (allowInterrupt) {
                         turnCompletePendingDrain = false
                         audioEngine.flushPlayback()

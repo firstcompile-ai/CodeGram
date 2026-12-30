@@ -758,9 +758,9 @@ object JarvisLiveProtocol {
                         "automaticActivityDetection",
                         JSONObject()
                             .put("disabled", false)
-                            .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                            .put("startOfSpeechSensitivity", if (autoBargeIn) "START_SENSITIVITY_HIGH" else "START_SENSITIVITY_LOW")
                             .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                            .put("prefixPaddingMs", 140)
+                            .put("prefixPaddingMs", if (autoBargeIn) 140 else 180)
                             .put("silenceDurationMs", turnSilenceDurationMs.coerceIn(320, 900))
                     )
                 }
