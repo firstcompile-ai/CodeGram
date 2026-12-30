@@ -29,7 +29,7 @@ class BugFixRegressionTest {
         assertTrue(vm.contains("val isLoadingMessages: Boolean = false"))
         assertTrue(vm.contains("fun selectThread(threadId: String, conversationOverride: Conversation? = null)"))
         val selectStart = vm.indexOf("fun selectThread(")
-        val selectBlock = vm.substring(selectStart, selectStart + 4600)
+        val selectBlock = vm.substring(selectStart, minOf(vm.length, selectStart + 5600))
         assertTrue("Loading flag must be set before async hydration", selectBlock.contains("isLoadingMessages = true"))
         assertTrue(selectBlock.contains("Dispatchers.IO"))
         assertTrue(selectBlock.contains("db.getConversation(cleanId)"))

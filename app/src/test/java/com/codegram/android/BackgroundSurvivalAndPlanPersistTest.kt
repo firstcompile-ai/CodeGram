@@ -83,7 +83,7 @@ class BackgroundSurvivalAndPlanPersistTest {
             logFilePath = "/tmp/turn.log",
             updatedAtMs = 12_000L
         )
-        val tempDir = createTempDir(prefix = "cg_turn_journal_")
+        val tempDir = kotlin.io.path.createTempDirectory("cg_turn_journal_").toFile()
         try {
             val file = File(tempDir, "active_turn_journal.json")
             assertTrue(ActiveTurnJournalLogic.writeAtomically(file, running))
