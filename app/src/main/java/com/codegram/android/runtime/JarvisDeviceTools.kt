@@ -217,49 +217,95 @@ object JarvisDeviceTools {
         val batIntent = runCatching {
             context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         }.getOrNull()
-        val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val batteryPct = if (level >= 0 && scale > 0) "${(level * 100) / scale}%" else "unavailable"
-        val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-        val tempTenths = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
-        val batteryTemp = if (tempTenths > 0) String.format(Locale.US, "%.1f C", tempTenths / 10.0) else "unavailable"
 
-        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            pm?.let { JarvisSystemStatsParser.formatThermalStatus(it.currentThermalStatus) } ?: "unavailable"
-        } else {
-            "unavailable"
-        }
+        val batteryPercent = runCatching {
+            val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            if (level >= 0 && scale > 0) (level * 100) / scale else null
+        }.getOrNull()
 
-        val statFs = runCatching { StatFs(Environment.getDataDirectory().path) }.getOrNull()
-        val freeStorage = statFs?.let { JarvisSystemStatsParser.formatBytesGb(it.availableBytes) } ?: "unavailable"
-        val totalStorage = statFs?.let { JarvisSystemStatsParser.formatBytesGb(it.totalBytes) } ?: "unavailable"
+        val isCharging = runCatching {
+            if (batIntent == null) return@runCatching null
+            val status = batIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            if (status < 0) null
+            else status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        }.getOrNull()
 
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val memInfo = ActivityManager.MemoryInfo()
-        val ramLoaded = runCatching { am?.getMemoryInfo(memInfo); am != null }.getOrDefault(false)
-        val availRam = if (ramLoaded) "${memInfo.availMem / (1024L * 1024L)} MB" else "unavailable"
-        val totalRam = if (ramLoaded) "${memInfo.totalMem / (1024L * 1024L)} MB" else "unavailable"
+        val pluggedType = runCatching {
+            if (batIntent == null) return@runCatching null
+            val plugged = batIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
+            if (plugged >= 0) JarvisSystemStatsParser.formatPluggedType(plugged) else null
+        }.getOrNull()
 
-        val swap = runCatching {
+        val batteryTempC = runCatching {
+            val tempTenths = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+            if (tempTenths > 0) Math.round(tempTenths.toDouble()) / 10.0 else null
+        }.getOrNull()
+
+        val voltageMv = runCatching {
+            val v = batIntent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
+            if (v > 0) v else null
+        }.getOrNull()
+
+        val memInfo = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching null
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            info
+        }.getOrNull()
+        val ramTotalMb = memInfo?.totalMem?.let { it / (1024L * 1024L) }
+        val ramAvailMb = memInfo?.availMem?.let { it / (1024L * 1024L) }
+        val isLowMemory = memInfo?.lowMemory
+
+        val swapMb = runCatching {
             val txt = File("/proc/meminfo").readText()
             JarvisSystemStatsParser.parseMemInfoSwapMb(txt)
         }.getOrNull()
-        val swapSummary = swap?.let { (total, free) -> "${free} MB free / ${total} MB total" } ?: "unavailable"
 
-        return mapOf(
-            "ok" to true,
-            "battery" to batteryPct,
-            "charging" to charging,
-            "battery_temp" to batteryTemp,
-            "thermal_status" to thermal,
-            "storage_free" to freeStorage,
-            "storage_total" to totalStorage,
-            "ram_available" to availRam,
-            "ram_total" to totalRam,
-            "swap_zram" to swapSummary,
-            "cpu_load" to JarvisSystemStatsParser.CPU_LOAD_BLOCKED_LABEL
+        val storageBytes = runCatching {
+            val statFs = StatFs(Environment.getDataDirectory().path)
+            statFs.totalBytes to statFs.availableBytes
+        }.getOrNull()
+
+        val thermal = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.let { JarvisSystemStatsParser.formatThermalStatus(it.currentThermalStatus) }
+            } else {
+                null
+            }
+        }.getOrNull()
+
+        val loadAvg = runCatching {
+            JarvisSystemStatsParser.parseLoadAvg(File("/proc/loadavg").readText())
+        }.getOrNull()
+
+        val manufacturer = runCatching { Build.MANUFACTURER }.getOrNull()
+        val model = runCatching { Build.MODEL }.getOrNull()
+        val androidVersion = runCatching { Build.VERSION.RELEASE }.getOrNull()
+        val sdkInt = runCatching { Build.VERSION.SDK_INT }.getOrNull()
+        val abis = runCatching { Build.SUPPORTED_ABIS?.toList() }.getOrNull()
+
+        return JarvisSystemStatsParser.buildResponseMap(
+            batteryPercent = batteryPercent,
+            isCharging = isCharging,
+            pluggedType = pluggedType,
+            batteryTempC = batteryTempC,
+            voltageMv = voltageMv,
+            ramTotalMb = ramTotalMb,
+            ramAvailableMb = ramAvailMb,
+            isLowMemory = isLowMemory,
+            swapMb = swapMb,
+            storageTotalBytes = storageBytes?.first,
+            storageFreeBytes = storageBytes?.second,
+            manufacturer = manufacturer,
+            model = model,
+            androidVersion = androidVersion,
+            sdkInt = sdkInt,
+            supportedAbis = abis,
+            thermalStatus = thermal,
+            loadAvg = loadAvg
         )
     }
 

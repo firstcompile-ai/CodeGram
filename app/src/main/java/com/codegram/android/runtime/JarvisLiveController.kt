@@ -1684,7 +1684,12 @@ class JarvisLiveController(
                         if (prompt.isEmpty()) {
                             mapOf("ok" to false, "error" to "Empty prompt")
                         } else {
-                            toolHost.sendToAgy(prompt, mode)
+                            JarvisDirectToolRouter.executeSystemStatsOrDelegate(
+                                toolName = call.name,
+                                args = call.args,
+                                nativeStatsProvider = { toolHost.getSystemStats() },
+                                delegateToAgy = { p -> toolHost.sendToAgy(p, mode) }
+                            )
                         }
                     }
 
@@ -1903,7 +1908,13 @@ class JarvisLiveController(
                         }
                     }
 
-                    else -> mapOf("ok" to false, "error" to "Unknown tool: ${call.name}")
+                    else -> {
+                        if (JarvisDirectToolRouter.isSystemStatsTool(call.name)) {
+                            toolHost.getSystemStats()
+                        } else {
+                            mapOf("ok" to false, "error" to "Unknown tool: ${call.name}")
+                        }
+                    }
                 }
             }.getOrElse { err ->
                 mapOf(
@@ -2230,7 +2241,11 @@ class JarvisLiveController(
                     }
                     JarvisFastPathAction.SystemStats -> {
                         val res = toolHost.getSystemStats()
-                        "Battery ${res["battery"]} (charging=${res["charging"]}, temp=${res["battery_temp"]}, thermal=${res["thermal_status"]}), RAM free ${res["ram_available"]}/${res["ram_total"]}, storage free ${res["storage_free"]}/${res["storage_total"]}, swap ${res["swap_zram"]}, CPU=${res["cpu_load"]}."
+                        "Device ${res["manufacturer"]} ${res["model"]} (Android ${res["androidVersion"]} / API ${res["sdkInt"]}, ABI=${res["supportedAbis"]}), " +
+                            "Battery ${res["battery"]} (charging=${res["isCharging"]}, plugged=${res["pluggedType"]}, temp=${res["battery_temp"]}, voltage=${res["voltageMv"]}mV, thermal=${res["thermalStatus"]}), " +
+                            "RAM used ${res["ramUsedMb"]}MB/${res["ramTotalMb"]}MB (${res["ramUsedPercent"]}%, free=${res["ramAvailableMb"]}MB, lowMem=${res["isLowMemory"]}), " +
+                            "Storage free ${res["storage_free"]} / used ${res["storageUsedGb"]}GB / total ${res["storage_total"]}, " +
+                            "Swap ${res["swap_zram"]}, LoadAvg=${res["loadAvg"]}."
                     }
                     JarvisFastPathAction.StopActiveTurn -> {
                         toolHost.stopActiveTurn()

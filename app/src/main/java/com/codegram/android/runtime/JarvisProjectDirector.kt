@@ -139,7 +139,7 @@ object JarvisToolRegistry {
         JarvisToolSpec(JarvisLiveProtocol.TOOL_GET_APP_INFO, listOf("app_query"), "Package name and version", 5_000L, "App not visible", requiresConfirmation = false),
         JarvisToolSpec(JarvisLiveProtocol.TOOL_LAUNCH_APP, listOf("app_query"), "Launch status", 5_000L, "Unable to launch app", requiresConfirmation = false),
         JarvisToolSpec(JarvisLiveProtocol.TOOL_UNINSTALL_APP, listOf("app_query"), "System uninstall dialog opened", 5_000L, "Unable to open uninstall dialog", requiresConfirmation = true),
-        JarvisToolSpec(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, emptyList(), "Battery, thermal, storage, RAM, swap, CPU status", 5_000L, "Unable to read system stats", requiresConfirmation = false),
+        JarvisToolSpec(JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS, emptyList(), "Direct native Android device info, battery, charging, voltage, thermal, storage, RAM, swap & loadavg (never delegated)", 5_000L, "Unable to read system stats", requiresConfirmation = false),
         JarvisToolSpec(JarvisLiveProtocol.TOOL_RESOLVE_PENDING_CONFIRMATION, listOf("decision"), "Executes or cancels the exact pending action based on natural user intent", 15_000L, "No active pending confirmation", requiresConfirmation = false)
     )
 

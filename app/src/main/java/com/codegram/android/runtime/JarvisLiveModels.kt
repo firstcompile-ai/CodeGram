@@ -606,7 +606,7 @@ object JarvisLiveProtocol {
             ),
             fn(
                 name = TOOL_GET_SYSTEM_STATS,
-                desc = "Read real on-demand device stats: battery %, charging, temperature, thermal status, storage, RAM, swap/zram (CPU load returned honestly as unavailable where Android blocks it).",
+                desc = "Read real device info & live stats DIRECTLY from native Android APIs (NEVER delegate to agy or shell): manufacturer, model, Android version, SDK, ABIs, battery %, charging, plugged type, temperature, voltage, thermal status, RAM total/used/available/%, low-memory flag, storage total/used/free GB, swap/zram, and loadavg (restricted values return 'unavailable').",
                 props = JSONObject()
             ),
             fn(

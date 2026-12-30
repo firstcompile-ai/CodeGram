@@ -109,10 +109,9 @@ object JarvisFastPathRouter {
             return JarvisFastPathAction.BuildStatus
         }
 
-        // Device system stats
-        if (Regex("""\b(battery kitni|battery status|ram status|free ram|storage kitna|free storage|system stats|phone stats|thermal status|temperature)\b""").containsMatchIn(norm) ||
-            norm.contains("बैटरी कितनी") || norm.contains("रैम स्टेटस") || norm.contains("स्टोरेज कितना")
-        ) {
+        // Device info & system stats (English, Hinglish & Devanagari) — skip coding/edit requests
+        val isCodingRequest = Regex("""\b(fix|edit|build|code|create|add|refactor|screen|ui|bug|error|commit|push|file|class|kotlin|compose|app banao|banao)\b""").containsMatchIn(norm)
+        if (!isCodingRequest && JarvisDirectToolRouter.matchesSystemStatsIntent(norm)) {
             return JarvisFastPathAction.SystemStats
         }
 
@@ -153,6 +152,75 @@ object JarvisQuotaAutopilot {
 }
 
 /**
+ * Routes system-stats / device-info tool calls and accidental delegation prompts
+ * straight to the native Android provider — NEVER to `agy`, PRoot shell, or subagents.
+ */
+object JarvisDirectToolRouter {
+    private val SYSTEM_STATS_ALIASES = setOf(
+        JarvisLiveProtocol.TOOL_GET_SYSTEM_STATS,
+        "get_device_info",
+        "device_info",
+        "get_phone_info",
+        "phone_info",
+        "get_battery_status",
+        "battery_status",
+        "get_ram_info",
+        "get_memory_info",
+        "get_storage_info",
+        "system_stats"
+    )
+
+    private val CODING_WORDS = Regex(
+        """\b(fix|edit|build|code|create|add|write|update|refactor|screen|ui|bug|error|crash|commit|push|pull|branch|file|class|function|kotlin|compose|layout|xml|gradle|test|apk|install|uninstall)\b"""
+    )
+
+    private val STATS_WORDS = Regex(
+        """\b(battery|charging|plugged|voltage|ram|memory|storage|space|swap|zram|thermal|temperature|temp|device info|phone info|device details|phone details|device specs|phone specs|system stats|phone stats|device ki jankari|phone ki jankari|android version|sdk|processor|hardware|model|cpu|loadavg)\b"""
+    )
+
+    fun isSystemStatsTool(toolName: String): Boolean =
+        toolName.trim().lowercase(Locale.US) in SYSTEM_STATS_ALIASES
+
+    fun matchesSystemStatsIntent(normalizedText: String): Boolean {
+        val norm = normalizedText.lowercase(Locale.US)
+        if (STATS_WORDS.containsMatchIn(norm)) return true
+        return norm.contains("बैटरी") || norm.contains("रैम") || norm.contains("स्टोरेज") ||
+            norm.contains("मेमोरी") || norm.contains("डिवाइस") || norm.contains("फोन की जानकारी") ||
+            norm.contains("फ़ोन की जानकारी") || norm.contains("तापमान")
+    }
+
+    fun isPureSystemStatsQuery(rawPrompt: String): Boolean {
+        val norm = rawPrompt.lowercase(Locale.US)
+            .replace(Regex("""[^\p{L}\p{N}\p{M}\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (norm.length < 3) return false
+        if (CODING_WORDS.containsMatchIn(norm)) return false
+        return matchesSystemStatsIntent(norm)
+    }
+
+    /**
+     * Resolves a Gemini tool call directly against native stats when applicable,
+     * guaranteeing battery/RAM/storage/device-info calls NEVER delegate to `agy`.
+     */
+    suspend fun executeSystemStatsOrDelegate(
+        toolName: String,
+        args: Map<String, String>,
+        nativeStatsProvider: suspend () -> Map<String, Any?>,
+        delegateToAgy: suspend (String) -> Map<String, Any?>
+    ): Map<String, Any?> {
+        if (isSystemStatsTool(toolName)) {
+            return nativeStatsProvider()
+        }
+        val prompt = args["prompt"].orEmpty().trim()
+        if (toolName == JarvisLiveProtocol.TOOL_SEND_TO_AGY && isPureSystemStatsQuery(prompt)) {
+            return nativeStatsProvider()
+        }
+        return delegateToAgy(prompt)
+    }
+}
+
+/**
  * Pure JVM helpers for on-demand device telemetry (zero estimation — blocked values stay "unavailable").
  */
 object JarvisSystemStatsParser {
@@ -173,6 +241,24 @@ object JarvisSystemStatsParser {
         return (total / 1024L) to (free / 1024L)
     }
 
+    fun parseLoadAvg(loadAvgContent: String): String? {
+        val clean = loadAvgContent.trim()
+        if (clean.isEmpty()) return null
+        val parts = clean.split(Regex("""\s+"""))
+        if (parts.size < 3) return null
+        val valid = parts.take(3).all { it.toDoubleOrNull() != null }
+        return if (valid) "${parts[0]}, ${parts[1]}, ${parts[2]}" else null
+    }
+
+    fun formatPluggedType(pluggedCode: Int): String = when (pluggedCode) {
+        1 -> "AC"
+        2 -> "USB"
+        4 -> "Wireless"
+        8 -> "Dock"
+        0 -> "Battery"
+        else -> "unavailable"
+    }
+
     fun formatThermalStatus(code: Int): String = when (code) {
         0 -> "Normal"
         1 -> "Light"
@@ -188,6 +274,89 @@ object JarvisSystemStatsParser {
         if (bytes < 0L) return "unavailable"
         val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
         return String.format(Locale.US, "%.1f GB", gb)
+    }
+
+    fun bytesToGbRounded(bytes: Long?): Double? {
+        if (bytes == null || bytes < 0L) return null
+        val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        return Math.round(gb * 10.0) / 10.0
+    }
+
+    /**
+     * Pure JVM builder guaranteeing `ok: true` and preserving all valid fields
+     * even when restricted fields (thermal, `/proc/meminfo`, `/proc/loadavg`) return null.
+     */
+    fun buildResponseMap(
+        batteryPercent: Int?,
+        isCharging: Boolean?,
+        pluggedType: String?,
+        batteryTempC: Double?,
+        voltageMv: Int?,
+        ramTotalMb: Long?,
+        ramAvailableMb: Long?,
+        isLowMemory: Boolean?,
+        swapMb: Pair<Long, Long>?,
+        storageTotalBytes: Long?,
+        storageFreeBytes: Long?,
+        manufacturer: String?,
+        model: String?,
+        androidVersion: String?,
+        sdkInt: Int?,
+        supportedAbis: List<String>?,
+        thermalStatus: String?,
+        loadAvg: String?
+    ): Map<String, Any?> {
+        val ramUsedMb = if (ramTotalMb != null && ramAvailableMb != null) {
+            (ramTotalMb - ramAvailableMb).coerceAtLeast(0L)
+        } else null
+        val ramUsedPct = if (ramTotalMb != null && ramTotalMb > 0L && ramUsedMb != null) {
+            ((ramUsedMb * 100L) / ramTotalMb).toInt().coerceIn(0, 100)
+        } else null
+        val storageUsedBytes = if (storageTotalBytes != null && storageFreeBytes != null) {
+            (storageTotalBytes - storageFreeBytes).coerceAtLeast(0L)
+        } else null
+
+        val storageTotalGb = bytesToGbRounded(storageTotalBytes)
+        val storageFreeGb = bytesToGbRounded(storageFreeBytes)
+        val storageUsedGb = bytesToGbRounded(storageUsedBytes)
+        val abisClean = supportedAbis?.filter { it.isNotBlank() }.orEmpty()
+
+        return linkedMapOf(
+            "ok" to true,
+            "source" to "direct_android_native",
+            "batteryPercent" to (batteryPercent ?: "unavailable"),
+            "battery" to (batteryPercent?.let { "$it%" } ?: "unavailable"),
+            "isCharging" to (isCharging ?: "unavailable"),
+            "charging" to (isCharging ?: "unavailable"),
+            "pluggedType" to (pluggedType ?: "unavailable"),
+            "batteryTempC" to (batteryTempC ?: "unavailable"),
+            "battery_temp" to (batteryTempC?.let { String.format(Locale.US, "%.1f C", it) } ?: "unavailable"),
+            "voltageMv" to (voltageMv ?: "unavailable"),
+            "ramTotalMb" to (ramTotalMb ?: "unavailable"),
+            "ramAvailableMb" to (ramAvailableMb ?: "unavailable"),
+            "ramUsedMb" to (ramUsedMb ?: "unavailable"),
+            "ramUsedPercent" to (ramUsedPct ?: "unavailable"),
+            "isLowMemory" to (isLowMemory ?: "unavailable"),
+            "ram_available" to (ramAvailableMb?.let { "$it MB" } ?: "unavailable"),
+            "ram_total" to (ramTotalMb?.let { "$it MB" } ?: "unavailable"),
+            "swap_zram" to (swapMb?.let { (total, free) -> "$free MB free / $total MB total" } ?: "unavailable"),
+            "swapTotalMb" to (swapMb?.first ?: "unavailable"),
+            "swapFreeMb" to (swapMb?.second ?: "unavailable"),
+            "storageTotalGb" to (storageTotalGb ?: "unavailable"),
+            "storageFreeGb" to (storageFreeGb ?: "unavailable"),
+            "storageUsedGb" to (storageUsedGb ?: "unavailable"),
+            "storage_free" to (storageFreeBytes?.let { formatBytesGb(it) } ?: "unavailable"),
+            "storage_total" to (storageTotalBytes?.let { formatBytesGb(it) } ?: "unavailable"),
+            "manufacturer" to (manufacturer?.takeIf { it.isNotBlank() } ?: "unavailable"),
+            "model" to (model?.takeIf { it.isNotBlank() } ?: "unavailable"),
+            "androidVersion" to (androidVersion?.takeIf { it.isNotBlank() } ?: "unavailable"),
+            "sdkInt" to (sdkInt ?: "unavailable"),
+            "supportedAbis" to (if (abisClean.isNotEmpty()) abisClean.joinToString(", ") else "unavailable"),
+            "thermalStatus" to (thermalStatus?.takeIf { it.isNotBlank() } ?: "unavailable"),
+            "thermal_status" to (thermalStatus?.takeIf { it.isNotBlank() } ?: "unavailable"),
+            "loadAvg" to (loadAvg ?: "unavailable"),
+            "cpu_load" to (loadAvg ?: CPU_LOAD_BLOCKED_LABEL)
+        )
     }
 
     const val CPU_LOAD_BLOCKED_LABEL = "unavailable"
