@@ -72,7 +72,7 @@ class JarvisLiveTest {
     @Test
     fun setupPayloadIncludesAudioModalityVoiceCompressionResumptionAndNonBlockingTools() {
         val raw = JarvisLiveProtocol.buildSetupPayload(
-            model = JarvisLiveModel.GEMINI_LIVE_DUPLEX_1,
+            model = JarvisLiveModel.GEMINI_LIVE_1,
             voice = JarvisVoicePreset.CHARON,
             languageMode = VoiceLanguageMode.AUTO,
             thinkingLevel = JarvisThinkingLevel.MEDIUM,
@@ -80,7 +80,7 @@ class JarvisLiveTest {
             customPersonaNote = "Keep answers crisp."
         )
         val setup = JSONObject(raw).getJSONObject("setup")
-        assertEquals("models/gemini-live-duplex-1", setup.getString("model"))
+        assertEquals("models/gemini-live-1", setup.getString("model"))
 
         val gen = setup.getJSONObject("generationConfig")
         assertEquals("AUDIO", gen.getJSONArray("responseModalities").getString(0))
