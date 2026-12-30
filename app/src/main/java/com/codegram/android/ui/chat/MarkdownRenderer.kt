@@ -2173,6 +2173,36 @@ private fun FencedCodeBlockCard(language: String, code: String) {
 }
 
 @Composable
+private fun CodeHeaderActionChip(
+    iconRes: Int,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    val c = CodeGramThemeTokens.colors
+    val tint = if (active) c.accent else if (c.isDark) Color(0xFF9FB4DA) else Color(0xFF475569)
+    val bg = if (active) c.accent.copy(alpha = if (c.isDark) 0.22f else 0.14f) else Color.Transparent
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CodeGramSvgIcon(resId = iconRes, contentDescription = label, size = 13.dp, tint = tint)
+        Spacer(modifier = Modifier.width(3.dp))
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 11.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
 private fun FullscreenCodeViewerDialog(
     language: String,
     code: String,
@@ -2341,36 +2371,6 @@ private fun FullscreenCodeViewerDialog(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun CodeHeaderActionChip(
-    iconRes: Int,
-    label: String,
-    active: Boolean,
-    onClick: () -> Unit
-) {
-    val c = CodeGramThemeTokens.colors
-    val tint = if (active) c.accent else if (c.isDark) Color(0xFF9FB4DA) else Color(0xFF475569)
-    val bg = if (active) c.accent.copy(alpha = if (c.isDark) 0.22f else 0.14f) else Color.Transparent
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(bg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        CodeGramSvgIcon(resId = iconRes, contentDescription = label, size = 13.dp, tint = tint)
-        Spacer(modifier = Modifier.width(3.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 11.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1
-        )
     }
 }
 
