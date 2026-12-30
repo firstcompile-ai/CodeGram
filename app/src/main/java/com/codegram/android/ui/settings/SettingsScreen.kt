@@ -189,8 +189,16 @@ fun SettingsScreen(
                     SettingsNavRow(R.drawable.ic_lock, "Security", "Keystore encryption & Biometric Guard", onClick = onOpenSecurity)
                     SettingsDivider()
                     SettingsNavRow(R.drawable.ic_mic, "Voice & Transcription", voiceSummaryLabel, onClick = onOpenVoice)
-                    SettingsDivider()
-                    SettingsNavRow(R.drawable.ic_jarvis_wave, "Jarvis Live Voice", jarvisSummaryLabel, onClick = onOpenJarvis)
+                }
+
+                // Dedicated Standalone Jarvis Voice Assistant Section
+                SettingsSection(title = "JARVIS VOICE ASSISTANT") {
+                    SettingsNavRow(
+                        iconRes = R.drawable.ic_jarvis_wave,
+                        title = "Jarvis Live Hub",
+                        subtitle = "$jarvisSummaryLabel · Dedicated live voice section",
+                        onClick = onOpenJarvis
+                    )
                 }
 
                 // Diagnostics & Runtime

@@ -152,6 +152,17 @@ data class JarvisModelProbeResult(
     val detail: String = ""
 )
 
+data class JarvisDiagnosticsSnapshot(
+    val setupMode: String = "Full",
+    val setupCompleted: Boolean = false,
+    val txAudioChunks: Long = 0L,
+    val rxTextFrames: Long = 0L,
+    val rxBinaryFrames: Long = 0L,
+    val rxAudioBytes: Long = 0L,
+    val audioRoute: String = "Default",
+    val eventLog: List<String> = emptyList()
+)
+
 data class JarvisLiveUiState(
     val connectionState: JarvisConnectionState = JarvisConnectionState.IDLE,
     val activeModel: JarvisLiveModel = JarvisLiveModel.GEMINI_LIVE_1,
@@ -170,7 +181,8 @@ data class JarvisLiveUiState(
     val transcripts: List<JarvisTranscriptEntry> = emptyList(),
     val modelProbes: Map<JarvisLiveModel, JarvisModelProbeResult> = emptyMap(),
     val isProbingModels: Boolean = false,
-    val sessionResumedCount: Int = 0
+    val sessionResumedCount: Int = 0,
+    val diagnostics: JarvisDiagnosticsSnapshot = JarvisDiagnosticsSnapshot()
 )
 
 sealed interface JarvisServerEvent {
@@ -238,7 +250,7 @@ object JarvisLiveProtocol {
             props: JSONObject,
             required: List<String> = emptyList()
         ): JSONObject {
-            val obj = JSONObject()
+            return JSONObject()
                 .put("name", name)
                 .put("description", desc)
                 .put("behavior", "NON_BLOCKING")
@@ -253,7 +265,6 @@ object JarvisLiveProtocol {
                             }
                         }
                 )
-            return obj
         }
 
         val declarations = JSONArray()
@@ -310,13 +321,20 @@ object JarvisLiveProtocol {
         return JSONArray().put(JSONObject().put("functionDeclarations", declarations))
     }
 
+    /**
+     * Builds the initial `BidiGenerateContentSetup` payload.
+     * When [minimal] is true, optional/preview fields (`thinkingConfig`, `contextWindowCompression`,
+     * `sessionResumption`, `tools`) are omitted so any model that rejects preview fields still connects
+     * cleanly with full 24 kHz native audio output + dual captions.
+     */
     fun buildSetupPayload(
         model: JarvisLiveModel,
         voice: JarvisVoicePreset,
         languageMode: VoiceLanguageMode,
         thinkingLevel: JarvisThinkingLevel = JarvisThinkingLevel.LOW,
         resumptionHandle: String? = null,
-        customPersonaNote: String = ""
+        customPersonaNote: String = "",
+        minimal: Boolean = false
     ): String {
         val genConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
@@ -330,17 +348,11 @@ object JarvisLiveProtocol {
                     )
                 )
             )
-        if (model.supportsThinkingLevel) {
+        if (!minimal && model.supportsThinkingLevel) {
             genConfig.put(
                 "thinkingConfig",
                 JSONObject().put("thinkingLevel", thinkingLevel.apiValue)
             )
-        }
-
-        val resumption = JSONObject()
-        val cleanHandle = resumptionHandle?.trim().orEmpty()
-        if (cleanHandle.isNotEmpty()) {
-            resumption.put("handle", cleanHandle)
         }
 
         val setup = JSONObject()
@@ -357,24 +369,43 @@ object JarvisLiveProtocol {
             )
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
-            .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
-            .put("sessionResumption", resumption)
-            .put("tools", buildToolDeclarations())
+
+        if (!minimal) {
+            val resumption = JSONObject()
+            val cleanHandle = resumptionHandle?.trim().orEmpty()
+            if (cleanHandle.isNotEmpty()) {
+                resumption.put("handle", cleanHandle)
+            }
+            setup
+                .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+                .put("sessionResumption", resumption)
+                .put("tools", buildToolDeclarations())
+        }
 
         return JSONObject().put("setup", setup).toString()
     }
 
+    /**
+     * Uses the current non-deprecated `realtimeInput.audio` field required by newer Gemini Live models.
+     */
     fun buildRealtimeAudioMessage(base64Pcm16k: String): String =
         JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "audio/pcm;rate=$INPUT_SAMPLE_RATE_HZ")
-                        .put("data", base64Pcm16k)
-                )
+                "audio",
+                JSONObject()
+                    .put("mimeType", "audio/pcm;rate=$INPUT_SAMPLE_RATE_HZ")
+                    .put("data", base64Pcm16k)
             )
+        ).toString()
+
+    /**
+     * Tells the server the mic stream paused (e.g. muted) so cached speech flushes cleanly.
+     */
+    fun buildAudioStreamEndMessage(): String =
+        JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("audioStreamEnd", true)
         ).toString()
 
     fun buildToolResponseMessage(
@@ -476,9 +507,11 @@ object JarvisLiveProtocol {
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { events += JarvisServerEvent.InputTranscript(it) }
 
-            sc.optJSONObject("outputTranscription")?.optString("text", "")?.trim()
+            val outputTrans = sc.optJSONObject("outputTranscription")?.optString("text", "")?.trim()
                 ?.takeIf { it.isNotEmpty() }
-                ?.let { events += JarvisServerEvent.OutputTranscript(it) }
+            if (outputTrans != null) {
+                events += JarvisServerEvent.OutputTranscript(outputTrans)
+            }
 
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
@@ -487,7 +520,7 @@ object JarvisLiveProtocol {
                     val inlineData = part.optJSONObject("inlineData") ?: continue
                     val mime = inlineData.optString("mimeType", "").lowercase()
                     val data = inlineData.optString("data", "").trim()
-                    if (data.isNotEmpty() && (mime.isEmpty() || mime.startsWith("audio/pcm") || mime.startsWith("audio/"))) {
+                    if (data.isNotEmpty() && (mime.isEmpty() || mime.startsWith("audio/pcm") || mime.startsWith("audio/l16") || mime.startsWith("audio/"))) {
                         events += JarvisServerEvent.AudioChunk(data)
                     }
                 }
@@ -525,6 +558,7 @@ object JarvisToolPolicy {
 
     fun parseTargetScreen(raw: String): String? = when (raw.trim().lowercase()) {
         "chat", "home", "main", "main_chat" -> "MAIN_CHAT"
+        "jarvis", "live", "assistant" -> "JARVIS_LIVE"
         "terminal", "shell", "pty" -> "TERMINAL"
         "files", "explorer", "editor" -> "FILES"
         "git", "changes", "diff" -> "GIT"

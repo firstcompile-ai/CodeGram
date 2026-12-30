@@ -322,7 +322,6 @@ fun ChatScreen(
     onSelectEffort: (EffortLevel) -> Unit,
     onRefreshModels: () -> Unit,
     onToggleVoiceInput: () -> Unit,
-    onOpenJarvis: () -> Unit = {},
     onRemoveAttachment: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onStop: () -> Unit,
@@ -804,9 +803,6 @@ fun ChatScreen(
                                 maxLines = 1
                             )
                         }
-                        IconButton(onClick = onOpenJarvis, modifier = Modifier.size(48.dp)) {
-                            CodeGramSvgIcon(R.drawable.ic_jarvis_wave, "Open Jarvis Live Voice", size = 21.dp, tint = c.accent)
-                        }
                         // Context-aware Pencil icon: strictly HIDDEN on Home (activeChatId == null)
                     }
                 } else {
@@ -840,9 +836,6 @@ fun ChatScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-                        IconButton(onClick = onOpenJarvis, modifier = Modifier.size(48.dp)) {
-                            CodeGramSvgIcon(R.drawable.ic_jarvis_wave, "Open Jarvis Live Voice", size = 20.dp, tint = c.accent)
                         }
                         IconButton(
                             onClick = {

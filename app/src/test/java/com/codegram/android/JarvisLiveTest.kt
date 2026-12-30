@@ -117,6 +117,23 @@ class JarvisLiveTest {
             setup.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
         )
         assertFalse(setup.getJSONObject("sessionResumption").has("handle"))
+
+        val minimalRaw = JarvisLiveProtocol.buildSetupPayload(
+            model = JarvisLiveModel.GEMINI_4_LIVE,
+            voice = JarvisVoicePreset.CHARON,
+            languageMode = VoiceLanguageMode.AUTO,
+            thinkingLevel = JarvisThinkingLevel.HIGH,
+            minimal = true
+        )
+        val minSetup = JSONObject(minimalRaw).getJSONObject("setup")
+        assertEquals("models/gemini-4-live", minSetup.getString("model"))
+        assertEquals("AUDIO", minSetup.getJSONObject("generationConfig").getJSONArray("responseModalities").getString(0))
+        assertFalse(minSetup.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertFalse(minSetup.has("contextWindowCompression"))
+        assertFalse(minSetup.has("sessionResumption"))
+        assertFalse(minSetup.has("tools"))
+        assertTrue(minSetup.has("inputAudioTranscription"))
+        assertTrue(minSetup.has("outputAudioTranscription"))
     }
 
     @Test
@@ -173,9 +190,14 @@ class JarvisLiveTest {
     @Test
     fun realtimeAudioAndToolResponseMessagesMatchBidiSchema() {
         val audioJson = JSONObject(JarvisLiveProtocol.buildRealtimeAudioMessage("AAAA"))
-        val chunk = audioJson.getJSONObject("realtimeInput").getJSONArray("mediaChunks").getJSONObject(0)
-        assertEquals("audio/pcm;rate=16000", chunk.getString("mimeType"))
-        assertEquals("AAAA", chunk.getString("data"))
+        val ri = audioJson.getJSONObject("realtimeInput")
+        assertFalse("Must use non-deprecated realtimeInput.audio", ri.has("mediaChunks"))
+        val audioObj = ri.getJSONObject("audio")
+        assertEquals("audio/pcm;rate=16000", audioObj.getString("mimeType"))
+        assertEquals("AAAA", audioObj.getString("data"))
+
+        val endJson = JSONObject(JarvisLiveProtocol.buildAudioStreamEndMessage())
+        assertTrue(endJson.getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
 
         val toolResp = JSONObject(
             JarvisLiveProtocol.buildToolResponseMessage("c1", "open_screen", mapOf("ok" to true, "screen" to "TERMINAL"))
@@ -199,6 +221,7 @@ class JarvisLiveTest {
         assertTrue(JarvisToolPolicy.canSwitchAccountNow(isTurnRunning = false))
 
         assertEquals("MAIN_CHAT", JarvisToolPolicy.parseTargetScreen("chat"))
+        assertEquals("JARVIS_LIVE", JarvisToolPolicy.parseTargetScreen("jarvis"))
         assertEquals("TERMINAL", JarvisToolPolicy.parseTargetScreen("shell"))
         assertEquals("SETTINGS_USAGE", JarvisToolPolicy.parseTargetScreen("quota"))
         assertEquals("AGENT_ACCOUNT_AUTH", JarvisToolPolicy.parseTargetScreen("accounts"))

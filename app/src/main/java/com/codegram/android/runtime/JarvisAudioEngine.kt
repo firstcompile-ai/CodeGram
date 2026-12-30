@@ -3,6 +3,7 @@ package com.codegram.android.runtime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -11,6 +12,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,9 +27,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Full-duplex PCM audio engine for Gemini Live API (zero Android `TextToSpeech`).
  * - Captures 16 kHz 16-bit LE mono PCM in ~100ms chunks with AEC/NS/AGC when available.
+ * - Routes playback to Loudspeaker automatically when no headset/Bluetooth is connected
+ *   (preventing Android `MODE_IN_COMMUNICATION` from hiding voice in the quiet earpiece!).
  * - Plays 24 kHz 16-bit LE mono PCM through an `AudioTrack` buffer queue on a dedicated IO coroutine.
  * - Flushes playback immediately on barge-in (`serverContent.interrupted: true`).
- * - Restores `AudioManager` mode cleanly when stopped so phone audio is never stuck.
  */
 class JarvisAudioEngine(context: Context) {
     private val appContext = context.applicationContext
@@ -50,6 +53,10 @@ class JarvisAudioEngine(context: Context) {
     @Volatile
     private var savedAudioMode: Int? = null
     @Volatile
+    private var savedSpeakerphoneOn: Boolean? = null
+    @Volatile
+    private var usedCommunicationDeviceApi: Boolean = false
+    @Volatile
     private var playbackChannel: Channel<ByteArray>? = null
 
     private var recordJob: Job? = null
@@ -61,16 +68,13 @@ class JarvisAudioEngine(context: Context) {
         onMicChunkBase64: (String) -> Unit,
         onMicRms: (Float) -> Unit,
         onOutputRms: (Float) -> Unit,
+        onRouteChanged: (String) -> Unit,
         onError: (String) -> Unit
     ): Boolean {
         if (running.getAndSet(true)) return true
 
-        runCatching {
-            audioManager?.let { am ->
-                savedAudioMode = am.mode
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
-        }
+        val routeLabel = configureCommunicationRouting()
+        onRouteChanged(routeLabel)
 
         val track = createOutputTrack()
         if (track == null) {
@@ -188,16 +192,19 @@ class JarvisAudioEngine(context: Context) {
         muted.set(value)
     }
 
-    fun enqueuePlaybackBase64(base64Pcm24k: String) {
-        if (!running.get() || base64Pcm24k.isBlank()) return
-        val bytes = runCatching { Base64.decode(base64Pcm24k, Base64.DEFAULT) }.getOrNull() ?: return
-        if (bytes.isEmpty()) return
-        val ch = playbackChannel ?: return
+    /**
+     * Decodes base64 PCM 24 kHz mono chunk and returns decoded byte count queued (0 if dropped).
+     */
+    fun enqueuePlaybackBase64(base64Pcm24k: String): Int {
+        if (!running.get() || base64Pcm24k.isBlank()) return 0
+        val bytes = runCatching { Base64.decode(base64Pcm24k, Base64.DEFAULT) }.getOrNull() ?: return 0
+        if (bytes.isEmpty()) return 0
+        val ch = playbackChannel ?: return 0
         if (ch.trySend(bytes).isFailure) {
-            // Drop oldest queued chunk to keep live latency tight if playback stalls.
             ch.tryReceive()
             ch.trySend(bytes)
         }
+        return bytes.size
     }
 
     fun flushPlayback() {
@@ -246,9 +253,83 @@ class JarvisAudioEngine(context: Context) {
             runCatching { track?.release() }
         }
 
+        restoreCommunicationRouting()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureCommunicationRouting(): String {
+        val am = audioManager ?: return "Default"
+        return runCatching {
+            savedAudioMode = am.mode
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val hasBluetooth = outputs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            val hasWired = outputs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val commDevices = am.availableCommunicationDevices
+                val preferred = when {
+                    hasBluetooth -> commDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    }
+                    hasWired -> commDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    }
+                    else -> commDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                }
+                if (preferred != null && am.setCommunicationDevice(preferred)) {
+                    usedCommunicationDeviceApi = true
+                    return@runCatching when (preferred.type) {
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLE_HEADSET -> "Bluetooth"
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_USB_HEADSET -> "Headset"
+                        else -> "Speaker"
+                    }
+                }
+            }
+
+            if (!hasBluetooth && !hasWired) {
+                savedSpeakerphoneOn = am.isSpeakerphoneOn
+                am.isSpeakerphoneOn = true
+                "Speaker"
+            } else if (hasBluetooth) {
+                "Bluetooth"
+            } else {
+                "Headset"
+            }
+        }.getOrDefault("Default")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun restoreCommunicationRouting() {
+        val am = audioManager ?: return
+        runCatching {
+            if (usedCommunicationDeviceApi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+                usedCommunicationDeviceApi = false
+            }
+        }
+        savedSpeakerphoneOn?.let { prev ->
+            savedSpeakerphoneOn = null
+            runCatching { am.isSpeakerphoneOn = prev }
+        }
         savedAudioMode?.let { mode ->
             savedAudioMode = null
-            runCatching { audioManager?.mode = mode }
+            runCatching { am.mode = mode }
         }
     }
 
@@ -274,7 +355,7 @@ class JarvisAudioEngine(context: Context) {
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes((minOutBuf * 2).coerceAtLeast(sampleRate / 2))
+                .setBufferSizeInBytes((minOutBuf * 3).coerceAtLeast(sampleRate))
                 .build()
                 .takeIf { it.state == AudioTrack.STATE_INITIALIZED }
         }.getOrNull()
@@ -307,6 +388,6 @@ class JarvisAudioEngine(context: Context) {
 
     companion object {
         private const val MIC_CHUNK_BYTES_100MS = 3_200 // 16 kHz * 2 bytes * 0.1s
-        private const val MAX_QUEUED_CHUNKS = 128
+        private const val MAX_QUEUED_CHUNKS = 160
     }
 }

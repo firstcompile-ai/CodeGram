@@ -1392,7 +1392,6 @@ class MainActivity : FragmentActivity() {
                                     viewModel.startNewChat()
                                 },
                                 onOpenTerminal = { navigateStoppingVoice(AppScreen.TERMINAL) },
-                                onOpenJarvis = { openJarvisLive() },
                                 onOpenFilesSection = { navigateStoppingVoice(AppScreen.FILES) },
                                 onOpenGitSection = { navigateStoppingVoice(AppScreen.GIT) },
                                 onOpenPreviewSection = { navigateStoppingVoice(AppScreen.PREVIEW) },
@@ -1579,6 +1578,14 @@ class MainActivity : FragmentActivity() {
                                     filter = state.conversationFilter,
                                     conversations = state.conversations,
                                     activeTerminalCount = state.runningTerminalJobs,
+                                    isJarvisActive = jarvisLiveController.state.collectAsState().value.connectionState in setOf(
+                                        com.codegram.android.runtime.JarvisConnectionState.CONNECTING,
+                                        com.codegram.android.runtime.JarvisConnectionState.LISTENING,
+                                        com.codegram.android.runtime.JarvisConnectionState.SPEAKING,
+                                        com.codegram.android.runtime.JarvisConnectionState.THINKING,
+                                        com.codegram.android.runtime.JarvisConnectionState.TOOL_RUNNING,
+                                        com.codegram.android.runtime.JarvisConnectionState.RESUMING
+                                    ),
                                     activeConversationId = state.activeConversationId,
                                     generatingConversationId = if (state.isGenerating) state.activeConversationId else null,
                                     runningConversationIds = state.runningConversationIds,
@@ -2478,30 +2485,43 @@ class MainActivity : FragmentActivity() {
     private fun RenderJarvisLiveScreen() {
         val settings = (application as CodeGramApp).settings
         val jarvisState by jarvisLiveController.state.collectAsState()
-        val hasGeminiKey = remember(jarvisState.connectionState, jarvisState.errorMessage) {
-            settings.geminiApiKey.isNotBlank()
-        }
+        var geminiKey by remember { mutableStateOf(settings.geminiApiKey) }
 
         LaunchedEffect(Unit) {
             jarvisLiveController.syncPreferences()
+            geminiKey = settings.geminiApiKey
         }
 
         com.codegram.android.ui.voice.JarvisLiveScreen(
             uiState = jarvisState,
-            hasGeminiKey = hasGeminiKey,
+            geminiSavedKey = geminiKey,
             onStartOrReconnect = { startJarvisWithPermissionCheck() },
             onStop = { jarvisLiveController.stopSession(keepTranscripts = true) },
             onToggleMute = { jarvisLiveController.toggleMute() },
             onInterrupt = { jarvisLiveController.interruptSpeaking() },
+            onSendTestHello = { jarvisLiveController.sendTestHello() },
             onSelectModel = { jarvisLiveController.selectModel(it) },
             onSelectVoice = { jarvisLiveController.selectVoice(it) },
             onSelectThinkingLevel = { jarvisLiveController.selectThinkingLevel(it) },
             onSelectLanguageMode = { jarvisLiveController.selectLanguageMode(it) },
             onSelectIdleTimeout = { jarvisLiveController.selectIdleTimeout(it) },
-            onProbeAllModels = { jarvisLiveController.probeAllModels() },
-            onOpenVoiceSettings = {
+            onSaveGeminiKey = { raw ->
+                settings.geminiApiKey = raw
+                geminiKey = settings.geminiApiKey
+                viewModel.showToast(if (geminiKey.isNotBlank()) "Gemini API key encrypted & saved" else "Gemini API key cleared")
+            },
+            onClearGeminiKey = {
+                settings.geminiApiKey = ""
+                geminiKey = ""
                 jarvisLiveController.stopSession(keepTranscripts = true)
-                viewModel.navigateTo(AppScreen.SETTINGS_VOICE)
+                viewModel.showToast("Gemini API key cleared")
+            },
+            onProbeAllModels = { jarvisLiveController.probeAllModels() },
+            onCopyDiagnostics = {
+                val report = jarvisLiveController.buildDiagnosticsReport()
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("CodeGram Jarvis Diagnostics", report))
+                viewModel.showToast("Jarvis diagnostics copied")
             },
             onBack = {
                 jarvisLiveController.stopSession(keepTranscripts = true)
