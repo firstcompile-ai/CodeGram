@@ -705,7 +705,7 @@ class PluginsV2SecurityTest {
         }
 
         // PresetInstallState model checks
-        assertTrue(PresetInstallState.Idle is PresetInstallState)
+        assertEquals(PresetInstallState.Idle, PresetInstallState.Idle)
         assertEquals(45, PresetInstallState.Installing("Downloading...", 45).percent)
         assertEquals("HTTP 404", PresetInstallState.Failed("HTTP 404").errorMessage)
 
@@ -829,7 +829,6 @@ class PluginsV2SecurityTest {
             logLines = failedRun.lines,
             exitCode = failedRun.exitCode
         )
-        assertTrue(failedState is PresetInstallState.Failed)
         val failed = failedState as PresetInstallState.Failed
         assertTrue(failed.errorMessage.contains("getaddrinfo EAI_AGAIN"))
         assertTrue(failed.errorMessage.contains("exit 3"))
@@ -858,7 +857,6 @@ class PluginsV2SecurityTest {
             logLines = timedOutRun.lines,
             exitCode = timedOutRun.exitCode
         )
-        assertTrue(timeoutState is PresetInstallState.Failed)
         val timedOut = timeoutState as PresetInstallState.Failed
         assertTrue(timedOut.errorMessage.contains("timed out"))
         assertTrue(timedOut.logLines.any { it.contains("npm http fetch GET 200") })

@@ -2109,6 +2109,8 @@ class MainActivity : FragmentActivity() {
                             savedAccounts = state.savedAuthAccounts,
                             activeAccountId = state.activeAuthAccountId,
                             savedQuotasByAccount = state.agyQuotaByAccount,
+                            vaultStorageBytes = state.vaultStorageBytes,
+                            safeTempCacheBytes = state.safeTempCacheBytes,
                             isPtySessionRunning = cgApp.ptyAuthManager.isLiveSessionRunning(),
                             isTurnRunning = state.isGenerating ||
                                 state.runningConversationIds.isNotEmpty() ||
@@ -2118,6 +2120,7 @@ class MainActivity : FragmentActivity() {
                             onSwitchAccount = { viewModel.switchAgyAccount(it) },
                             onReauthAccount = { viewModel.startReauthAgyAccount(it, AppScreen.AGENT_ACCOUNT_AUTH) },
                             onRemoveAccount = { viewModel.removeAgyAccount(it) },
+                            onClearSafeCache = { viewModel.clearSafeRuntimeCaches() },
                             onSignOut = { viewModel.signOutAgyAccountInPlace() },
                             onBack = { viewModel.navigateTo(AppScreen.AGENTS_MANAGER) }
                         )

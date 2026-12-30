@@ -192,7 +192,7 @@ class LiveBrowserController(
 
         val prev = _uiState.value
         val hasTrace = prev.activeMessageId != null && (prev.trace.steps.isNotEmpty() || prev.trace.currentUrl.isNotBlank())
-        if (persist && hasTrace && prev.activeConversationId != null && prev.activeMessageId != null) {
+        if (persist && hasTrace && prev.activeConversationId != null) {
             val settled = prev.trace.copy(
                 status = when {
                     prev.trace.status == BrowserAgentStatus.ERROR && markStatus == BrowserAgentStatus.COMPLETED -> BrowserAgentStatus.ERROR

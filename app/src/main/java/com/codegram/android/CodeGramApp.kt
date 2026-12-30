@@ -2966,7 +2966,7 @@ $promptText"""
         val activeRunning = currentId != null && (sessionManager.isRunning(currentId) || _isGenerating.value || _activeCiStatus.value.isNotBlank())
 
         // Pre-queue synchronous natural-language Stop/Cancel interception (EN + Hinglish + Hindi)
-        if (activeRunning && currentId != null && attachments.isEmpty() && pastedBlocks.isEmpty()) {
+        if (activeRunning && attachments.isEmpty() && pastedBlocks.isEmpty()) {
             val stopMatch = StopIntentDetector.detect(trimmed)
             if (stopMatch != null) {
                 val now = System.currentTimeMillis()

@@ -605,6 +605,71 @@ class PRootLauncher(private val context: Context) {
     }
 
     /**
+     * Computes bytes occupied ONLY by safe disposable temp downloads and apt package archives.
+     * Never counts RootFS binaries, user workspace files, or the encrypted Auth Vault.
+     */
+    fun computeSafeTempCacheBytes(): Long {
+        var total = 0L
+        val singleFiles = listOf(
+            File(runtimeRoot, "rootfs_download.tar.gz"),
+            File(runtimeRoot, "node_arm64.tar.xz")
+        )
+        for (f in singleFiles) {
+            if (f.isFile) total += f.length()
+        }
+        val aptArchives = File(rootfsDir, "var/cache/apt/archives")
+        if (aptArchives.isDirectory) {
+            aptArchives.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".deb")) total += f.length()
+            }
+        }
+        val aptPartial = File(rootfsDir, "var/lib/apt/lists/partial")
+        if (aptPartial.isDirectory) {
+            aptPartial.listFiles()?.forEach { f ->
+                if (f.isFile) total += f.length()
+            }
+        }
+        return total
+    }
+
+    /**
+     * Safely clears ONLY disposable temp downloads and apt `.deb` caches.
+     * NEVER deletes RootFS binaries, user workspace files, or Auth Vault slots/keys.
+     */
+    fun clearSafeTempCaches(): Long {
+        var freed = 0L
+        val singleFiles = listOf(
+            File(runtimeRoot, "rootfs_download.tar.gz"),
+            File(runtimeRoot, "node_arm64.tar.xz")
+        )
+        for (f in singleFiles) {
+            if (f.isFile) {
+                val len = f.length()
+                if (runCatching { f.delete() }.getOrDefault(false)) freed += len
+            }
+        }
+        val aptArchives = File(rootfsDir, "var/cache/apt/archives")
+        if (aptArchives.isDirectory) {
+            aptArchives.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".deb")) {
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) freed += len
+                }
+            }
+        }
+        val aptPartial = File(rootfsDir, "var/lib/apt/lists/partial")
+        if (aptPartial.isDirectory) {
+            aptPartial.listFiles()?.forEach { f ->
+                if (f.isFile) {
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) freed += len
+                }
+            }
+        }
+        return freed
+    }
+
+    /**
      * Quick filesystem mutation signature used by the activity-aware watchdog so
      * healthy silent dpkg extraction/configuration is never falsely killed.
      */

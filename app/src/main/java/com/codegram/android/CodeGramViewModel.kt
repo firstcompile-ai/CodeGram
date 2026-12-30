@@ -260,6 +260,8 @@ data class MainUiState(
     val agyVaultHasCredentials: Boolean = false,
     val savedAuthAccounts: List<com.codegram.android.data.SavedAuthAccount> = emptyList(),
     val activeAuthAccountId: String? = null,
+    val vaultStorageBytes: Long = 0L,
+    val safeTempCacheBytes: Long = 0L,
     val agyRuntimeCheck: AgyRuntimeCheckState = AgyRuntimeCheckState(),
     val isLoadingUsage: Boolean = false,
     val customInstructionsEnabled: Boolean = false,
@@ -4730,6 +4732,8 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                 settings.agyQuotaCacheByAccountJson = prunedQuotaJson
             }
             val quotaByAccount = com.codegram.android.data.AgyQuotaCacheByAccount.deserializeMap(prunedQuotaJson)
+            val vaultSummary = runCatching { launcher.authVault.computeVaultStorageSummary() }.getOrNull()
+            val tempCacheBytes = runCatching { launcher.computeSafeTempCacheBytes() }.getOrDefault(0L)
             _uiState.update {
                 it.copy(
                     installedAgents = db.listInstalledAgents(),
@@ -4737,7 +4741,9 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
                     agyVaultHasCredentials = hasVaultCreds,
                     savedAuthAccounts = vaultState.accounts,
                     activeAuthAccountId = vaultState.activeAccountId,
-                    agyQuotaByAccount = quotaByAccount
+                    agyQuotaByAccount = quotaByAccount,
+                    vaultStorageBytes = vaultSummary?.encryptedBytes ?: 0L,
+                    safeTempCacheBytes = tempCacheBytes
                 )
             }
         }
@@ -4748,6 +4754,23 @@ class CodeGramViewModel(application: Application) : AndroidViewModel(application
      * (so Cancel/crash restores it with zero re-login), clears live credential files,
      * and launches official `PtyAuthManager` Google OAuth.
      */
+    /** Safely clears disposable temp downloads & apt `.deb` caches without touching RootFS, workspace, or Auth Vault. */
+    fun clearSafeRuntimeCaches() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val freed = runCatching { launcher.clearSafeTempCaches() }.getOrDefault(0L)
+            val remaining = runCatching { launcher.computeSafeTempCacheBytes() }.getOrDefault(0L)
+            val runtimeBytes = runCatching { launcher.computeRuntimeSizeBytes() }.getOrDefault(_uiState.value.baseRuntimeSizeBytes)
+            val freedLabel = com.codegram.android.data.AgyQuotaParser.formatStorageSize(freed)
+            _uiState.update {
+                it.copy(
+                    safeTempCacheBytes = remaining,
+                    baseRuntimeSizeBytes = runtimeBytes,
+                    statusToast = if (freed > 0L) "Cleared $freedLabel temporary cache" else "Temporary cache already clean"
+                )
+            }
+        }
+    }
+
     fun startAddAgyAccountFlow(returnScreen: AppScreen = AppScreen.AGENT_ACCOUNT_AUTH) {
         viewModelScope.launch(Dispatchers.IO) {
             app.ptyAuthManager.closeSession()

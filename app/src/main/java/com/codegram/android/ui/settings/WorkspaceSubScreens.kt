@@ -59,6 +59,7 @@ import com.codegram.android.data.AgentId
 import com.codegram.android.data.AgentInstallProgress
 import com.codegram.android.data.AgyAccountInfo
 import com.codegram.android.data.AgyQuotaCacheByAccount
+import com.codegram.android.data.AgyQuotaParser
 import com.codegram.android.data.AgyQuotaSnapshot
 import com.codegram.android.data.ApprovalPolicy
 import com.codegram.android.data.ApprovalRule
@@ -549,6 +550,8 @@ fun AgentAccountAuthScreen(
     savedAccounts: List<SavedAuthAccount> = emptyList(),
     activeAccountId: String? = null,
     savedQuotasByAccount: Map<String, AgyQuotaSnapshot> = emptyMap(),
+    vaultStorageBytes: Long = 0L,
+    safeTempCacheBytes: Long = 0L,
     isPtySessionRunning: Boolean = false,
     isTurnRunning: Boolean = false,
     onRefreshStatus: () -> Unit,
@@ -556,6 +559,7 @@ fun AgentAccountAuthScreen(
     onSwitchAccount: (String) -> Unit = {},
     onReauthAccount: (String) -> Unit = {},
     onRemoveAccount: (String) -> Unit = {},
+    onClearSafeCache: () -> Unit = {},
     onSignOut: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -933,6 +937,65 @@ fun AgentAccountAuthScreen(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // VAULT & STORAGE diagnostics (zero token/email exposure)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "VAULT & STORAGE",
+                        color = c.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.7.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = cardSurface,
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "${savedAccounts.size} encrypted slot(s) \u00B7 ${AgyQuotaParser.formatStorageSize(vaultStorageBytes)}",
+                                    color = c.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Text(
+                                    text = if (safeTempCacheBytes > 0L) {
+                                        "Temp cache: ${AgyQuotaParser.formatStorageSize(safeTempCacheBytes)} reclaimable"
+                                    } else {
+                                        "Temp cache: clean"
+                                    },
+                                    color = c.textMuted,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            IconButton(
+                                onClick = onClearSafeCache,
+                                enabled = safeTempCacheBytes > 0L,
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                CodeGramSvgIcon(
+                                    resId = R.drawable.ic_clear_eraser,
+                                    contentDescription = "Clear temporary cache",
+                                    size = 20.dp,
+                                    tint = if (safeTempCacheBytes > 0L) c.accent else c.textMuted.copy(alpha = 0.40f)
+                                )
                             }
                         }
                     }

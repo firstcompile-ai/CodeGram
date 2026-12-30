@@ -2598,7 +2598,6 @@ object InlineMathFormatter {
     private val CURRENCY_PAIR_INNER_RE = Regex("""^\d+(?:[.,]\d+)?[\s,;/\-–—]*$""")
     private val PROSE_WORD_RE = Regex("""\b(?:and|or|to|for|per|from|of|in|the|is|are|was)\b""", RegexOption.IGNORE_CASE)
     private val LATEX_CMD_RE = Regex("""\\([A-Za-z]+)""")
-    private val BRACED_SUB_SUP_RE = Regex("""([_^])\{([A-Za-z0-9,+\-]+)\}""")
     private val SINGLE_TOKEN_SQRT_RE = Regex("""^[A-Za-z0-9\u0391-\u03C9]{1,2}$""")
 
     data class InlineMathMatch(val formatted: String, val endIndex: Int)
