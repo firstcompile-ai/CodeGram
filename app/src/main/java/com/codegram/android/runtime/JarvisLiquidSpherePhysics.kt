@@ -12,8 +12,89 @@ object JarvisLiquidSpherePhysics {
     const val DEFAULT_RESTITUTION = 0.60f
     const val DEFAULT_FRICTION_PER_FRAME = 0.92f
     const val STOP_SPEED_PX_PER_SEC = 45f
-    const val TRAIL_CAPACITY = 5
+    const val TRAIL_CAPACITY = 4
     const val TRAIL_MIN_SPEED_PX_PER_SEC = 90f
+    const val MINI_PILL_AUTO_COLLAPSE_MS = 4_000L
+    const val IDLE_DIM_DELAY_MS = 5_000L
+    const val IDLE_DIM_ALPHA = 0.55f
+
+    enum class VisualMode {
+        LISTENING,
+        THINKING,
+        SPEAKING,
+        TOOL_RUNNING,
+        MUTED,
+        ERROR,
+        IDLE
+    }
+
+    fun resolveVisualMode(state: JarvisConnectionState, isMuted: Boolean): VisualMode = when {
+        isMuted -> VisualMode.MUTED
+        state == JarvisConnectionState.ERROR -> VisualMode.ERROR
+        state == JarvisConnectionState.TOOL_RUNNING -> VisualMode.TOOL_RUNNING
+        state == JarvisConnectionState.THINKING ||
+            state == JarvisConnectionState.CONNECTING ||
+            state == JarvisConnectionState.RESUMING -> VisualMode.THINKING
+        state == JarvisConnectionState.SPEAKING -> VisualMode.SPEAKING
+        state == JarvisConnectionState.LISTENING -> VisualMode.LISTENING
+        else -> VisualMode.IDLE
+    }
+
+    fun shouldAutoCollapsePill(
+        isExpanded: Boolean,
+        lastInteractionAtMs: Long,
+        nowMs: Long,
+        timeoutMs: Long = MINI_PILL_AUTO_COLLAPSE_MS
+    ): Boolean = isExpanded && lastInteractionAtMs > 0L && (nowMs - lastInteractionAtMs) >= timeoutMs
+
+    fun resolveIdleAlpha(
+        state: JarvisConnectionState,
+        isMuted: Boolean,
+        isInteracting: Boolean,
+        isExpanded: Boolean,
+        lastActiveAtMs: Long,
+        nowMs: Long,
+        dimDelayMs: Long = IDLE_DIM_DELAY_MS
+    ): Float {
+        if (isInteracting || isExpanded) return 1.0f
+        if (state in setOf(
+                JarvisConnectionState.SPEAKING,
+                JarvisConnectionState.THINKING,
+                JarvisConnectionState.TOOL_RUNNING,
+                JarvisConnectionState.CONNECTING,
+                JarvisConnectionState.RESUMING,
+                JarvisConnectionState.ERROR
+            )
+        ) {
+            return 1.0f
+        }
+        val elapsed = (nowMs - lastActiveAtMs).coerceAtLeast(0L)
+        return if (!isMuted && elapsed >= dimDelayMs) IDLE_DIM_ALPHA else 1.0f
+    }
+
+    fun resolveLiveSubtitle(
+        state: JarvisConnectionState,
+        activeToolLabel: String,
+        pendingTitle: String?,
+        isMuted: Boolean
+    ): String = when {
+        !pendingTitle.isNullOrBlank() -> "Waiting for approval..."
+        activeToolLabel.isNotBlank() -> {
+            val clean = activeToolLabel.trim().replace('_', ' ')
+            val formatted = clean.replaceFirstChar { it.uppercase() }
+            if (formatted.endsWith("...")) formatted else "$formatted..."
+        }
+        isMuted -> "Microphone muted"
+        state == JarvisConnectionState.CONNECTING -> "Connecting to Gemini Live..."
+        state == JarvisConnectionState.RESUMING -> "Reconnecting session..."
+        state == JarvisConnectionState.THINKING -> "Thinking..."
+        state == JarvisConnectionState.SPEAKING -> "Speaking..."
+        state == JarvisConnectionState.TOOL_RUNNING -> "Running tool..."
+        state == JarvisConnectionState.ERROR -> "Connection paused"
+        state == JarvisConnectionState.KEY_MISSING -> "Add Gemini API key in Settings"
+        state == JarvisConnectionState.LISTENING -> "Listening..."
+        else -> "Tap the orb to start Jarvis Live"
+    }
 
     data class Bounds(
         val minX: Float,

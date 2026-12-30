@@ -164,7 +164,16 @@ class CodeGramApp : Application() {
             context = this,
             onToggleMute = { jarvisLiveController.toggleMute() },
             onInterrupt = { jarvisLiveController.interruptSpeaking() },
-            onEnd = { jarvisLiveController.stopSession(keepTranscripts = true) }
+            onEnd = { jarvisLiveController.stopSession(keepTranscripts = true) },
+            onExpand = {
+                val intent = android.content.Intent(this@CodeGramApp, MainActivity::class.java).apply {
+                    flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                        android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(MainActivity.EXTRA_OPEN_JARVIS, true)
+                }
+                runCatching { startActivity(intent) }
+            }
         )
     }
 

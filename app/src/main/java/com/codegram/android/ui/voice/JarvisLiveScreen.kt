@@ -429,7 +429,13 @@ private fun JarvisCleanStage(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        // Spacious Glass Live Caption Stream
+        // Spacious Glass Live Caption Stream (zero "Say Hello Test" button; dynamic live subtitle)
+        val liveSubtitle = com.codegram.android.runtime.JarvisLiquidSpherePhysics.resolveLiveSubtitle(
+            state = uiState.connectionState,
+            activeToolLabel = uiState.activeToolLabel,
+            pendingTitle = uiState.pendingConfirmation?.title,
+            isMuted = uiState.isMuted
+        )
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -443,34 +449,16 @@ private fun JarvisCleanStage(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = if (isSessionActive) {
-                            "Ask anything or say \"apna prompt dena hai\"."
+                        text = liveSubtitle,
+                        color = if (uiState.activeToolLabel.isNotBlank() || uiState.pendingConfirmation != null) {
+                            statusColor
                         } else {
-                            "Tap the orb to start Jarvis Live."
+                            c.textMuted
                         },
-                        color = c.textMuted,
-                        fontSize = 13.5.sp,
+                        fontSize = 14.sp,
+                        fontWeight = if (uiState.activeToolLabel.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
                         textAlign = TextAlign.Center
                     )
-                    if (isSessionActive && uiState.diagnostics.setupCompleted) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = c.accent.copy(alpha = if (c.isDark) 0.16f else 0.10f),
-                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.35f)),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable(onClick = onSendTestHello)
-                        ) {
-                            Text(
-                                text = "Say Hello Test",
-                                color = c.accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                            )
-                        }
-                    }
                 }
             } else {
                 LazyColumn(
