@@ -2667,11 +2667,7 @@ class JarvisLiveController(
             val idx = if (activeId != null) list.indexOfLast { it.id == activeId } else -1
             if (idx >= 0 && !list[idx].isFinal) {
                 val existing = list[idx]
-                val merged = if (existing.text.endsWith(clean)) {
-                    existing.text
-                } else {
-                    "${existing.text} $clean".replace(Regex("\\s+"), " ").trim()
-                }
+                val merged = JarvisBrainEngine.mergeTranscriptOverlap(existing.text, clean)
                 list[idx] = existing.copy(text = merged)
             } else {
                 val newId = UUID.randomUUID().toString()

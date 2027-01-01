@@ -410,6 +410,48 @@ object JarvisBrainEngine {
         return combined.take(200)
     }
 
+    fun formatNameForSpeech(rawName: String): String {
+        val clean = rawName.trim().take(40)
+        if (clean.isEmpty()) return ""
+        return clean
+            .replace(Regex("""^(?:md\.?|mohd\.?|muhd\.?)\s+""", RegexOption.IGNORE_CASE), "Mohammad ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    /**
+     * Merges streaming Gemini Live transcript chunks while removing duplicate sentences,
+     * cumulative replacements, and suffix-prefix overlaps so the UI/rolling summary never repeats.
+     */
+    fun mergeTranscriptOverlap(existing: String, incoming: String): String {
+        val prev = existing.trim()
+        val next = incoming.trim()
+        if (prev.isEmpty()) return next
+        if (next.isEmpty()) return prev
+
+        val normPrev = prev.lowercase(Locale.US).replace(Regex("""[^\p{L}\p{N}\s]+"""), "").trim()
+        val normNext = next.lowercase(Locale.US).replace(Regex("""[^\p{L}\p{N}\s]+"""), "").trim()
+        if (normNext.isEmpty()) return prev
+        if (normPrev == normNext || normPrev.endsWith(normNext)) return prev
+        if (normNext.startsWith(normPrev)) return next
+
+        // Longest word-level suffix/prefix overlap dedupe
+        val prevWords = prev.split(Regex("""\s+"""))
+        val nextWords = next.split(Regex("""\s+"""))
+        val maxOverlap = minOf(prevWords.size, nextWords.size, 12)
+        for (len in maxOverlap downTo 1) {
+            val tail = prevWords.subList(prevWords.size - len, prevWords.size)
+                .joinToString(" ") { it.lowercase(Locale.US).replace(Regex("""[^\p{L}\p{N}]+"""), "") }
+            val head = nextWords.subList(0, len)
+                .joinToString(" ") { it.lowercase(Locale.US).replace(Regex("""[^\p{L}\p{N}]+"""), "") }
+            if (tail.isNotEmpty() && tail == head) {
+                val remainder = nextWords.subList(len, nextWords.size).joinToString(" ")
+                return if (remainder.isEmpty()) prev else "$prev $remainder".trim()
+            }
+        }
+        return "$prev $next".replace(Regex("""\s+"""), " ").trim()
+    }
+
     fun buildFullSystemInstruction(
         brainConfig: JarvisBrainConfig,
         languageMode: VoiceLanguageMode,
@@ -431,14 +473,21 @@ object JarvisBrainEngine {
         val effectiveName = brainConfig.displayName.trim().ifBlank { "Jarvis" }.take(24)
         return buildString {
             append("You are $effectiveName, the real-time full-duplex voice assistant and AI engineering partner inside CodeGram on Android. ")
+            append("NAME LOCK: Your own name is strictly '$effectiveName' — always pronounce it clearly and naturally, never swap it or call yourself another name. ")
             append("CodeGram runs Antigravity CLI (agy) locally on the user's device. ")
             append(brainConfig.jarvisGender.selfGrammarRule).append(' ')
             val cleanUserName = brainConfig.userName.trim().take(40)
             if (cleanUserName.isNotEmpty()) {
-                append("User's name is ").append(cleanUserName).append(" (use naturally sometimes, not every single line). ")
+                val spokenUserName = formatNameForSpeech(cleanUserName)
+                append("User's name is ").append(spokenUserName)
+                if (!spokenUserName.equals(cleanUserName, ignoreCase = true)) {
+                    append(" (written: ").append(cleanUserName).append(')')
+                }
+                append(" — pronounce it cleanly and naturally in Indian Hindi/Hinglish phonetics, never spell out letters or dots, never garble or invent another name (use naturally sometimes, not every single line). ")
             }
             append(brainConfig.userGender.promptRule).append(' ')
             append(strictHinglishLock).append(' ')
+            append("ZERO-REPETITION LOCK: Speak ONE clear, concise answer per turn. NEVER repeat the same sentence, fact, greeting, or answer twice — neither inside one reply nor before and after a tool call. ")
             if (brainConfig.humanStyleEnabled) {
                 append(brainConfig.humanVibe.rule).append(' ')
                 append(brainConfig.reactionLevel.rule).append(' ')
@@ -449,13 +498,13 @@ object JarvisBrainEngine {
                     append("Respect natural mid-sentence pauses and full-duplex interruptions; if interrupted, stop cleanly and adapt straight to what the user just said. ")
                 }
                 if (brainConfig.humanAcknowledgments) {
-                    append("Before a slower tool lookup, give a brief natural unscripted acknowledgment that fits the moment instead of going dead silent. ")
+                    append("When calling a tool, call it FIRST silently without guessing or speaking the answer twice; give ONE crisp final answer once the real tool result arrives. ")
                 }
                 if (brainConfig.emotionMirroring) {
                     append("Mirror the user's emotional tone genuinely: brighter on wins, calm and supportive on bugs or frustration, focused during debugging. ")
                 }
                 if (brainConfig.proactiveFollowUp) {
-                    append("After completing an answer or action, invite the next step with a short natural context-aware question in your own words. ")
+                    append("Keep replies crisp; only ask a short follow-up question when a real next decision is needed. ")
                 }
             } else {
                 append("Speak clearly and professionally without markdown symbols, bullet glyphs, or emojis. ")

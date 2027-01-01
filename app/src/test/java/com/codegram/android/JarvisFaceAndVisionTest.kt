@@ -162,4 +162,41 @@ class JarvisFaceAndVisionTest {
         val actBlock = manifest.substring(actStart, (actStart + 350).coerceAtMost(manifest.length))
         assertFalse("JarvisVisionPermissionActivity must NOT use noHistory=true or ActivityResult never fires", actBlock.contains("noHistory=\"true\""))
     }
+
+    @Test
+    fun namePronunciationAndTranscriptOverlapDedupeWorkCleanly() {
+        assertEquals(
+            "Mohammad Shahid",
+            com.codegram.android.runtime.JarvisBrainEngine.formatNameForSpeech("Md. Shahid")
+        )
+        assertEquals(
+            "Mohammad Ali",
+            com.codegram.android.runtime.JarvisBrainEngine.formatNameForSpeech("Mohd. Ali")
+        )
+        assertEquals(
+            "Anaya",
+            com.codegram.android.runtime.JarvisBrainEngine.formatNameForSpeech("Anaya")
+        )
+        assertEquals(
+            "Main check kar rahi hoon",
+            com.codegram.android.runtime.JarvisBrainEngine.mergeTranscriptOverlap(
+                "Main check kar",
+                "kar rahi hoon"
+            )
+        )
+        assertEquals(
+            "Haan ho gaya",
+            com.codegram.android.runtime.JarvisBrainEngine.mergeTranscriptOverlap(
+                "Haan ho gaya",
+                "Haan ho gaya."
+            )
+        )
+        assertEquals(
+            "Abhi screen dekh rahi hoon bhai",
+            com.codegram.android.runtime.JarvisBrainEngine.mergeTranscriptOverlap(
+                "Abhi screen dekh",
+                "Abhi screen dekh rahi hoon bhai"
+            )
+        )
+    }
 }

@@ -689,11 +689,12 @@ class JarvisAudioEngine(context: Context) {
                     lastMicRmsEmitMs = nowMs
                     onMicRms(rms)
                 }
+                val pureFullDuplex = isPureFullDuplexActive()
+                val echoTailMs = if (pureFullDuplex) POST_SPEECH_ECHO_TAIL_MS else PLAYBACK_DRAIN_TAIL_MS
                 val isSpeakingNow = isSpeakingProvider() || hasPendingPlayback() ||
-                    (lastPlaybackActiveMs > 0L && (nowMs - lastPlaybackActiveMs) < POST_SPEECH_ECHO_TAIL_MS)
+                    (lastPlaybackActiveMs > 0L && (nowMs - lastPlaybackActiveMs) < echoTailMs)
                 val profile = ownerVoiceprint
                 val ownerLockActive = ownerVoiceLockEnabled && profile != null
-                val pureFullDuplex = isPureFullDuplexActive()
                 val bypassGateForPureHeadset = pureFullDuplex && !ownerLockActive
 
                 if (bypassGateForPureHeadset) {
