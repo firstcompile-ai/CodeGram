@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.codegram.android.CodeGramApp
@@ -27,6 +28,7 @@ import com.codegram.android.R
  * - Cleans up system overlay and stops cleanly when Jarvis ends.
  */
 class JarvisLiveService : Service() {
+    private var voiceWakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -70,10 +72,12 @@ class JarvisLiveService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            acquireVoiceWakeLock()
             isRunning = true
             JarvisQuickTileService.requestTileUpdate(this)
             START_NOT_STICKY
         } catch (t: Throwable) {
+            releaseVoiceWakeLock()
             isRunning = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
                 app?.jarvisOverlayManager?.hide()
@@ -84,13 +88,37 @@ class JarvisLiveService : Service() {
     }
 
     override fun onDestroy() {
+        releaseVoiceWakeLock()
         isRunning = false
         (application as? CodeGramApp)?.jarvisOverlayManager?.hide()
         JarvisQuickTileService.requestTileUpdate(this)
         super.onDestroy()
     }
 
+    private fun acquireVoiceWakeLock() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val existing = voiceWakeLock
+            if (existing?.isHeld == true) return
+            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CodeGram:JarvisLiveVoice").apply {
+                setReferenceCounted(false)
+                // Bounded 6-hour safety cap so it can never leak indefinitely.
+                acquire(6L * 60L * 60L * 1_000L)
+            }
+            voiceWakeLock = lock
+        }
+    }
+
+    private fun releaseVoiceWakeLock() {
+        runCatching {
+            val lock = voiceWakeLock
+            voiceWakeLock = null
+            if (lock?.isHeld == true) lock.release()
+        }
+    }
+
     private fun stopSelfSafely() {
+        releaseVoiceWakeLock()
         isRunning = false
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         stopSelf()

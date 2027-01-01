@@ -188,6 +188,11 @@ data class JarvisDiagnosticsSnapshot(
     val isAccessibilityEnabled: Boolean = false,
     val estimatedContextChars: Int = 0,
     val contextPresetLabel: String = "Balanced",
+    val underrunCount: Int = 0,
+    val droppedBytes: Long = 0L,
+    val queuePeakMs: Long = 0L,
+    val falseBargeInSuppressed: Int = 0,
+    val outputSampleRateHz: Int = JarvisLiveProtocol.OUTPUT_SAMPLE_RATE_HZ,
     val eventLog: List<String> = emptyList()
 )
 

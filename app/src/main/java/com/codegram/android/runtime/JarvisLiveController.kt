@@ -463,7 +463,9 @@ class JarvisLiveController(
     @Volatile
     private var activeJarvisTurnId: String? = null
     @Volatile
-    private var turnCompletePendingDrain: Boolean = false
+    private var activeAudioTurnId: Long = 0L
+    @Volatile
+    private var pendingDrainTurnId: Long = 0L
     @Volatile
     private var audioStartedForGen: Long = -1L
 
@@ -1245,7 +1247,10 @@ class JarvisLiveController(
 
         audioEngine.stop()
         audioStartedForGen = -1L
-        turnCompletePendingDrain = false
+        activeAudioTurnId = 0L
+        pendingDrainTurnId = 0L
+        activeAudioTurnId = 0L
+        pendingDrainTurnId = 0L
         activeUserTurnId = null
         activeJarvisTurnId = null
         resumptionHandle = null
@@ -1307,7 +1312,10 @@ class JarvisLiveController(
     }
 
     fun interruptSpeaking() {
-        val latencyMs = audioEngine.flushPlayback()
+        val turnToCancel = activeAudioTurnId.takeIf { it > 0L }
+        activeAudioTurnId = 0L
+        pendingDrainTurnId = 0L
+        val latencyMs = audioEngine.interruptTurn(turnToCancel)
         touchActivity()
         logEvent("Playback flushed (barge-in ${latencyMs}ms)")
         if (sessionActive.get()) {
@@ -1388,6 +1396,11 @@ class JarvisLiveController(
             appendLine("State: ${s.connectionState.name}")
             appendLine("Setup mode: ${d.setupMode} (completed=${d.setupCompleted})")
             appendLine("Audio route: ${d.audioRoute}")
+            appendLine("Output sample rate: ${d.outputSampleRateHz} Hz")
+            appendLine("Playback underruns: ${d.underrunCount}")
+            appendLine("Dropped PCM bytes: ${d.droppedBytes}")
+            appendLine("Queue peak: ${d.queuePeakMs} ms")
+            appendLine("False barge-in suppressed: ${d.falseBargeInSuppressed}")
             appendLine("Barge-in latency: ${d.bargeInLatencyMs} ms")
             appendLine("Adaptive style: ${d.effectiveStyleLabel}")
             appendLine("Project bucket: ${d.activeProjectRepoKey}")
@@ -1646,6 +1659,7 @@ class JarvisLiveController(
             return
         }
         for (event in events) {
+            if (gen != generation.get() || !sessionActive.get()) return
             when (event) {
                 is JarvisServerEvent.Error -> {
                     val safe = JarvisLiveProtocol.redactApiKey(event.message, activeApiKey)
@@ -1722,14 +1736,21 @@ class JarvisLiveController(
 
                 is JarvisServerEvent.AudioChunk -> {
                     touchActivity()
-                    turnCompletePendingDrain = false
-                    val queued = audioEngine.enqueuePlaybackBase64(event.base64Pcm24k)
+                    pendingDrainTurnId = 0L
+                    val currentTurn = activeAudioTurnId.takeIf { it > 0L }
+                    val (assignedTurnId, queued) = audioEngine.enqueuePlaybackBase64ForTurn(
+                        event.base64Pcm24k,
+                        turnId = currentTurn
+                    )
+                    if (assignedTurnId > 0L && assignedTurnId != activeAudioTurnId) {
+                        activeAudioTurnId = assignedTurnId
+                    }
                     if (queued > 0) {
                         val total = rxAudio.addAndGet(queued.toLong())
                         _state.update { it.copy(diagnostics = it.diagnostics.copy(rxAudioBytes = total)) }
                     }
                     if (_state.value.connectionState != JarvisConnectionState.SPEAKING) {
-                        logEvent("RX audio stream started")
+                        logEvent("RX audio stream started (turn=$assignedTurnId)")
                         _state.update {
                             it.copy(
                                 connectionState = JarvisConnectionState.SPEAKING,
@@ -1784,11 +1805,13 @@ class JarvisLiveController(
                     val allowInterrupt = _state.value.brainConfig.autoBargeIn &&
                         audioEngine.isPureFullDuplexActive()
                     if (allowInterrupt) {
-                        turnCompletePendingDrain = false
-                        audioEngine.flushPlayback()
+                        val interruptedTurn = activeAudioTurnId.takeIf { it > 0L }
+                        activeAudioTurnId = 0L
+                        pendingDrainTurnId = 0L
+                        audioEngine.interruptTurn(interruptedTurn)
                         finalizeActiveTurnTranscript(isUser = false)
                         touchActivity()
-                        logEvent("RX interrupted (real user barge-in)")
+                        logEvent("RX interrupted (real user barge-in, turn=${interruptedTurn ?: 0L})")
                         _state.update {
                             it.copy(
                                 connectionState = JarvisConnectionState.LISTENING,
@@ -1797,6 +1820,7 @@ class JarvisLiveController(
                             )
                         }
                     } else {
+                        audioEngine.recordSuppressedBargeIn()
                         logEvent("RX interrupted (suppressed echo self-cutoff)")
                     }
                 }
@@ -1805,11 +1829,20 @@ class JarvisLiveController(
                     finalizeActiveTurnTranscript(isUser = true)
                     finalizeActiveTurnTranscript(isUser = false)
                     touchActivity()
-                    logEvent("RX turnComplete (pendingDrain=${audioEngine.hasPendingPlayback()})")
-                    if (audioEngine.hasPendingPlayback()) {
-                        turnCompletePendingDrain = true
+                    val finishedTurn = activeAudioTurnId
+                    activeAudioTurnId = 0L
+                    if (finishedTurn > 0L) {
+                        // Publish pendingDrainTurnId BEFORE enqueueing end-of-turn marker so fast
+                        // playbackThread drains can never race ahead of the state assignment.
+                        pendingDrainTurnId = finishedTurn
+                    }
+                    val marked = if (finishedTurn > 0L) audioEngine.markTurnComplete(finishedTurn) else false
+                    val pendingNow = marked || audioEngine.hasPendingPlayback()
+                    logEvent("RX turnComplete (turn=$finishedTurn pendingDrain=$pendingNow)")
+                    if (finishedTurn > 0L && pendingNow) {
+                        // waiting for playbackThread hardware tail drain callback
                     } else {
-                        turnCompletePendingDrain = false
+                        if (pendingDrainTurnId == finishedTurn) pendingDrainTurnId = 0L
                         if (_state.value.activeToolLabel.isBlank()) {
                             _state.update {
                                 it.copy(
@@ -1845,14 +1878,16 @@ class JarvisLiveController(
             },
             autoBargeInProvider = { _state.value.brainConfig.autoBargeIn },
             onLocalSpeechBargeIn = {
-                if (sessionActive.get() && audioEngine.isPureFullDuplexActive()) {
-                    turnCompletePendingDrain = false
+                if (gen == generation.get() && sessionActive.get() && audioEngine.isPureFullDuplexActive()) {
                     interruptSpeaking()
                 }
             },
-            onPlaybackDrained = {
-                if (sessionActive.get() && turnCompletePendingDrain) {
-                    turnCompletePendingDrain = false
+            onPlaybackDrainedTurn = { drainedTurnId ->
+                if (gen == generation.get() && sessionActive.get() &&
+                    pendingDrainTurnId > 0L && drainedTurnId == pendingDrainTurnId &&
+                    activeAudioTurnId == 0L
+                ) {
+                    pendingDrainTurnId = 0L
                     if (_state.value.activeToolLabel.isBlank() && _state.value.connectionState == JarvisConnectionState.SPEAKING) {
                         _state.update {
                             it.copy(
@@ -1864,8 +1899,24 @@ class JarvisLiveController(
                     }
                 }
             },
+            onTurnTelemetry = { telemetry ->
+                if (gen != generation.get()) return@start
+                logEvent("Audio telemetry: ${telemetry.toLogSummary()}")
+                _state.update {
+                    it.copy(
+                        diagnostics = it.diagnostics.copy(
+                            underrunCount = it.diagnostics.underrunCount + telemetry.underrunCount,
+                            droppedBytes = it.diagnostics.droppedBytes + telemetry.droppedBytes,
+                            queuePeakMs = maxOf(it.diagnostics.queuePeakMs, telemetry.queuePeakMs),
+                            falseBargeInSuppressed = it.diagnostics.falseBargeInSuppressed + telemetry.falseBargeInSuppressed,
+                            outputSampleRateHz = telemetry.sampleRateHz,
+                            audioRoute = telemetry.routeLabel
+                        )
+                    )
+                }
+            },
             onMicChunkBase64 = { b64 ->
-                if (!sessionActive.get() || !setupCompleted.get()) return@start
+                if (gen != generation.get() || !sessionActive.get() || !setupCompleted.get()) return@start
                 val ws = activeSocket ?: return@start
                 val sent = ws.send(JarvisLiveProtocol.buildRealtimeAudioMessage(b64))
                 if (sent) {
@@ -1876,32 +1927,33 @@ class JarvisLiveController(
                 }
             },
             onMicRms = { rms ->
-                if (!sessionActive.get()) return@start
+                if (gen != generation.get() || !sessionActive.get()) return@start
                 if (rms > 0.14f) touchActivity()
                 _state.update { it.copy(micRms = rms) }
             },
             onOutputRms = { rms ->
-                if (!sessionActive.get()) return@start
+                if (gen != generation.get() || !sessionActive.get()) return@start
                 _state.update { it.copy(outputRms = rms) }
             },
             onRouteChanged = { route ->
-                logEvent("Audio route: $route (pureDuplex=${audioEngine.isPureFullDuplexActive()})")
+                if (gen != generation.get()) return@start
+                logEvent("Audio route: $route (pureDuplex=${audioEngine.isPureFullDuplexActive()}, aec=${audioEngine.isAecActive()}, ns=${audioEngine.isNsActive()})")
                 _state.update { it.copy(diagnostics = it.diagnostics.copy(audioRoute = route)) }
             },
             onNoiseTelemetry = { gateOpen, floor ->
-                if (!sessionActive.get()) return@start
+                if (gen != generation.get() || !sessionActive.get()) return@start
                 _state.update {
                     it.copy(diagnostics = it.diagnostics.copy(noiseGateOpen = gateOpen, noiseFloorRms = floor))
                 }
             },
             onOwnerTelemetry = { score, matched ->
-                if (!sessionActive.get()) return@start
+                if (gen != generation.get() || !sessionActive.get()) return@start
                 _state.update {
                     it.copy(diagnostics = it.diagnostics.copy(ownerMatchScore = score, ownerVoiceMatched = matched))
                 }
             },
             onError = { err ->
-                if (sessionActive.get()) {
+                if (gen == generation.get() && sessionActive.get()) {
                     failSession(err)
                 }
             }
@@ -2362,6 +2414,8 @@ class JarvisLiveController(
         runCatching { socket?.close(1000, "error") }
         audioEngine.stop()
         audioStartedForGen = -1L
+        activeAudioTurnId = 0L
+        pendingDrainTurnId = 0L
 
         _state.update {
             it.copy(
