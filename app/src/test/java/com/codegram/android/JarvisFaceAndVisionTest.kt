@@ -38,12 +38,16 @@ class JarvisFaceAndVisionTest {
         assertEquals(JarvisThermalPolicy.INTERVAL_WARM_MS, warm.nextIntervalMs)
         assertFalse(warm.shouldPauseCapture)
 
-        // Hot auto-pause at >= 42C or THERMAL_STATUS_MODERATE+
+        // Hot auto-pause at >= 42C or THERMAL_STATUS_SEVERE+
         val hotTemp = JarvisThermalPolicy.evaluate(42.3f, JarvisThermalPolicy.THERMAL_STATUS_NONE, true, unchangedStreak = 0)
         assertEquals(JarvisVisionState.THERMAL_PAUSED, hotTemp.visionState)
         assertTrue(hotTemp.shouldPauseCapture)
 
-        val hotStatus = JarvisThermalPolicy.evaluate(36.0f, JarvisThermalPolicy.THERMAL_STATUS_MODERATE, true, unchangedStreak = 0)
+        val modWarm = JarvisThermalPolicy.evaluate(36.0f, JarvisThermalPolicy.THERMAL_STATUS_MODERATE, true, unchangedStreak = 0)
+        assertEquals(JarvisVisionState.THROTTLED_WARM, modWarm.visionState)
+        assertFalse(modWarm.shouldPauseCapture)
+
+        val hotStatus = JarvisThermalPolicy.evaluate(36.0f, JarvisThermalPolicy.THERMAL_STATUS_SEVERE, true, unchangedStreak = 0)
         assertEquals(JarvisVisionState.THERMAL_PAUSED, hotStatus.visionState)
         assertTrue(hotStatus.shouldPauseCapture)
 
@@ -150,5 +154,12 @@ class JarvisFaceAndVisionTest {
             visionSrc.indexOf("projection.registerCallback(") in 1 until visionSrc.indexOf("projection.createVirtualDisplay("))
         assertTrue("Must call startForeground with MEDIA_PROJECTION before getMediaProjection",
             visionSrc.indexOf("FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION") < visionSrc.indexOf("getMediaProjection"))
+
+        val manifestFile = listOf(File("app/src/main/AndroidManifest.xml"), File("src/main/AndroidManifest.xml")).first { it.exists() }
+        val manifest = manifestFile.readText()
+        val actStart = manifest.indexOf(".voice.JarvisVisionPermissionActivity")
+        assertTrue("JarvisVisionPermissionActivity must be declared in manifest", actStart >= 0)
+        val actBlock = manifest.substring(actStart, (actStart + 350).coerceAtMost(manifest.length))
+        assertFalse("JarvisVisionPermissionActivity must NOT use noHistory=true or ActivityResult never fires", actBlock.contains("noHistory=\"true\""))
     }
 }

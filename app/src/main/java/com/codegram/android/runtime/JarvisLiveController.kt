@@ -268,6 +268,10 @@ class JarvisLiveController(
         }
     }
 
+    fun logVisionDebug(message: String) {
+        logEvent("Vision: $message")
+    }
+
     fun sendVisionFrameBase64(base64Jpeg: String): Boolean {
         if (!sessionActive.get() || !setupCompleted.get() || base64Jpeg.isBlank()) return false
         val ws = activeSocket ?: return false
@@ -1513,6 +1517,8 @@ class JarvisLiveController(
             appendLine("State: ${s.connectionState.name}")
             appendLine("Setup mode: ${d.setupMode} (completed=${d.setupCompleted})")
             appendLine("Audio route: ${d.audioRoute}")
+            appendLine("Vision state: ${s.visionState.name} (sent=${s.visionFramesSent}, skipped=${s.visionFramesSkipped}, temp=${"%.1f".format(Locale.US, s.visionTempC)}C)")
+            appendLine("Face style/mood: ${s.brainConfig.bubbleFaceStyle.id} / ${s.faceMood.name}")
             appendLine("Output sample rate: ${d.outputSampleRateHz} Hz")
             appendLine("Playback underruns: ${d.underrunCount}")
             appendLine("Dropped PCM bytes: ${d.droppedBytes}")
@@ -1617,7 +1623,8 @@ class JarvisLiveController(
                                 liveAppContext = appCtxSummary,
                                 rollingSummary = liveSnap.activeRollingSummary
                             ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
-                                "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)."
+                                "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)." +
+                                "\nScreen Vision: Whenever live screen JPEG frames arrive over realtimeInput.video, inspect them directly and describe or debug what is visible on screen accurately. Only say you cannot see the screen if no frames have arrived yet."
                             val routeNow = audioEngine.detectPreferredRouteLabel(brain.preferSpeaker)
                             val pureHeadsetNow = brain.duplexMode == JarvisDuplexMode.PURE_HEADSET ||
                                 (brain.duplexMode == JarvisDuplexMode.AUTO && (routeNow == "Bluetooth" || routeNow == "Headset"))

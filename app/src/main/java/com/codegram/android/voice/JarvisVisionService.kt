@@ -221,8 +221,11 @@ class JarvisVisionService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-        } catch (_: Throwable) {
-            app?.jarvisLiveController?.onVisionStateChanged(JarvisVisionState.OFF, note = "Vision service blocked")
+        } catch (t: Throwable) {
+            app?.jarvisLiveController?.onVisionStateChanged(
+                JarvisVisionState.OFF,
+                note = "Vision FGS start failed: ${t.message?.take(80) ?: t::class.java.simpleName}"
+            )
             stopSelf()
             return START_NOT_STICKY
         }
@@ -296,35 +299,56 @@ class JarvisVisionService : Service() {
 
     private fun captureAndEmitLatestFrame(app: CodeGramApp): Boolean {
         val reader = imageReader ?: return false
-        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return false
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: run {
+            if (framesSent == 0L) {
+                app.jarvisLiveController.logVisionDebug("Waiting for first VirtualDisplay frame...")
+            }
+            return false
+        }
+        var workBitmap: Bitmap? = null
         var rawBitmap: Bitmap? = null
-        var cropped: Bitmap? = null
         return try {
             val plane = image.planes.firstOrNull() ?: return false
             val buffer = plane.buffer ?: return false
-            val pixelStride = plane.pixelStride
+            buffer.rewind()
+            val w = image.width
+            val h = image.height
+            val pixelStride = plane.pixelStride.coerceAtLeast(1)
             val rowStride = plane.rowStride
-            val rowPadding = (rowStride - pixelStride * image.width).coerceAtLeast(0)
-            val strideWidth = image.width + (rowPadding / pixelStride.coerceAtLeast(1))
+            val rowPadding = (rowStride - pixelStride * w).coerceAtLeast(0)
 
-            rawBitmap = Bitmap.createBitmap(strideWidth, image.height, Bitmap.Config.ARGB_8888)
-            rawBitmap.copyPixelsFromBuffer(buffer)
-
-            cropped = if (strideWidth != image.width) {
-                Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
+            workBitmap = if (rowPadding == 0) {
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                    it.copyPixelsFromBuffer(buffer)
+                }
             } else {
-                rawBitmap
+                // Safe row-by-row copy: avoids "Buffer not large enough for pixels" on real
+                // Android devices where the final row omits trailing stride padding bytes.
+                val rowBytes = w * pixelStride
+                val fullRow = ByteArray(rowStride)
+                val packed = ByteArray(rowBytes * h)
+                for (row in 0 until h) {
+                    val remaining = buffer.remaining()
+                    val toRead = minOf(rowStride, remaining)
+                    if (toRead <= 0) break
+                    buffer.get(fullRow, 0, toRead)
+                    val copyLen = minOf(rowBytes, toRead)
+                    System.arraycopy(fullRow, 0, packed, row * rowBytes, copyLen)
+                }
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                    it.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(packed))
+                }
             }
 
             // Fast 8x8 sampled luminance hash (zero full-bitmap scan!).
-            val stepX = (cropped.width / 8).coerceAtLeast(1)
-            val stepY = (cropped.height / 8).coerceAtLeast(1)
+            val stepX = (workBitmap.width / 8).coerceAtLeast(1)
+            val stepY = (workBitmap.height / 8).coerceAtLeast(1)
             var idx = 0
             for (gy in 0 until 8) {
-                val py = (gy * stepY + stepY / 2).coerceAtMost(cropped.height - 1)
+                val py = (gy * stepY + stepY / 2).coerceAtMost(workBitmap.height - 1)
                 for (gx in 0 until 8) {
-                    val px = (gx * stepX + stepX / 2).coerceAtMost(cropped.width - 1)
-                    val color = cropped.getPixel(px, py)
+                    val px = (gx * stepX + stepX / 2).coerceAtMost(workBitmap.width - 1)
+                    val color = workBitmap.getPixel(px, py)
                     val r = (color shr 16) and 0xFF
                     val g = (color shr 8) and 0xFF
                     val b = color and 0xFF
@@ -342,32 +366,47 @@ class JarvisVisionService : Service() {
             lastFrameHash = sig
             unchangedStreak = 0
             jpegBuffer.reset()
-            val compressed = cropped.compress(Bitmap.CompressFormat.JPEG, JarvisThermalPolicy.JPEG_QUALITY, jpegBuffer)
+            val compressed = workBitmap.compress(Bitmap.CompressFormat.JPEG, JarvisThermalPolicy.JPEG_QUALITY, jpegBuffer)
             if (!compressed || jpegBuffer.size() == 0) return false
+            val kb = jpegBuffer.size() / 1024
             val b64 = Base64.encodeToString(jpegBuffer.toByteArray(), Base64.NO_WRAP)
             val sent = app.jarvisLiveController.sendVisionFrameBase64(b64)
             if (sent) {
                 framesSent++
+                if (framesSent <= 3L || framesSent % 10L == 0L) {
+                    app.jarvisLiveController.logVisionDebug("TX frame #$framesSent (${kb}KB ${w}x$h)")
+                }
+            } else {
+                app.jarvisLiveController.logVisionDebug("TX frame dropped (WebSocket not ready)")
             }
             sent
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            app.jarvisLiveController.logVisionDebug(
+                "Capture error: ${t.message?.take(80) ?: t::class.java.simpleName}"
+            )
             false
         } finally {
             runCatching { image.close() }
-            if (cropped != null && cropped !== rawBitmap) {
-                runCatching { cropped.recycle() }
+            if (rawBitmap != null && rawBitmap !== workBitmap) {
+                runCatching { rawBitmap.recycle() }
             }
-            runCatching { rawBitmap?.recycle() }
+            runCatching { workBitmap?.recycle() }
         }
     }
 
     private fun computeCaptureDimensions(): Triple<Int, Int, Int> {
-        val dm = DisplayMetrics()
+        val dm = resources.displayMetrics
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-        @Suppress("DEPRECATION")
-        wm?.defaultDisplay?.getRealMetrics(dm)
-        val rawW = dm.widthPixels.coerceAtLeast(360)
-        val rawH = dm.heightPixels.coerceAtLeast(640)
+        val (rawW, rawH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            bounds.width().coerceAtLeast(360) to bounds.height().coerceAtLeast(640)
+        } else {
+            val out = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm?.defaultDisplay?.getRealMetrics(out)
+            (out.widthPixels.takeIf { it > 0 } ?: dm.widthPixels).coerceAtLeast(360) to
+                (out.heightPixels.takeIf { it > 0 } ?: dm.heightPixels).coerceAtLeast(640)
+        }
         val maxEdge = JarvisThermalPolicy.MAX_FRAME_EDGE_PX.toFloat()
         val scale = (maxEdge / maxOf(rawW, rawH).toFloat()).coerceAtMost(1.0f)
         val targetW = ((rawW * scale).toInt().coerceAtLeast(180) / 2) * 2

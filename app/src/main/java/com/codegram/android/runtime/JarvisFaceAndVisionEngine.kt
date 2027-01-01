@@ -87,7 +87,7 @@ object JarvisThermalPolicy {
                 reason = "Screen turned off"
             )
         }
-        if (thermalStatus >= THERMAL_STATUS_MODERATE || (batteryTempC > 0f && batteryTempC >= TEMP_HOT_C)) {
+        if (thermalStatus >= THERMAL_STATUS_SEVERE || (batteryTempC > 0f && batteryTempC >= TEMP_HOT_C)) {
             return Decision(
                 visionState = JarvisVisionState.THERMAL_PAUSED,
                 nextIntervalMs = INTERVAL_WARM_MS,
@@ -95,16 +95,16 @@ object JarvisThermalPolicy {
                 reason = if (batteryTempC >= TEMP_HOT_C) {
                     "Phone temp ${"%.1f".format(Locale.US, batteryTempC)}C reached cool guard"
                 } else {
-                    "Device thermal status elevated"
+                    "Device thermal status severe ($thermalStatus)"
                 }
             )
         }
-        if (thermalStatus == THERMAL_STATUS_LIGHT || (batteryTempC > 0f && batteryTempC >= TEMP_WARM_C)) {
+        if (thermalStatus >= THERMAL_STATUS_LIGHT || (batteryTempC > 0f && batteryTempC >= TEMP_WARM_C)) {
             return Decision(
                 visionState = JarvisVisionState.THROTTLED_WARM,
                 nextIntervalMs = INTERVAL_WARM_MS,
                 shouldPauseCapture = false,
-                reason = "Warm throttle active"
+                reason = "Warm throttle active (status=$thermalStatus temp=${"%.1f".format(Locale.US, batteryTempC)}C)"
             )
         }
         val interval = if (unchangedStreak >= IDLE_UNCHANGED_STREAK_THRESHOLD) {
