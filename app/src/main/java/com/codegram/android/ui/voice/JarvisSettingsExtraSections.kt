@@ -295,13 +295,13 @@ internal fun JarvisOrbBubbleSection(
 
         JarvisCardGroup(title = "SCREEN VISION (COOL & SAFE)") {
             JarvisSliderRow(
-                label = "Auto-Close Eyes",
-                valueText = if (brain.visionAutoOffSec <= 0) "Off" else "${brain.visionAutoOffSec}s",
+                title = "Auto-Close Eyes",
+                valueLabel = if (brain.visionAutoOffSec <= 0) "Off" else "${brain.visionAutoOffSec}s",
                 value = brain.visionAutoOffSec.toFloat(),
                 range = 0f..600f,
                 steps = 9
             ) { v ->
-                actions.onUpdateConfigValue { it.visionAutoOffSec = ((v / 60f).toInt() * 60).coerceIn(0, 600) }
+                actions.onUpdateConfigValue { it.jarvisVisionAutoOffSec = ((v / 60f).toInt() * 60).coerceIn(0, 600) }
             }
             Text(
                 text = "Double-tap the floating bubble to open/close Jarvis's eyes. Uses <=640px JPEG frames, duplicate skip, screen-off pause, and auto-cool at 42C.",

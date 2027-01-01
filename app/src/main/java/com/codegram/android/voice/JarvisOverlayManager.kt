@@ -603,10 +603,6 @@ class JarvisOverlayManager(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (faceStyle != JarvisBubbleFaceStyle.CLASSIC_ORB) {
-                drawRoboticFaceOverlay(canvas)
-                return
-            }
             val cx = width / 2f
             val cy = height / 2f
             val r = minOf(width, height) * 0.44f
@@ -875,7 +871,7 @@ class JarvisOverlayManager(
                 val headTop = cy - headH * 0.44f
                 faceAccentPaint.style = Paint.Style.STROKE
                 faceAccentPaint.strokeWidth = 2f * d
-                faceAccentPaint.color = (accent and 0x00FFFFFF) or 0xAA000000
+                faceAccentPaint.color = (accent and 0x00FFFFFF) or 0xAA000000.toInt()
                 canvas.drawLine(cx, headTop, cx, headTop - h * 0.11f, faceAccentPaint)
                 faceFillPaint.color = if (eyesOpen) 0xFF10B981.toInt() else accent
                 canvas.drawCircle(cx, headTop - h * 0.12f, (if (eyesOpen) 3.2f else 2.5f) * d, faceFillPaint)
