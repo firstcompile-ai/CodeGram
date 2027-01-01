@@ -52,12 +52,12 @@ enum class JarvisFaceMood(val label: String) {
 object JarvisThermalPolicy {
     const val TEMP_WARM_C = 39.0f
     const val TEMP_HOT_C = 42.0f
-    const val INTERVAL_NORMAL_MS = 1_200L
+    const val INTERVAL_NORMAL_MS = 1_000L
     const val INTERVAL_IDLE_MS = 2_500L
-    const val INTERVAL_WARM_MS = 3_500L
+    const val INTERVAL_WARM_MS = 3_000L
     const val IDLE_UNCHANGED_STREAK_THRESHOLD = 4
-    const val MAX_FRAME_EDGE_PX = 640
-    const val JPEG_QUALITY = 55
+    const val MAX_FRAME_EDGE_PX = 720
+    const val JPEG_QUALITY = 65
     const val DEFAULT_AUTO_OFF_SEC = 180
 
     // Matches android.os.PowerManager THERMAL_STATUS_* constants for pure JVM testing.

@@ -35,6 +35,7 @@ import com.codegram.android.R
 import com.codegram.android.runtime.JarvisFrameChangeDetector
 import com.codegram.android.runtime.JarvisThermalPolicy
 import com.codegram.android.runtime.JarvisVisionState
+import com.codegram.android.runtime.ScreenVisionEngine
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -57,6 +58,7 @@ class JarvisVisionService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var lastFrameHash: Long? = null
+    private var lastEmitMs: Long = 0L
     private var unchangedStreak: Int = 0
     private var startedAtMs: Long = 0L
     private var framesSent: Long = 0L
@@ -278,6 +280,7 @@ class JarvisVisionService : Service() {
         virtualDisplay = display
         startedAtMs = System.currentTimeMillis()
         lastFrameHash = null
+        lastEmitMs = 0L
         unchangedStreak = 0
         framesSent = 0L
         framesSkipped = 0L
@@ -285,6 +288,7 @@ class JarvisVisionService : Service() {
         forceNextFrame.set(true)
         active.set(true)
         isRunning = true
+        app.jarvisLiveController.screenVisionEngine.onProjectionStarted()
 
         app.jarvisLiveController.onVisionStateChanged(
             state = JarvisVisionState.WATCHING,
@@ -355,24 +359,31 @@ class JarvisVisionService : Service() {
                     sampleGrid[idx++] = (r * 3 + g * 6 + b) / 10
                 }
             }
-            val sig = JarvisFrameChangeDetector.computeSignature(sampleGrid)
+            val sig = ScreenVisionEngine.computePixelHash(sampleGrid)
             val force = forceNextFrame.getAndSet(false)
-            if (!JarvisFrameChangeDetector.shouldSendFrame(lastFrameHash, sig, forceSend = force)) {
+            val nowMs = System.currentTimeMillis()
+            if (!force && !ScreenVisionEngine.shouldEmitFrame(lastEmitMs, nowMs)) {
+                return false
+            }
+            if (!ScreenVisionEngine.hasFrameChanged(lastFrameHash, sig, force = force)) {
                 unchangedStreak++
                 framesSkipped++
+                app.jarvisLiveController.screenVisionEngine.onFrameSkipped()
                 return false
             }
 
             lastFrameHash = sig
+            lastEmitMs = nowMs
             unchangedStreak = 0
             jpegBuffer.reset()
-            val compressed = workBitmap.compress(Bitmap.CompressFormat.JPEG, JarvisThermalPolicy.JPEG_QUALITY, jpegBuffer)
+            val compressed = workBitmap.compress(Bitmap.CompressFormat.JPEG, ScreenVisionEngine.JPEG_QUALITY, jpegBuffer)
             if (!compressed || jpegBuffer.size() == 0) return false
             val kb = jpegBuffer.size() / 1024
             val b64 = Base64.encodeToString(jpegBuffer.toByteArray(), Base64.NO_WRAP)
             val sent = app.jarvisLiveController.sendVisionFrameBase64(b64)
             if (sent) {
                 framesSent++
+                app.jarvisLiveController.screenVisionEngine.onFrameSent()
                 if (framesSent <= 3L || framesSent % 10L == 0L) {
                     app.jarvisLiveController.logVisionDebug("TX frame #$framesSent (${kb}KB ${w}x$h)")
                 }
@@ -407,10 +418,11 @@ class JarvisVisionService : Service() {
             (out.widthPixels.takeIf { it > 0 } ?: dm.widthPixels).coerceAtLeast(360) to
                 (out.heightPixels.takeIf { it > 0 } ?: dm.heightPixels).coerceAtLeast(640)
         }
-        val maxEdge = JarvisThermalPolicy.MAX_FRAME_EDGE_PX.toFloat()
-        val scale = (maxEdge / maxOf(rawW, rawH).toFloat()).coerceAtMost(1.0f)
-        val targetW = ((rawW * scale).toInt().coerceAtLeast(180) / 2) * 2
-        val targetH = ((rawH * scale).toInt().coerceAtLeast(320) / 2) * 2
+        val (targetW, targetH) = ScreenVisionEngine.computeDownscaledSize(
+            srcWidth = rawW,
+            srcHeight = rawH,
+            maxWidth = ScreenVisionEngine.MAX_WIDTH_PX
+        )
         val dpi = (dm.densityDpi.takeIf { it > 0 } ?: DisplayMetrics.DENSITY_DEFAULT)
         return Triple(targetW, targetH, dpi)
     }
@@ -443,6 +455,12 @@ class JarvisVisionService : Service() {
 
     private fun stopCaptureAndSelf() {
         stopProjectionResources()
+        (application as? CodeGramApp)?.jarvisLiveController?.let { ctrl ->
+            ctrl.screenVisionEngine.onStopped()
+            if (ctrl.state.value.visionState.isEyesOpen) {
+                ctrl.onVisionStateChanged(JarvisVisionState.OFF, note = "Screen share stopped")
+            }
+        }
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
@@ -517,7 +535,7 @@ class JarvisVisionService : Service() {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setContentIntent(openPending)
-                .addAction(R.drawable.ic_close, "Close Eyes", stopPending)
+                .addAction(R.drawable.ic_eye_off, "Stop Screen Share", stopPending)
                 .build()
         }
 

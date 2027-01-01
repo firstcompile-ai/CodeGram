@@ -94,6 +94,7 @@ fun JarvisLiveScreen(
     onStartOrReconnect: () -> Unit,
     onStop: () -> Unit,
     onToggleMute: () -> Unit,
+    onToggleVision: () -> Unit = {},
     onInterrupt: () -> Unit,
     onApproveOnScreen: () -> Unit = {},
     onDenyPending: () -> Unit = {},
@@ -189,6 +190,7 @@ fun JarvisLiveScreen(
                         onStartOrReconnect = onStartOrReconnect,
                         onStop = onStop,
                         onToggleMute = onToggleMute,
+                        onToggleVision = onToggleVision,
                         onInterrupt = onInterrupt,
                         onApproveOnScreen = onApproveOnScreen,
                         onDenyPending = onDenyPending,
@@ -741,6 +743,7 @@ private fun JarvisCleanStage(
     onStartOrReconnect: () -> Unit,
     onStop: () -> Unit,
     onToggleMute: () -> Unit,
+    onToggleVision: () -> Unit = {},
     onInterrupt: () -> Unit,
     onApproveOnScreen: () -> Unit,
     onDenyPending: () -> Unit,
@@ -814,6 +817,29 @@ private fun JarvisCleanStage(
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.6.sp
                     )
+                    if (uiState.visionState.isEyesOpen) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFEF4444).copy(alpha = 0.16f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFEF4444))
+                            )
+                            Text(
+                                text = "LIVE",
+                                color = Color(0xFFEF4444),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
                 Text(
                     text = "${uiState.activeModel.displayName} · ${uiState.activeVoice.voiceName}",
@@ -1043,8 +1069,8 @@ private fun JarvisCleanStage(
                 shadowElevation = if (isClayStage) 14.dp else 10.dp
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OrbDockButton(
@@ -1055,6 +1081,16 @@ private fun JarvisCleanStage(
                         tint = if (uiState.isMuted) amber else stagePrimaryText,
                         enabled = isSessionActive,
                         onClick = onToggleMute
+                    )
+
+                    OrbDockButton(
+                        iconRes = if (uiState.visionState.isEyesOpen) R.drawable.ic_eye else R.drawable.ic_eye_off,
+                        contentDesc = if (uiState.visionState.isEyesOpen) "Stop live screen vision" else "Start live screen vision",
+                        bg = if (uiState.visionState.isEyesOpen) Color(0xFFEF4444).copy(alpha = 0.20f) else if (isClayStage) Color(0xFFE9EEF9) else c.chip,
+                        border = if (uiState.visionState.isEyesOpen) Color(0xFFEF4444) else if (isClayStage) Color.White.copy(alpha = 0.92f) else c.borderStrong,
+                        tint = if (uiState.visionState.isEyesOpen) Color(0xFFEF4444) else stagePrimaryText,
+                        enabled = isSessionActive,
+                        onClick = onToggleVision
                     )
 
                     Surface(

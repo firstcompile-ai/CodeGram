@@ -117,6 +117,9 @@ class JarvisLiveController(
     private val audioEngine = JarvisAudioEngine(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val alertQueue = JarvisProactiveAlertQueue()
+    val screenVisionEngine = ScreenVisionEngine()
+    @Volatile
+    var inAppPixelCopyFallback: (((String?) -> Unit) -> Unit)? = null
 
     private fun loadOwnerVoiceprint(): JarvisOwnerVoiceprint? =
         JarvisOwnerVoiceprint.fromJson(settings.jarvisOwnerVoiceprintJson)
@@ -337,11 +340,30 @@ class JarvisLiveController(
             com.codegram.android.voice.JarvisVisionService.requestForceFrame(appContext)
             return
         }
+        val fallback = inAppPixelCopyFallback
+        if (oneShot && fallback != null) {
+            screenVisionEngine.onPixelCopyStarted()
+            onVisionStateChanged(JarvisVisionState.WATCHING, note = "Capturing current CodeGram screen")
+            fallback.invoke { b64 ->
+                if (b64 != null && sendVisionFrameBase64(b64)) {
+                    screenVisionEngine.onFrameSent()
+                    logVisionDebug("TX PixelCopy in-app frame (${b64.length * 3 / 4 / 1024}KB)")
+                    screenVisionEngine.onStopped()
+                    onVisionStateChanged(JarvisVisionState.OFF, note = "In-app screen sent")
+                } else {
+                    screenVisionEngine.onRequestConsent()
+                    com.codegram.android.voice.JarvisVisionPermissionActivity.launchViaPendingIntent(appContext, oneShot = true)
+                }
+            }
+            return
+        }
+        screenVisionEngine.onRequestConsent()
         com.codegram.android.voice.JarvisVisionPermissionActivity.launchViaPendingIntent(appContext, oneShot = oneShot)
     }
 
     fun closeVision() {
         com.codegram.android.voice.JarvisVisionService.stop(appContext)
+        screenVisionEngine.onStopped()
         onVisionStateChanged(JarvisVisionState.OFF, note = "Eyes closed")
     }
 
@@ -1365,6 +1387,7 @@ class JarvisLiveController(
 
         audioEngine.stop()
         com.codegram.android.voice.JarvisVisionService.stop(appContext)
+        screenVisionEngine.onDisconnected()
         audioStartedForGen = -1L
         activeAudioTurnId = 0L
         pendingDrainTurnId = 0L
@@ -1624,7 +1647,7 @@ class JarvisLiveController(
                                 rollingSummary = liveSnap.activeRollingSummary
                             ) + "\n\n" + JarvisAdaptiveStyleResolver.promptRuleFor(effectiveStyle) +
                                 "\nActive project bucket: ${currentRepoKey()} (isolated, never reference other repos)." +
-                                "\nScreen Vision: Whenever live screen JPEG frames arrive over realtimeInput.video, inspect them directly and describe or debug what is visible on screen accurately. Only say you cannot see the screen if no frames have arrived yet."
+                                "\nScreen Vision: Whenever live screen JPEG frames arrive over realtimeInput.mediaChunks, inspect them directly and describe or debug what is visible on screen accurately. Only say you cannot see the screen if no frames have arrived yet."
                             val routeNow = audioEngine.detectPreferredRouteLabel(brain.preferSpeaker)
                             val pureHeadsetNow = brain.duplexMode == JarvisDuplexMode.PURE_HEADSET ||
                                 (brain.duplexMode == JarvisDuplexMode.AUTO && (routeNow == "Bluetooth" || routeNow == "Headset"))
@@ -2553,6 +2576,7 @@ class JarvisLiveController(
         runCatching { socket?.close(1000, "error") }
         audioEngine.stop()
         com.codegram.android.voice.JarvisVisionService.stop(appContext)
+        screenVisionEngine.onDisconnected()
         audioStartedForGen = -1L
         activeAudioTurnId = 0L
         pendingDrainTurnId = 0L

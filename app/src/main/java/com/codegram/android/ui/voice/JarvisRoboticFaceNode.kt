@@ -189,22 +189,22 @@ fun JarvisRoboticFaceNode(
                 drawCyberVisorFace(cx, cy, w, h, accent, secondary, effectiveEyeOpen, visionState, faceMood, energy, t, pulse, isDark)
             }
 
-            // Unmistakable live vision indicator dot on top-right bezel corner.
+            // Crisp red live privacy dot on top-right bezel corner whenever live screen vision is active.
             if (visionState.isEyesOpen || visionState == JarvisVisionState.THERMAL_PAUSED) {
                 val dotCenter = Offset(w * 0.80f, h * 0.20f)
                 val dotColor = if (visionState == JarvisVisionState.THERMAL_PAUSED) {
                     Color(0xFFFBBF24)
                 } else {
-                    Color(0xFF10B981)
+                    Color(0xFFEF4444)
                 }
                 drawCircle(
-                    color = dotColor.copy(alpha = 0.32f + pulse * 0.26f),
-                    radius = 5.4.dp.toPx(),
+                    color = dotColor.copy(alpha = 0.34f + pulse * 0.30f),
+                    radius = 5.6.dp.toPx(),
                     center = dotCenter
                 )
                 drawCircle(
                     color = dotColor,
-                    radius = 3.1.dp.toPx(),
+                    radius = 3.2.dp.toPx(),
                     center = dotCenter
                 )
             }

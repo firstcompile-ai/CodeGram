@@ -133,7 +133,9 @@ class JarvisFaceAndVisionTest {
     @Test
     fun realtimeVideoMessageMatchesGeminiLiveSchemaAndFaceStyleDefaultsToCyberVisor() {
         val raw = JarvisLiveProtocol.buildRealtimeVideoMessage("AQIDBA==")
-        val video = JSONObject(raw).getJSONObject("realtimeInput").getJSONObject("video")
+        val chunks = JSONObject(raw).getJSONObject("realtimeInput").getJSONArray("mediaChunks")
+        assertEquals(1, chunks.length())
+        val video = chunks.getJSONObject(0)
         assertEquals("image/jpeg", video.getString("mimeType"))
         assertEquals("AQIDBA==", video.getString("data"))
 

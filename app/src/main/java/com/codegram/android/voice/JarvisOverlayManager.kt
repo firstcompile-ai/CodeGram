@@ -68,6 +68,7 @@ class JarvisOverlayManager(
     private var sphereView: LiquidSphereOverlayView? = null
     private var pillContainer: LinearLayout? = null
     private var muteButton: ImageView? = null
+    private var visionButton: ImageView? = null
 
     private var isExpanded = false
     private var isDragging = false
@@ -318,8 +319,9 @@ class JarvisOverlayManager(
                 }
             }
 
-        // Clean 3-button mini pill (Mic, Interrupt, Expand — NO red X!)
+        // Clean 4-button mini pill (Mic, Screen Vision, Interrupt, Expand — NO red X!)
         val muteBtn = iconBtn(R.drawable.ic_mic, "Toggle mute", Color.WHITE) { onToggleMute() }
+        val eyesBtn = iconBtn(R.drawable.ic_eye_off, "Toggle live screen vision", Color.WHITE) { onToggleVision() }
         val interruptBtn = iconBtn(R.drawable.ic_stop_square, "Interrupt", Color.parseColor("#38BDF8")) { onInterrupt() }
         val expandBtn = iconBtn(R.drawable.ic_expand, "Open full Jarvis stage", Color.WHITE) {
             collapseToSphere()
@@ -340,6 +342,7 @@ class JarvisOverlayManager(
         }
 
         pill.addView(muteBtn)
+        pill.addView(eyesBtn)
         pill.addView(interruptBtn)
         pill.addView(expandBtn)
 
@@ -467,7 +470,7 @@ class JarvisOverlayManager(
                                     bubbleX = params.x.toFloat(),
                                     bubbleY = params.y.toFloat(),
                                     bubbleSizePx = orbPx.toFloat(),
-                                    pillWidthPx = dp(164).toFloat(),
+                                    pillWidthPx = dp(212).toFloat(),
                                     pillHeightPx = dp(56).toFloat(),
                                     containerWidthPx = dm.widthPixels.toFloat(),
                                     containerHeightPx = dm.heightPixels.toFloat(),
@@ -512,6 +515,7 @@ class JarvisOverlayManager(
             sphereView = sphere
             pillContainer = pill
             muteButton = muteBtn
+            visionButton = eyesBtn
         }
     }
 
@@ -554,6 +558,8 @@ class JarvisOverlayManager(
         sphereView?.updateFaceState(faceStyle, visionState, faceMood, isMuted, outputRms)
         muteButton?.setImageResource(if (isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic)
         muteButton?.setColorFilter(if (isMuted) Color.parseColor("#FBBF24") else Color.WHITE)
+        visionButton?.setImageResource(if (visionState.isEyesOpen) R.drawable.ic_eye else R.drawable.ic_eye_off)
+        visionButton?.setColorFilter(if (visionState.isEyesOpen) Color.parseColor("#EF4444") else Color.WHITE)
     }
 
     private fun hideInternal() {
@@ -573,6 +579,7 @@ class JarvisOverlayManager(
         sphereView = null
         pillContainer = null
         muteButton = null
+        visionButton = null
         layoutParams = null
         isExpanded = false
         isDragging = false
@@ -903,13 +910,13 @@ class JarvisOverlayManager(
                 drawOverlayEyesAndMouth(canvas, cx, cy - shellH * 0.06f, cy + shellH * 0.26f, shellW, shellH, accent, eyesOpen, pulse, d, isRound = false)
             }
 
-            // Live corner indicator dot when watching or cooling
+            // Crisp red live privacy dot when watching (amber when cooling down)
             if (eyesOpen || visionState == JarvisVisionState.THERMAL_PAUSED) {
-                val dotCol = if (visionState == JarvisVisionState.THERMAL_PAUSED) 0xFFFBBF24.toInt() else 0xFF10B981.toInt()
+                val dotCol = if (visionState == JarvisVisionState.THERMAL_PAUSED) 0xFFFBBF24.toInt() else 0xFFEF4444.toInt()
                 faceFillPaint.color = (dotCol and 0x00FFFFFF) or 0x66000000
-                canvas.drawCircle(w * 0.80f, h * 0.20f, 5.2f * d, faceFillPaint)
+                canvas.drawCircle(w * 0.80f, h * 0.20f, 5.4f * d, faceFillPaint)
                 faceFillPaint.color = dotCol
-                canvas.drawCircle(w * 0.80f, h * 0.20f, 3.0f * d, faceFillPaint)
+                canvas.drawCircle(w * 0.80f, h * 0.20f, 3.2f * d, faceFillPaint)
             }
         }
 

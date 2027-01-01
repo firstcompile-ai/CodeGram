@@ -153,6 +153,7 @@ class CodeGramApp : Application() {
         suspend fun triggerCi(reason: String): Map<String, Any?>
         suspend fun compareAccountsQuota(): Map<String, Any?> = mapOf("ok" to false, "error" to "Unavailable")
         fun requestContactsPermission() {}
+        fun captureInAppWindowFrame(onResult: (String?) -> Unit) { onResult(null) }
     }
 
     @Volatile
@@ -615,7 +616,16 @@ class CodeGramApp : Application() {
                     com.codegram.android.voice.JarvisQuickTileService.requestTileUpdate(this@CodeGramApp)
                 }
             }
-        )
+        ).apply {
+            inAppPixelCopyFallback = { onResult ->
+                val bridge = jarvisUiBridge
+                if (isAppInForeground && bridge != null) {
+                    bridge.captureInAppWindowFrame(onResult)
+                } else {
+                    onResult(null)
+                }
+            }
+        }
     }
 
     private class ManagedTerminalSession(

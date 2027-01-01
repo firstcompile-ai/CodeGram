@@ -235,7 +235,9 @@ data class JarvisLiveUiState(
     val visionFramesSkipped: Long = 0L,
     val visionTempC: Float = 0f,
     val diagnostics: JarvisDiagnosticsSnapshot = JarvisDiagnosticsSnapshot()
-)
+) {
+    val isScreenVisionActive: Boolean get() = visionState.isEyesOpen
+}
 
 enum class JarvisSetupTier(val label: String) {
     FULL("Full"),
@@ -814,16 +816,19 @@ object JarvisLiveProtocol {
         ).toString()
 
     /**
-     * Streams a thermally-safe compressed JPEG screen frame over `realtimeInput.video`.
+     * Streams a downscaled JPEG screen frame (`<= 720px` wide, 65% quality, max 1 FPS)
+     * over Gemini Live `realtimeInput.mediaChunks`.
      */
     fun buildRealtimeVideoMessage(base64Jpeg: String): String =
         JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "video",
-                JSONObject()
-                    .put("mimeType", "image/jpeg")
-                    .put("data", base64Jpeg)
+                "mediaChunks",
+                JSONArray().put(
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", base64Jpeg)
+                )
             )
         ).toString()
 

@@ -183,7 +183,7 @@ fun JarvisMiniBubbleOverlay(
         val marginPx = with(density) { 10.dp.toPx() }
         val topSafePx = with(density) { 64.dp.toPx() }
         val bottomSafePx = with(density) { 96.dp.toPx() }
-        val pillWidthPx = with(density) { 164.dp.toPx() }
+        val pillWidthPx = with(density) { 212.dp.toPx() }
         val pillHeightPx = with(density) { 56.dp.toPx() }
         val dismissSizeDp = 60.dp
         val dismissCenterX = widthPx / 2f
@@ -494,7 +494,7 @@ fun JarvisMiniBubbleOverlay(
                     val pillBg = if (c.isDark) Color(0xEB091536) else Color(0xF5FFFFFF)
                     val pillBorder = if (c.isDark) liquidPalette.first.copy(alpha = 0.55f) else c.accent.copy(alpha = 0.35f)
                     val amber = if (c.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
-                    // Clean 3-button glassmorphic mini pill (Mic, Interrupt, Expand — NO red X!)
+                    // Clean 4-button glassmorphic mini pill (Mic, Screen Vision, Interrupt, Expand — NO red X!)
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = pillBg,
@@ -519,6 +519,32 @@ fun JarvisMiniBubbleOverlay(
                                     size = 20.dp,
                                     tint = if (uiState.isMuted) amber else c.textPrimary
                                 )
+                            }
+                            IconButton(
+                                onClick = {
+                                    lastPillInteractMs = System.currentTimeMillis()
+                                    onToggleVision()
+                                },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    CodeGramSvgIcon(
+                                        if (uiState.visionState.isEyesOpen) R.drawable.ic_eye else R.drawable.ic_eye_off,
+                                        if (uiState.visionState.isEyesOpen) "Stop live screen vision" else "Start live screen vision",
+                                        size = 20.dp,
+                                        tint = if (uiState.visionState.isEyesOpen) Color(0xFFEF4444) else c.textPrimary
+                                    )
+                                    if (uiState.visionState.isEyesOpen) {
+                                        Canvas(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .offset(x = 3.dp, y = (-2).dp)
+                                                .size(7.dp)
+                                        ) {
+                                            drawCircle(Color(0xFFEF4444))
+                                        }
+                                    }
+                                }
                             }
                             IconButton(
                                 onClick = {

@@ -144,6 +144,13 @@ class MainActivity : FragmentActivity() {
     private fun attachJarvisUiBridge() {
         val cgApp = application as CodeGramApp
         cgApp.jarvisUiBridge = object : CodeGramApp.JarvisUiBridge {
+            override fun captureInAppWindowFrame(onResult: (String?) -> Unit) {
+                com.codegram.android.voice.JarvisPixelCopyHelper.captureActivityWindowJpegBase64(
+                    this@MainActivity,
+                    onResult
+                )
+            }
+
             override suspend fun sendToAgy(prompt: String, mode: String): Map<String, Any?> =
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     val s = viewModel.uiState.value
@@ -2863,6 +2870,7 @@ class MainActivity : FragmentActivity() {
             onStartOrReconnect = { startJarvisWithPermissionCheck() },
             onStop = { jarvisLiveController.stopSession(keepTranscripts = true) },
             onToggleMute = { jarvisLiveController.toggleMute() },
+            onToggleVision = { jarvisLiveController.toggleVision() },
             onInterrupt = { jarvisLiveController.interruptSpeaking() },
             onApproveOnScreen = { jarvisLiveController.approvePendingOnScreen() },
             onDenyPending = { jarvisLiveController.denyPendingConfirmation() },
