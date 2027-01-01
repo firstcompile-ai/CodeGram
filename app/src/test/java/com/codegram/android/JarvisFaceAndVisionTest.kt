@@ -147,7 +147,7 @@ class JarvisFaceAndVisionTest {
 
         val visionSrc = File(base, "com/codegram/android/voice/JarvisVisionService.kt").readText()
         assertTrue("MediaProjection must registerCallback before createVirtualDisplay",
-            visionSrc.indexOf("registerCallback") < visionSrc.indexOf("createVirtualDisplay"))
+            visionSrc.indexOf("projection.registerCallback(") in 1 until visionSrc.indexOf("projection.createVirtualDisplay("))
         assertTrue("Must call startForeground with MEDIA_PROJECTION before getMediaProjection",
             visionSrc.indexOf("FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION") < visionSrc.indexOf("getMediaProjection"))
     }
