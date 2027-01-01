@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.view.MotionEvent
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -53,7 +55,10 @@ import com.codegram.android.ui.components.WorkspaceTab
 import com.codegram.android.ui.components.WorkspaceTabBar
 import com.codegram.android.ui.theme.AmbientGlowBackground
 import com.codegram.android.ui.theme.CodeGramThemeTokens
+import com.codegram.android.workspace.WebPreviewAssetResolver
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 
 data class PreviewConsoleEntry(
     val level: String,
@@ -62,9 +67,22 @@ data class PreviewConsoleEntry(
 )
 
 /**
- * In-app Live Web/HTML Preview backed by Android WebView directly from disk
- * (zero localhost HTTP server ports). Includes JS enabled, console error bar,
- * Mobile/Desktop viewport toggle, file switcher, and Reload.
+ * Thread-safe mutable target read by WebView's background `shouldInterceptRequest` thread.
+ */
+private class PreviewInterceptTarget {
+    @Volatile
+    var projectRootDir: File? = null
+    @Volatile
+    var entryFileName: String = "index.html"
+}
+
+/**
+ * In-app Live Web/HTML Preview backed by a zero-port synthetic HTTPS origin
+ * (`https://preview.codegram.local/`) via `WebViewClient.shouldInterceptRequest`.
+ *
+ * Translates PRoot guest paths (`/root/workspace/...`, `/workspace/...`, `/root/...`)
+ * to host filesystem files so Vite/React ES modules (`<script type="module">`) and
+ * root-relative `/assets/...` paths load cleanly without `file://` CORS errors.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -87,6 +105,7 @@ fun WebPreviewScreen(
     var showFileMenu by remember { mutableStateOf(false) }
     var showConsole by remember { mutableStateOf(false) }
     val consoleEntries = remember { mutableStateListOf<PreviewConsoleEntry>() }
+    val interceptTarget = remember { PreviewInterceptTarget() }
     val activeGuestPath = selectedGuestPath ?: candidates.firstOrNull()
     val errorCount = consoleEntries.count { it.level == "ERROR" }
 
@@ -232,7 +251,18 @@ fun WebPreviewScreen(
                     }
                 }
             } else {
-                val hostFile = remember(activeGuestPath) { resolveHostFile(activeGuestPath) }
+                val normalizedGuest = remember(activeGuestPath) {
+                    WebPreviewAssetResolver.normalizeGuestPath(activeGuestPath)
+                }
+                val hostFile = remember(normalizedGuest, reloadNonce) {
+                    normalizedGuest?.let { resolveHostFile(it) }
+                }
+                val fileReady = hostFile != null && hostFile.isFile
+                val projectRoot = if (fileReady) hostFile!!.parentFile else null
+                val entryName = if (fileReady) hostFile!!.name else "index.html"
+                interceptTarget.projectRootDir = projectRoot
+                interceptTarget.entryFileName = entryName
+                val entryUrl = remember(entryName) { WebPreviewAssetResolver.buildEntryUrl(entryName) }
                 val loadKey = "$activeGuestPath|$reloadNonce|$isDesktopViewport"
 
                 Box(
@@ -240,76 +270,214 @@ fun WebPreviewScreen(
                         .weight(1f)
                         .fillMaxWidth()
                         .background(if (c.isDark) Color(0xFF0A0D14) else Color(0xFFE5E7EB)),
-                    contentAlignment = Alignment.TopCenter
+                    contentAlignment = Alignment.Center
                 ) {
-                    AndroidView(
-                        modifier = if (isDesktopViewport) Modifier.fillMaxSize() else Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.allowFileAccess = true
-                                settings.allowContentAccess = false
-                                settings.loadsImagesAutomatically = true
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                settings.builtInZoomControls = true
-                                settings.displayZoomControls = false
-                                isVerticalScrollBarEnabled = true
-                                overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
-                                setOnTouchListener { v, event ->
-                                    when (event.actionMasked) {
-                                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                    if (!fileReady) {
+                        // Honest missing-file error card instead of a silent blank white screen.
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (c.isDark) Color(0xFF111520) else c.card,
+                            border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .padding(horizontal = 24.dp)
+                                .fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Preview file not found",
+                                    color = c.textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Guest: $activeGuestPath\nResolved: ${hostFile?.absolutePath ?: "Unable to resolve path inside PRoot rootfs"}",
+                                    color = c.textMuted,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = c.chip,
+                                        border = BorderStroke(1.dp, c.border),
+                                        modifier = Modifier.clickable {
+                                            consoleEntries.clear()
+                                            onRefreshCandidates()
+                                            reloadNonce++
                                         }
-                                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                            v.parent?.requestDisallowInterceptTouchEvent(false)
-                                        }
+                                    ) {
+                                        Text(
+                                            text = "Retry",
+                                            color = c.textPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                        )
                                     }
-                                    false
-                                }
-                                webViewClient = WebViewClient()
-                                webChromeClient = object : WebChromeClient() {
-                                    override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
-                                        if (msg != null) {
-                                            consoleEntries.add(
-                                                PreviewConsoleEntry(
-                                                    level = msg.messageLevel().name,
-                                                    message = msg.message().orEmpty(),
-                                                    line = msg.lineNumber()
-                                                )
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = c.accent.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
+                                        modifier = Modifier.clickable {
+                                            val resolvedLabel = hostFile?.absolutePath ?: "unresolved"
+                                            onAskAgentToFix(
+                                                activeGuestPath,
+                                                "Preview file missing on disk (guest=$activeGuestPath, resolved=$resolvedLabel)"
                                             )
-                                            if (consoleEntries.size > 100) consoleEntries.removeAt(0)
                                         }
-                                        return true
+                                    ) {
+                                        Text(
+                                            text = "Ask Agent",
+                                            color = c.accent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                        )
                                     }
                                 }
-                            }
-                        },
-                        update = { webView ->
-                            webView.settings.useWideViewPort = isDesktopViewport
-                            webView.settings.loadWithOverviewMode = isDesktopViewport
-                            webView.settings.userAgentString = if (isDesktopViewport) {
-                                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
-                            } else null
-                            if (webView.tag != loadKey) {
-                                webView.tag = loadKey
-                                consoleEntries.clear()
-                                if (hostFile != null && hostFile.isFile) {
-                                    webView.loadUrl("file://${hostFile.absolutePath}")
-                                } else {
-                                    val html = readFallbackHtml(activeGuestPath)
-                                    webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
-                                }
-                            }
-                        },
-                        onRelease = { webView ->
-                            runCatching {
-                                webView.stopLoading()
-                                (webView.parent as? android.view.ViewGroup)?.removeView(webView)
-                                webView.destroy()
                             }
                         }
-                    )
+                    } else {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    settings.loadsImagesAutomatically = true
+                                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    settings.builtInZoomControls = true
+                                    settings.displayZoomControls = false
+                                    isVerticalScrollBarEnabled = true
+                                    overScrollMode = WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
+                                    setOnTouchListener { v, event ->
+                                        when (event.actionMasked) {
+                                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                                                v.parent?.requestDisallowInterceptTouchEvent(true)
+                                            }
+                                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                                v.parent?.requestDisallowInterceptTouchEvent(false)
+                                            }
+                                        }
+                                        false
+                                    }
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldInterceptRequest(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): WebResourceResponse? {
+                                            val reqUrl = request?.url?.toString() ?: return null
+                                            val root = interceptTarget.projectRootDir ?: return null
+                                            val lookup = WebPreviewAssetResolver.resolveInterceptedRequest(
+                                                projectRootDir = root,
+                                                entryFileName = interceptTarget.entryFileName,
+                                                rawRequestUrl = reqUrl
+                                            )
+                                            return when (lookup) {
+                                                WebPreviewAssetResolver.AssetLookupResult.IgnoreExternal -> null
+                                                is WebPreviewAssetResolver.AssetLookupResult.NotFound -> {
+                                                    if (lookup.requestPath.equals("/favicon.ico", ignoreCase = true)) {
+                                                        WebResourceResponse(
+                                                            "image/x-icon",
+                                                            null,
+                                                            204,
+                                                            "No Content",
+                                                            WebPreviewAssetResolver.responseHeaders(),
+                                                            ByteArrayInputStream(ByteArray(0))
+                                                        )
+                                                    } else {
+                                                        WebResourceResponse(
+                                                            "text/plain",
+                                                            "UTF-8",
+                                                            404,
+                                                            "Not Found",
+                                                            WebPreviewAssetResolver.responseHeaders(),
+                                                            ByteArrayInputStream(
+                                                                "Not found: ${lookup.requestPath}".toByteArray(Charsets.UTF_8)
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                                is WebPreviewAssetResolver.AssetLookupResult.Found -> {
+                                                    runCatching {
+                                                        WebResourceResponse(
+                                                            lookup.mimeType,
+                                                            lookup.charset,
+                                                            200,
+                                                            "OK",
+                                                            WebPreviewAssetResolver.responseHeaders(),
+                                                            FileInputStream(lookup.file)
+                                                        )
+                                                    }.getOrElse {
+                                                        WebResourceResponse(
+                                                            "text/plain",
+                                                            "UTF-8",
+                                                            500,
+                                                            "Internal Error",
+                                                            WebPreviewAssetResolver.responseHeaders(),
+                                                            ByteArrayInputStream(ByteArray(0))
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): Boolean {
+                                            val target = request?.url?.toString() ?: return false
+                                            // Keep synthetic origin SPA navigations inside WebView.
+                                            if (WebPreviewAssetResolver.isSyntheticPreviewUrl(target)) {
+                                                return false
+                                            }
+                                            return false
+                                        }
+                                    }
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
+                                            if (msg != null) {
+                                                consoleEntries.add(
+                                                    PreviewConsoleEntry(
+                                                        level = msg.messageLevel().name,
+                                                        message = msg.message().orEmpty(),
+                                                        line = msg.lineNumber()
+                                                    )
+                                                )
+                                                if (consoleEntries.size > 100) consoleEntries.removeAt(0)
+                                            }
+                                            return true
+                                        }
+                                    }
+                                }
+                            },
+                            update = { webView ->
+                                webView.settings.useWideViewPort = isDesktopViewport
+                                webView.settings.loadWithOverviewMode = isDesktopViewport
+                                webView.settings.userAgentString = if (isDesktopViewport) {
+                                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+                                } else null
+                                if (webView.tag != loadKey) {
+                                    webView.tag = loadKey
+                                    consoleEntries.clear()
+                                    webView.clearCache(true)
+                                    webView.loadUrl(entryUrl)
+                                }
+                            },
+                            onRelease = { webView ->
+                                runCatching {
+                                    webView.stopLoading()
+                                    (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+                                    webView.destroy()
+                                }
+                            }
+                        )
+                    }
                 }
 
                 // Console Error Bar
