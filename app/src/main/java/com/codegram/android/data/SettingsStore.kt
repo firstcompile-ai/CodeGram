@@ -660,6 +660,16 @@ class SettingsStore(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_JARVIS_ORB_STYLE, value.id).apply()
 
+    var jarvisBubbleFaceStyle: com.codegram.android.runtime.JarvisBubbleFaceStyle
+        get() = com.codegram.android.runtime.JarvisBubbleFaceStyle.fromId(
+            prefs.getString(KEY_JARVIS_BUBBLE_FACE_STYLE, com.codegram.android.runtime.JarvisBubbleFaceStyle.CYBER_VISOR.id)
+        )
+        set(value) = prefs.edit().putString(KEY_JARVIS_BUBBLE_FACE_STYLE, value.id).apply()
+
+    var jarvisVisionAutoOffSec: Int
+        get() = prefs.getInt(KEY_JARVIS_VISION_AUTO_OFF_SEC, com.codegram.android.runtime.JarvisThermalPolicy.DEFAULT_AUTO_OFF_SEC).coerceIn(0, 600)
+        set(value) = prefs.edit().putInt(KEY_JARVIS_VISION_AUTO_OFF_SEC, value.coerceIn(0, 600)).apply()
+
     var jarvisSphereSize: com.codegram.android.runtime.JarvisSphereSize
         get() = com.codegram.android.runtime.JarvisSphereSize.fromId(
             prefs.getString(KEY_JARVIS_SPHERE_SIZE, com.codegram.android.runtime.JarvisSphereSize.MEDIUM.id)
@@ -964,6 +974,8 @@ class SettingsStore(context: Context) {
         private const val KEY_JARVIS_DUPLEX_MODE = "jarvis_duplex_mode"
         private const val KEY_JARVIS_BARGE_IN_CHUNKS = "jarvis_barge_in_chunks"
         private const val KEY_JARVIS_ORB_STYLE = "jarvis_orb_style"
+        private const val KEY_JARVIS_BUBBLE_FACE_STYLE = "jarvis_bubble_face_style"
+        private const val KEY_JARVIS_VISION_AUTO_OFF_SEC = "jarvis_vision_auto_off_sec"
         private const val KEY_JARVIS_SPHERE_SIZE = "jarvis_sphere_size"
         private const val KEY_JARVIS_GLOW_INTENSITY = "jarvis_glow_intensity"
         private const val KEY_JARVIS_BUBBLE_RESTITUTION = "jarvis_bubble_restitution"

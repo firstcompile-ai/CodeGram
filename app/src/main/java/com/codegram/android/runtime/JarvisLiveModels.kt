@@ -229,6 +229,11 @@ data class JarvisLiveUiState(
     val modelProbes: Map<JarvisLiveModel, JarvisModelProbeResult> = emptyMap(),
     val isProbingModels: Boolean = false,
     val sessionResumedCount: Int = 0,
+    val visionState: JarvisVisionState = JarvisVisionState.OFF,
+    val faceMood: JarvisFaceMood = JarvisFaceMood.SLEEP,
+    val visionFramesSent: Long = 0L,
+    val visionFramesSkipped: Long = 0L,
+    val visionTempC: Float = 0f,
     val diagnostics: JarvisDiagnosticsSnapshot = JarvisDiagnosticsSnapshot()
 )
 
@@ -805,6 +810,20 @@ object JarvisLiveProtocol {
                 JSONObject()
                     .put("mimeType", "audio/pcm;rate=$INPUT_SAMPLE_RATE_HZ")
                     .put("data", base64Pcm16k)
+            )
+        ).toString()
+
+    /**
+     * Streams a thermally-safe compressed JPEG screen frame over `realtimeInput.video`.
+     */
+    fun buildRealtimeVideoMessage(base64Jpeg: String): String =
+        JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "video",
+                JSONObject()
+                    .put("mimeType", "image/jpeg")
+                    .put("data", base64Jpeg)
             )
         ).toString()
 

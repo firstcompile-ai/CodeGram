@@ -174,6 +174,8 @@ class JarvisLiveController(
         ownerVoiceLockEnabled = settings.jarvisOwnerVoiceLockEnabled,
         ownerVoiceThreshold = settings.jarvisOwnerVoiceThreshold,
         orbStyle = settings.jarvisOrbStyle,
+        bubbleFaceStyle = settings.jarvisBubbleFaceStyle,
+        visionAutoOffSec = settings.jarvisVisionAutoOffSec,
         clayThemeEnabled = settings.jarvisClayThemeEnabled,
         sphereSize = settings.jarvisSphereSize,
         glowIntensity = settings.jarvisGlowIntensity,
@@ -234,6 +236,118 @@ class JarvisLiveController(
     private var lowQuotaOfferedThisSession: Boolean = false
     @Volatile
     private var turnsSinceLastSummary: Int = 0
+    @Volatile
+    private var reactionMood: JarvisFaceMood? = null
+    @Volatile
+    private var reactionExpiresAtMs: Long = 0L
+    @Volatile
+    private var lastVisionVoiceTriggerMs: Long = 0L
+    @Volatile
+    private var lastVisionVoiceAction: JarvisVisionVoiceTrigger.Action? = null
+
+    fun triggerMoodReaction(mood: JarvisFaceMood, holdMs: Long = JarvisEmotionClassifier.REACTION_HOLD_MS) {
+        val now = System.currentTimeMillis()
+        reactionMood = mood
+        reactionExpiresAtMs = now + holdMs
+        _state.update { st ->
+            st.copy(
+                faceMood = JarvisEmotionClassifier.resolveMood(
+                    connectionState = st.connectionState,
+                    visionState = st.visionState,
+                    isMuted = st.isMuted,
+                    reactionMood = reactionMood,
+                    reactionExpiresAtMs = reactionExpiresAtMs,
+                    nowMs = now
+                )
+            )
+        }
+        if (sessionActive.get()) {
+            val st = _state.value
+            val status = if (st.visionState.isEyesOpen) "Watching · ${st.connectionState.label}" else st.connectionState.label
+            lifecycleCallbacks?.onSessionActiveChanged(true, st.isMuted, status)
+        }
+    }
+
+    fun sendVisionFrameBase64(base64Jpeg: String): Boolean {
+        if (!sessionActive.get() || !setupCompleted.get() || base64Jpeg.isBlank()) return false
+        val ws = activeSocket ?: return false
+        val sent = runCatching { ws.send(JarvisLiveProtocol.buildRealtimeVideoMessage(base64Jpeg)) }.getOrDefault(false)
+        if (sent) {
+            touchActivity()
+            _state.update { it.copy(visionFramesSent = it.visionFramesSent + 1L) }
+        }
+        return sent
+    }
+
+    fun onVisionStateChanged(
+        state: JarvisVisionState,
+        tempC: Float = _state.value.visionTempC,
+        framesSent: Long = _state.value.visionFramesSent,
+        framesSkipped: Long = _state.value.visionFramesSkipped,
+        note: String = ""
+    ) {
+        val now = System.currentTimeMillis()
+        if (state == JarvisVisionState.THERMAL_PAUSED) {
+            reactionMood = JarvisFaceMood.THERMAL_PAUSED
+            reactionExpiresAtMs = now + 5_000L
+        }
+        _state.update { st ->
+            val resolvedMood = JarvisEmotionClassifier.resolveMood(
+                connectionState = st.connectionState,
+                visionState = state,
+                isMuted = st.isMuted,
+                reactionMood = reactionMood,
+                reactionExpiresAtMs = reactionExpiresAtMs,
+                nowMs = now
+            )
+            st.copy(
+                visionState = state,
+                faceMood = resolvedMood,
+                visionTempC = if (tempC > 0f) tempC else st.visionTempC,
+                visionFramesSent = framesSent,
+                visionFramesSkipped = framesSkipped,
+                statusDetail = if (note.isNotBlank()) note else st.statusDetail
+            )
+        }
+        if (note.isNotBlank()) {
+            logEvent("Vision: $note")
+        }
+        if (sessionActive.get()) {
+            val st = _state.value
+            val status = when {
+                state.isEyesOpen -> "Watching screen · ${if (st.isMuted) "Muted" else st.connectionState.label}"
+                state == JarvisVisionState.THERMAL_PAUSED -> "Cooling down (eyes paused)"
+                st.isMuted -> "Muted"
+                else -> st.connectionState.label
+            }
+            lifecycleCallbacks?.onSessionActiveChanged(true, st.isMuted, status)
+        }
+    }
+
+    fun openVision(oneShot: Boolean = false) {
+        if (!sessionActive.get()) {
+            logEvent("Vision requested while session inactive")
+            return
+        }
+        if (com.codegram.android.voice.JarvisVisionService.isRunning) {
+            com.codegram.android.voice.JarvisVisionService.requestForceFrame(appContext)
+            return
+        }
+        com.codegram.android.voice.JarvisVisionPermissionActivity.launchViaPendingIntent(appContext, oneShot = oneShot)
+    }
+
+    fun closeVision() {
+        com.codegram.android.voice.JarvisVisionService.stop(appContext)
+        onVisionStateChanged(JarvisVisionState.OFF, note = "Eyes closed")
+    }
+
+    fun toggleVision() {
+        if (_state.value.visionState.isEyesOpen || com.codegram.android.voice.JarvisVisionService.isRunning) {
+            closeVision()
+        } else {
+            openVision(oneShot = false)
+        }
+    }
 
     init {
         migrateLegacyJarvisMemoriesIntoSqliteOnce()
@@ -1246,13 +1360,14 @@ class JarvisLiveController(
         runCatching { socket?.close(1000, "user_stop") }
 
         audioEngine.stop()
+        com.codegram.android.voice.JarvisVisionService.stop(appContext)
         audioStartedForGen = -1L
-        activeAudioTurnId = 0L
-        pendingDrainTurnId = 0L
         activeAudioTurnId = 0L
         pendingDrainTurnId = 0L
         activeUserTurnId = null
         activeJarvisTurnId = null
+        reactionMood = null
+        reactionExpiresAtMs = 0L
         resumptionHandle = null
 
         val nextJournal = if (shouldSaveJournal) {
@@ -1276,6 +1391,8 @@ class JarvisLiveController(
             it.copy(
                 connectionState = JarvisConnectionState.IDLE,
                 surfaceMode = JarvisSurfaceMode.HIDDEN,
+                visionState = JarvisVisionState.OFF,
+                faceMood = JarvisFaceMood.SLEEP,
                 pendingConfirmation = null,
                 pendingAlertsCount = 0,
                 micRms = 0f,
@@ -1794,11 +1911,25 @@ class JarvisLiveController(
                             openMasterPromptSheet("Paste your complete prompt here and confirm to start agy.")
                         }
                     }
+                    val visionCmd = JarvisVisionVoiceTrigger.classify(combinedUtterance)
+                        ?: JarvisVisionVoiceTrigger.classify(event.text)
+                    if (visionCmd != null && (visionCmd != lastVisionVoiceAction || (nowTs - lastVisionVoiceTriggerMs) > 2_500L)) {
+                        lastVisionVoiceAction = visionCmd
+                        lastVisionVoiceTriggerMs = nowTs
+                        when (visionCmd) {
+                            JarvisVisionVoiceTrigger.Action.CLOSE -> closeVision()
+                            JarvisVisionVoiceTrigger.Action.OPEN_LIVE -> openVision(oneShot = false)
+                            JarvisVisionVoiceTrigger.Action.OPEN_ONCE -> openVision(oneShot = true)
+                        }
+                    }
                 }
 
                 is JarvisServerEvent.OutputTranscript -> {
                     touchActivity()
                     appendTranscriptChunk(isUser = false, text = event.text)
+                    JarvisEmotionClassifier.detectCue(event.text)?.let { cue ->
+                        triggerMoodReaction(cue)
+                    }
                 }
 
                 JarvisServerEvent.Interrupted -> {
@@ -2356,6 +2487,7 @@ class JarvisLiveController(
                     }
                 )
             }
+            triggerMoodReaction(if (chipOk) JarvisFaceMood.HAPPY else JarvisFaceMood.ANGRY, holdMs = 2_600L)
 
             if (gen == generation.get() && sessionActive.get()) {
                 sendToolResponse(webSocket, call.id, call.name, resultMap)
@@ -2413,6 +2545,7 @@ class JarvisLiveController(
         activeSocket = null
         runCatching { socket?.close(1000, "error") }
         audioEngine.stop()
+        com.codegram.android.voice.JarvisVisionService.stop(appContext)
         audioStartedForGen = -1L
         activeAudioTurnId = 0L
         pendingDrainTurnId = 0L
@@ -2477,10 +2610,19 @@ class JarvisLiveController(
                     }
                 }
                 _state.update {
+                    val resolvedMood = JarvisEmotionClassifier.resolveMood(
+                        connectionState = it.connectionState,
+                        visionState = it.visionState,
+                        isMuted = it.isMuted,
+                        reactionMood = reactionMood,
+                        reactionExpiresAtMs = reactionExpiresAtMs,
+                        nowMs = now
+                    )
                     it.copy(
                         elapsedSeconds = elapsed,
                         idleSecondsRemaining = remaining,
-                        pendingAlertsCount = alertQueue.pendingCount()
+                        pendingAlertsCount = alertQueue.pendingCount(),
+                        faceMood = resolvedMood
                     )
                 }
                 if (remaining != null && remaining <= 0) {

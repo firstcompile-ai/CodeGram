@@ -1035,7 +1035,14 @@ class MainActivity : FragmentActivity() {
         cgApp.isAppInForeground = false
         if (cgApp.jarvisLiveController.isSessionActive() && cgApp.jarvisOverlayManager.canDrawOverlays()) {
             val st = cgApp.jarvisLiveController.state.value
-            cgApp.jarvisOverlayManager.showOrUpdate(st.connectionState, st.isMuted)
+            cgApp.jarvisOverlayManager.showOrUpdate(
+                state = st.connectionState,
+                isMuted = st.isMuted,
+                visionState = st.visionState,
+                faceMood = st.faceMood,
+                faceStyle = st.brainConfig.bubbleFaceStyle,
+                outputRms = st.outputRms
+            )
         }
         endVoicePreservingDraft()
         viewModel.flushCurrentDraftNow()
@@ -2489,6 +2496,7 @@ class MainActivity : FragmentActivity() {
                     com.codegram.android.ui.voice.JarvisMiniBubbleOverlay(
                         uiState = rootJarvisState,
                         onToggleMute = { jarvisLiveController.toggleMute() },
+                        onToggleVision = { jarvisLiveController.toggleVision() },
                         onInterrupt = { jarvisLiveController.interruptSpeaking() },
                         onEndSession = { jarvisLiveController.stopSession(keepTranscripts = true) },
                         onExpandFullStage = { openJarvisLive() },

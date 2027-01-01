@@ -149,6 +149,8 @@ data class JarvisBrainConfig(
     val ownerVoiceLockEnabled: Boolean = false,
     val ownerVoiceThreshold: Float = JarvisOwnerVoiceprint.DEFAULT_MATCH_THRESHOLD,
     val orbStyle: JarvisOrbStyle = JarvisOrbStyle.AURORA_CORE,
+    val bubbleFaceStyle: JarvisBubbleFaceStyle = JarvisBubbleFaceStyle.CYBER_VISOR,
+    val visionAutoOffSec: Int = JarvisThermalPolicy.DEFAULT_AUTO_OFF_SEC,
     val clayThemeEnabled: Boolean = false,
     val sphereSize: JarvisSphereSize = JarvisSphereSize.MEDIUM,
     val glowIntensity: Float = 0.85f,

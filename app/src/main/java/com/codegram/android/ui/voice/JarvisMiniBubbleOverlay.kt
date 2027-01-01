@@ -103,6 +103,7 @@ import kotlin.math.sin
 fun JarvisMiniBubbleOverlay(
     uiState: JarvisLiveUiState,
     onToggleMute: () -> Unit,
+    onToggleVision: () -> Unit = {},
     onInterrupt: () -> Unit,
     onEndSession: () -> Unit,
     onExpandFullStage: () -> Unit,
@@ -433,40 +434,62 @@ fun JarvisMiniBubbleOverlay(
                 label = "jarvisLiquidPillMorph"
             ) { isPill ->
                 if (!isPill) {
-                    LiquidGlassSphereNode(
-                        visualMode = visualMode,
-                        micRms = uiState.micRms,
-                        outputRms = uiState.outputRms,
-                        isDark = c.isDark,
-                        overDismiss = overDismiss,
-                        alpha = sphereAlpha,
-                        wobble = wobble,
-                        rippleProgress = ripple.value,
-                        reduceMotion = reduceMotion,
-                        onSingleTap = {
-                            lastActiveMs = System.currentTimeMillis()
-                            lastPillInteractMs = lastActiveMs
-                            isDimmed = false
-                            if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            scope.launch {
-                                ripple.snapTo(0f)
-                                ripple.animateTo(1f, tween(320))
-                                ripple.snapTo(0f)
-                            }
-                            expanded = true
-                        },
-                        onDoubleTap = {
-                            lastActiveMs = System.currentTimeMillis()
-                            isDimmed = false
-                            if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            scope.launch {
-                                ripple.snapTo(0f)
-                                ripple.animateTo(1f, tween(340))
-                                ripple.snapTo(0f)
-                            }
-                            onToggleMute()
+                    val handleSingleTap: () -> Unit = {
+                        lastActiveMs = System.currentTimeMillis()
+                        lastPillInteractMs = lastActiveMs
+                        isDimmed = false
+                        if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch {
+                            ripple.snapTo(0f)
+                            ripple.animateTo(1f, tween(320))
+                            ripple.snapTo(0f)
                         }
-                    )
+                        expanded = true
+                    }
+                    val handleDoubleTap: () -> Unit = {
+                        lastActiveMs = System.currentTimeMillis()
+                        isDimmed = false
+                        if (brain.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        scope.launch {
+                            ripple.snapTo(0f)
+                            ripple.animateTo(1f, tween(340))
+                            ripple.snapTo(0f)
+                        }
+                        onToggleVision()
+                    }
+                    if (brain.bubbleFaceStyle == com.codegram.android.runtime.JarvisBubbleFaceStyle.CLASSIC_ORB) {
+                        LiquidGlassSphereNode(
+                            visualMode = visualMode,
+                            micRms = uiState.micRms,
+                            outputRms = uiState.outputRms,
+                            isDark = c.isDark,
+                            overDismiss = overDismiss,
+                            alpha = sphereAlpha,
+                            wobble = wobble,
+                            rippleProgress = ripple.value,
+                            reduceMotion = reduceMotion,
+                            onSingleTap = handleSingleTap,
+                            onDoubleTap = handleDoubleTap
+                        )
+                    } else {
+                        JarvisRoboticFaceNode(
+                            faceStyle = brain.bubbleFaceStyle,
+                            visionState = uiState.visionState,
+                            faceMood = uiState.faceMood,
+                            micRms = uiState.micRms,
+                            outputRms = uiState.outputRms,
+                            isMuted = uiState.isMuted,
+                            isDark = c.isDark,
+                            overDismiss = overDismiss,
+                            alpha = sphereAlpha,
+                            sphereSizeDp = orbSizeDp,
+                            wobble = wobble,
+                            rippleProgress = ripple.value,
+                            reduceMotion = effectiveReduceMotion,
+                            onSingleTap = handleSingleTap,
+                            onDoubleTap = handleDoubleTap
+                        )
+                    }
                 } else {
                     val pillBg = if (c.isDark) Color(0xEB091536) else Color(0xF5FFFFFF)
                     val pillBorder = if (c.isDark) liquidPalette.first.copy(alpha = 0.55f) else c.accent.copy(alpha = 0.35f)

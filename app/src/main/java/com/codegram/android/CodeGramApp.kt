@@ -166,7 +166,8 @@ class CodeGramApp : Application() {
             context = this,
             onToggleMute = { jarvisLiveController.toggleMute() },
             onInterrupt = { jarvisLiveController.interruptSpeaking() },
-            onEnd = { jarvisLiveController.stopSession(keepTranscripts = true) }
+            onEnd = { jarvisLiveController.stopSession(keepTranscripts = true) },
+            onToggleVision = { jarvisLiveController.toggleVision() }
         )
     }
 
@@ -597,7 +598,15 @@ class CodeGramApp : Application() {
                     if (isActive) {
                         com.codegram.android.voice.JarvisLiveService.startOrUpdate(this@CodeGramApp, isMuted, statusText)
                         if (!isAppInForeground && jarvisOverlayManager.canDrawOverlays()) {
-                            jarvisOverlayManager.showOrUpdate(jarvisLiveController.state.value.connectionState, isMuted)
+                            val jst = jarvisLiveController.state.value
+                            jarvisOverlayManager.showOrUpdate(
+                                state = jst.connectionState,
+                                isMuted = isMuted,
+                                visionState = jst.visionState,
+                                faceMood = jst.faceMood,
+                                faceStyle = jst.brainConfig.bubbleFaceStyle,
+                                outputRms = jst.outputRms
+                            )
                         }
                     } else {
                         jarvisOverlayManager.hide()

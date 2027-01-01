@@ -27,8 +27,11 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import com.codegram.android.R
+import com.codegram.android.runtime.JarvisBubbleFaceStyle
 import com.codegram.android.runtime.JarvisConnectionState
+import com.codegram.android.runtime.JarvisFaceMood
 import com.codegram.android.runtime.JarvisLiquidSpherePhysics
+import com.codegram.android.runtime.JarvisVisionState
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -49,7 +52,8 @@ class JarvisOverlayManager(
     private val onToggleMute: () -> Unit,
     private val onInterrupt: () -> Unit,
     private val onEnd: () -> Unit,
-    private val onExpand: () -> Unit = {}
+    private val onExpand: () -> Unit = {},
+    private val onToggleVision: () -> Unit = {}
 ) {
     private val appContext = context.applicationContext
     private val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
@@ -71,6 +75,10 @@ class JarvisOverlayManager(
     private var currentVisualMode = JarvisLiquidSpherePhysics.VisualMode.LISTENING
     private var currentState = JarvisConnectionState.LISTENING
     private var currentMuted = false
+    private var currentVisionState = JarvisVisionState.OFF
+    private var currentFaceMood = JarvisFaceMood.SLEEP
+    private var currentFaceStyle = JarvisBubbleFaceStyle.CYBER_VISOR
+    private var currentOutputRms = 0f
     private var lastActiveAtMs = System.currentTimeMillis()
     private var lastTapUpTimeMs = 0L
     private var pendingSingleTap: Runnable? = null
@@ -167,7 +175,14 @@ class JarvisOverlayManager(
 
     fun isShowing(): Boolean = rootView != null
 
-    fun showOrUpdate(state: JarvisConnectionState, isMuted: Boolean) {
+    fun showOrUpdate(
+        state: JarvisConnectionState,
+        isMuted: Boolean,
+        visionState: JarvisVisionState = currentVisionState,
+        faceMood: JarvisFaceMood = currentFaceMood,
+        faceStyle: JarvisBubbleFaceStyle = currentFaceStyle,
+        outputRms: Float = currentOutputRms
+    ) {
         mainHandler.post {
             if (!canDrawOverlays() || windowManager == null) {
                 hideInternal()
@@ -176,7 +191,7 @@ class JarvisOverlayManager(
             if (rootView == null) {
                 createOverlayInternal()
             }
-            applyVisualState(state, isMuted)
+            applyVisualState(state, isMuted, visionState, faceMood, faceStyle, outputRms)
             scheduleNextFrame()
         }
     }
@@ -441,7 +456,7 @@ class JarvisOverlayManager(
                             pendingSingleTap = null
                             lastTapUpTimeMs = 0L
                             view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                            onToggleMute()
+                            onToggleVision()
                         } else {
                             lastTapUpTimeMs = now
                             val tapAction = Runnable {
@@ -513,17 +528,30 @@ class JarvisOverlayManager(
         }
     }
 
-    private fun applyVisualState(state: JarvisConnectionState, isMuted: Boolean) {
+    private fun applyVisualState(
+        state: JarvisConnectionState,
+        isMuted: Boolean,
+        visionState: JarvisVisionState,
+        faceMood: JarvisFaceMood,
+        faceStyle: JarvisBubbleFaceStyle,
+        outputRms: Float
+    ) {
         currentState = state
         currentMuted = isMuted
+        currentVisionState = visionState
+        currentFaceMood = faceMood
+        currentFaceStyle = faceStyle
+        currentOutputRms = outputRms
         currentVisualMode = JarvisLiquidSpherePhysics.resolveVisualMode(state, isMuted)
         if (currentVisualMode != JarvisLiquidSpherePhysics.VisualMode.LISTENING &&
-            currentVisualMode != JarvisLiquidSpherePhysics.VisualMode.IDLE
+            currentVisualMode != JarvisLiquidSpherePhysics.VisualMode.IDLE ||
+            visionState.isEyesOpen
         ) {
             lastActiveAtMs = System.currentTimeMillis()
             sphereView?.alpha = 1.0f
         }
         sphereView?.updateMode(currentVisualMode)
+        sphereView?.updateFaceState(faceStyle, visionState, faceMood, isMuted, outputRms)
         muteButton?.setImageResource(if (isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic)
         muteButton?.setColorFilter(if (isMuted) Color.parseColor("#FBBF24") else Color.WHITE)
     }
@@ -575,6 +603,10 @@ class JarvisOverlayManager(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (faceStyle != JarvisBubbleFaceStyle.CLASSIC_ORB) {
+                drawRoboticFaceOverlay(canvas)
+                return
+            }
             val cx = width / 2f
             val cy = height / 2f
             val r = minOf(width, height) * 0.44f
@@ -612,8 +644,21 @@ class JarvisOverlayManager(
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val glossRect = RectF()
         private val fxRect = RectF()
+        private val faceShellRect = RectF()
+        private val faceScreenRect = RectF()
+        private val eyeRect = RectF()
+        private val faceFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val faceAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val smilePath = android.graphics.Path()
 
         private var mode = JarvisLiquidSpherePhysics.VisualMode.LISTENING
+        private var faceStyle = JarvisBubbleFaceStyle.CYBER_VISOR
+        private var visionState = JarvisVisionState.OFF
+        private var faceMood = JarvisFaceMood.SLEEP
+        private var isMuted = false
+        private var outputRms = 0f
         private var overDismiss = false
         private var phaseDeg = 0f
         private var shaderKey = ""
@@ -624,7 +669,23 @@ class JarvisOverlayManager(
         private val closeDrawable = context.getDrawable(R.drawable.ic_close)?.mutate()
 
         init {
-            contentDescription = "Jarvis floating liquid sphere"
+            contentDescription = "Jarvis floating robotic face — tap for controls, double-tap to toggle eyes"
+        }
+
+        fun updateFaceState(
+            style: JarvisBubbleFaceStyle,
+            vision: JarvisVisionState,
+            mood: JarvisFaceMood,
+            muted: Boolean,
+            outRms: Float
+        ) {
+            val changed = faceStyle != style || visionState != vision || faceMood != mood || isMuted != muted || abs(outputRms - outRms) > 0.04f
+            faceStyle = style
+            visionState = vision
+            faceMood = mood
+            isMuted = muted
+            outputRms = outRms
+            if (changed) invalidate()
         }
 
         fun updateMode(next: JarvisLiquidSpherePhysics.VisualMode) {
@@ -708,6 +769,10 @@ class JarvisOverlayManager(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (faceStyle != JarvisBubbleFaceStyle.CLASSIC_ORB) {
+                drawRoboticFaceOverlay(canvas)
+                return
+            }
             val cx = width / 2f
             val cy = height / 2f
             val r = minOf(width, height) * 0.39f
@@ -772,6 +837,185 @@ class JarvisOverlayManager(
                 d.setTint(Color.WHITE)
                 d.setBounds((cx - half).toInt(), (cy - half).toInt(), (cx + half).toInt(), (cy + half).toInt())
                 d.draw(canvas)
+            }
+        }
+
+        private fun drawRoboticFaceOverlay(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val cx = w / 2f
+            val cy = h / 2f
+            val d = resources.displayMetrics.density
+            val rad = (phaseDeg * PI / 180.0).toFloat()
+            val pulse = (sin(rad * 1.6f) + 1f) * 0.5f
+            val eyesOpen = visionState.isEyesOpen
+
+            val accent = when {
+                overDismiss -> 0xFFF87171.toInt()
+                faceMood == JarvisFaceMood.THERMAL_PAUSED -> 0xFFFBBF24.toInt()
+                faceMood == JarvisFaceMood.ANGRY -> 0xFFF87171.toInt()
+                faceMood == JarvisFaceMood.HAPPY -> 0xFF34D399.toInt()
+                faceMood == JarvisFaceMood.SAD -> 0xFF60A5FA.toInt()
+                faceMood == JarvisFaceMood.SURPRISED -> 0xFF67E8F9.toInt()
+                faceMood == JarvisFaceMood.CONFUSED -> 0xFFC084FC.toInt()
+                faceMood == JarvisFaceMood.THINKING -> 0xFFA78BFA.toInt()
+                isMuted -> 0xFF94A3B8.toInt()
+                eyesOpen -> 0xFF22D3EE.toInt()
+                else -> 0xFF38BDF8.toInt()
+            }
+
+            // Outer ambient halo
+            faceFillPaint.style = Paint.Style.FILL
+            faceFillPaint.color = (accent and 0x00FFFFFF) or (if (eyesOpen) 0x55000000 else 0x33000000)
+            canvas.drawCircle(cx, cy, minOf(w, h) * 0.48f, faceFillPaint)
+
+            if (faceStyle == JarvisBubbleFaceStyle.MINI_BOT) {
+                val headW = w * 0.72f
+                val headH = h * 0.64f
+                val headTop = cy - headH * 0.44f
+                faceAccentPaint.style = Paint.Style.STROKE
+                faceAccentPaint.strokeWidth = 2f * d
+                faceAccentPaint.color = (accent and 0x00FFFFFF) or 0xAA000000
+                canvas.drawLine(cx, headTop, cx, headTop - h * 0.11f, faceAccentPaint)
+                faceFillPaint.color = if (eyesOpen) 0xFF10B981.toInt() else accent
+                canvas.drawCircle(cx, headTop - h * 0.12f, (if (eyesOpen) 3.2f else 2.5f) * d, faceFillPaint)
+
+                faceShellRect.set(cx - headW / 2f, headTop, cx + headW / 2f, headTop + headH)
+                faceFillPaint.color = 0xFF111A30.toInt()
+                canvas.drawRoundRect(faceShellRect, headH * 0.40f, headH * 0.40f, faceFillPaint)
+                faceAccentPaint.strokeWidth = (if (eyesOpen) 2.0f else 1.3f) * d
+                faceAccentPaint.color = accent
+                canvas.drawRoundRect(faceShellRect, headH * 0.40f, headH * 0.40f, faceAccentPaint)
+
+                val scrW = headW * 0.80f
+                val scrH = headH * 0.66f
+                val scrTop = headTop + (headH - scrH) / 2f
+                faceScreenRect.set(cx - scrW / 2f, scrTop, cx + scrW / 2f, scrTop + scrH)
+                faceFillPaint.color = 0xFF060A14.toInt()
+                canvas.drawRoundRect(faceScreenRect, scrH * 0.36f, scrH * 0.36f, faceFillPaint)
+                drawOverlayEyesAndMouth(canvas, cx, scrTop + scrH * 0.42f, scrTop + scrH * 0.78f, scrW, scrH, accent, eyesOpen, pulse, d, isRound = true)
+            } else {
+                val shellW = w * 0.74f
+                val shellH = h * 0.62f
+                faceShellRect.set(cx - shellW / 2f, cy - shellH / 2f, cx + shellW / 2f, cy + shellH / 2f)
+                faceFillPaint.color = 0xFF0A1020.toInt()
+                canvas.drawRoundRect(faceShellRect, shellH * 0.36f, shellH * 0.36f, faceFillPaint)
+                faceAccentPaint.style = Paint.Style.STROKE
+                faceAccentPaint.strokeWidth = (if (eyesOpen) 2.0f else 1.2f) * d
+                faceAccentPaint.color = accent
+                canvas.drawRoundRect(faceShellRect, shellH * 0.36f, shellH * 0.36f, faceAccentPaint)
+                drawOverlayEyesAndMouth(canvas, cx, cy - shellH * 0.06f, cy + shellH * 0.26f, shellW, shellH, accent, eyesOpen, pulse, d, isRound = false)
+            }
+
+            // Live corner indicator dot when watching or cooling
+            if (eyesOpen || visionState == JarvisVisionState.THERMAL_PAUSED) {
+                val dotCol = if (visionState == JarvisVisionState.THERMAL_PAUSED) 0xFFFBBF24.toInt() else 0xFF10B981.toInt()
+                faceFillPaint.color = (dotCol and 0x00FFFFFF) or 0x66000000
+                canvas.drawCircle(w * 0.80f, h * 0.20f, 5.2f * d, faceFillPaint)
+                faceFillPaint.color = dotCol
+                canvas.drawCircle(w * 0.80f, h * 0.20f, 3.0f * d, faceFillPaint)
+            }
+        }
+
+        private fun drawOverlayEyesAndMouth(
+            canvas: Canvas,
+            cx: Float,
+            eyeY: Float,
+            mouthY: Float,
+            boxW: Float,
+            boxH: Float,
+            accent: Int,
+            eyesOpen: Boolean,
+            pulse: Float,
+            d: Float,
+            isRound: Boolean
+        ) {
+            val eyeSpacing = boxW * 0.22f
+            val eyeW = boxW * 0.20f
+            val eyeH = boxH * (if (isRound) 0.32f else 0.24f)
+            val gazeX = if (eyesOpen || faceMood == JarvisFaceMood.THINKING) {
+                boxW * 0.04f * sin((phaseDeg * PI / 180.0).toFloat())
+            } else 0f
+            val leftX = cx - eyeSpacing + gazeX
+            val rightX = cx + eyeSpacing + gazeX
+            val blinkClosed = eyesOpen && phaseDeg in 332f..348f
+
+            faceAccentPaint.color = accent
+            faceFillPaint.color = accent
+
+            when {
+                faceMood == JarvisFaceMood.HAPPY -> {
+                    faceAccentPaint.style = Paint.Style.STROKE
+                    faceAccentPaint.strokeWidth = 2.2f * d
+                    val arcH = eyeH * 0.55f
+                    for (ex in floatArrayOf(leftX, rightX)) {
+                        smilePath.reset()
+                        smilePath.moveTo(ex - eyeW / 2f, eyeY + arcH * 0.3f)
+                        smilePath.quadTo(ex, eyeY - arcH, ex + eyeW / 2f, eyeY + arcH * 0.3f)
+                        canvas.drawPath(smilePath, faceAccentPaint)
+                    }
+                }
+                !eyesOpen || blinkClosed -> {
+                    faceAccentPaint.style = Paint.Style.STROKE
+                    faceAccentPaint.strokeWidth = 2.0f * d
+                    canvas.drawLine(leftX - eyeW * 0.48f, eyeY, leftX + eyeW * 0.48f, eyeY, faceAccentPaint)
+                    canvas.drawLine(rightX - eyeW * 0.48f, eyeY, rightX + eyeW * 0.48f, eyeY, faceAccentPaint)
+                }
+                else -> {
+                    val pop = if (faceMood == JarvisFaceMood.SURPRISED) 1.2f + pulse * 0.08f else 1f
+                    val lh = eyeH * pop
+                    val rh = eyeH * pop * if (faceMood == JarvisFaceMood.CONFUSED) 0.68f else 1f
+                    val cr = if (isRound) eyeW * 0.5f else eyeW * 0.35f
+                    eyeRect.set(leftX - eyeW / 2f, eyeY - lh / 2f, leftX + eyeW / 2f, eyeY + lh / 2f)
+                    canvas.drawRoundRect(eyeRect, cr, cr, faceFillPaint)
+                    eyeRect.set(rightX - eyeW / 2f, eyeY - rh / 2f, rightX + eyeW / 2f, eyeY + rh / 2f)
+                    canvas.drawRoundRect(eyeRect, cr, cr, faceFillPaint)
+                    faceFillPaint.color = 0xD9FFFFFF.toInt()
+                    canvas.drawCircle(leftX - eyeW * 0.14f, eyeY - lh * 0.18f, (eyeW * 0.15f).coerceAtLeast(1.1f * d), faceFillPaint)
+                    canvas.drawCircle(rightX - eyeW * 0.14f, eyeY - rh * 0.18f, (eyeW * 0.15f).coerceAtLeast(1.1f * d), faceFillPaint)
+
+                    if (faceMood == JarvisFaceMood.ANGRY) {
+                        faceAccentPaint.style = Paint.Style.STROKE
+                        faceAccentPaint.strokeWidth = 1.8f * d
+                        val by = eyeY - lh * 0.80f
+                        canvas.drawLine(leftX - eyeW * 0.5f, by - 1.5f * d, leftX + eyeW * 0.45f, by + 2f * d, faceAccentPaint)
+                        canvas.drawLine(rightX + eyeW * 0.5f, by - 1.5f * d, rightX - eyeW * 0.45f, by + 2f * d, faceAccentPaint)
+                    } else if (faceMood == JarvisFaceMood.SAD) {
+                        faceAccentPaint.style = Paint.Style.STROKE
+                        faceAccentPaint.strokeWidth = 1.6f * d
+                        val by = eyeY - lh * 0.80f
+                        canvas.drawLine(leftX - eyeW * 0.5f, by + 2f * d, leftX + eyeW * 0.45f, by - 1.5f * d, faceAccentPaint)
+                        canvas.drawLine(rightX + eyeW * 0.5f, by + 2f * d, rightX - eyeW * 0.45f, by - 1.5f * d, faceAccentPaint)
+                    }
+                }
+            }
+
+            // Mouth / speaking equalizer
+            faceAccentPaint.style = Paint.Style.STROKE
+            val maxW = boxW * 0.34f
+            if (faceMood == JarvisFaceMood.SPEAKING) {
+                faceAccentPaint.strokeWidth = 1.9f * d
+                val step = maxW / 5f
+                val startX = cx - maxW / 2f + step / 2f
+                val energy = outputRms.coerceIn(0.22f, 1f)
+                for (i in 0 until 5) {
+                    val wave = abs(sin((phaseDeg * 0.08f + i * 0.9f)))
+                    val bh = (2f + energy * 5.2f * (0.35f + wave * 0.65f)) * d
+                    val x = startX + i * step
+                    canvas.drawLine(x, mouthY - bh / 2f, x, mouthY + bh / 2f, faceAccentPaint)
+                }
+            } else if (faceMood == JarvisFaceMood.HAPPY) {
+                faceAccentPaint.strokeWidth = 1.8f * d
+                smilePath.reset()
+                smilePath.moveTo(cx - maxW * 0.40f, mouthY - 1f * d)
+                smilePath.quadTo(cx, mouthY + 3.8f * d, cx + maxW * 0.40f, mouthY - 1f * d)
+                canvas.drawPath(smilePath, faceAccentPaint)
+            } else if (faceMood == JarvisFaceMood.SURPRISED) {
+                faceAccentPaint.strokeWidth = 1.7f * d
+                canvas.drawCircle(cx, mouthY, 2.5f * d, faceAccentPaint)
+            } else {
+                faceAccentPaint.strokeWidth = 1.6f * d
+                canvas.drawLine(cx - maxW * 0.28f, mouthY, cx + maxW * 0.28f, mouthY, faceAccentPaint)
             }
         }
     }
